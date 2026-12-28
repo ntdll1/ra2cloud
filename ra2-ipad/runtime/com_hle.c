@@ -1,3 +1,4 @@
+#include "ra2_log.h"
 #include "com_hle.h"
 #include "mem.h"
 #include "blowfish.h"
@@ -430,7 +431,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
                 g_bf_log_next = 0;
                 uint16_t fcnt = mem_r16(c, dst_va);
                 uint32_t dsz  = mem_r32(c, dst_va + 2u);
-                fprintf(stderr, "    [IBlowfish] First decrypted header: count=%u data_size=%u (0x%08x)\n", fcnt, dsz, dsz);
+                RA2_LOG(RA2_LOG_FILE, "    [IBlowfish] First decrypted header: count=%u data_size=%u (0x%08x)\n", fcnt, dsz, dsz);
             }
         }
         stdcall_ret(c, 4, (uint32_t)out);
@@ -456,7 +457,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
             ra2_pixel_format_t fmt = (dd_mode_bpp == 8) ? RA2_PIXFMT_INDEX8 :
                                      (dd_mode_bpp == 32 ? RA2_PIXFMT_BGRA8888 : RA2_PIXFMT_RGB565);
             ra2_video_set_mode(dd_mode_w, dd_mode_h, fmt);
-            fprintf(stderr, "[DDraw] SetDisplayMode(%ux%ux%u)\n", dd_mode_w, dd_mode_h, dd_mode_bpp);
+            RA2_LOG(RA2_LOG_VIDEO, "[DDraw] SetDisplayMode(%ux%ux%u)\n", dd_mode_w, dd_mode_h, dd_mode_bpp);
             stdcall_ret(c, 4, 0u);
             return;
         }
@@ -509,7 +510,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
                 g_dds_objs[sidx].attached_va = create_dds_obj(c, w, h, dd_mode_bpp, 0);
             }
             if (out_pp) mem_w32(c, out_pp, surf_va);
-            fprintf(stderr, "[DDraw] CreateSurface(%ux%u primary=%d) = 0x%08x\n", w, h, is_prim, surf_va);
+            RA2_LOG(RA2_LOG_VIDEO, "[DDraw] CreateSurface(%ux%u primary=%d) = 0x%08x\n", w, h, is_prim, surf_va);
             stdcall_ret(c, 4, surf_va ? 0u : 0x8007000Eu);
             return;
         }
@@ -780,6 +781,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
             uint32_t off = arg(c, 2), bytes = arg(c, 3);
             uint32_t pp1 = arg(c, 4), pb1 = arg(c, 5), pp2 = arg(c, 6), pb2 = arg(c, 7), flags = arg(c, 8);
             g_dsb_locks++;
+            RA2_LOG(RA2_LOG_COM, "[DS] Lock buf=%u off=%u bytes=%u flags=0x%x\n", obj_idx, off, bytes, flags);
             if (b && b->buffer_bytes > 0) {
                 if (flags & 2u) bytes = b->buffer_bytes; /* DSBLOCK_ENTIREBUFFER */
                 off %= b->buffer_bytes;
@@ -806,10 +808,12 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
         }
         case M_DSB_PLAY: {
             uint32_t flags = arg(c, 4);
+            RA2_LOG(RA2_LOG_COM, "[DS] Play buf=%u hal=%d flags=0x%x bytes=%u status=0x%x\n", obj_idx, b ? b->hal_handle : -1, flags, b ? b->buffer_bytes : 0u, (b && b->hal_handle >= 0) ? ra2_audio_get_status(b->hal_handle) : 0u);
             if (b && b->hal_handle >= 0) ra2_audio_play(b->hal_handle, flags);
             stdcall_ret(c, 4, 0u); return;
         }
         case M_DSB_STOP:
+            RA2_LOG(RA2_LOG_COM, "[DS] Stop buf=%u hal=%d status=0x%x\n", obj_idx, b ? b->hal_handle : -1, (b && b->hal_handle >= 0) ? ra2_audio_get_status(b->hal_handle) : 0u);
             if (b && b->hal_handle >= 0) ra2_audio_stop(b->hal_handle);
             stdcall_ret(c, 1, 0u); return;
         case M_DSB_RESTORE:
@@ -863,6 +867,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
 }
 
 void com_hle_print_stats(void) {
+    if (!(ra2_log_mask & (RA2_LOG_STATS | RA2_LOG_IAT))) return;
     fprintf(stderr, "=== COM HLE Stats ===\n");
     fprintf(stderr, "  IBlowfish: keys=%llu decrypt_blocks=%llu encrypt_blocks=%llu\n",
             (unsigned long long)g_bf_keys, (unsigned long long)g_bf_dec_blocks, (unsigned long long)g_bf_enc_blocks);

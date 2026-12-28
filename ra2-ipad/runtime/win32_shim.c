@@ -1,8 +1,10 @@
+#include "ra2_log.h"
 #define _GNU_SOURCE
 #include "win32_shim.h"
 #include "mem.h"
 #include "iat_table.h"
 #include "com_hle.h"
+#include "guest_threads.h"
 #include "../ipad/ra2_hal.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -204,13 +206,13 @@ static void wsock_collect_async_events(void) {
         if (want_read && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
             if (posted_push(hwnd, s->async_msg, h, WSOCK_FD_READ)) {
                 s->read_armed = 0;
-                fprintf(stderr, "[WSOCK] post FD_READ h=0x%x msg=0x%x\n", h, s->async_msg);
+                RA2_LOG(RA2_LOG_WSOCK, "[WSOCK] post FD_READ h=0x%x msg=0x%x\n", h, s->async_msg);
             }
         }
         if (want_write && (pfd.revents & POLLOUT)) {
             if (posted_push(hwnd, s->async_msg, h, WSOCK_FD_WRITE)) {
                 s->write_armed = 0;
-                fprintf(stderr, "[WSOCK] post FD_WRITE h=0x%x msg=0x%x\n", h, s->async_msg);
+                RA2_LOG(RA2_LOG_WSOCK, "[WSOCK] post FD_WRITE h=0x%x msg=0x%x\n", h, s->async_msg);
             }
         }
     }
@@ -233,7 +235,7 @@ static uint32_t g_cmdline_w_va = 0;
 static uint32_t g_env_a_va = 0;
 static uint32_t g_env_w_va = 0;
 static char g_exe_path[260] = "C:\\HTRA2Game\\gamemd-baked.exe";
-static uint32_t g_last_error = 0;
+#define g_last_error (*ra2_thread_last_error())
 static uint32_t g_wndproc_va = 0;
 
 static uint32_t call_guest_wndproc(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
@@ -252,7 +254,7 @@ static uint32_t call_guest_wndproc(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t
 
 /* TLS / FLS slots */
 #define MAX_TLS 128
-static uint32_t g_tls_vals[MAX_TLS];
+#define g_tls_vals_note 1
 static uint8_t  g_tls_used[MAX_TLS];
 
 /* File handle table: Win32 HANDLE = 0x00010000 + idx */
@@ -309,6 +311,7 @@ static void record_api(const char *dll, const char *sym) {
 }
 
 void win32_print_stats(void) {
+    if (!(ra2_log_mask & (RA2_LOG_STATS | RA2_LOG_IAT))) return;
     fprintf(stderr, "=== Win32 IAT Calls (%zu unique symbols) ===\n", g_api_stat_count);
     for (size_t i = 0; i < g_api_stat_count; i++) {
         fprintf(stderr, "  %6llu  %s!%s\n",
@@ -341,7 +344,6 @@ static uint32_t alloc_static_w(CPU *c, const char *s, size_t extra_nuls) {
 }
 
 void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
-    memset(g_tls_vals, 0, sizeof(g_tls_vals));
     memset(g_tls_used, 0, sizeof(g_tls_used));
     memset(g_files, 0, sizeof(g_files));
     memset(g_finds, 0, sizeof(g_finds));
@@ -353,6 +355,7 @@ void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
     g_cmdline_w_va = alloc_static_w(c, cmdline, 1);
     g_env_a_va = alloc_static_a(c, "PATH=C:\\HTRA2Game", 2);
     g_env_w_va = alloc_static_w(c, "PATH=C:\\HTRA2Game", 2);
+    ra2_threads_init(c);
 }
 
 /* Heap allocator with 16-byte header { size, magic } */
@@ -631,7 +634,7 @@ static void fill_find_data_w(CPU *c, uint32_t out_va, const char *dir_path, cons
 
 static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
     c->iat_count++;
-    record_api(dll, sym);
+    if (ra2_log_mask & (RA2_LOG_STATS | RA2_LOG_IAT)) record_api(dll, sym);
     if (ra2_trace_iat) {
         fprintf(stderr, "[IAT #%llu] %s!%s (ret=0x%08x, a1=0x%08x, a2=0x%08x, a3=0x%08x)\n",
                 (unsigned long long)c->iat_count, dll, sym,
@@ -795,9 +798,18 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 1, 0u);
             return;
         }
-        if (strcmp(sym, "WaitForSingleObjectEx") == 0) { stdcall_ret(c, 3, 0u); return; }
-        if (strcmp(sym, "CreateEventW") == 0) { stdcall_ret(c, 4, 0x00030002u); return; }
-        if (strcmp(sym, "CreateEventExW") == 0) { stdcall_ret(c, 4, 0x00030002u); return; }
+        if (strcmp(sym, "WaitForSingleObjectEx") == 0) {
+            uint32_t h = arg(c, 1);
+            stdcall_ret(c, 3, ra2_kobj_wait(1u, &h, 0, arg(c, 2)));
+            return;
+        }
+        if (strcmp(sym, "CreateEventExW") == 0) {
+            /* CreateEventExW(attr, name, flags, access): flags 1 = manual reset, 2 = initial set */
+            uint32_t fl = arg(c, 3);
+            stdcall_ret(c, 4, ra2_kobj_create_event((fl & 1u) != 0u, (fl & 2u) != 0u));
+            return;
+        }
+        
         if (strcmp(sym, "GetConsoleMode") == 0) {
             g_last_error = 6u; /* ERROR_INVALID_HANDLE: no console attached */
             stdcall_ret(c, 2, 0u);
@@ -1256,7 +1268,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t ip_va = arg(c, 1);
             const char *ip = ip_va ? (const char *)(c->mem + ip_va) : "";
             in_addr_t a = inet_addr(ip);
-            fprintf(stderr, "[WSOCK] inet_addr('%s') -> 0x%08x\n", ip, (uint32_t)a);
+            RA2_LOG(RA2_LOG_WSOCK, "[WSOCK] inet_addr('%s') -> 0x%08x\n", ip, (uint32_t)a);
             stdcall_ret(c, 1, (uint32_t)a);
             return;
         }
@@ -1367,7 +1379,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         /* TLS / FLS / Sync / Thread / Process */
         if (strcmp(sym, "TlsAlloc") == 0) {
             for (uint32_t i = 0; i < MAX_TLS; i++) {
-                if (!g_tls_used[i]) { g_tls_used[i] = 1; g_tls_vals[i] = 0; stdcall_ret(c, 0, i); return; }
+                if (!g_tls_used[i]) { g_tls_used[i] = 1; ra2_threads_tls_clear_slot(i); stdcall_ret(c, 0, i); return; }
             }
             stdcall_ret(c, 0, 0xFFFFFFFFu);
             return;
@@ -1381,18 +1393,18 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "TlsGetValue") == 0) {
             uint32_t idx = arg(c, 1);
             g_last_error = 0;
-            stdcall_ret(c, 1, (idx < MAX_TLS) ? g_tls_vals[idx] : 0u);
+            stdcall_ret(c, 1, (idx < MAX_TLS) ? (*ra2_thread_tls(idx)) : 0u);
             return;
         }
         if (strcmp(sym, "TlsSetValue") == 0) {
             uint32_t idx = arg(c, 1), val = arg(c, 2);
-            if (idx < MAX_TLS) g_tls_vals[idx] = val;
+            if (idx < MAX_TLS) (*ra2_thread_tls(idx)) = val;
             stdcall_ret(c, 2, 1u);
             return;
         }
         if (strcmp(sym, "FlsAlloc") == 0) {
             for (uint32_t i = 0; i < MAX_TLS; i++) {
-                if (!g_tls_used[i]) { g_tls_used[i] = 1; g_tls_vals[i] = 0; stdcall_ret(c, 1, i); return; }
+                if (!g_tls_used[i]) { g_tls_used[i] = 1; ra2_threads_tls_clear_slot(i); stdcall_ret(c, 1, i); return; }
             }
             stdcall_ret(c, 1, 0xFFFFFFFFu);
             return;
@@ -1405,21 +1417,21 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "FlsGetValue") == 0) {
             uint32_t idx = arg(c, 1);
-            stdcall_ret(c, 1, (idx < MAX_TLS) ? g_tls_vals[idx] : 0u);
+            stdcall_ret(c, 1, (idx < MAX_TLS) ? (*ra2_thread_tls(idx)) : 0u);
             return;
         }
         if (strcmp(sym, "FlsSetValue") == 0) {
             uint32_t idx = arg(c, 1), val = arg(c, 2);
-            if (idx < MAX_TLS) g_tls_vals[idx] = val;
+            if (idx < MAX_TLS) (*ra2_thread_tls(idx)) = val;
             stdcall_ret(c, 2, 1u);
             return;
         }
-        if (strcmp(sym, "InitializeCriticalSection") == 0) { stdcall_ret(c, 1, 0u); return; }
-        if (strcmp(sym, "InitializeCriticalSectionAndSpinCount") == 0) { stdcall_ret(c, 2, 1u); return; }
-        if (strcmp(sym, "InitializeCriticalSectionEx") == 0) { stdcall_ret(c, 3, 1u); return; }
-        if (strcmp(sym, "EnterCriticalSection") == 0 || strcmp(sym, "LeaveCriticalSection") == 0 || strcmp(sym, "DeleteCriticalSection") == 0) {
-            stdcall_ret(c, 1, 0u); return;
-        }
+        if (strcmp(sym, "InitializeCriticalSection") == 0) { ra2_cs_init(arg(c, 1)); stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "InitializeCriticalSectionAndSpinCount") == 0) { ra2_cs_init(arg(c, 1)); stdcall_ret(c, 2, 1u); return; }
+        if (strcmp(sym, "InitializeCriticalSectionEx") == 0) { ra2_cs_init(arg(c, 1)); stdcall_ret(c, 3, 1u); return; }
+        if (strcmp(sym, "EnterCriticalSection") == 0) { ra2_cs_enter(arg(c, 1)); stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "LeaveCriticalSection") == 0) { ra2_cs_leave(arg(c, 1)); stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "DeleteCriticalSection") == 0) { ra2_cs_delete(arg(c, 1)); stdcall_ret(c, 1, 0u); return; }
         if (strcmp(sym, "InterlockedIncrement") == 0) {
             uint32_t p = arg(c, 1);
             uint32_t v = mem_r32(c, p) + 1u;
@@ -1441,10 +1453,10 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 2, ov);
             return;
         }
-        if (strcmp(sym, "GetCurrentThreadId") == 0) { stdcall_ret(c, 0, 0x1004u); return; }
+        if (strcmp(sym, "GetCurrentThreadId") == 0) { stdcall_ret(c, 0, ra2_thread_current_tid()); return; }
         if (strcmp(sym, "GetCurrentProcessId") == 0) { stdcall_ret(c, 0, 0x1000u); return; }
         if (strcmp(sym, "GetCurrentProcess") == 0) { stdcall_ret(c, 0, 0xFFFFFFFFu); return; }
-        if (strcmp(sym, "GetCurrentThread") == 0) { stdcall_ret(c, 0, 0xFFFFFFFEu); return; }
+        if (strcmp(sym, "GetCurrentThread") == 0) { stdcall_ret(c, 0, ra2_thread_current_handle()); return; }
         if (strcmp(sym, "SetThreadPriority") == 0) { stdcall_ret(c, 2, 1u); return; }
         if (strcmp(sym, "SetProcessAffinityMask") == 0) { stdcall_ret(c, 2, 1u); return; }
         if (strcmp(sym, "GetLastError") == 0) { stdcall_ret(c, 0, g_last_error); return; }
@@ -1458,13 +1470,45 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 1, (feat == 0 || feat == 1 || feat == 8) ? 1u : 0u);
             return;
         }
-        if (strcmp(sym, "CreateMutexA") == 0) { g_last_error = 0; stdcall_ret(c, 3, 0x00030001u); return; }
+        if (strcmp(sym, "CreateMutexA") == 0 || strcmp(sym, "CreateMutexW") == 0) {
+            g_last_error = 0;
+            stdcall_ret(c, 3, ra2_kobj_create_mutex(arg(c, 2) != 0u));
+            return;
+        }
         if (strcmp(sym, "OpenMutexA") == 0) { g_last_error = 2; stdcall_ret(c, 3, 0u); return; } /* ERROR_FILE_NOT_FOUND -> not already running */
-        if (strcmp(sym, "ReleaseMutex") == 0) { stdcall_ret(c, 1, 1u); return; }
-        if (strcmp(sym, "CreateEventA") == 0) { stdcall_ret(c, 4, 0x00030002u); return; }
-        if (strcmp(sym, "SetEvent") == 0 || strcmp(sym, "ResetEvent") == 0) { stdcall_ret(c, 1, 1u); return; }
-        if (strcmp(sym, "WaitForSingleObject") == 0) { stdcall_ret(c, 2, 0u); return; } /* WAIT_OBJECT_0 */
-        if (strcmp(sym, "Sleep") == 0) { stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "ReleaseMutex") == 0) { stdcall_ret(c, 1, ra2_kobj_release_mutex(arg(c, 1)) ? 1u : 0u); return; }
+        if (strcmp(sym, "CreateEventA") == 0 || strcmp(sym, "CreateEventW") == 0) {
+            stdcall_ret(c, 4, ra2_kobj_create_event(arg(c, 2) != 0u, arg(c, 3) != 0u));
+            return;
+        }
+        if (strcmp(sym, "SetEvent") == 0) { ra2_kobj_set_event(arg(c, 1)); stdcall_ret(c, 1, 1u); return; }
+        if (strcmp(sym, "ResetEvent") == 0) { ra2_kobj_reset_event(arg(c, 1)); stdcall_ret(c, 1, 1u); return; }
+        if (strcmp(sym, "WaitForSingleObject") == 0) {
+            uint32_t h = arg(c, 1);
+            stdcall_ret(c, 2, ra2_kobj_wait(1u, &h, 0, arg(c, 2)));
+            return;
+        }
+        if (strcmp(sym, "WaitForMultipleObjects") == 0) {
+            uint32_t n = arg(c, 1), arr = arg(c, 2);
+            uint32_t hs[64];
+            if (n > 64u) n = 64u;
+            for (uint32_t i = 0; i < n; i++) hs[i] = mem_r32(c, arr + 4u * i);
+            stdcall_ret(c, 4, ra2_kobj_wait(n, hs, arg(c, 3) != 0u, arg(c, 4)));
+            return;
+        }
+        if (strcmp(sym, "Sleep") == 0) { uint32_t ms = arg(c, 1); stdcall_ret(c, 1, 0u); ra2_thread_sleep(ms); return; }
+        if (strcmp(sym, "SleepEx") == 0) { uint32_t ms = arg(c, 1); stdcall_ret(c, 2, 0u); ra2_thread_sleep(ms); return; }
+        if (strcmp(sym, "SwitchToThread") == 0) { stdcall_ret(c, 0, 1u); ra2_thread_yield(); return; }
+        if (strcmp(sym, "ResumeThread") == 0) { stdcall_ret(c, 1, ra2_thread_resume(arg(c, 1))); return; }
+        if (strcmp(sym, "SuspendThread") == 0) { stdcall_ret(c, 1, ra2_thread_suspend(arg(c, 1))); return; }
+        if (strcmp(sym, "ExitThread") == 0) { ra2_thread_exit_current(c, arg(c, 1)); stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "GetExitCodeThread") == 0) {
+            int found = 0;
+            uint32_t code = ra2_thread_exit_code(arg(c, 1), &found);
+            if (arg(c, 2)) mem_w32(c, arg(c, 2), code);
+            stdcall_ret(c, 2, found ? 1u : 0u);
+            return;
+        }
         if (strcmp(sym, "ExitProcess") == 0) {
             uint32_t code = arg(c, 1);
             fprintf(stderr, "[Win32] ExitProcess(%u)\n", code);
@@ -1752,7 +1796,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                     g_files[i].used = 1;
                     g_files[i].fd = fd;
                     snprintf(g_files[i].path, sizeof(g_files[i].path), "%s", lpath);
-                    if (ra2_trace_iat || strcasestr(lpath, ".mix") != NULL) fprintf(stderr, "    [FILE] Open '%s' -> '%s' (h=0x%x)\n", wpath, lpath, 0x00010000u + i);
+                    if (ra2_trace_iat || (ra2_log_mask & RA2_LOG_FILE)) fprintf(stderr, "    [FILE] Open '%s' -> '%s' (h=0x%x)\n", wpath, lpath, 0x00010000u + i);
                     stdcall_ret(c, 7, 0x00010000u + i);
                     return;
                 }
@@ -1843,6 +1887,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                 close(g_files[h - 0x00010000u].fd);
                 g_files[h - 0x00010000u].used = 0;
             }
+            ra2_kobj_close(h);
             stdcall_ret(c, 1, 1u);
             return;
         }
@@ -1962,9 +2007,8 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "LoadResource") == 0) { stdcall_ret(c, 2, 0u); return; }
         if (strcmp(sym, "LockResource") == 0) { stdcall_ret(c, 1, 0u); return; }
         if (strcmp(sym, "CreateThread") == 0) {
-            uint32_t tid_va = arg(c, 6);
-            if (tid_va) mem_w32(c, tid_va, 0x1008u);
-            stdcall_ret(c, 6, 0x00040001u);
+            uint32_t h = ra2_thread_create(c, arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6));
+            stdcall_ret(c, 6, h);
             return;
         }
         if (strcmp(sym, "GetPrivateProfileStringA") == 0) {
@@ -2003,7 +2047,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                 uint32_t wp = mem_r32(c, wc_va + 4u);
                 if (wp) g_wndproc_va = wp;
             }
-            fprintf(stderr, "[USER32] RegisterClassA(wndproc=0x%08x)\n", g_wndproc_va);
+            RA2_LOG(RA2_LOG_COM, "[USER32] RegisterClassA(wndproc=0x%08x)\n", g_wndproc_va);
             stdcall_ret(c, 1, 0xC001u);
             return;
         }
@@ -2032,7 +2076,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "DialogBoxParamA") == 0) {
             uint32_t tmpl = arg(c, 2);
-            fprintf(stderr, "[USER32] DialogBoxParamA(tmpl=0x%x) -> 0\n", tmpl);
+            RA2_LOG(RA2_LOG_COM, "[USER32] DialogBoxParamA(tmpl=0x%x) -> 0\n", tmpl);
             stdcall_ret(c, 5, 0u);
             return;
         }
@@ -2058,6 +2102,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "PeekMessageA") == 0) {
             uint32_t msg_va = arg(c, 1), fmin = arg(c, 3), fmax = arg(c, 4), rm = arg(c, 5);
+            ra2_thread_yield();
             if (g_ui_poll_cb) {
                 (void)g_ui_poll_cb();
             } else {
@@ -2099,6 +2144,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "GetMessageA") == 0) {
             uint32_t msg_va = arg(c, 1);
+            ra2_thread_yield();
             if (g_ui_poll_cb) {
                 (void)g_ui_poll_cb();
             }
@@ -2399,7 +2445,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t ppdd = arg(c, 2);
             uint32_t dd = com_create_directdraw(c);
             if (ppdd) mem_w32(c, ppdd, dd);
-            fprintf(stderr, "[Win32] EDRAW!DirectDrawCreate() = 0x%08x\n", dd);
+            RA2_LOG(RA2_LOG_COM, "[Win32] EDRAW!DirectDrawCreate() = 0x%08x\n", dd);
             stdcall_ret(c, 3, dd ? 0u : 0x8007000Eu);
             return;
         }
@@ -2409,7 +2455,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t ppds = arg(c, 2);
             uint32_t ds = com_create_directsound(c);
             if (ppds) mem_w32(c, ppds, ds);
-            fprintf(stderr, "[Win32] DSOUND!DirectSoundCreate() = 0x%08x\n", ds);
+            RA2_LOG(RA2_LOG_COM, "[Win32] DSOUND!DirectSoundCreate() = 0x%08x\n", ds);
             stdcall_ret(c, 3, ds ? 0u : 0x8007000Eu);
             return;
         }
@@ -2507,7 +2553,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             g_wsocks[slot].used = 1;
             g_wsocks[slot].fd = fd;
             uint32_t h = WSOCK_HANDLE_BASE + (uint32_t)slot;
-            fprintf(stderr, "[WSOCK] socket(af=%d, type=%d, proto=%d) -> h=0x%x (fd=%d)\n", af, type, proto, h, fd);
+            RA2_LOG(RA2_LOG_WSOCK, "[WSOCK] socket(af=%d, type=%d, proto=%d) -> h=0x%x (fd=%d)\n", af, type, proto, h, fd);
             g_wsa_last_error = 0;
             stdcall_ret(c, 3, h);
             return;
@@ -2521,11 +2567,11 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             int rc = bind(s->fd, (struct sockaddr *)&sa, sizeof(sa));
             if (rc < 0) {
                 g_wsa_last_error = errno_to_wsa(errno);
-                fprintf(stderr, "[WSOCK] bind(h=0x%x, port=%u) FAILED errno=%d\n", arg(c, 1), ntohs(sa.sin_port), errno);
+                RA2_LOG(RA2_LOG_WSOCK, "[WSOCK] bind(h=0x%x, port=%u) FAILED errno=%d\n", arg(c, 1), ntohs(sa.sin_port), errno);
                 stdcall_ret(c, 3, WIN_SOCKET_ERROR);
                 return;
             }
-            fprintf(stderr, "[WSOCK] bind(h=0x%x, ip=%s, port=%u) OK\n", arg(c, 1), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
+            RA2_LOG(RA2_LOG_WSOCK, "[WSOCK] bind(h=0x%x, ip=%s, port=%u) OK\n", arg(c, 1), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
             g_wsa_last_error = 0;
             stdcall_ret(c, 3, 0u);
             return;
@@ -2598,7 +2644,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                 fcntl(s->fd, F_SETFL, fl & ~O_NONBLOCK);
                 s->nonblock = 0;
             }
-            fprintf(stderr, "[WSOCK] WSAAsyncSelect(h=0x%x, hwnd=0x%x, msg=0x%x, ev=0x%x) -> 0\n",
+            RA2_LOG(RA2_LOG_WSOCK, "[WSOCK] WSAAsyncSelect(h=0x%x, hwnd=0x%x, msg=0x%x, ev=0x%x) -> 0\n",
                     arg(c, 1), hwnd, wmsg, lev);
             g_wsa_last_error = 0;
             stdcall_ret(c, 4, 0u);

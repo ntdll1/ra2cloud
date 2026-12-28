@@ -26,7 +26,8 @@ endif
 SF_INC := ../third_party/softfloat-3e/source/include
 SF_LIB := $(SF_BUILD)/softfloat.a
 
-CFLAGS  := -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -I. -I../ipad -I$(SF_INC) -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN
+OPT     ?= -O2
+CFLAGS  := -std=c11 $(OPT) -g -Wall -Wextra -Wno-unused-parameter -I. -I../ipad -I$(SF_INC) -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN
 LDFLAGS := -pthread -lm
 
 ifeq ($(USE_SDL2),1)
@@ -34,7 +35,7 @@ ifeq ($(USE_SDL2),1)
   LDFLAGS += $(SDL2_LIBS)
 endif
 
-RT_SRCS  := loader.c dispatch.c x87_fpu.c win32_shim.c com_hle.c blowfish.c
+RT_SRCS  := loader.c dispatch.c x87_fpu.c win32_shim.c com_hle.c blowfish.c guest_threads.c ra2_log.c
 HAL_SRCS := ../ipad/ra2_hal.c ../ipad/ra2_hal_video.c ../ipad/ra2_hal_audio.c ../ipad/ra2_hal_input.c
 SDL_SRCS := $(if $(filter 1,$(USE_SDL2)),../ipad/linux_frontend/ra2_linux_sdl2.c,)
 
@@ -51,7 +52,11 @@ endif
 
 RUNNER := $(OUT_DIR)/ra2_aot_runner
 
-.PHONY: all softfloat test test-aarch64 clean
+.PHONY: all softfloat test test-aarch64 clean release
+
+# Release: runtime at -O2 (default already), quiet logs unless RA2_LOG is set.
+release:
+	$(MAKE) OPT=-O2 all
 
 all: softfloat $(RUNNER)
 

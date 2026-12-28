@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include "cpu_state.h"
+#include "ra2_log.h"
+#include "guest_threads.h"
 #include "mem.h"
 #include "x87_fpu.h"
 #include "win32_shim.h"
@@ -63,6 +65,8 @@ static int frame_is_nonblack(const ra2_frame_view_t *fv, uint64_t *out_nonblack_
 static void on_video_present(const ra2_frame_view_t *fv, void *user_data) {
     (void)user_data;
     g_frames_presented++;
+    /* Scheduling point for cooperative guest threads (audio/streamer/mouse). */
+    ra2_thread_yield();
     uint64_t nb = 0;
     int nonblack = frame_is_nonblack(fv, &nb);
     if (nonblack) {
@@ -82,7 +86,7 @@ static void on_video_present(const ra2_frame_view_t *fv, void *user_data) {
         (void)ra2_linux_sdl2_poll();
     }
 #endif
-    if (g_frames_presented <= 10 || (g_frames_presented % 10 == 0)) {
+    if ((ra2_log_mask & RA2_LOG_VIDEO) && (g_frames_presented <= 10 || (g_frames_presented % 10 == 0))) {
         fprintf(stderr, "[VIDEO] Present #%llu (%ux%u, nonblack_sample=%llu%s)\n",
                 (unsigned long long)g_frames_presented, fv->width, fv->height,
                 (unsigned long long)nb, nonblack ? " NON-BLACK" : " black");
@@ -139,7 +143,7 @@ static int load_bin(uint8_t *arena, const char *path, uint32_t base_va) {
         off += n;
     }
     close(fd);
-    fprintf(stderr, "[LOADER] Mapped %s (%ld bytes) @ 0x%08x\n", path, (long)st.st_size, base_va);
+RA2_LOG(RA2_LOG_STATS, "[LOADER] Mapped %s (%ld bytes) @ 0x%08x\n", path, (long)st.st_size, base_va);
     return 0;
 }
 
@@ -290,6 +294,8 @@ int main(int argc, char **argv) {
     const char *env_baked = getenv("RA2_BAKED_DIR");
     const char *baked_dir = (env_baked && env_baked[0]) ? env_baked : "baked";
     unsigned int max_seconds = 0;
+    ra2_log_init();
+    if (ra2_log_mask & RA2_LOG_IAT) ra2_trace_iat = 1;
     int smoke_mode = 0;
 #ifdef RA2_USE_SDL2
     int use_sdl2 = 1;
