@@ -1,0 +1,670 @@
+#define _POSIX_C_SOURCE 200809L
+#include "ra2_hal_input.h"
+#include "ra2_hal_video.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <string.h>
+
+#define RA2_INPUT_QUEUE_CAP 512u
+#define RA2_MAX_TOUCHES     4
+
+typedef struct {
+    bool     active;
+    uint64_t id;
+    float    start_x;
+    float    start_y;
+    float    cur_x;
+    float    cur_y;
+    uint32_t start_ms;
+} ra2_touch_slot_t;
+
+typedef struct {
+    pthread_mutex_t       lock;
+    bool                  mutex_ready;
+    bool                  initialized;
+
+    /* Win32 message ring buffer */
+    ra2_win32_msg_t       queue[RA2_INPUT_QUEUE_CAP];
+    uint32_t              q_head;
+    uint32_t              q_count;
+
+    /* 256-key Win32 virtual-key table */
+    uint8_t               key_down[256];
+    uint8_t               key_pressed[256];
+    uint8_t               key_toggle[256];
+
+    /* Game-space cursor */
+    int32_t               cursor_x;
+    int32_t               cursor_y;
+
+    /* Touch state machine */
+    float                 drag_deadzone_pt;
+    uint32_t              long_press_ms;
+    ra2_input_mode_t      mode;
+    bool                  mode_sticky;
+    ra2_two_finger_mode_t two_finger_mode;
+
+    ra2_touch_slot_t      touches[RA2_MAX_TOUCHES];
+    bool                  dragging;
+    uint8_t               drag_modifier_vk;
+    bool                  long_press_fired;
+
+    bool                  two_finger_active;
+    bool                  two_finger_moved;
+    float                 tf_start_cx;
+    float                 tf_start_cy;
+    float                 tf_prev_cx;
+    float                 tf_prev_cy;
+    float                 tf_prev_dist;
+    uint32_t              tf_last_ms;
+} ra2_input_state_t;
+
+static ra2_input_state_t g_in;
+
+static uint32_t current_mouse_wparam_locked(void) {
+    uint32_t wp = 0u;
+    if (g_in.key_down[RA2_VK_LBUTTON]) wp |= RA2_MK_LBUTTON;
+    if (g_in.key_down[RA2_VK_RBUTTON]) wp |= RA2_MK_RBUTTON;
+    if (g_in.key_down[RA2_VK_MBUTTON]) wp |= RA2_MK_MBUTTON;
+    if (g_in.key_down[RA2_VK_SHIFT])   wp |= RA2_MK_SHIFT;
+    if (g_in.key_down[RA2_VK_CONTROL]) wp |= RA2_MK_CONTROL;
+    return wp;
+}
+
+static void enqueue_msg_locked(uint32_t msg, uint32_t wparam, uint32_t lparam, uint32_t time_ms, int32_t x, int32_t y) {
+    if (g_in.q_count >= RA2_INPUT_QUEUE_CAP) {
+        /* Drop oldest message on overflow */
+        g_in.q_head = (g_in.q_head + 1u) % RA2_INPUT_QUEUE_CAP;
+        g_in.q_count--;
+    }
+    uint32_t tail = (g_in.q_head + g_in.q_count) % RA2_INPUT_QUEUE_CAP;
+    g_in.queue[tail].msg     = msg;
+    g_in.queue[tail].wparam  = wparam;
+    g_in.queue[tail].lparam  = lparam;
+    g_in.queue[tail].time_ms = time_ms;
+    g_in.queue[tail].pt_x    = x;
+    g_in.queue[tail].pt_y    = y;
+    g_in.q_count++;
+}
+
+static void set_key_locked(uint8_t vk, bool down, uint32_t char_code, uint32_t time_ms) {
+    bool was_down = g_in.key_down[vk] != 0u;
+    g_in.key_down[vk] = down ? 1u : 0u;
+    if (down) {
+        if (!was_down) {
+            g_in.key_pressed[vk] = 1u;
+            g_in.key_toggle[vk] ^= 1u;
+        }
+        uint32_t lp = was_down ? 0x40000001u : 0x00000001u;
+        enqueue_msg_locked(RA2_WM_KEYDOWN, (uint32_t)vk, lp, time_ms, g_in.cursor_x, g_in.cursor_y);
+        if (char_code != 0u) {
+            enqueue_msg_locked(RA2_WM_CHAR, char_code, 0x00000001u, time_ms, g_in.cursor_x, g_in.cursor_y);
+        }
+    } else if (was_down) {
+        enqueue_msg_locked(RA2_WM_KEYUP, (uint32_t)vk, 0xC0000001u, time_ms, g_in.cursor_x, g_in.cursor_y);
+    }
+}
+
+static void emit_mouse_move_game_locked(int32_t gx, int32_t gy, uint32_t time_ms) {
+    g_in.cursor_x = gx;
+    g_in.cursor_y = gy;
+    enqueue_msg_locked(RA2_WM_MOUSEMOVE, current_mouse_wparam_locked(), ra2_make_lparam(gx, gy), time_ms, gx, gy);
+}
+
+static void emit_mouse_btn_game_locked(uint8_t button, bool down, int32_t gx, int32_t gy, uint32_t time_ms) {
+    g_in.cursor_x = gx;
+    g_in.cursor_y = gy;
+    uint8_t  vk  = RA2_VK_LBUTTON;
+    uint32_t msg = down ? RA2_WM_LBUTTONDOWN : RA2_WM_LBUTTONUP;
+    if (button == 1u) {
+        vk  = RA2_VK_RBUTTON;
+        msg = down ? RA2_WM_RBUTTONDOWN : RA2_WM_RBUTTONUP;
+    } else if (button == 2u) {
+        vk  = RA2_VK_MBUTTON;
+        msg = down ? RA2_WM_MBUTTONDOWN : RA2_WM_MBUTTONUP;
+    }
+    if (down && !g_in.key_down[vk]) {
+        g_in.key_pressed[vk] = 1u;
+    }
+    g_in.key_down[vk] = down ? 1u : 0u;
+    enqueue_msg_locked(msg, current_mouse_wparam_locked(), ra2_make_lparam(gx, gy), time_ms, gx, gy);
+}
+
+static uint8_t modifier_vk_for_mode(ra2_input_mode_t mode) {
+    switch (mode) {
+        case RA2_INPUT_MODE_FORCE_ATTACK: return RA2_VK_CONTROL;
+        case RA2_INPUT_MODE_FORCE_MOVE:   return RA2_VK_MENU;
+        case RA2_INPUT_MODE_WAYPOINT:     return (uint8_t)'Z';
+        default:                          return 0u;
+    }
+}
+
+static int count_active_touches_locked(void) {
+    int n = 0;
+    for (int i = 0; i < RA2_MAX_TOUCHES; ++i) {
+        if (g_in.touches[i].active) n++;
+    }
+    return n;
+}
+
+static ra2_touch_slot_t *find_touch_locked(uint64_t id) {
+    for (int i = 0; i < RA2_MAX_TOUCHES; ++i) {
+        if (g_in.touches[i].active && g_in.touches[i].id == id) {
+            return &g_in.touches[i];
+        }
+    }
+    return NULL;
+}
+
+static void get_first_two_touches_locked(ra2_touch_slot_t **a, ra2_touch_slot_t **b) {
+    *a = NULL;
+    *b = NULL;
+    for (int i = 0; i < RA2_MAX_TOUCHES; ++i) {
+        if (g_in.touches[i].active) {
+            if (!*a) *a = &g_in.touches[i];
+            else if (!*b) { *b = &g_in.touches[i]; break; }
+        }
+    }
+}
+
+int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
+    if (!g_in.mutex_ready) {
+        if (pthread_mutex_init(&g_in.lock, NULL) != 0) {
+            return -1;
+        }
+        g_in.mutex_ready = true;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    g_in.q_head            = 0u;
+    g_in.q_count           = 0u;
+    memset(g_in.key_down,    0, sizeof(g_in.key_down));
+    memset(g_in.key_pressed, 0, sizeof(g_in.key_pressed));
+    memset(g_in.key_toggle,  0, sizeof(g_in.key_toggle));
+    memset(g_in.touches,     0, sizeof(g_in.touches));
+    g_in.cursor_x          = 0;
+    g_in.cursor_y          = 0;
+    g_in.drag_deadzone_pt  = drag_deadzone_pt > 0.0f ? drag_deadzone_pt : 10.0f;
+    g_in.long_press_ms     = long_press_ms ? long_press_ms : 450u;
+    g_in.mode              = RA2_INPUT_MODE_NORMAL;
+    g_in.mode_sticky       = false;
+    g_in.two_finger_mode   = RA2_TWO_FINGER_VIEWPORT;
+    g_in.dragging          = false;
+    g_in.drag_modifier_vk  = 0u;
+    g_in.long_press_fired  = false;
+    g_in.two_finger_active = false;
+    g_in.two_finger_moved  = false;
+    g_in.initialized       = true;
+    pthread_mutex_unlock(&g_in.lock);
+    return 0;
+}
+
+void ra2_input_shutdown(void) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    g_in.initialized = false;
+    g_in.q_count     = 0u;
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_tick(uint32_t now_ms) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (!g_in.initialized) {
+        pthread_mutex_unlock(&g_in.lock);
+        return;
+    }
+
+    if (count_active_touches_locked() == 1 && !g_in.dragging && !g_in.two_finger_active && !g_in.long_press_fired) {
+        ra2_touch_slot_t *t = NULL, *unused = NULL;
+        get_first_two_touches_locked(&t, &unused);
+        if (t && now_ms >= t->start_ms && (now_ms - t->start_ms) >= g_in.long_press_ms) {
+            int32_t gx = 0, gy = 0;
+            ra2_video_screen_to_game(t->cur_x, t->cur_y, &gx, &gy);
+            /* Long-press fires Force Attack (Ctrl + Left Click) */
+            set_key_locked(RA2_VK_CONTROL, true, 0u, now_ms);
+            emit_mouse_move_game_locked(gx, gy, now_ms);
+            emit_mouse_btn_game_locked(0u, true, gx, gy, now_ms);
+            emit_mouse_btn_game_locked(0u, false, gx, gy, now_ms);
+            set_key_locked(RA2_VK_CONTROL, false, 0u, now_ms);
+            g_in.long_press_fired = true;
+        }
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+bool ra2_input_peek_message(ra2_win32_msg_t *out_msg, uint32_t filter_min, uint32_t filter_max, uint32_t remove_flags) {
+    if (!out_msg || !g_in.mutex_ready) {
+        return false;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (!g_in.initialized || g_in.q_count == 0u) {
+        pthread_mutex_unlock(&g_in.lock);
+        return false;
+    }
+
+    bool any = (filter_min == 0u && filter_max == 0u);
+    uint32_t match_offset = g_in.q_count;
+    for (uint32_t i = 0; i < g_in.q_count; ++i) {
+        uint32_t idx = (g_in.q_head + i) % RA2_INPUT_QUEUE_CAP;
+        uint32_t m = g_in.queue[idx].msg;
+        if (any || (m >= filter_min && m <= filter_max)) {
+            match_offset = i;
+            break;
+        }
+    }
+    if (match_offset >= g_in.q_count) {
+        pthread_mutex_unlock(&g_in.lock);
+        return false;
+    }
+
+    uint32_t match_idx = (g_in.q_head + match_offset) % RA2_INPUT_QUEUE_CAP;
+    *out_msg = g_in.queue[match_idx];
+
+    if (remove_flags & RA2_PM_REMOVE) {
+        if (match_offset == 0u) {
+            g_in.q_head = (g_in.q_head + 1u) % RA2_INPUT_QUEUE_CAP;
+        } else {
+            /* Compact queue preserving order */
+            for (uint32_t i = match_offset; i + 1u < g_in.q_count; ++i) {
+                uint32_t dst = (g_in.q_head + i) % RA2_INPUT_QUEUE_CAP;
+                uint32_t src = (g_in.q_head + i + 1u) % RA2_INPUT_QUEUE_CAP;
+                g_in.queue[dst] = g_in.queue[src];
+            }
+        }
+        g_in.q_count--;
+    }
+
+    pthread_mutex_unlock(&g_in.lock);
+    return true;
+}
+
+bool ra2_input_pop_message(ra2_win32_msg_t *out_msg) {
+    return ra2_input_peek_message(out_msg, 0u, 0u, RA2_PM_REMOVE);
+}
+
+uint32_t ra2_input_queue_count(void) {
+    if (!g_in.mutex_ready) {
+        return 0u;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    uint32_t c = g_in.q_count;
+    pthread_mutex_unlock(&g_in.lock);
+    return c;
+}
+
+int16_t ra2_input_get_async_key_state(uint8_t vk) {
+    if (!g_in.mutex_ready) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    uint16_t state = 0u;
+    if (g_in.key_down[vk])    state |= 0x8000u;
+    if (g_in.key_pressed[vk]) state |= 0x0001u;
+    g_in.key_pressed[vk] = 0u;
+    pthread_mutex_unlock(&g_in.lock);
+    return (int16_t)state;
+}
+
+int16_t ra2_input_get_key_state(uint8_t vk) {
+    if (!g_in.mutex_ready) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    uint16_t state = 0u;
+    if (g_in.key_down[vk])   state |= 0x8000u;
+    if (g_in.key_toggle[vk]) state |= 0x0001u;
+    pthread_mutex_unlock(&g_in.lock);
+    return (int16_t)state;
+}
+
+void ra2_input_get_cursor_pos(int32_t *out_x, int32_t *out_y) {
+    if (!g_in.mutex_ready) {
+        if (out_x) *out_x = 0;
+        if (out_y) *out_y = 0;
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (out_x) *out_x = g_in.cursor_x;
+    if (out_y) *out_y = g_in.cursor_y;
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_set_cursor_pos(int32_t x, int32_t y) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    g_in.cursor_x = x;
+    g_in.cursor_y = y;
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_post_message(uint32_t msg, uint32_t wparam, uint32_t lparam, int32_t pt_x, int32_t pt_y) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        enqueue_msg_locked(msg, wparam, lparam, 0u, pt_x, pt_y);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_post_quit(int32_t exit_code) {
+    ra2_input_post_message(RA2_WM_QUIT, (uint32_t)exit_code, 0u, 0, 0);
+}
+
+void ra2_input_set_mode(ra2_input_mode_t mode, bool sticky) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    g_in.mode        = mode;
+    g_in.mode_sticky = sticky;
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+ra2_input_mode_t ra2_input_get_mode(void) {
+    if (!g_in.mutex_ready) {
+        return RA2_INPUT_MODE_NORMAL;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    ra2_input_mode_t m = g_in.mode;
+    pthread_mutex_unlock(&g_in.lock);
+    return m;
+}
+
+void ra2_input_set_two_finger_mode(ra2_two_finger_mode_t mode) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    g_in.two_finger_mode = mode;
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+ra2_two_finger_mode_t ra2_input_get_two_finger_mode(void) {
+    if (!g_in.mutex_ready) {
+        return RA2_TWO_FINGER_VIEWPORT;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    ra2_two_finger_mode_t m = g_in.two_finger_mode;
+    pthread_mutex_unlock(&g_in.lock);
+    return m;
+}
+
+void ra2_input_touch_event(const ra2_touch_event_t *ev) {
+    if (!ev || !g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (!g_in.initialized) {
+        pthread_mutex_unlock(&g_in.lock);
+        return;
+    }
+
+    if (ev->phase == RA2_TOUCH_BEGAN) {
+        ra2_touch_slot_t *slot = find_touch_locked(ev->touch_id);
+        if (!slot) {
+            for (int i = 0; i < RA2_MAX_TOUCHES; ++i) {
+                if (!g_in.touches[i].active) {
+                    slot = &g_in.touches[i];
+                    break;
+                }
+            }
+        }
+        if (slot) {
+            slot->active   = true;
+            slot->id       = ev->touch_id;
+            slot->start_x  = ev->screen_x;
+            slot->start_y  = ev->screen_y;
+            slot->cur_x    = ev->screen_x;
+            slot->cur_y    = ev->screen_y;
+            slot->start_ms = ev->timestamp_ms;
+        }
+
+        int n = count_active_touches_locked();
+        if (n == 1) {
+            g_in.dragging          = false;
+            g_in.drag_modifier_vk  = 0u;
+            g_in.long_press_fired  = false;
+            g_in.two_finger_active = false;
+            g_in.two_finger_moved  = false;
+        } else if (n >= 2) {
+            /* Cancel any in-progress single-finger box drag cleanly if 2nd finger joins */
+            if (g_in.dragging) {
+                int32_t gx = g_in.cursor_x, gy = g_in.cursor_y;
+                emit_mouse_btn_game_locked(0u, false, gx, gy, ev->timestamp_ms);
+                if (g_in.drag_modifier_vk) {
+                    set_key_locked(g_in.drag_modifier_vk, false, 0u, ev->timestamp_ms);
+                    g_in.drag_modifier_vk = 0u;
+                }
+                g_in.dragging = false;
+            }
+            ra2_touch_slot_t *a = NULL, *b = NULL;
+            get_first_two_touches_locked(&a, &b);
+            if (a && b) {
+                float cx = 0.5f * (a->cur_x + b->cur_x);
+                float cy = 0.5f * (a->cur_y + b->cur_y);
+                float dx = a->cur_x - b->cur_x;
+                float dy = a->cur_y - b->cur_y;
+                g_in.two_finger_active = true;
+                g_in.two_finger_moved  = false;
+                g_in.tf_start_cx       = cx;
+                g_in.tf_start_cy       = cy;
+                g_in.tf_prev_cx        = cx;
+                g_in.tf_prev_cy        = cy;
+                g_in.tf_prev_dist      = hypotf(dx, dy);
+                g_in.tf_last_ms        = ev->timestamp_ms;
+            }
+        }
+    } else if (ev->phase == RA2_TOUCH_MOVED) {
+        ra2_touch_slot_t *slot = find_touch_locked(ev->touch_id);
+        if (!slot) {
+            pthread_mutex_unlock(&g_in.lock);
+            return;
+        }
+        slot->cur_x = ev->screen_x;
+        slot->cur_y = ev->screen_y;
+
+        int n = count_active_touches_locked();
+        if (n == 1 && !g_in.two_finger_active && !g_in.long_press_fired) {
+            float dist = hypotf(slot->cur_x - slot->start_x, slot->cur_y - slot->start_y);
+            if (!g_in.dragging && dist >= g_in.drag_deadzone_pt) {
+                int32_t sx = 0, sy = 0;
+                ra2_video_screen_to_game(slot->start_x, slot->start_y, &sx, &sy);
+                uint8_t mod_vk = modifier_vk_for_mode(g_in.mode);
+                if (mod_vk) {
+                    set_key_locked(mod_vk, true, 0u, ev->timestamp_ms);
+                    g_in.drag_modifier_vk = mod_vk;
+                }
+                emit_mouse_move_game_locked(sx, sy, ev->timestamp_ms);
+                emit_mouse_btn_game_locked(0u, true, sx, sy, ev->timestamp_ms);
+                g_in.dragging = true;
+            }
+            if (g_in.dragging) {
+                int32_t gx = 0, gy = 0;
+                ra2_video_screen_to_game(slot->cur_x, slot->cur_y, &gx, &gy);
+                emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+            }
+        } else if (n >= 2 && g_in.two_finger_active) {
+            ra2_touch_slot_t *a = NULL, *b = NULL;
+            get_first_two_touches_locked(&a, &b);
+            if (a && b) {
+                float cx = 0.5f * (a->cur_x + b->cur_x);
+                float cy = 0.5f * (a->cur_y + b->cur_y);
+                float dist = hypotf(a->cur_x - b->cur_x, a->cur_y - b->cur_y);
+
+                float total_move = hypotf(cx - g_in.tf_start_cx, cy - g_in.tf_start_cy);
+                float pinch_ratio = (g_in.tf_prev_dist > 10.0f && dist > 10.0f) ? (dist / g_in.tf_prev_dist) : 1.0f;
+
+                if (total_move >= g_in.drag_deadzone_pt || fabsf(pinch_ratio - 1.0f) >= 0.04f) {
+                    g_in.two_finger_moved = true;
+                }
+
+                if (g_in.two_finger_moved) {
+                    float dcx = cx - g_in.tf_prev_cx;
+                    float dcy = cy - g_in.tf_prev_cy;
+                    if (g_in.two_finger_mode == RA2_TWO_FINGER_VIEWPORT) {
+                        ra2_viewport_t vp;
+                        ra2_video_get_viewport(&vp);
+                        float fit_x, fit_y, fit_w, fit_h;
+                        ra2_video_get_aspect_fit_norm(&fit_x, &fit_y, &fit_w, &fit_h);
+                        float sw = vp.screen_width  > 0.0f ? vp.screen_width  : 1.0f;
+                        float sh = vp.screen_height > 0.0f ? vp.screen_height : 1.0f;
+                        float fw = fit_w * sw;
+                        float fh = fit_h * sh;
+                        float pan_dx = (fw > 1.0f) ? (-dcx / (fw * vp.zoom)) : 0.0f;
+                        float pan_dy = (fh > 1.0f) ? (-dcy / (fh * vp.zoom)) : 0.0f;
+                        ra2_video_adjust_zoom_pan(pinch_ratio, pan_dx, pan_dy);
+                    } else {
+                        /* Camera scroll mode: emit directional arrow key pulses */
+                        if (dcx >  6.0f) { set_key_locked(RA2_VK_LEFT,  true, 0u, ev->timestamp_ms); set_key_locked(RA2_VK_LEFT,  false, 0u, ev->timestamp_ms); }
+                        if (dcx < -6.0f) { set_key_locked(RA2_VK_RIGHT, true, 0u, ev->timestamp_ms); set_key_locked(RA2_VK_RIGHT, false, 0u, ev->timestamp_ms); }
+                        if (dcy >  6.0f) { set_key_locked(RA2_VK_UP,    true, 0u, ev->timestamp_ms); set_key_locked(RA2_VK_UP,    false, 0u, ev->timestamp_ms); }
+                        if (dcy < -6.0f) { set_key_locked(RA2_VK_DOWN,  true, 0u, ev->timestamp_ms); set_key_locked(RA2_VK_DOWN,  false, 0u, ev->timestamp_ms); }
+                    }
+                }
+
+                g_in.tf_prev_cx   = cx;
+                g_in.tf_prev_cy   = cy;
+                g_in.tf_prev_dist = dist;
+                g_in.tf_last_ms   = ev->timestamp_ms;
+            }
+        }
+    } else if (ev->phase == RA2_TOUCH_ENDED || ev->phase == RA2_TOUCH_CANCELLED) {
+        ra2_touch_slot_t *slot = find_touch_locked(ev->touch_id);
+        if (!slot) {
+            pthread_mutex_unlock(&g_in.lock);
+            return;
+        }
+        slot->cur_x  = ev->screen_x;
+        slot->cur_y  = ev->screen_y;
+        slot->active = false;
+
+        int remaining = count_active_touches_locked();
+        bool cancelled = (ev->phase == RA2_TOUCH_CANCELLED);
+
+        if (g_in.two_finger_active) {
+            if (remaining == 0) {
+                if (!cancelled && !g_in.two_finger_moved) {
+                    /* Clean two-finger tap -> Right Click (RA2 deselect / command) */
+                    int32_t gx = 0, gy = 0;
+                    ra2_video_screen_to_game(g_in.tf_start_cx, g_in.tf_start_cy, &gx, &gy);
+                    emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                    emit_mouse_btn_game_locked(1u, true, gx, gy, ev->timestamp_ms);
+                    emit_mouse_btn_game_locked(1u, false, gx, gy, ev->timestamp_ms);
+                }
+                g_in.two_finger_active = false;
+                g_in.two_finger_moved  = false;
+            }
+        } else if (remaining == 0) {
+            int32_t gx = 0, gy = 0;
+            ra2_video_screen_to_game(slot->cur_x, slot->cur_y, &gx, &gy);
+
+            if (g_in.dragging) {
+                emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                emit_mouse_btn_game_locked(0u, false, gx, gy, ev->timestamp_ms);
+                if (g_in.drag_modifier_vk) {
+                    set_key_locked(g_in.drag_modifier_vk, false, 0u, ev->timestamp_ms);
+                    g_in.drag_modifier_vk = 0u;
+                }
+                g_in.dragging = false;
+                if (!g_in.mode_sticky && g_in.mode != RA2_INPUT_MODE_NORMAL) {
+                    g_in.mode = RA2_INPUT_MODE_NORMAL;
+                }
+            } else if (!cancelled && !g_in.long_press_fired) {
+                /* Clean single-finger tap */
+                if (g_in.mode == RA2_INPUT_MODE_RIGHT_CLICK) {
+                    emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                    emit_mouse_btn_game_locked(1u, true, gx, gy, ev->timestamp_ms);
+                    emit_mouse_btn_game_locked(1u, false, gx, gy, ev->timestamp_ms);
+                } else {
+                    uint8_t mod_vk = modifier_vk_for_mode(g_in.mode);
+                    if (mod_vk) {
+                        set_key_locked(mod_vk, true, 0u, ev->timestamp_ms);
+                    }
+                    emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                    emit_mouse_btn_game_locked(0u, true, gx, gy, ev->timestamp_ms);
+                    emit_mouse_btn_game_locked(0u, false, gx, gy, ev->timestamp_ms);
+                    if (mod_vk) {
+                        set_key_locked(mod_vk, false, 0u, ev->timestamp_ms);
+                    }
+                }
+                if (!g_in.mode_sticky && g_in.mode != RA2_INPUT_MODE_NORMAL) {
+                    g_in.mode = RA2_INPUT_MODE_NORMAL;
+                }
+            }
+            g_in.long_press_fired = false;
+        }
+    }
+
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_key_event(uint8_t vk, bool down, uint32_t char_code) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        set_key_locked(vk, down, char_code, 0u);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_mouse_move(float screen_x, float screen_y) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    int32_t gx = 0, gy = 0;
+    ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        emit_mouse_move_game_locked(gx, gy, 0u);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_mouse_button(uint8_t button, bool down, float screen_x, float screen_y) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    int32_t gx = 0, gy = 0;
+    ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        emit_mouse_btn_game_locked(button, down, gx, gy, 0u);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_mouse_wheel(int32_t delta, float screen_x, float screen_y) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    int32_t gx = 0, gy = 0;
+    ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        uint32_t wp = (((uint32_t)(uint16_t)(int16_t)delta) << 16) | current_mouse_wparam_locked();
+        enqueue_msg_locked(RA2_WM_MOUSEWHEEL, wp, ra2_make_lparam(gx, gy), 0u, gx, gy);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_set_app_active(bool active) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        enqueue_msg_locked(RA2_WM_ACTIVATEAPP, active ? 1u : 0u, 0u, 0u, g_in.cursor_x, g_in.cursor_y);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}

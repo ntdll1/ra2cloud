@@ -1,0 +1,8 @@
+*.o
+*.a
+*.log
+*.ppm
+*.dmp
+tests/test_hal
+linux_frontend/test_sdl2_frontend
+aarch64/

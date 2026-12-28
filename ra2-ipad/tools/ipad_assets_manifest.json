@@ -1,0 +1,1343 @@
+{
+  "credential_scan": {
+    "files_scanned": [
+      "ares.mix (binary signature scan)",
+      "expandmd01.mix (binary signature scan)",
+      "expandSPAWN06.mix (binary signature scan)",
+      "game.fnt (binary signature scan)",
+      "langmd.mix (binary signature scan)",
+      "language.mix (binary signature scan)",
+      "maps01.mix (binary signature scan)",
+      "maps02.mix (binary signature scan)",
+      "mapsmd03.mix (binary signature scan)",
+      "mp.dat",
+      "multi.mix (binary signature scan)",
+      "multimd.mix (binary signature scan)",
+      "ra2.mix (binary signature scan)",
+      "RA2MD.ini",
+      "ra2md.mix (binary signature scan)",
+      "spawner.xdp",
+      "spawner2.xdp",
+      "Taunts/tauam01.wav (binary signature scan)",
+      "Taunts/tauam02.wav (binary signature scan)",
+      "Taunts/tauam03.wav (binary signature scan)",
+      "Taunts/tauam04.wav (binary signature scan)",
+      "Taunts/tauam05.wav (binary signature scan)",
+      "Taunts/tauam06.wav (binary signature scan)",
+      "Taunts/tauam07.wav (binary signature scan)",
+      "Taunts/tauam08.wav (binary signature scan)",
+      "Taunts/taubr01.wav (binary signature scan)",
+      "Taunts/taubr02.wav (binary signature scan)",
+      "Taunts/taubr03.wav (binary signature scan)",
+      "Taunts/taubr04.wav (binary signature scan)",
+      "Taunts/taubr05.wav (binary signature scan)",
+      "Taunts/taubr06.wav (binary signature scan)",
+      "Taunts/taubr07.wav (binary signature scan)",
+      "Taunts/taubr08.wav (binary signature scan)",
+      "Taunts/taucu01.wav (binary signature scan)",
+      "Taunts/taucu02.wav (binary signature scan)",
+      "Taunts/taucu03.wav (binary signature scan)",
+      "Taunts/taucu04.wav (binary signature scan)",
+      "Taunts/taucu05.wav (binary signature scan)",
+      "Taunts/taucu06.wav (binary signature scan)",
+      "Taunts/taucu07.wav (binary signature scan)",
+      "Taunts/taucu08.wav (binary signature scan)",
+      "Taunts/taufr01.wav (binary signature scan)",
+      "Taunts/taufr02.wav (binary signature scan)",
+      "Taunts/taufr03.wav (binary signature scan)",
+      "Taunts/taufr04.wav (binary signature scan)",
+      "Taunts/taufr05.wav (binary signature scan)",
+      "Taunts/taufr06.wav (binary signature scan)",
+      "Taunts/taufr07.wav (binary signature scan)",
+      "Taunts/taufr08.wav (binary signature scan)",
+      "Taunts/tauge01.wav (binary signature scan)",
+      "Taunts/tauge02.wav (binary signature scan)",
+      "Taunts/tauge03.wav (binary signature scan)",
+      "Taunts/tauge04.wav (binary signature scan)",
+      "Taunts/tauge05.wav (binary signature scan)",
+      "Taunts/tauge06.wav (binary signature scan)",
+      "Taunts/tauge07.wav (binary signature scan)",
+      "Taunts/tauge08.wav (binary signature scan)",
+      "Taunts/tauir01.wav (binary signature scan)",
+      "Taunts/tauir02.wav (binary signature scan)",
+      "Taunts/tauir03.wav (binary signature scan)",
+      "Taunts/tauir04.wav (binary signature scan)",
+      "Taunts/tauir05.wav (binary signature scan)",
+      "Taunts/tauir06.wav (binary signature scan)",
+      "Taunts/tauir07.wav (binary signature scan)",
+      "Taunts/tauir08.wav (binary signature scan)",
+      "Taunts/tauko01.wav (binary signature scan)",
+      "Taunts/tauko02.wav (binary signature scan)",
+      "Taunts/tauko03.wav (binary signature scan)",
+      "Taunts/tauko04.wav (binary signature scan)",
+      "Taunts/tauko05.wav (binary signature scan)",
+      "Taunts/tauko06.wav (binary signature scan)",
+      "Taunts/tauko07.wav (binary signature scan)",
+      "Taunts/tauko08.wav (binary signature scan)",
+      "Taunts/tauli01.wav (binary signature scan)",
+      "Taunts/tauli02.wav (binary signature scan)",
+      "Taunts/tauli03.wav (binary signature scan)",
+      "Taunts/tauli04.wav (binary signature scan)",
+      "Taunts/tauli05.wav (binary signature scan)",
+      "Taunts/tauli06.wav (binary signature scan)",
+      "Taunts/tauli07.wav (binary signature scan)",
+      "Taunts/tauli08.wav (binary signature scan)",
+      "Taunts/tauru01.wav (binary signature scan)",
+      "Taunts/tauru02.wav (binary signature scan)",
+      "Taunts/tauru03.wav (binary signature scan)",
+      "Taunts/tauru04.wav (binary signature scan)",
+      "Taunts/tauru05.wav (binary signature scan)",
+      "Taunts/tauru06.wav (binary signature scan)",
+      "Taunts/tauru07.wav (binary signature scan)",
+      "Taunts/tauru08.wav (binary signature scan)",
+      "Taunts/tauyu01.wav (binary signature scan)",
+      "Taunts/tauyu02.wav (binary signature scan)",
+      "Taunts/tauyu03.wav (binary signature scan)",
+      "Taunts/tauyu04.wav (binary signature scan)",
+      "Taunts/tauyu05.wav (binary signature scan)",
+      "Taunts/tauyu06.wav (binary signature scan)",
+      "Taunts/tauyu07.wav (binary signature scan)",
+      "Taunts/tauyu08.wav (binary signature scan)"
+    ],
+    "findings": 0,
+    "rules": [
+      "sensitive-key",
+      "network-identity-key",
+      "ipv4-address",
+      "user-path",
+      "private-key",
+      "bearer-token",
+      "aws-access-key",
+      "github-token",
+      "slack-token",
+      "jwt",
+      "url-credentials"
+    ],
+    "status": "clean"
+  },
+  "excluded": [
+    {
+      "path": "Ares.dll",
+      "reason": "windows-library",
+      "size": 875520
+    },
+    {
+      "path": "Ares.dll.inj",
+      "reason": "windows-injector-payload",
+      "size": 71380
+    },
+    {
+      "path": "Ares2.dll",
+      "reason": "windows-library",
+      "size": 26624
+    },
+    {
+      "path": "Binkw32.dll",
+      "reason": "windows-library",
+      "size": 286208
+    },
+    {
+      "path": "Binkw64.dll",
+      "reason": "windows-library",
+      "size": 5128552
+    },
+    {
+      "path": "Blowfish.dll",
+      "reason": "windows-library",
+      "size": 225331
+    },
+    {
+      "path": "cdconfig.exe",
+      "reason": "windows-executable",
+      "size": 4155904
+    },
+    {
+      "path": "ddraw.dll",
+      "reason": "windows-library",
+      "size": 308224
+    },
+    {
+      "path": "ddraw.ini",
+      "reason": "cnc-ddraw (edraw.dll/ddraw.dll) config; only those Windows DLLs read it, iPad renders through the Metal HAL",
+      "size": 13672
+    },
+    {
+      "path": "edraw.dll",
+      "reason": "windows-library",
+      "size": 308224
+    },
+    {
+      "path": "gamemd-ares.exe",
+      "reason": "windows-executable",
+      "size": 4813072
+    },
+    {
+      "path": "gamemd-baked.exe",
+      "reason": "windows-executable",
+      "size": 5489040
+    },
+    {
+      "path": "gamemd-spawn.exe",
+      "reason": "windows-executable",
+      "size": 5489040
+    },
+    {
+      "path": "gamemd.exe",
+      "reason": "windows-executable",
+      "size": 4813072
+    },
+    {
+      "path": "HTEsport.dll",
+      "reason": "windows-library",
+      "size": 632680
+    },
+    {
+      "path": "HTEsport2.dll",
+      "reason": "windows-library",
+      "size": 631144
+    },
+    {
+      "path": "HTEsprtb.dll",
+      "reason": "windows-library",
+      "size": 632680
+    },
+    {
+      "path": "install.hash",
+      "reason": "windows-install-crc-check",
+      "size": 59
+    },
+    {
+      "path": "license.txt",
+      "reason": "Syringe/Ares license text; not read by the game",
+      "size": 3652
+    },
+    {
+      "path": "movies01.mix",
+      "reason": "0-byte movie stub; carries no data (intro disabled with [Intro] Play=no)",
+      "size": 0
+    },
+    {
+      "path": "movmd03.mix",
+      "reason": "0-byte movie stub; carries no data (intro disabled with [Intro] Play=no)",
+      "size": 0
+    },
+    {
+      "path": "spawn.ini",
+      "reason": "per-match runtime file written by the lobby bridge; contains player names / tunnel IP",
+      "size": 1029
+    },
+    {
+      "path": "stats.dmp",
+      "reason": "per-match runtime statistics written by the game",
+      "size": 2416
+    },
+    {
+      "path": "Syringe.exe",
+      "reason": "windows-executable",
+      "size": 325120
+    }
+  ],
+  "files": [
+    {
+      "category": "engine-extension-archive",
+      "note": "Ares strings/assets (ares.mix referenced by Ares.dll)",
+      "path": "ares.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "b8df8968b13368340a0f4026ef392945bc466c5b6b9532bfc97b56a0f3252792",
+      "size": 9562
+    },
+    {
+      "category": "expansion-archive",
+      "note": "YR expansion MIX",
+      "path": "expandmd01.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "0c0a64e741bdecdc3843a0beb6bb1f58aa2df5b86eb3bc4a953821ec98f3d6ec",
+      "size": 4813968
+    },
+    {
+      "category": "expansion-archive",
+      "note": "platform spawner expansion MIX",
+      "path": "expandSPAWN06.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "0b55e22a7d2b5f52477aeda4e75884c979f74412c82766737ff88f765208a6c0",
+      "size": 69058078
+    },
+    {
+      "category": "font",
+      "note": "bitmap font referenced by gamemd",
+      "path": "game.fnt",
+      "required": true,
+      "sanitized": false,
+      "sha256": "9d7a6d5435b3f32973b7ec3913468ecb12d9cec2eb081122083033e417a12d92",
+      "size": 1792690
+    },
+    {
+      "category": "language-archive",
+      "note": "YR language/strings/speech",
+      "path": "langmd.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "a7962ebad4bc7bfdadeb9e8800cdb5d159972f04c755865624029fae67e44789",
+      "size": 84643142
+    },
+    {
+      "category": "language-archive",
+      "note": "RA2 language/strings/speech",
+      "path": "language.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "870c3bcc596e8690c55077a4c651f88d0dbc35f2a786c6c4891df8ffdb9ce192",
+      "size": 52913656
+    },
+    {
+      "category": "map-archive",
+      "note": "multiplayer maps",
+      "path": "maps01.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "b9093c9ef7efc1d24c6259196fbe90c8b78a15d0af27c93c12e1c755e5196d74",
+      "size": 3823604
+    },
+    {
+      "category": "map-archive",
+      "note": "multiplayer maps",
+      "path": "maps02.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "8ff61284f726a67760563c7a278c9034ff44baa5ca86a6790eddeb273301b11f",
+      "size": 3170324
+    },
+    {
+      "category": "map-archive",
+      "note": "YR multiplayer maps",
+      "path": "mapsmd03.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "6c36a0af05e2e9f86967308c77cf90fae9976d920e320aad8b9e4aa2e99e86a3",
+      "size": 4419780
+    },
+    {
+      "category": "match-payload",
+      "note": "baseline map; overwritten per match by the lobby bridge",
+      "path": "mp.dat",
+      "required": false,
+      "sanitized": false,
+      "sha256": "27e90ec268263f2f6df17e6c6dd00f3110f7fb160abaf86110045cb865c627c7",
+      "size": 356992
+    },
+    {
+      "category": "multiplayer-archive",
+      "note": "RA2 multiplayer assets",
+      "path": "multi.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "68abf6bfac563d423292b1f75d76aba1efbc4afce2e7529e25f420599c6b3ee0",
+      "size": 25856283
+    },
+    {
+      "category": "multiplayer-archive",
+      "note": "YR multiplayer assets",
+      "path": "multimd.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "ff4138ba95f7efd8bded14342fc9082b99c47e43c25ab18236e4eea141b488e9",
+      "size": 31264268
+    },
+    {
+      "category": "core-archive",
+      "note": "RA2 base MIX (art, rules, sounds)",
+      "path": "ra2.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "be0ae5b570dacbf598d9cd737a199114fb6b5b85559e6c12b94189c8bf1fc8da",
+      "size": 281895456
+    },
+    {
+      "category": "config",
+      "note": "RA2MD.ini rewritten by the sanitizer",
+      "path": "RA2MD.ini",
+      "required": true,
+      "sanitized": true,
+      "sha256": "d065ca0d3062347b7a967f868e43512f60a52af375942ef61e75196c2d9e7825",
+      "size": 1978,
+      "source_sha256": "43133f28c9a690949a16a45201452c3ee29f6ed849bdee077bcfdc28e91203d0",
+      "source_size": 2236
+    },
+    {
+      "category": "core-archive",
+      "note": "Yuri's Revenge base MIX",
+      "path": "ra2md.mix",
+      "required": true,
+      "sanitized": false,
+      "sha256": "69d886defad9114dd440a013b364c8c004e369b5221d1889957b49d00058559d",
+      "size": 204527696
+    },
+    {
+      "category": "match-payload",
+      "note": "baseline YR spawner rules; overwritten per match by the lobby bridge",
+      "path": "spawner.xdp",
+      "required": false,
+      "sanitized": false,
+      "sha256": "9969415aa8c3a08c75ab1bd175069f9492e81e184f6d06d42b6d5c12e8f05705",
+      "size": 743207
+    },
+    {
+      "category": "rules-override",
+      "note": "RA2-mode rules override; listed in gamemd-spawn.exe INI load list",
+      "path": "spawner2.xdp",
+      "required": true,
+      "sanitized": false,
+      "sha256": "ad31e3ef1208e47cfa73d28eda8430db09807d278e9dddb688dafe3f28bdd60f",
+      "size": 542708
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauam01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "5bd5b21300705d340449cf3cb67e084f15c4b5c4d1b1414f638d2fcbf24a19c8",
+      "size": 28808
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauam02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "6fdbf392dc69d4193ad6608607793382942f3d2d7fadfca95d6f002dc00d10b8",
+      "size": 31880
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauam03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "d3d5da7ff24e105c5a7532bedd36c07f414fae06f874a9b6d6c23a6cb6739453",
+      "size": 40072
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauam04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "3d909f07e6f53895445b9601c9830246ad879c85cdb0f274fff550e2e5e5cafc",
+      "size": 24712
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauam05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "f74c3e53e4762ab68f76b9d51d24a82e1630cce7339fd578f3d17133a11c97e0",
+      "size": 48776
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauam06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "40876827e37d62337a65998b6f7ab7de175f62565fd2fcf99c5e2c24a33d3c98",
+      "size": 30344
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauam07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "5986e8ac21adef2bce045d87281a50bb5b1c935e70c283501e9ebe6d0ac74031",
+      "size": 25224
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauam08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "599cc45bbb806bde5bb771d677e2c8e5b0d16081947b946a8b252a6ae6946b2e",
+      "size": 27272
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taubr01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "ed3baee4b786f665c664a79414792cfff39589e794ac09e36e86bfb7ac7a9168",
+      "size": 20540
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taubr02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "7f80d129074346aaa6d704eb350115ab9fc01ff6c305ad32d706836b73253067",
+      "size": 20540
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taubr03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "9bebd9693ded3b4bbd6c5f5c91b96cc37b386499e10d3f3d8e5bc4409120a96c",
+      "size": 27196
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taubr04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "06f3f67469c0baf15f23c49d75f54222b336a2b80d4a5f093e8289ab4df879a6",
+      "size": 38460
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taubr05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "86e00d33f8f1121706d2b4d0239a4c07eeba90ba7e143e5f82b6bd80ecc82c85",
+      "size": 35388
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taubr06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "2171efa6c4cdfb0cfb71fc6803812fcd573035e557d64f5fe9d3319bc6d3433b",
+      "size": 13372
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taubr07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "929d59d3d8252804db6c4aef1d3fe037f5e82cb727aef6e6e8c8c732aa93c766",
+      "size": 22588
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taubr08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "cb8b60fba4f618d8124b8ff87a39f50f61d80b251b1bf427a34e8831426aa0ac",
+      "size": 22588
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taucu01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "1f6e62a212a96d55d2b63c23392c5552ce55bd6eec4c33d4381551c7dea17723",
+      "size": 16444
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taucu02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "0e343809f32eca067116ea80125f15b199938d57a7ca4104d928dbcd27806ae0",
+      "size": 14908
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taucu03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "be3e70560b17699299f73b629ae68b087e296ae3162be22919d1d25d12636385",
+      "size": 12348
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taucu04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "344e4a03ead6becddbce514fc80d68b6e3a5b010cece4c2cf84b83ee4d5357c1",
+      "size": 28220
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taucu05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "d7cc41c28ce11b07a4fb2f0d113bb3fc08833a2d224ab2f4caf0e429fbef7684",
+      "size": 10300
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taucu06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "3b362d5e5837e1507c6ad349cad3545e995ed52bd3a36a0e6aa24d0f89e21e94",
+      "size": 15420
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taucu07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "723977f79d46005e08c9136ad0b6aa895b0e05e51e129bc1c46397f0f9be3841",
+      "size": 23100
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taucu08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "4b9d4592118a04a726622a4ebc255457abf6570eed5b4997f692840cfe8d12a5",
+      "size": 23100
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taufr01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "69fa8080306d359c464ed3a7e73e752a853b0b34ddd9c6f4b7f32d16b1ec6c6d",
+      "size": 12348
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taufr02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "d52dc1da5a1c9af01735eae5fce4fe7167a5705273916e70aa30e434a47135f5",
+      "size": 19004
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taufr03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "ba4aa27244977683965b28d75be924b2aff4783e257947364edb146ce63f27b8",
+      "size": 31804
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taufr04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "234f0e7d55dfeac8bda761574df23fc25eedc4ae4bcae5bd447741366b17e7ac",
+      "size": 23612
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taufr05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "24339728c2709938c21584ac99965ad2ddea7336bded4be2ea4a4f2c49fac1b6",
+      "size": 44604
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taufr06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "f0b5cf45de3e4cd6556e64700eb40018381c5b97525822cdc96a786d5a6dbc45",
+      "size": 23176
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taufr07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "6a89847c34e2ad58b227be606fce8000efacecf3504eda2f05b57150446b0a75",
+      "size": 26172
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/taufr08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "6cc00e448be2f5c22649b7da2a3c731c7bf1312a17e290af78ad693ff6d70a08",
+      "size": 31292
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauge01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "bbaa2c596dfd94fde6049082b6bfb08eb37da217fc5f526d4a5b1acd968fef61",
+      "size": 22588
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauge02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "679619a1ebc30af1bf6fb7a9c6b69199e05ce1a474777409ede9d562629d1744",
+      "size": 26684
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauge03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "c4311cd3f1c59200731e9a1b2e5b3c260ed33fee0277ed3378cade0267cc91c9",
+      "size": 41020
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauge04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "81770afdce0f76f445440e3b8bf8f73ad3c734d1b67001447e78098421fa4653",
+      "size": 45116
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauge05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "d0fd819eba8612176bf4f4ba4d4895d16d70dd724709bec2cbb75a98afd91d64",
+      "size": 32828
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauge06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "ad2805dd121e6da3b0218679b66d6c57e3a8b11b13aef8b13d176c3f18e6efcb",
+      "size": 24124
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauge07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "946682c6f8d93e476e5a33123396327897fb1c952d731d739c3bba2827582e68",
+      "size": 20028
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauge08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "17a7019c402d73e380ade4b184f5516e90eca5c17e4c1b73cb8fa8707daa1d77",
+      "size": 20028
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauir01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "0cdb3a9355da74028fc69c0ba4099b2e22a7f377ef19b0aeb0efac28c838a8a7",
+      "size": 35900
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauir02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "c423985f187d3f1bc3523e5930b9f43d61ae019337076e9975465b8646bafeba",
+      "size": 13884
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauir03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "9c516a9c009d0cfc08b5092c77863c0358c318d6d6f5dd9365bb2ba6f8aca893",
+      "size": 34364
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauir04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "9d44943defa374cbbfec0aca08f80a04ad512213e012bf509061a0924ac728b2",
+      "size": 41532
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauir05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "05e07851aa18a2725e404ed9a25d3c7604d337fd2aa06191a66ed4a4a6ad5a99",
+      "size": 44604
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauir06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "e92c048f83b906075755fb6cc6742c89a669805c3061c60479898341cfb2f558",
+      "size": 13884
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauir07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "43d9be2449b5ea5faace9ee4522b069532b7d884c930412eabad34037586e730",
+      "size": 20540
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauir08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "726efa864e5fd1d87dc956e7894e55f3cc760c29d714513e794ce5c24c4938e4",
+      "size": 56380
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauko01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "149be7820e4dccacda05a06f3b9a8a9f99cdf4d3f42251482b6c29caa170d9a7",
+      "size": 23688
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauko02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "209621c362cef4230d528c78e2278999eb1e00ad9baef6aef076c0b221e2484a",
+      "size": 30856
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauko03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "198eabb8c385b4eb36978cb82298b245bf59ba3d1dbfa0863f51fc4e53925647",
+      "size": 29832
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauko04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "a2693e778879ec3f01079402d68af7bf53487ad284c0e59194fd15b36d04836d",
+      "size": 36488
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauko05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "52f9781f3850650e2c4dea94a9b47c455b65d63037f694fe0c91c9fa4f325724",
+      "size": 26760
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauko06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "7c062acc3300b75b451e421325efaa1675e4153e264b1cdecfd30cd5d2462d9a",
+      "size": 23688
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauko07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "4fba7b91e9225ffd9b232be8a3275e0d8ae68293da7da4361b9b4df0949f8cd3",
+      "size": 20616
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauko08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "35a230231955fdb16b19ed63cbac5a0206c1b57d00e07dd7eebd628cf45b3f87",
+      "size": 17032
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauli01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "157f57b9886e9bbe1551ba1298fdee6f9efbb0f8ec202359fd72cb3deb9b0bad",
+      "size": 20028
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauli02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "9cff66b514bf2cbda5b0026d501ae9bb1bced6cdc012e59a73bc44043f059891",
+      "size": 19516
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauli03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "0c0e907f238858f710b0d3cd6948f5835bc7decc2167c20d6d94988829e3d3d6",
+      "size": 20028
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauli04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "6fc1a6fcf6cb0d5f02d4cea1f96322e8c5080a05289363ff8c72b5730cad481a",
+      "size": 36924
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauli05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "ff9be1831f7fcc33e98fb995d0c6a34fd59e12c1aa07efbb485f142a817d0d57",
+      "size": 36412
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauli06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "81a2cb88d3e326a70067714a75d3346effe6873603280fb3d7635e23b82990d3",
+      "size": 19004
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauli07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "a3907c964e6e771b74cf797cb8ff40a766d441005bdb62735fc18ea6dedfbcf7",
+      "size": 43068
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauli08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "05d130bdc997dc492cafd87dcaad5838b6a9a95229e564daa1516c4e01ccc589",
+      "size": 29756
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauru01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "046fe84987baeadcbf0f3cf03780400842920b6f8cc02b7b4bff9436427d329d",
+      "size": 27196
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauru02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "80ae11b8bcfa7ce15ddac81fda1be7d4e049cd312ec4412199db4e9279ff9547",
+      "size": 30780
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauru03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "7719e404c983476f2bb579e3eb71721ce445ccf5e425d026848c885c475947a9",
+      "size": 34364
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauru04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "23c5b2bcbf27b86cab6160ae268f50a621db26c5ba2cb8401b0583c11f62faf0",
+      "size": 33852
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauru05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "7d6ea0894cbb85741310c8f657cafac6612fdf9dd7670ea9a2a19450c0c659ab",
+      "size": 47676
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauru06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "4a5f46d222dfa4b289d04faf832a6af2dc6310b8b1fb7dc35482bc38b1d0c789",
+      "size": 54332
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauru07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "068c20765ee19505ba0fb916a07756387330771e703b4339d1eb4a9b3afb44be",
+      "size": 32828
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauru08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "6deb98b81410c6900e7ba68290ea961f66d03d8c5a2ba2c4d1d8f81a77529a55",
+      "size": 41532
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauyu01.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "77690d34b3f142927fe122e2e5cdd707a299332a2b6d9ed5a2006c1cdee5da20",
+      "size": 30860
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauyu02.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "927dfa40c7e5c93a0b849309f97b7db478adc752100116885ebd64b189807a59",
+      "size": 19084
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauyu03.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "c534836314cca171fc88d7daf319df19a4f37fe3d047abf09f0f391839a3a635",
+      "size": 30860
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauyu04.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "1bfe7c193197dcaab159913c2cf2a8dad72cc7974bdeafd6e26f373f9793978c",
+      "size": 31368
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauyu05.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "1991de84b70ea38d8e89e2974e8f34c0a4adc87569e7e5953d6013b5286c6858",
+      "size": 37516
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauyu06.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "e06d607d55230182c65b2aad80f491f7837f6a9d353f4dd795bfd85e5fcc4676",
+      "size": 16520
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauyu07.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "d9a114936592c544fa962103e1db04c4dae6dd0c38273e8bff2d4d6c7f0280e9",
+      "size": 34956
+    },
+    {
+      "category": "taunt-audio",
+      "note": "multiplayer taunt voice clip",
+      "path": "Taunts/tauyu08.wav",
+      "required": false,
+      "sanitized": false,
+      "sha256": "d31d7c1133be47918aca04a8dd2d73c39e64414ee46c44cc67d5d8148949dc87",
+      "size": 26764
+    }
+  ],
+  "notes": [
+    "movies01.mix and movmd03.mix are 0-byte stubs in the source and are omitted; the multiplayer intro is disabled ([Intro] Play=no). If a runtime probe shows the engine requires the filenames to exist, add empty placeholders.",
+    "spawn.ini is never packaged: the lobby bridge writes it per match.",
+    "ddraw.ini is omitted: only the Windows cnc-ddraw DLLs (edraw.dll/ddraw.dll) read it."
+  ],
+  "options": {
+    "include_taunts": true
+  },
+  "sanitization": {
+    "RA2MD.ini": {
+      "defaults_applied": [
+        {
+          "from": "Yes",
+          "key": "WriteInstallationPathToRegistry",
+          "section": "Options",
+          "to": "No"
+        },
+        {
+          "from": "1920",
+          "key": "ScreenWidth",
+          "section": "Video",
+          "to": "1024"
+        },
+        {
+          "from": "1080",
+          "key": "ScreenHeight",
+          "section": "Video",
+          "to": "768"
+        },
+        {
+          "from": "0.500000",
+          "key": "SoundVolume",
+          "section": "Audio",
+          "to": "0.600000"
+        },
+        {
+          "from": "1.000000",
+          "key": "ScoreVolume",
+          "section": "Audio",
+          "to": "0.600000"
+        }
+      ],
+      "line_endings": "CRLF",
+      "removed": [
+        {
+          "key": "PhoneIndex",
+          "reason": "identity/account/credential key",
+          "section": "MultiPlayer"
+        },
+        {
+          "key": "LastNickSlot",
+          "reason": "identity/account/credential key",
+          "section": "MultiPlayer"
+        },
+        {
+          "key": "Handle",
+          "reason": "identity/account/credential key",
+          "section": "MultiPlayer"
+        },
+        {
+          "keys": [
+            "Socket",
+            "NetCard",
+            "NetID"
+          ],
+          "reason": "identity/serial/network section",
+          "section": "Network"
+        },
+        {
+          "keys": [
+            "CallWaitStringIndex",
+            "InitStringIndex",
+            "DialMethod",
+            "Baud",
+            "IRQ",
+            "Port",
+            "Compression",
+            "ErrorCorrection"
+          ],
+          "reason": "identity/serial/network section",
+          "section": "SerialDefaults"
+        }
+      ],
+      "source_encoding": "utf-8"
+    }
+  },
+  "schema": "ra2-ipad-assets/1",
+  "source": "/workspace/ra2ol/wine/prefix/drive_c/HTRA2Game",
+  "summary": {
+    "by_category": {
+      "config": {
+        "bytes": 1978,
+        "count": 1,
+        "mb": 0.002
+      },
+      "core-archive": {
+        "bytes": 486423152,
+        "count": 2,
+        "mb": 486.423
+      },
+      "engine-extension-archive": {
+        "bytes": 9562,
+        "count": 1,
+        "mb": 0.01
+      },
+      "expansion-archive": {
+        "bytes": 73872046,
+        "count": 2,
+        "mb": 73.872
+      },
+      "font": {
+        "bytes": 1792690,
+        "count": 1,
+        "mb": 1.793
+      },
+      "language-archive": {
+        "bytes": 137556798,
+        "count": 2,
+        "mb": 137.557
+      },
+      "map-archive": {
+        "bytes": 11413708,
+        "count": 3,
+        "mb": 11.414
+      },
+      "match-payload": {
+        "bytes": 1100199,
+        "count": 2,
+        "mb": 1.1
+      },
+      "multiplayer-archive": {
+        "bytes": 57120551,
+        "count": 2,
+        "mb": 57.121
+      },
+      "rules-override": {
+        "bytes": 542708,
+        "count": 1,
+        "mb": 0.543
+      },
+      "taunt-audio": {
+        "bytes": 2271300,
+        "count": 80,
+        "mb": 2.271
+      }
+    },
+    "excluded": {
+      "bytes": 34232643,
+      "count": 24,
+      "mb": 34.233,
+      "mib": 32.647
+    },
+    "excluded_by_reason": {
+      "0-byte movie stub; carries no data (intro disabled with [Intro] Play=no)": {
+        "bytes": 0,
+        "count": 2,
+        "mb": 0.0
+      },
+      "Syringe/Ares license text; not read by the game": {
+        "bytes": 3652,
+        "count": 1,
+        "mb": 0.004
+      },
+      "cnc-ddraw (edraw.dll/ddraw.dll) config; only those Windows DLLs read it, iPad renders through the Metal HAL": {
+        "bytes": 13672,
+        "count": 1,
+        "mb": 0.014
+      },
+      "per-match runtime file written by the lobby bridge; contains player names / tunnel IP": {
+        "bytes": 1029,
+        "count": 1,
+        "mb": 0.001
+      },
+      "per-match runtime statistics written by the game": {
+        "bytes": 2416,
+        "count": 1,
+        "mb": 0.002
+      },
+      "windows-executable": {
+        "bytes": 25085248,
+        "count": 6,
+        "mb": 25.085
+      },
+      "windows-injector-payload": {
+        "bytes": 71380,
+        "count": 1,
+        "mb": 0.071
+      },
+      "windows-install-crc-check": {
+        "bytes": 59,
+        "count": 1,
+        "mb": 0.0
+      },
+      "windows-library": {
+        "bytes": 9055187,
+        "count": 10,
+        "mb": 9.055
+      }
+    },
+    "included": {
+      "bytes": 772104692,
+      "count": 97,
+      "mb": 772.105,
+      "mib": 736.336
+    },
+    "included_optional": {
+      "bytes": 3371499,
+      "count": 82,
+      "mb": 3.371,
+      "mib": 3.215
+    },
+    "included_required": {
+      "bytes": 768733193,
+      "count": 15,
+      "mb": 768.733,
+      "mib": 733.121
+    },
+    "source_total": {
+      "bytes": 806337593,
+      "count": 121,
+      "mb": 806.338,
+      "mib": 768.983
+    }
+  },
+  "tool": "pack_ipad_assets.py",
+  "tool_version": "1.0.0"
+}

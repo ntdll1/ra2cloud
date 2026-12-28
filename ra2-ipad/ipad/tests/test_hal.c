@@ -1,0 +1,290 @@
+#define _POSIX_C_SOURCE 200809L
+#include "ra2_hal.h"
+#include "ra2_bridge_client.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_tests_passed = 0;
+
+#define RUN_TEST(fn) do {     printf("[RUN ] %s\n", #fn);     fn();     g_tests_passed++;     printf("[PASS] %s\n", #fn); } while (0)
+
+typedef struct {
+    int      call_count;
+    uint64_t last_seq;
+    uint8_t  sample_px[4];
+} present_capture_t;
+
+static void on_present(const ra2_frame_view_t *frame, void *user_data) {
+    present_capture_t *cap = (present_capture_t *)user_data;
+    cap->call_count++;
+    cap->last_seq = frame->frame_seq;
+    if (frame->bgra_pixels && frame->width > 0 && frame->height > 0) {
+        memcpy(cap->sample_px, frame->bgra_pixels, 4);
+    }
+}
+
+static void test_video_formats_and_present(void) {
+    present_capture_t cap;
+    memset(&cap, 0, sizeof(cap));
+
+    ra2_hal_config_t cfg;
+    ra2_hal_default_config(&cfg);
+    cfg.video_width       = 64;
+    cfg.video_height      = 48;
+    cfg.video_format      = RA2_PIXFMT_RGB565;
+    cfg.present_cb        = on_present;
+    cfg.present_user_data = &cap;
+
+    assert(ra2_hal_init(&cfg) == 0);
+    assert(ra2_hal_is_initialized());
+
+    /* 1) RGB565 conversion: pure red (0xF800), pure green (0x07E0), pure blue (0x001F) */
+    ra2_surface_lock_t lock;
+    assert(ra2_video_lock(&lock) == 0);
+    assert(lock.width == 64 && lock.height == 48 && lock.pitch == 128);
+    uint16_t *p16 = (uint16_t *)lock.pixels;
+    p16[0] = 0xF800u; /* R=31, G=0,  B=0  -> BGRA = [0, 0, 255, 255] */
+    p16[1] = 0x07E0u; /* R=0,  G=63, B=0  -> BGRA = [0, 255, 0, 255] */
+    p16[2] = 0x001Fu; /* R=0,  G=0,  B=31 -> BGRA = [255, 0, 0, 255] */
+    ra2_rect_t dirty = { 0, 0, 4, 1 };
+    ra2_video_unlock(&dirty);
+
+    assert(ra2_video_present() == 0);
+    assert(cap.call_count == 1);
+    assert(cap.last_seq == 1);
+    assert(cap.sample_px[0] == 0 && cap.sample_px[1] == 0 && cap.sample_px[2] == 255 && cap.sample_px[3] == 255);
+
+    ra2_frame_view_t view;
+    assert(ra2_video_acquire_frame(&view));
+    assert(view.frame_seq == 1);
+    /* pixel 1 = green */
+    assert(view.bgra_pixels[4] == 0 && view.bgra_pixels[5] == 255 && view.bgra_pixels[6] == 0 && view.bgra_pixels[7] == 255);
+    /* pixel 2 = blue */
+    assert(view.bgra_pixels[8] == 255 && view.bgra_pixels[9] == 0 && view.bgra_pixels[10] == 0 && view.bgra_pixels[11] == 255);
+    ra2_video_release_frame();
+
+    /* 2) BGRA8888 mode */
+    assert(ra2_video_set_mode(32, 32, RA2_PIXFMT_BGRA8888) == 0);
+    assert(ra2_video_lock(&lock) == 0);
+    uint8_t *p32 = (uint8_t *)lock.pixels;
+    p32[0] = 10; p32[1] = 20; p32[2] = 30; p32[3] = 255;
+    ra2_video_unlock(NULL);
+    assert(ra2_video_present() == 0);
+    assert(cap.sample_px[0] == 10 && cap.sample_px[1] == 20 && cap.sample_px[2] == 30 && cap.sample_px[3] == 255);
+
+    /* 3) INDEX8 paletted mode */
+    assert(ra2_video_set_mode(16, 16, RA2_PIXFMT_INDEX8) == 0);
+    uint8_t pal_rgba[4] = { 0xAB, 0xCD, 0xEF, 0x00 }; /* R=0xAB, G=0xCD, B=0xEF */
+    ra2_video_set_palette_rgb(42, 1, pal_rgba);
+    assert(ra2_video_lock(&lock) == 0);
+    ((uint8_t *)lock.pixels)[0] = 42;
+    ra2_video_unlock(NULL);
+    assert(ra2_video_present() == 0);
+    assert(cap.sample_px[0] == 0xEF && cap.sample_px[1] == 0xCD && cap.sample_px[2] == 0xAB && cap.sample_px[3] == 0xFF);
+
+    ra2_hal_shutdown();
+}
+
+static void test_video_coordinate_mapping(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+
+    /* iPad Pro 11" landscape: 1194 x 834 logical points; 800x600 aspect-fit -> scale = 834/600 = 1.39 -> fit_w = 1112, fit_x = 41 */
+    ra2_viewport_t vp = { 1194.0f, 834.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+
+    int32_t gx = -1, gy = -1;
+    /* Left letterbox bar -> outside, clamped to x=0 */
+    bool inside = ra2_video_screen_to_game(10.0f, 417.0f, &gx, &gy);
+    assert(!inside);
+    assert(gx == 0);
+    assert(gy == 300);
+
+    /* Center of screen -> (400, 300) */
+    inside = ra2_video_screen_to_game(597.0f, 417.0f, &gx, &gy);
+    assert(inside);
+    assert(gx == 400 && gy == 300);
+
+    /* Zoom 2x + pan right (+0.25 -> max allowed at 2x zoom): center now maps to u = 0.5 + 0.25 = 0.75 -> gx = 600 */
+    ra2_video_adjust_zoom_pan(2.0f, 0.25f, -0.25f);
+    inside = ra2_video_screen_to_game(597.0f, 417.0f, &gx, &gy);
+    assert(inside);
+    assert(gx == 600 && gy == 150);
+
+    /* Over-panning gets clamped to +/- 0.25 at zoom 2x */
+    ra2_video_adjust_zoom_pan(1.0f, 5.0f, 5.0f);
+    ra2_video_get_viewport(&vp);
+    assert(fabsf(vp.pan_x - 0.25f) < 1e-4f);
+    assert(fabsf(vp.pan_y - 0.25f) < 1e-4f);
+
+    ra2_video_shutdown();
+}
+
+static void test_audio_mixing_resampling_and_clamping(void) {
+    assert(ra2_audio_init(44100) == 0);
+
+    /* Voice 1: 22050 Hz mono 16-bit looping constant +10000 */
+    ra2_audio_desc_t d1 = { 22050, 1, 16, 220 * 2 };
+    ra2_audio_buf_t b1 = ra2_audio_create_buffer(&d1);
+    assert(b1 >= 0);
+    int16_t pcm1[220];
+    for (int i = 0; i < 220; ++i) pcm1[i] = 10000;
+    /* Write with ring-buffer wrap around offset 200 */
+    assert(ra2_audio_write(b1, 200, pcm1, sizeof(pcm1)) == 0);
+    assert(ra2_audio_play(b1, RA2_AUDIO_PLAY_LOOPING) == 0);
+    assert((ra2_audio_get_status(b1) & (RA2_AUDIO_STATUS_PLAYING | RA2_AUDIO_STATUS_LOOPING)) ==
+           (RA2_AUDIO_STATUS_PLAYING | RA2_AUDIO_STATUS_LOOPING));
+
+    /* Voice 2: 44100 Hz stereo 16-bit one-shot (+5000 L, -5000 R), panned hard left (-10000 -> R muted) */
+    ra2_audio_desc_t d2 = { 44100, 2, 16, 64 * 4 };
+    ra2_audio_buf_t b2 = ra2_audio_create_buffer(&d2);
+    assert(b2 >= 0);
+    int16_t pcm2[64 * 2];
+    for (int i = 0; i < 64; ++i) {
+        pcm2[i * 2]     = 5000;
+        pcm2[i * 2 + 1] = -5000;
+    }
+    assert(ra2_audio_write(b2, 0, pcm2, sizeof(pcm2)) == 0);
+    assert(ra2_audio_set_pan(b2, RA2_AUDIO_PAN_LEFT) == 0);
+    assert(ra2_audio_play(b2, 0) == 0);
+
+    int16_t out[128 * 2];
+    ra2_audio_render_frames(out, 128);
+
+    /* First 64 frames: L = 10000 + 5000 = 15000, R = 10000 + 0 = 10000 */
+    assert(abs(out[0] - 15000) <= 2);
+    assert(abs(out[1] - 10000) <= 2);
+    /* After 64 frames, voice 2 finished one-shot, only voice 1 remains: L=10000, R=10000 */
+    assert(abs(out[100 * 2]     - 10000) <= 2);
+    assert(abs(out[100 * 2 + 1] - 10000) <= 2);
+    assert(ra2_audio_get_status(b2) == 0u);
+    /* Voice 1 still looping */
+    assert((ra2_audio_get_status(b1) & RA2_AUDIO_STATUS_PLAYING) != 0u);
+
+    /* Cursor wrap-around check on looping voice 1 (render 500 frames @ 44100 = 250 frames @ 22050 > 220) */
+    int16_t out2[500 * 2];
+    ra2_audio_render_frames(out2, 500);
+    uint32_t play_c = 0, write_c = 0;
+    assert(ra2_audio_get_position(b1, &play_c, &write_c) == 0);
+    assert(play_c < d1.buffer_bytes && write_c < d1.buffer_bytes);
+
+    /* Saturation clamping test: add two loud voices (+30000 each) -> clamps to 32767 */
+    ra2_audio_desc_t d3 = { 44100, 1, 16, 64 * 2 };
+    ra2_audio_buf_t b3 = ra2_audio_create_buffer(&d3);
+    int16_t loud[64];
+    for (int i = 0; i < 64; ++i) loud[i] = 30000;
+    assert(ra2_audio_write(b3, 0, loud, sizeof(loud)) == 0);
+    assert(ra2_audio_play(b3, 0) == 0);
+    ra2_audio_render_frames(out, 32);
+    assert(out[0] == 32767 && out[1] == 32767);
+
+    /* Volume attenuation test: -600 hundredths dB (~0.5x) on b1 */
+    assert(ra2_audio_set_volume(b1, -602) == 0);
+    ra2_audio_stop(b3);
+    ra2_audio_render_frames(out, 16);
+    assert(abs(out[0] - 5000) <= 50);
+
+    ra2_audio_shutdown();
+}
+
+static void test_input_touch_keyboard_and_peek(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+
+    /* 1) Single-finger tap -> WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP */
+    ra2_touch_event_t t1 = { 1, RA2_TOUCH_BEGAN, 100.0f, 200.0f, 10 };
+    ra2_touch_event_t t2 = { 1, RA2_TOUCH_ENDED, 102.0f, 201.0f, 60 };
+    ra2_input_touch_event(&t1);
+    ra2_input_touch_event(&t2);
+
+    ra2_win32_msg_t m;
+    /* PeekMessageA with PM_NOREMOVE does not remove */
+    assert(ra2_input_peek_message(&m, 0, 0, RA2_PM_NOREMOVE));
+    assert(m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 102 && m.pt_y == 201);
+    assert(ra2_input_queue_count() == 3);
+
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    assert(ra2_input_queue_count() == 0);
+
+    /* 2) Single-finger drag past deadzone -> box selection (LMB down at start, moves, LMB up at end) */
+    ra2_input_touch_event(&(ra2_touch_event_t){ 2, RA2_TOUCH_BEGAN, 50.0f,  50.0f,  100 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 2, RA2_TOUCH_MOVED, 120.0f, 150.0f, 120 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 2, RA2_TOUCH_ENDED, 200.0f, 250.0f, 160 });
+
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE   && m.pt_x == 50  && m.pt_y == 50);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && m.pt_x == 50  && m.pt_y == 50);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE   && m.pt_x == 120 && m.pt_y == 150);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE   && m.pt_x == 200 && m.pt_y == 250);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP   && m.pt_x == 200 && m.pt_y == 250);
+    assert(ra2_input_queue_count() == 0);
+
+    /* 3) Two-finger tap -> RMB down/up at centroid */
+    ra2_input_touch_event(&(ra2_touch_event_t){ 10, RA2_TOUCH_BEGAN, 300.0f, 300.0f, 200 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 11, RA2_TOUCH_BEGAN, 340.0f, 300.0f, 205 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 10, RA2_TOUCH_ENDED, 300.0f, 300.0f, 240 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 11, RA2_TOUCH_ENDED, 340.0f, 300.0f, 245 });
+
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE   && m.pt_x == 320 && m.pt_y == 300);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONDOWN && m.pt_x == 320 && m.pt_y == 300);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP   && m.pt_x == 320 && m.pt_y == 300);
+    assert(ra2_input_queue_count() == 0);
+
+    /* 4) Force-Attack mode (non-sticky) -> VK_CONTROL down + LMB down/up + VK_CONTROL up, reverts to NORMAL */
+    ra2_input_set_mode(RA2_INPUT_MODE_FORCE_ATTACK, false);
+    ra2_input_touch_event(&(ra2_touch_event_t){ 20, RA2_TOUCH_BEGAN, 400.0f, 250.0f, 300 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 20, RA2_TOUCH_ENDED, 400.0f, 250.0f, 320 });
+    assert(ra2_input_get_mode() == RA2_INPUT_MODE_NORMAL);
+
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN     && m.wparam == RA2_VK_CONTROL);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && (m.wparam & RA2_MK_CONTROL));
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP       && m.wparam == RA2_VK_CONTROL);
+    assert(ra2_input_queue_count() == 0);
+
+    /* 5) External keyboard + GetAsyncKeyState semantics */
+    ra2_input_key_event((uint8_t)'S', true, (uint32_t)'s');
+    int16_t ks1 = ra2_input_get_async_key_state((uint8_t)'S');
+    assert((ks1 & (int16_t)0x8000) != 0 && (ks1 & 0x0001) != 0);
+    /* Second query clears bit 0 while key remains held */
+    int16_t ks2 = ra2_input_get_async_key_state((uint8_t)'S');
+    assert((ks2 & (int16_t)0x8000) != 0 && (ks2 & 0x0001) == 0);
+    ra2_input_key_event((uint8_t)'S', false, 0);
+    assert(ra2_input_get_async_key_state((uint8_t)'S') == 0);
+
+    /* Filtered PeekMessageA: pull only WM_CHAR */
+    assert(ra2_input_peek_message(&m, RA2_WM_CHAR, RA2_WM_CHAR, RA2_PM_REMOVE));
+    assert(m.msg == RA2_WM_CHAR && m.wparam == (uint32_t)'s');
+
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
+static void test_monotonic_clock(void) {
+    ra2_hal_config_t cfg;
+    ra2_hal_default_config(&cfg);
+    assert(ra2_hal_init(&cfg) == 0);
+    assert(ra2_hal_perf_freq() == 1000000000ull);
+    uint64_t t0 = ra2_hal_time_ns();
+    ra2_hal_sleep_ms(5);
+    uint64_t t1 = ra2_hal_time_ns();
+    assert(t1 > t0);
+    ra2_hal_shutdown();
+}
+
+int main(void) {
+    RUN_TEST(test_video_formats_and_present);
+    RUN_TEST(test_video_coordinate_mapping);
+    RUN_TEST(test_audio_mixing_resampling_and_clamping);
+    RUN_TEST(test_input_touch_keyboard_and_peek);
+    RUN_TEST(test_monotonic_clock);
+    printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
+    return 0;
+}

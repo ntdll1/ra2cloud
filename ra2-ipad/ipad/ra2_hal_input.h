@@ -1,0 +1,134 @@
+#ifndef RA2_HAL_INPUT_H
+#define RA2_HAL_INPUT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Win32 message IDs consumed by RA2 USER32 PeekMessageA / GetMessageA */
+#define RA2_WM_QUIT         0x0012u
+#define RA2_WM_ACTIVATEAPP  0x001Cu
+#define RA2_WM_KEYDOWN      0x0100u
+#define RA2_WM_KEYUP        0x0101u
+#define RA2_WM_CHAR         0x0102u
+#define RA2_WM_MOUSEMOVE    0x0200u
+#define RA2_WM_LBUTTONDOWN  0x0201u
+#define RA2_WM_LBUTTONUP    0x0202u
+#define RA2_WM_RBUTTONDOWN  0x0204u
+#define RA2_WM_RBUTTONUP    0x0205u
+#define RA2_WM_MBUTTONDOWN  0x0207u
+#define RA2_WM_MBUTTONUP    0x0208u
+#define RA2_WM_MOUSEWHEEL   0x020Au
+
+/* PeekMessageA flags */
+#define RA2_PM_NOREMOVE     0x0000u
+#define RA2_PM_REMOVE       0x0001u
+
+/* Mouse wParam modifier flags (MK_*) */
+#define RA2_MK_LBUTTON      0x0001u
+#define RA2_MK_RBUTTON      0x0002u
+#define RA2_MK_SHIFT        0x0004u
+#define RA2_MK_CONTROL      0x0008u
+#define RA2_MK_MBUTTON      0x0010u
+
+/* Common Win32 Virtual-Key codes */
+#define RA2_VK_LBUTTON      0x01u
+#define RA2_VK_RBUTTON      0x02u
+#define RA2_VK_MBUTTON      0x04u
+#define RA2_VK_BACK         0x08u
+#define RA2_VK_TAB          0x09u
+#define RA2_VK_RETURN       0x0Du
+#define RA2_VK_SHIFT        0x10u
+#define RA2_VK_CONTROL      0x11u
+#define RA2_VK_MENU         0x12u /* Alt */
+#define RA2_VK_ESCAPE       0x1Bu
+#define RA2_VK_SPACE        0x20u
+#define RA2_VK_LEFT         0x25u
+#define RA2_VK_UP           0x26u
+#define RA2_VK_RIGHT        0x27u
+#define RA2_VK_DOWN         0x28u
+#define RA2_VK_DELETE       0x2Eu
+#define RA2_VK_F1           0x70u
+#define RA2_VK_F12          0x7Bu
+
+/* Pack (x, y) into Win32 mouse lParam */
+static inline uint32_t ra2_make_lparam(int32_t x, int32_t y) {
+    return ((uint32_t)(uint16_t)(int16_t)x) | (((uint32_t)(uint16_t)(int16_t)y) << 16);
+}
+
+typedef struct {
+    uint32_t msg;
+    uint32_t wparam;
+    uint32_t lparam;
+    uint32_t time_ms;
+    int32_t  pt_x;
+    int32_t  pt_y;
+} ra2_win32_msg_t;
+
+typedef enum {
+    RA2_INPUT_MODE_NORMAL       = 0, /* Tap = LMB, Drag = Box Select, 2-finger tap = RMB */
+    RA2_INPUT_MODE_FORCE_ATTACK = 1, /* Tap = Ctrl + LMB */
+    RA2_INPUT_MODE_FORCE_MOVE   = 2, /* Tap = Alt + LMB */
+    RA2_INPUT_MODE_WAYPOINT     = 3, /* Tap = Z + LMB */
+    RA2_INPUT_MODE_RIGHT_CLICK  = 4  /* Tap = RMB */
+} ra2_input_mode_t;
+
+typedef enum {
+    RA2_TWO_FINGER_VIEWPORT      = 0, /* 2-finger pan/pinch zooms & pans the Metal viewport */
+    RA2_TWO_FINGER_CAMERA_SCROLL = 1  /* 2-finger pan emits arrow keys to scroll RA2 camera */
+} ra2_two_finger_mode_t;
+
+typedef enum {
+    RA2_TOUCH_BEGAN     = 0,
+    RA2_TOUCH_MOVED     = 1,
+    RA2_TOUCH_ENDED     = 2,
+    RA2_TOUCH_CANCELLED = 3
+} ra2_touch_phase_t;
+
+typedef struct {
+    uint64_t          touch_id;
+    ra2_touch_phase_t phase;
+    float             screen_x;
+    float             screen_y;
+    uint32_t          timestamp_ms;
+} ra2_touch_event_t;
+
+int  ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms);
+void ra2_input_shutdown(void);
+void ra2_input_tick(uint32_t now_ms);
+
+/* Win32 USER32 shim interface (called from AOT thread) */
+bool     ra2_input_peek_message(ra2_win32_msg_t *out_msg, uint32_t filter_min, uint32_t filter_max, uint32_t remove_flags);
+bool     ra2_input_pop_message(ra2_win32_msg_t *out_msg);
+uint32_t ra2_input_queue_count(void);
+
+int16_t  ra2_input_get_async_key_state(uint8_t vk);
+int16_t  ra2_input_get_key_state(uint8_t vk);
+void     ra2_input_get_cursor_pos(int32_t *out_x, int32_t *out_y);
+void     ra2_input_set_cursor_pos(int32_t x, int32_t y);
+
+void     ra2_input_post_message(uint32_t msg, uint32_t wparam, uint32_t lparam, int32_t pt_x, int32_t pt_y);
+void     ra2_input_post_quit(int32_t exit_code);
+
+/* Mode toggles for iPad HUD overlay */
+void                  ra2_input_set_mode(ra2_input_mode_t mode, bool sticky);
+ra2_input_mode_t      ra2_input_get_mode(void);
+void                  ra2_input_set_two_finger_mode(ra2_two_finger_mode_t mode);
+ra2_two_finger_mode_t ra2_input_get_two_finger_mode(void);
+
+/* Platform input ingestion (called from UIKit / GameController main thread) */
+void ra2_input_touch_event(const ra2_touch_event_t *ev);
+void ra2_input_key_event(uint8_t vk, bool down, uint32_t char_code);
+void ra2_input_mouse_move(float screen_x, float screen_y);
+void ra2_input_mouse_button(uint8_t button, bool down, float screen_x, float screen_y);
+void ra2_input_mouse_wheel(int32_t delta, float screen_x, float screen_y);
+void ra2_input_set_app_active(bool active);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RA2_HAL_INPUT_H */
