@@ -91,7 +91,17 @@ download() {
 download "https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe" "$TMPDIR/htesport.beta.1.0.1.1.exe"
 
 mkdir -p "$TMPDIR/x_beta"
-(cd "$TMPDIR/x_beta" && innoextract -e "$TMPDIR/htesport.beta.1.0.1.1.exe" >"$LOG_DIR/innoextract.log" 2>&1)
+if ! (cd "$TMPDIR/x_beta" && innoextract -e "$TMPDIR/htesport.beta.1.0.1.1.exe" >"$LOG_DIR/innoextract.log" 2>&1); then
+  log "ERROR: innoextract failed to unpack HTEsport installer"
+  innoextract --version || true
+  cat "$LOG_DIR/innoextract.log" || true
+  exit 1
+fi
+if [ ! -f "$TMPDIR/x_beta/app/HTEsport.Client.exe" ]; then
+  log "ERROR: extracted HTEsport.Client.exe not found under $TMPDIR/x_beta/app"
+  cat "$LOG_DIR/innoextract.log" || true
+  exit 1
+fi
 
 while read -r url; do
   [ -z "$url" ] && continue

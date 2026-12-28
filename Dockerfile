@@ -49,7 +49,33 @@ RUN chmod +x /opt/ra2ol/wine_shims/build.sh && \
     /opt/ra2ol/wine_shims/build.sh
 
 # ==============================================================================
-# Stage 2: Runtime image (Wine 10.0 + Xvfb + noVNC + nginx + HTTP bridge + HTEsport)
+# Stage 2: Build innoextract 1.10-dev (Debian's 1.9 cannot unpack Inno Setup 6.3)
+# HTEsport 1.1.1.0 is packaged with Inno Setup 6.3.0.
+# ==============================================================================
+FROM debian:trixie AS innoextract-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG INNOEXTRACT_COMMIT=6e9e34ed0876014fdb46e684103ef8c3605e382e
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils cmake g++ make \
+      libboost-iostreams-dev libboost-filesystem-dev libboost-date-time-dev \
+      libboost-system-dev libboost-program-options-dev liblzma-dev zlib1g-dev libbz2-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tmp/innoextract-src
+RUN curl -fL --retry 3 --retry-delay 2 \
+      -o innoextract.tar.gz \
+      "https://github.com/dscharrer/innoextract/archive/${INNOEXTRACT_COMMIT}.tar.gz" && \
+    tar -xf innoextract.tar.gz --strip-components=1 && \
+    mkdir build && cd build && \
+    cmake -DCMAKE_BUILD_TYPE=Release -DUSE_LTO=OFF .. && \
+    make -j"$(nproc)" && \
+    ./innoextract --version
+
+# ==============================================================================
+# Stage 3: Runtime image (Wine 10.0 + Xvfb + noVNC + nginx + HTTP bridge + HTEsport)
 # ==============================================================================
 FROM debian:trixie AS runtime
 
@@ -61,7 +87,8 @@ ENV PATH="/opt/wine-10.0/bin:${PATH}"
 RUN dpkg --add-architecture i386 && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-      ca-certificates curl wget locales procps iproute2 p7zip-full innoextract \
+      ca-certificates curl wget locales procps iproute2 p7zip-full \
+      liblzma5 libboost-iostreams1.83.0 libboost-filesystem1.83.0 libboost-program-options1.83.0 \
       python3 python3-redis redis-server nginx \
       xvfb fluxbox x11vnc novnc websockify xdotool wmctrl \
       fonts-noto-cjk fonts-wqy-microhei fonts-wqy-zenhei \
@@ -82,6 +109,8 @@ RUN dpkg --add-architecture i386 && \
 
 COPY --from=wine-builder /opt/wine-10.0 /opt/wine-10.0
 COPY --from=wine-builder /opt/ra2ol/wine_shims/i386-windows/htesport.dll /opt/ra2ol/wine_shims/i386-windows/htesport.dll
+COPY --from=innoextract-builder /tmp/innoextract-src/build/innoextract /usr/local/bin/innoextract
+RUN chmod +x /usr/local/bin/innoextract && innoextract --version
 
 COPY docker/configure_prefix_fonts.py /opt/ra2ol/configure_prefix_fonts.py
 COPY docker/fwd_proxy.py /opt/ra2ol/fwd_proxy.py
