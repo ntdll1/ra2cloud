@@ -69,3 +69,17 @@ python3 ra2-ipad/tools/bake_image.py --game-dir /workspace/HTRA2Game --out-dir /
 ```
 
 后续 `discover_cfg.py` / `lift_*.py` 默认读 `ra2-ipad/baked`，需设置 `RA2_BAKED_DIR=/workspace/ra2-build/baked`。
+
+## 5. 下载缓存与联机测试素材（`/workspace/ra2-dl`，仓库外，归 ra2-lobby）
+
+长期保留，不要删除；内容均来自官方下载，禁止入库。
+
+| 路径 | 用途 |
+|---|---|
+| `game.7z`、`dl_game.log` | 第 3 节下载的官方游戏包及日志，重建 `/workspace/HTRA2Game` 时免重新下载 |
+| `ht/` | HTEsport 安装包及 innoextract/更新包解出的目录；`ht/x_all/RA2/Map/Official/` 是联机测试用的官方地图 |
+| `prefix-test2/` | 已完成 `wineboot --init` 的 Wine prefix 模板，`run_match.py --wine-prefix-template` / `RA2_WINE_PREFIX_TEMPLATE` 用它复制出每局的 prefix（新建 prefix 会卡在 `wineboot --init`） |
+| `prefix-test/` | 早期 prefix 试验，已被 `prefix-test2` 取代，可清理 |
+| `wine-img/`、`rootfs/` | 从 `ghcr.io/ntdll1/ra2cloud-wine:10.0` 提取 `/opt/wine-10.0` 时的镜像层和根文件系统，重装 Wine 时复用 |
+
+Wine 对 Wine 基线命令见 `docs/PROGRESS_ra2.md` 第 3 节。
