@@ -5,6 +5,7 @@ on baked gamemd_baked.bin + htesport_baked.bin.
 """
 import json
 import os
+import re
 import struct
 import time
 from collections import deque
@@ -17,6 +18,8 @@ COND_JMPS = {
     'jna','jnae','jnb','jnbe','jnc','jne','jng','jnge','jnl','jnle','jno',
     'jnp','jns','jnz','jo','jp','jpe','jpo','js','jz','loop','loope','loopne'
 }
+
+PAT_HEX = re.compile(r'0x([0-9a-fA-F]+)')
 
 def main():
     t0 = time.time()
@@ -55,6 +58,12 @@ def main():
                 return raw[off:off + n]
         return b''
 
+    def read_u32(va):
+        s = get_slice(va, 4)
+        if len(s) == 4:
+            return struct.unpack_from('<I', s, 0)[0]
+        return None
+
     seeds = set()
     for info in man['modules'].values():
         seeds.add(int(info['entry_point'], 16))
@@ -63,6 +72,16 @@ def main():
             d = int(h['jmp_dest'], 16)
             if in_exec(d):
                 seeds.add(d)
+        # Seed hook continuation address (target_va + size, plus after any trailing NOP pad)
+        if 'target_va' in h and 'size' in h:
+            ret_va = int(h['target_va'], 16) + int(h['size'])
+            if in_exec(ret_va):
+                seeds.add(ret_va)
+            cur = ret_va
+            while in_exec(cur) and get_slice(cur, 1) == b'\x90':
+                cur += 1
+            if cur != ret_va and in_exec(cur):
+                seeds.add(cur)
 
     # Scan .rdata/.data for 32-bit pointers into executable sections
     ptr_candidates = set()
@@ -81,10 +100,30 @@ def main():
     visited_insns = set()
     block_starts = set()
     direct_call_targets = set(seeds)
+    jtbl_targets = set()
+    scanned_tables = set()
     iat_call_sites = 0
     indirect_calls = 0
     indirect_jmps = 0
     covered_bytes = 0
+
+    def scan_jump_table(tva, work_q):
+        if tva in scanned_tables or tva in iat_vas:
+            return
+        scanned_tables.add(tva)
+        for step in (4, -4):
+            start_i = 0 if step > 0 else 1
+            limit = 512 if step > 0 else 64
+            for i in range(start_i, limit):
+                val = read_u32(tva + i * step)
+                b0 = get_slice(val, 1) if val is not None else b''
+                if val is None or not in_exec(val) or abs(val - tva) > 0x20000 or not b0 or b0[0] in (0x00, 0xCC):
+                    if step > 0 and i == 0:
+                        continue  # 1-based jump table (e.g. MSVC memcpy alignment table)
+                    break
+                jtbl_targets.add(val)
+                if val not in visited_insns:
+                    work_q.append(val)
 
     work = deque(seeds | ptr_candidates)
     while work:
@@ -133,6 +172,11 @@ def main():
                         disp = int(op_str[len('dword ptr ['):-1], 16)
                         if disp in iat_vas:
                             iat_call_sites += 1
+                    elif op_str.startswith('dword ptr ['):
+                        for hm in PAT_HEX.finditer(op_str):
+                            tva = int(hm.group(1), 16)
+                            if read_u32(tva) is not None:
+                                scan_jump_table(tva, work)
                 break
 
             if mn in COND_JMPS:
@@ -159,6 +203,7 @@ def main():
         'discovered_blocks': len(block_starts),
         'discovered_insns': len(visited_insns),
         'direct_call_targets': len(direct_call_targets),
+        'jump_table_targets': len(jtbl_targets),
         'data_ptr_candidates': len(ptr_candidates),
         'iat_call_sites': iat_call_sites,
         'indirect_calls': indirect_calls,
@@ -166,7 +211,9 @@ def main():
     }
     open(os.path.join(BAKED_DIR, 'cfg_summary.json'), 'w').write(json.dumps(summary, indent=2))
     # Save sorted function entry table for lifter
-    funcs = sorted(direct_call_targets | (ptr_candidates & block_starts))
+    # Data pointers that land on any decoded instruction boundary are entry points
+    # (e.g. CRT .CRT$XCU initializers that are also reached by fall-through).
+    funcs = sorted(direct_call_targets | jtbl_targets | (ptr_candidates & (block_starts | visited_insns)))
     open(os.path.join(BAKED_DIR, 'functions.json'), 'w').write(json.dumps([f'0x{x:08x}' for x in funcs]))
     print(json.dumps(summary, indent=2))
 
