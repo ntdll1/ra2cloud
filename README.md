@@ -26,6 +26,7 @@ RA2Cloud 把鸿图对战平台（RA2OL / HTEsport 1.1.1.0）拆成可独立部�
 │   │   └── ntdll-delayload-signed-iat-offset.patch
 │   ├── configure_prefix_fonts.py      # Wine 中文字体替换
 │   ├── fwd_proxy.py                   # 可选代理转发（HTTP CONNECT / SOCKS5）
+│   ├── find_free_cn_proxy.py          # GitHub Actions 自动发现免费中国大陆 HTTP 代理
 │   ├── http_bridge.py                 # /api/health、/api/launch、/api/done/<id>
 │   ├── build_fetch.sh                 # 构建期安装 HTEsport，可选拉取 HTRA2Game
 │   └── entrypoint.sh                  # 容器入口
@@ -179,7 +180,7 @@ docker compose up -d --build
 | --- | --- | --- |
 | `RA2OL_USER` | 预取游戏文件时必需 | 构建期测试账号。必须与 `RA2OL_PASS` 同时为非空 |
 | `RA2OL_PASS` | 预取游戏文件时必需 | 构建期测试密码 |
-| `RA2OL_PROXY` | 可选 | 构建期代理。手动运行时，`workflow_dispatch` 的 `proxy` 输入优先于该 Secret |
+| `RA2OL_PROXY` | 可选 | 构建期代理。手动运行时，`workflow_dispatch` 的 `proxy` 输入优先于该 Secret。两者都留空且本次为 `FETCH_GAME=1` 时，工作流会自动发现可用的免费中国大陆 HTTP 代理 |
 
 行为：
 
@@ -187,6 +188,7 @@ docker compose up -d --build
 2. **尚未设置**：自动改用 `FETCH_GAME=0`，只构建基础镜像并推送到 GHCR，保证首次工作流可以成功。Actions 摘要里会写明如何补上 Secrets。
 3. 手动运行且 `fetch_game=false`：即使 Secrets 已存在，也构建基础镜像。
 4. 手动运行且 `fetch_game=true` 但 Secrets 为空：回退到 `FETCH_GAME=0`，避免构建失败。
+5. **`FETCH_GAME=1` 且未提供 `RA2OL_PROXY` / `proxy`**：GitHub-hosted runner 位于海外，直连 `svr.htplat.com:17411` 大约 8 秒后会被断开。工作流会在 `docker/build-push-action` 之前运行 `python3 docker/find_free_cn_proxy.py`，把发现到的 `http://<ip>:<port>` 作为 Dockerfile 所需的 `RA2OL_PROXY` build-arg 传入。本地 Compose 仍可用 `.env` 里的 `BUILD_PROXY` 映射到同一个 build-arg。
 
 请勿把账号密码写进仓库、工作流文件或 `.env.example`。
 
