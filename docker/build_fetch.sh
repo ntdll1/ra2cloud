@@ -61,7 +61,7 @@ trap cleanup EXIT
 
 # ---------- 1. Read optional proxy & credentials ----------
 PROXY="${RA2OL_PROXY:-}"
-CURL_ARGS=(-fL --retry 3 --retry-delay 2)
+CURL_ARGS=(-fL --retry 3 --retry-delay 2 --connect-timeout 15 --speed-limit 10240 --speed-time 30)
 if [ -n "$PROXY" ]; then
   log "using build-time proxy"
   CURL_ARGS+=(--proxy "$PROXY")
@@ -91,7 +91,7 @@ download() {
     log "proxy download failed for $(basename "$dest") (e.g. HTTP 407 on plain HTTP); retrying direct..."
     rm -f "$dest.part"
   fi
-  curl -fL --retry 3 --retry-delay 2 -o "$dest.part" "$url"
+  curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --speed-limit 10240 --speed-time 30 -o "$dest.part" "$url"
   mv "$dest.part" "$dest"
 }
 
