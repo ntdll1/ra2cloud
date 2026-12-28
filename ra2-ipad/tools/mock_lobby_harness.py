@@ -443,6 +443,9 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--http-port", type=int, default=16080)
     ap.add_argument("--udp-port", type=int, default=50000)
+    ap.add_argument("--udp-host", default=None,
+                    help="bind address for the UDP tunnel (default: --host). Wine rewrites "
+                         "[Tunnel] Ip=127.0.0.1 to 0.0.0.127 in spawn.ini, so use 0.0.0.0 to receive those packets")
     ap.add_argument("--token", default="")
     ap.add_argument("--fixture-dir", default=FIXTURE_DIR)
     ap.add_argument("--auto-enqueue", action="store_true")
@@ -452,12 +455,13 @@ def main():
                     help="map file name inside --game-dir (or a path) delivered as mp.dat")
     args = ap.parse_args()
 
-    tunnel = UDPTunnelRelay(args.host, args.udp_port) if args.udp_port > 0 else None
+    tunnel = UDPTunnelRelay(args.udp_host or args.host, args.udp_port) if args.udp_port > 0 else None
     if tunnel:
         tunnel.start()
     state = LobbyState(args.token, args.fixture_dir, args.auto_enqueue, args.game_dir, args.map)
     srv = ThreadingHTTPServer((args.host, args.http_port), make_handler(state, tunnel))
-    print(f"Mock lobby listening on http://{args.host}:{args.http_port} (UDP tunnel: {args.udp_port})", flush=True)
+    print(f"Mock lobby listening on http://{args.host}:{args.http_port} "
+          f"(UDP tunnel: {args.udp_host or args.host}:{args.udp_port})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

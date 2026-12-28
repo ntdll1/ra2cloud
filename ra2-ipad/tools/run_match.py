@@ -25,6 +25,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -231,16 +232,43 @@ def build_spawn(sample_text, *, me, other, my_port, other_port, seed, game_id, u
 
 
 def parse_stats(raw):
-    """Best-effort parse of stats.dmp (INI-like text)."""
+    """Parse stats.dmp.
+
+    Real stats.dmp is a binary chunk file: 4-byte header, then records of
+    4-byte key, big-endian uint16 type, big-endian uint16 length, value
+    (big-endian integers), each value padded to a 4-byte boundary.
+    Text "KEY=value" lines are also accepted (used by test doubles).
+    """
     info = {"size": len(raw)}
-    text = raw.decode("latin-1")
-    for key in ("OOSY", "DURA", "PLRS"):
-        m = re.search(rf"(?im)^\s*{key}\s*=\s*(-?\d+)", text)
-        if m:
-            info[key.lower()] = int(m.group(1))
-    lcn = re.findall(r"(?im)^\s*LCN\d\s*=\s*(-?\d+)", text)
-    if lcn:
-        info["lcn"] = [int(x) for x in lcn]
+    if b"OOSY=" in raw or b"DURA=" in raw:
+        info["format"] = "text"
+        text = raw.decode("latin-1")
+        for key in ("OOSY", "DURA", "PLRS", "FINI"):
+            m = re.search(rf"(?im)^\s*{key}\s*=\s*(-?\d+)", text)
+            if m:
+                info[key.lower()] = int(m.group(1))
+        return info
+    info["format"] = "binary"
+    records = {}
+    i = 4
+    try:
+        while i + 8 <= len(raw):
+            key = raw[i:i + 4].decode("latin-1")
+            _t, ln = struct.unpack_from(">HH", raw, i + 4)
+            val = raw[i + 8:i + 8 + ln]
+            if len(val) != ln:
+                raise ValueError("truncated record")
+            if ln in (1, 2, 4):
+                records[key] = int.from_bytes(val, "big")
+            elif ln:
+                records[key] = val.rstrip(bytes([0])).decode("latin-1", "replace")
+            i += 8 + ((ln + 3) & ~3)
+    except Exception as e:
+        info["parse_error"] = str(e)
+    info["parsed_to_end"] = (i == len(raw))
+    for key in ("OOSY", "DURA", "PLRS", "FINI", "LCN0", "LCN1", "LCN2", "LCN3"):
+        if key in records:
+            info[key.lower()] = records[key]
     return info
 
 
@@ -322,7 +350,7 @@ class Runner:
         return problems, notes
 
     # ---------- commands ----------
-    def side_command(self, kind, side_dir, prefix):
+    def side_command(self, kind, side_dir, prefix, user_dir=None):
         a = self.a
         env = {}
         if kind == "wine":
@@ -337,7 +365,12 @@ class Runner:
                     "--sdl2", "--cmdline", "gamemd-spawn.exe -SPAWN"]
             if a.max_seconds:
                 cmd += ["--max-seconds", str(a.max_seconds)]
+            if user_dir and a.aot_user_dir_args:
+                # Placeholder for the upcoming writable user_dir in the AOT runner.
+                cmd += [a.aot_user_dir_args, os.path.abspath(user_dir)]
             env["SDL_AUDIODRIVER"] = a.sdl_audiodriver
+            if user_dir:
+                env[a.aot_user_dir_env] = os.path.abspath(user_dir)
         return cmd, env
 
     # ---------- lifecycle ----------
@@ -449,20 +482,31 @@ class Runner:
             spawns[side] = build_spawn(sample, me=names[side], other=names[other],
                                        my_port=ports[side], other_port=ports[other],
                                        seed=seed, game_id=game_id, udp_port=udp_port,
-                                       ai_players=a.ai_players, tunnel_ip="127.0.0.1",
+                                       ai_players=a.ai_players, tunnel_ip=a.tunnel_ip,
                                        swap_side=(side == "p2"))
             Path(self.work, f"spawn_{side}.ini").write_bytes(spawns[side].encode("latin-1"))
 
         display = a.display or free_display()
         harness_cmd = [sys.executable, str(HARNESS), "--http-port", str(http_port),
-                       "--udp-port", str(udp_port), "--token", token, "--game-dir", a.game_dir]
+                       "--udp-port", str(udp_port), "--udp-host", a.udp_bind,
+                       "--token", token, "--game-dir", a.game_dir]
         if a.map:
             harness_cmd += ["--map", a.map]
         dirs = {side: os.path.join(self.work, side) for side in ("p1", "p2")}
+        # Writable dir holding spawn.ini / mp.dat / spawner.xdp / stats.dmp for each side.
+        # Default: the side's game dir. With --aot-split-user-dir, AOT sides get a
+        # separate user dir (game assets stay read-only in the side dir).
+        outs = {}
+        for side in ("p1", "p2"):
+            if a.aot_split_user_dir and kinds[side].startswith("aot"):
+                outs[side] = os.path.join(self.work, f"user_{side}")
+            else:
+                outs[side] = dirs[side]
         prefixes = {side: os.path.join(self.work, f"prefix_{side}") for side in ("p1", "p2")}
         cmds = {}
         for side in ("p1", "p2"):
-            cmd, env = self.side_command(kinds[side], dirs[side], prefixes[side])
+            cmd, env = self.side_command(kinds[side], dirs[side], prefixes[side],
+                                         outs[side] if outs[side] != dirs[side] else None)
             cmds[side] = (cmd, env)
         # Start the slower side first (documented procedure: ARM64 first, Wine ~18 s later).
         order = ["p1", "p2"]
@@ -499,6 +543,12 @@ class Runner:
 
         base = f"http://127.0.0.1:{http_port}"
         rc_exit = 1
+
+        def _on_term(signum, frame):
+            raise KeyboardInterrupt(f"signal {signum}")
+
+        signal.signal(signal.SIGTERM, _on_term)
+        signal.signal(signal.SIGINT, _on_term)
         try:
             if not a.display:
                 self.start("xvfb", ["Xvfb", display, "-screen", "0", a.screen, "-nolisten", "tcp"])
@@ -519,6 +569,8 @@ class Runner:
             jobs = {}
             for side in ("p1", "p2"):
                 prepare_game_dir(a.game_dir, dirs[side])
+                if outs[side] != dirs[side]:
+                    os.makedirs(outs[side], exist_ok=True)
                 st, resp = http("POST", f"{base}/api/enqueue", token,
                                 {"target": side, "spawn_ini": spawns[side]})
                 if st != 200:
@@ -530,13 +582,21 @@ class Runner:
                 for fname, b64 in job["files"].items():
                     if fname not in ("spawn.ini", "mp.dat", "spawner.xdp"):
                         continue
-                    Path(dirs[side], fname).write_bytes(base64.b64decode(b64))
-                got = Path(dirs[side], "spawn.ini").read_bytes().decode("latin-1")
+                    Path(outs[side], fname).write_bytes(base64.b64decode(b64))
+                    if outs[side] != dirs[side] and fname != "spawn.ini":
+                        # mp.dat / spawner.xdp are read from the game dir by current runners.
+                        Path(dirs[side], fname).write_bytes(base64.b64decode(b64))
+                got = Path(outs[side], "spawn.ini").read_bytes().decode("latin-1")
                 if got != spawns[side]:
                     raise RuntimeError(f"delivered spawn.ini for {side} differs from generated one")
-                s["sides"][side] = {"kind": kinds[side], "dir": dirs[side], "job_id": jobs[side],
-                                    "port": ports[side]}
+                s["sides"][side] = {"kind": kinds[side], "dir": dirs[side], "out_dir": outs[side],
+                                    "job_id": jobs[side], "port": ports[side]}
             log(f"delivered jobs: {jobs}")
+
+            if a.wine_prefix_template:
+                for side in ("p1", "p2"):
+                    if kinds[side] == "wine":
+                        shutil.copytree(a.wine_prefix_template, prefixes[side], symlinks=True)
 
             started = {}
             for i, side in enumerate(order):
@@ -555,8 +615,8 @@ class Runner:
             while True:
                 time.sleep(2)
                 now = time.time()
-                have = {side: os.path.isfile(os.path.join(dirs[side], "stats.dmp")) and
-                        os.path.getsize(os.path.join(dirs[side], "stats.dmp")) > 0 for side in dirs}
+                have = {side: os.path.isfile(os.path.join(outs[side], "stats.dmp")) and
+                        os.path.getsize(os.path.join(outs[side], "stats.dmp")) > 0 for side in dirs}
                 exited = {side: started[side].poll() is not None for side in started}
                 if a.surrender_after and not surrendered and now - t0 >= a.surrender_after:
                     surrendered = True
@@ -590,7 +650,7 @@ class Runner:
 
             # Upload stats through /api/done.
             for side in ("p1", "p2"):
-                sp = os.path.join(dirs[side], "stats.dmp")
+                sp = os.path.join(outs[side], "stats.dmp")
                 raw = Path(sp).read_bytes() if os.path.isfile(sp) else b""
                 rc = started[side].poll()
                 st, resp = http("POST", f"{base}/api/done/{jobs[side]}", token,
@@ -600,7 +660,7 @@ class Runner:
                 info["stats"] = parse_stats(raw) if raw else {"size": 0}
                 info["done_http_status"] = st
                 info["done_response"] = resp
-                info["reports"] = list_reports(dirs[side])
+                info["reports"] = sorted(set(list_reports(dirs[side])) | set(list_reports(outs[side])))
                 if raw and a.keep_stats:
                     shutil.copy2(sp, os.path.join(self.work, f"stats_{side}.dmp"))
             st, results = http("GET", f"{base}/api/results", token)
@@ -609,7 +669,7 @@ class Runner:
             s["tunnel"] = {k: health.get(k) for k in health if k.startswith("udp_")} if isinstance(health, dict) else health
 
             rc_exit = self.evaluate(outcome)
-        except Exception as e:
+        except (Exception, KeyboardInterrupt) as e:
             s["error"] = f"{type(e).__name__}: {e}"
             log(f"error: {s['error']}")
             rc_exit = 2
@@ -641,8 +701,8 @@ class Runner:
         checks["oosy_zero"] = oosy_ok
         checks["no_sync_or_except"] = reports_ok
         checks["done_uploaded"] = done_ok
-        p1 = os.path.join(s["sides"]["p1"]["dir"], "stats.dmp")
-        p2 = os.path.join(s["sides"]["p2"]["dir"], "stats.dmp")
+        p1 = os.path.join(s["sides"]["p1"]["out_dir"], "stats.dmp")
+        p2 = os.path.join(s["sides"]["p2"]["out_dir"], "stats.dmp")
         if os.path.isfile(p1) and os.path.isfile(p2):
             s["stats_identical"] = Path(p1).read_bytes() == Path(p2).read_bytes()
         s["ok"] = all(checks.values())
@@ -676,9 +736,21 @@ def main():
     ap.add_argument("--port2", type=int, default=28582)
     ap.add_argument("--http-port", type=int, default=0, help="0 = pick a free port")
     ap.add_argument("--udp-port", type=int, default=50000)
+    ap.add_argument("--udp-bind", default="0.0.0.0",
+                    help="UDP bind address of the mock tunnel relay")
+    ap.add_argument("--tunnel-ip", default="127.0.0.1",
+                    help="[Tunnel] Ip= written to spawn.ini (Wine rewrites 127.0.0.1 to 0.0.0.127)")
     ap.add_argument("--token", default="")
     ap.add_argument("--display", default="", help="use an existing X display instead of starting Xvfb")
-    ap.add_argument("--screen", default="1280x1024x24")
+    ap.add_argument("--screen", default="1024x768x16")
+    ap.add_argument("--aot-split-user-dir", action="store_true",
+                    help="give AOT sides a separate writable user dir for spawn.ini/stats.dmp")
+    ap.add_argument("--aot-user-dir-args", default="",
+                    help="runner option that takes the user dir (e.g. --user-dir); empty = do not pass")
+    ap.add_argument("--aot-user-dir-env", default="RA2_USER_DIR",
+                    help="environment variable set to the user dir for AOT sides when split")
+    ap.add_argument("--wine-prefix-template", default=os.environ.get("RA2_WINE_PREFIX_TEMPLATE", ""),
+                    help="initialized Wine prefix copied for each Wine side (faster than wineboot)")
     ap.add_argument("--sdl-audiodriver", default="dummy")
     ap.add_argument("--start-delay", type=float, default=18.0)
     ap.add_argument("--first", choices=("p1", "p2"), help="which side starts first")
