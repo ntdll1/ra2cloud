@@ -1,0 +1,20 @@
+.env
+.env.*
+!.env.example
+*.log
+__pycache__/
+*.pyc
+*.pyo
+*.dll.so
+lobby/wine_shims/i386-windows/
+.DS_Store
+
+# Never commit lobby/game binaries or extracted platform files
+*.exe
+*.mix
+*.bag
+*.idx
+HTRA2Game/
+HTEsport/
+**/gamemd*.exe
+**/HTEsport.Client.exe

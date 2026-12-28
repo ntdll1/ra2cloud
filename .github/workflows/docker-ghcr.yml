@@ -1,0 +1,177 @@
+name: Build and push Docker image to GHCR
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      proxy:
+        description: "Optional build-time proxy (RA2OL_PROXY), e.g. http://host:port or socks5://host:port"
+        required: false
+        type: string
+        default: ""
+      fetch_game:
+        description: "Fetch HTEsport/HTRA2Game during build (auto uses secrets when both RA2OL_USER and RA2OL_PASS are set)"
+        required: false
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+        default: auto
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_NAME: ghcr.io/ntdll1/ra2cloud
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Syntax check
+        run: |
+          set -euo pipefail
+          python3 -m py_compile docker/*.py game-client/*.py
+          bash -n docker/*.sh
+          bash -n lobby/wine_shims/build.sh
+          bash -n game-client/wine_shims_game/build.sh
+          bash -n game-client/ra2ol-game
+
+      - name: Decide fetch mode
+        id: fetch
+        env:
+          RA2OL_USER: ${{ secrets.RA2OL_USER }}
+          RA2OL_PASS: ${{ secrets.RA2OL_PASS }}
+          RA2OL_PROXY_SECRET: ${{ secrets.RA2OL_PROXY }}
+          INPUT_PROXY: ${{ inputs.proxy }}
+          INPUT_FETCH: ${{ inputs.fetch_game }}
+        run: |
+          set -euo pipefail
+
+          PROXY="${INPUT_PROXY:-}"
+          if [ -z "$PROXY" ]; then
+            PROXY="${RA2OL_PROXY_SECRET:-}"
+          fi
+
+          HAS_CREDS=false
+          if [ -n "${RA2OL_USER}" ] && [ -n "${RA2OL_PASS}" ]; then
+            HAS_CREDS=true
+          fi
+
+          FETCH_MODE="${INPUT_FETCH:-auto}"
+          if [ -z "$FETCH_MODE" ]; then
+            FETCH_MODE=auto
+          fi
+
+          FETCH_GAME=0
+          case "$FETCH_MODE" in
+            false|0)
+              FETCH_GAME=0
+              ;;
+            true|1)
+              if [ "$HAS_CREDS" = true ]; then
+                FETCH_GAME=1
+              else
+                FETCH_GAME=0
+                echo "fetch_game=true requested but RA2OL_USER/RA2OL_PASS are empty; falling back to FETCH_GAME=0"
+              fi
+              ;;
+            auto|*)
+              if [ "$HAS_CREDS" = true ]; then
+                FETCH_GAME=1
+              else
+                FETCH_GAME=0
+              fi
+              ;;
+          esac
+
+          echo "fetch_game=${FETCH_GAME}" >> "$GITHUB_OUTPUT"
+          echo "has_creds=${HAS_CREDS}" >> "$GITHUB_OUTPUT"
+          echo "proxy_set=$([ -n "$PROXY" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## GHCR 构建配置"
+            echo
+            echo "- 镜像：\`ghcr.io/ntdll1/ra2cloud\`"
+            echo "- FETCH_GAME：\`${FETCH_GAME}\`"
+            echo "- 构建期账号 Secrets：$( [ "$HAS_CREDS" = true ] && echo '已配置' || echo '未配置' )"
+            echo "- 构建期代理：$( [ -n "$PROXY" ] && echo '已设置' || echo '未设置' )"
+            if [ "$FETCH_GAME" = "0" ]; then
+              echo
+              echo "### 本次构建为基础镜像（FETCH_GAME=0）"
+              echo
+              echo "镜像包含打补丁的 Wine 10.0、Xvfb、noVNC、nginx、HTTP bridge 与 \`htesport.dll\` Wine 空壳，**不会**预下载大厅客户端或游戏文件。"
+              echo
+              echo "若要将 HTEsport / HTRA2Game 烘焙进镜像，请："
+              echo "1. 打开仓库 **Settings → Secrets and variables → Actions**"
+              echo "2. 新增 Secrets：\`RA2OL_USER\` 与 \`RA2OL_PASS\`（两者都必须为非空）"
+              echo "3. 如 GitHub Runner 无法直连下载源，可再添加可选 Secret \`RA2OL_PROXY\`"
+              echo "4. 重新运行本工作流（push \`main\`、推送 \`v*\` 标签，或手动 \`workflow_dispatch\`）"
+              echo
+              echo "账号只会通过 BuildKit secrets（\`ra2ol_user\` / \`ra2ol_pass\`）传入，构建层结束前会清理凭据，不会写入 \`docker history\`。"
+            else
+              echo
+              echo "### 本次构建将预取大厅/游戏文件（FETCH_GAME=1）"
+              echo
+              echo "已检测到非空的 \`RA2OL_USER\` 与 \`RA2OL_PASS\`，将通过 BuildKit secrets 传入，并设置 \`FETCH_GAME=1\`。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/ntdll1/ra2cloud
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build and push (FETCH_GAME=1)
+        if: steps.fetch.outputs.fetch_game == '1'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            FETCH_GAME=1
+            RA2OL_PROXY=${{ inputs.proxy || secrets.RA2OL_PROXY }}
+          secrets: |
+            ra2ol_user=${{ secrets.RA2OL_USER }}
+            ra2ol_pass=${{ secrets.RA2OL_PASS }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push (FETCH_GAME=0)
+        if: steps.fetch.outputs.fetch_game != '1'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            FETCH_GAME=0
+            RA2OL_PROXY=${{ inputs.proxy || secrets.RA2OL_PROXY }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
