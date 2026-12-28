@@ -7,6 +7,7 @@
 #   Fallback:  env RA2OL_BUILD_USER / RA2OL_BUILD_PASS (not recommended; visible in build args)
 # Optional proxy:
 #   RA2OL_PROXY=http://[user:pass@]host:port or socks5://[user:pass@]host:port
+#     (or a comma-separated ranked list; each is tried in order, then direct)
 # Optional skip game download:
 #   SKIP_GAME_DOWNLOAD=1 (only installs HTEsport 1.1.1.0; user downloads HTRA2Game via noVNC)
 set -euo pipefail
@@ -60,11 +61,18 @@ CFG
 trap cleanup EXIT
 
 # ---------- 1. Read optional proxy & credentials ----------
+# RA2OL_PROXY may be one proxy or a comma/whitespace separated ranked list
+# (as printed by docker/find_free_cn_proxy.py). Downloads try each proxy in
+# order, resuming partial files, and finally fall back to direct download.
 PROXY="${RA2OL_PROXY:-}"
-CURL_ARGS=(-fL --retry 3 --retry-delay 2 --connect-timeout 15 --speed-limit 10240 --speed-time 30)
+PROXY_LIST=()
 if [ -n "$PROXY" ]; then
-  log "using build-time proxy"
-  CURL_ARGS+=(--proxy "$PROXY")
+  for p in ${PROXY//,/ }; do
+    [ -n "$p" ] && PROXY_LIST+=("$p")
+  done
+fi
+if [ "${#PROXY_LIST[@]}" -gt 0 ]; then
+  log "using ${#PROXY_LIST[@]} build-time proxy candidate(s), direct download as last resort"
 fi
 
 BUILD_USER=""
@@ -80,19 +88,80 @@ elif [ -n "${RA2OL_BUILD_PASS:-}" ]; then
   BUILD_PASS="$RA2OL_BUILD_PASS"
 fi
 
-download() {
-  local url=$1 dest=$2
-  log "downloading $(basename "$dest")"
-  if [ -n "$PROXY" ]; then
-    if curl "${CURL_ARGS[@]}" -o "$dest.part" "$url"; then
-      mv "$dest.part" "$dest"
+CURL_COMMON=(-fL --connect-timeout 12 --speed-limit 20480 --speed-time 30)
+
+# Expected magic by extension: 7z archives and PE installers.
+expected_magic() {
+  case "$1" in
+    *.7z) printf '377abcaf271c' ;;
+    *.exe) printf '4d5a' ;;
+    *) printf '' ;;
+  esac
+}
+
+file_magic_ok() {
+  local f=$1 want=$2
+  [ -s "$f" ] || return 1
+  [ -z "$want" ] && return 0
+  local got
+  got="$(head -c 8 "$f" | od -An -tx1 | tr -d ' \n')"
+  [[ "$got" == "$want"* ]]
+}
+
+# Try one route (proxy URL, or empty for direct) with resume + retries.
+try_route() {
+  local url=$1 dest=$2 proxy=$3 magic=$4 attempt rc
+  local -a pargs=()
+  [ -n "$proxy" ] && pargs=(--proxy "$proxy")
+  for attempt in 1 2 3; do
+    rc=0
+    if [ -s "$dest.part" ] && file_magic_ok "$dest.part" "$magic"; then
+      curl "${CURL_COMMON[@]}" "${pargs[@]}" -C - -o "$dest.part" "$url" || rc=$?
+    else
+      rm -f "$dest.part"
+      curl "${CURL_COMMON[@]}" "${pargs[@]}" -o "$dest.part" "$url" || rc=$?
+    fi
+    if [ "$rc" -eq 33 ] || [ "$rc" -eq 36 ]; then
+      # Resume not supported by this route: restart from scratch.
+      rm -f "$dest.part"
+      rc=0
+      curl "${CURL_COMMON[@]}" "${pargs[@]}" -o "$dest.part" "$url" || rc=$?
+    fi
+    if [ "$rc" -eq 0 ] && file_magic_ok "$dest.part" "$magic"; then
       return 0
     fi
-    log "proxy download failed for $(basename "$dest") (e.g. HTTP 407 on plain HTTP); retrying direct..."
-    rm -f "$dest.part"
+    if [ -s "$dest.part" ] && ! file_magic_ok "$dest.part" "$magic"; then
+      log "route returned non-archive content for $(basename "$dest"); discarding"
+      rm -f "$dest.part"
+    fi
+    log "attempt ${attempt}/3 failed for $(basename "$dest") (curl rc=${rc}) via $([ -n "$proxy" ] && echo proxy || echo direct)"
+    sleep 2
+  done
+  return 1
+}
+
+download() {
+  local url=$1 dest=$2 magic p
+  magic="$(expected_magic "$dest")"
+  log "downloading $(basename "$dest")"
+  rm -f "$dest.part"
+  for p in "${PROXY_LIST[@]:-}"; do
+    [ -z "$p" ] && continue
+    if try_route "$url" "$dest" "$p" "$magic"; then
+      mv "$dest.part" "$dest"
+      log "downloaded $(basename "$dest") ($(stat -c %s "$dest") bytes) via proxy"
+      return 0
+    fi
+    log "proxy route failed for $(basename "$dest"); trying next route (partial kept for resume)"
+  done
+  if try_route "$url" "$dest" "" "$magic"; then
+    mv "$dest.part" "$dest"
+    log "downloaded $(basename "$dest") ($(stat -c %s "$dest") bytes) direct"
+    return 0
   fi
-  curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 --speed-limit 10240 --speed-time 30 -o "$dest.part" "$url"
-  mv "$dest.part" "$dest"
+  log "ERROR: all routes failed for $(basename "$dest")"
+  rm -f "$dest.part"
+  return 1
 }
 
 # ---------- 2. Download & assemble official HTEsport 1.1.1.0 ----------
@@ -156,10 +225,11 @@ if [ -n "$PROXY" ]; then
     echo '127.0.0.2 svr.htplat.com' >> /etc/hosts
     ADDED_HOSTS=1
   fi
+  printf '%s\n' "${PROXY_LIST[@]}" > "$TMPDIR/proxies.txt"
   python3 /opt/ra2ol/fwd_proxy.py \
     --listen 127.0.0.2:17411 \
     --target svr.htplat.com:17411 \
-    --proxy "$PROXY" \
+    --proxies "$TMPDIR/proxies.txt" \
     --log "$LOG_DIR/fwd_proxy.log" &
   BG_PIDS+=($!)
   sleep 1

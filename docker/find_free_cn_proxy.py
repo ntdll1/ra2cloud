@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
-"""Discover a working free mainland-China proxy for GitHub Actions builds.
+"""Discover working free proxies for GitHub Actions FETCH_GAME builds.
 
 GitHub-hosted runners sit overseas, and svr.htplat.com:17411 drops those
 direct connections after about 8 seconds. This script:
 
   1. Downloads public free HTTP and SOCKS5 proxy lists (individual source
-     failures are ignored).
-  2. Keeps mainland China (CN) IPv4 addresses using the current month's
-     db-ip country lite CSV, falling back to the previous month if needed.
-  3. Concurrently tests every CN candidate against ALL of:
-       a) svr.htplat.com:17411 tunnel (HTTP CONNECT, or SOCKS5 handshake +
-          CONNECT) held long enough to reject overseas-style drops;
-       b) a plain HTTP GET of http://update.htplat.com/30/PickBox50.7z with
-          Range: bytes=0-65535 through the proxy. Only HTTP 200/206 whose
-          body starts with the 7z signature is accepted; 407 (Proxy
-          Authentication Required), 403, 502, HTML error pages, etc. are
-          rejected. Throughput of this transfer is measured;
-       c) an HTTPS tunnel to ndown.ra2ol.com:443 (CONNECT / SOCKS5 CONNECT).
-  4. Prints the fully-qualified proxy with the highest measured plain-HTTP
-     download speed as a URL (http://<ip>:<port> or socks5h://<ip>:<port>)
-     to stdout. Both schemes are supported by curl --proxy and fwd_proxy.py.
+     failures are ignored), including CN and neighbouring HK/TW/SG/JP/KR lists.
+  2. Keeps IPv4 addresses in CN, HK, TW, SG, JP or KR using the current
+     month's db-ip country lite CSV, falling back to the previous month.
+  3. Stage 1: concurrently probes candidates (mainland CN first, then the
+     neighbouring regions) with a plain HTTP GET of
+     http://update.htplat.com/30/PickBox50.7z (Range: bytes=0-65535). Only
+     HTTP 200/206 whose body starts with the 7z signature is accepted; 407,
+     403, HTML block pages, empty or stalled replies are rejected.
+  4. Stage 2: re-tests every stage-1 survivor with a ~1 MiB Range download of
+     http://update.htplat.com/50/HTEsport.Client17.7z, verifies the 7z bytes
+     and measures sustained throughput. Survivors are ranked by that speed.
+     The HTTPS tunnel to ndown.ra2ol.com:443 and the lobby tunnel to
+     svr.htplat.com:17411 are checked for the top candidates and reported,
+     and lobby-capable proxies are preferred when speeds are comparable.
+  5. Prints up to --limit ranked proxies, comma-separated, as URLs
+     (http://<ip>:<port> or socks5h://<ip>:<port>) on one stdout line.
+     curl --proxy and fwd_proxy.py support both schemes.
 
 Progress logs go to stderr so callers can capture stdout cleanly.
 Exit status is non-zero when no working proxy is found.
@@ -54,7 +56,13 @@ RANGE_HEADER = "bytes=0-65535"
 SEVENZ_MAGIC = b"7z\xbc\xaf\x27\x1c"
 PROXY_RE = re.compile(r"(?:(?:\d{1,3}\.){3}\d{1,3}):(?:\d{2,5})")
 SCHEME_RE = re.compile(r"^(https?|socks5h?|socks4a?)://", re.IGNORECASE)
-USER_AGENT = "ra2cloud-find-free-cn-proxy/2.0"
+USER_AGENT = "ra2cloud-find-free-cn-proxy/3.0"
+# Regions accepted as proxy exits, in probing priority order.
+REGION_PRIORITY = ("CN", "HK", "TW", "SG", "JP", "KR")
+# Larger object used for the sustained-throughput ranking (10,053,680 bytes).
+BULK_HTTP_PATH = "/50/HTEsport.Client17.7z"
+BULK_RANGE = "bytes=0-1048575"
+BULK_TARGET_BYTES = 1048576
 
 # Public list sources. Each entry is (default_scheme, url). A line that
 # carries its own scheme prefix (e.g. proxifly "socks5://1.2.3.4:1080")
@@ -77,7 +85,48 @@ PROXY_SOURCES: tuple[tuple[str, str], ...] = (
     ("socks5", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"),
     ("socks5", "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt"),
     ("socks5", "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt"),
+    # Neighbouring regions (HK/TW/SG/JP/KR) and additional maintained lists.
+    ("http", "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=HK,TW,SG,JP,KR&ssl=all&anonymity=all"),
+    ("socks5", "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=10000&country=HK,TW,SG,JP,KR"),
+    ("http", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/HK/data.txt"),
+    ("http", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/TW/data.txt"),
+    ("http", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/SG/data.txt"),
+    ("http", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/JP/data.txt"),
+    ("http", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/KR/data.txt"),
+    ("http", "https://www.proxy-list.download/api/v1/get?type=http&country=CN"),
+    ("socks5", "https://www.proxy-list.download/api/v1/get?type=socks5&country=CN"),
+    ("socks5", "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt"),
+    ("socks5", "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/socks5.txt"),
+    ("socks5", "https://raw.githubusercontent.com/MuRongPIG/Proxy-Master/main/socks5.txt"),
+    ("socks5", "https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt"),
+    ("socks5", "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/generated/socks5_proxies.txt"),
+    ("socks5", "https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt"),
+    ("http", "https://raw.githubusercontent.com/ErcinDedeoglu/proxies/main/proxies/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/ErcinDedeoglu/proxies/main/proxies/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/ALIILAPRO/Proxy/main/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/ALIILAPRO/Proxy/main/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/prxchk/proxy-list/main/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/prxchk/proxy-list/main/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/mmpx12/proxy-list/master/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/jetkai/proxy-list/main/online-proxies/txt/proxies-socks5.txt"),
+    ("http", "https://api.openproxylist.xyz/http.txt"),
+    ("socks5", "https://api.openproxylist.xyz/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt"),
+    ("http", "https://raw.githubusercontent.com/ClearProxy/checked-proxy-list/main/http/raw/all.txt"),
+    ("socks5", "https://raw.githubusercontent.com/ClearProxy/checked-proxy-list/main/socks5/raw/all.txt"),
+    ("http", "https://raw.githubusercontent.com/dpangestuw/Free-Proxy/main/http_proxies.txt"),
+    ("socks5", "https://raw.githubusercontent.com/dpangestuw/Free-Proxy/main/socks5_proxies.txt"),
+    ("http", "https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/main/proxy_files/http_proxies.txt"),
+    ("socks5", "https://raw.githubusercontent.com/Anonym0usWork1221/Free-Proxies/main/proxy_files/socks5_proxies.txt"),
+    ("http", "https://raw.githubusercontent.com/TuanMinPay/live-proxy/master/http.txt"),
+    ("socks5", "https://raw.githubusercontent.com/TuanMinPay/live-proxy/master/socks5.txt"),
 )
+
 
 DBIP_URL = "https://download.db-ip.com/free/dbip-country-lite-{ym}.csv.gz"
 
@@ -187,12 +236,12 @@ def download_dbip_csv(ym: str) -> bytes:
     return data
 
 
-def load_cn_ranges(csv_gz: bytes) -> list[tuple[int, int]]:
-    ranges: list[tuple[int, int]] = []
+def load_cn_ranges(csv_gz: bytes) -> list[tuple[int, int, str]]:
+    ranges: list[tuple[int, int, str]] = []
     with gzip.GzipFile(fileobj=io.BytesIO(csv_gz)) as gz:
         text = io.TextIOWrapper(gz, encoding="utf-8", errors="replace", newline="")
         for row in csv.reader(text):
-            if len(row) < 3 or row[2] != "CN":
+            if len(row) < 3 or row[2] not in REGION_PRIORITY:
                 continue
             try:
                 start = int(ipaddress.IPv4Address(row[0]))
@@ -200,15 +249,15 @@ def load_cn_ranges(csv_gz: bytes) -> list[tuple[int, int]]:
             except (ValueError, ipaddress.AddressValueError):
                 continue
             if start <= end:
-                ranges.append((start, end))
+                ranges.append((start, end, row[2]))
     ranges.sort()
     if not ranges:
-        raise RuntimeError("db-ip CSV contained no CN IPv4 ranges")
-    log(f"loaded {len(ranges)} CN IPv4 ranges")
+        raise RuntimeError("db-ip CSV contained no CN/HK/TW/SG/JP/KR IPv4 ranges")
+    log(f"loaded {len(ranges)} CN/HK/TW/SG/JP/KR IPv4 ranges")
     return ranges
 
 
-def load_cn_ranges_with_fallback() -> list[tuple[int, int]]:
+def load_cn_ranges_with_fallback() -> list[tuple[int, int, str]]:
     current = utc_year_month()
     previous = previous_year_month(current)
     last_error: Exception | None = None
@@ -221,32 +270,46 @@ def load_cn_ranges_with_fallback() -> list[tuple[int, int]]:
     raise RuntimeError(f"could not download db-ip country lite CSV: {last_error}")
 
 
-def ip_in_ranges(ip: str, ranges: list[tuple[int, int]]) -> bool:
+def ip_in_ranges(ip: str, ranges: list) -> bool:
+    return ip_region(ip, ranges) is not None
+
+
+def ip_region(ip: str, ranges: list[tuple[int, int, str]]) -> str | None:
     n = int(ipaddress.IPv4Address(ip))
     lo, hi = 0, len(ranges) - 1
     while lo <= hi:
         mid = (lo + hi) // 2
-        start, end = ranges[mid]
+        start, end = ranges[mid][0], ranges[mid][1]
         if n < start:
             hi = mid - 1
         elif n > end:
             lo = mid + 1
         else:
-            return True
-    return False
+            return ranges[mid][2]
+    return None
 
 
-def filter_cn_proxies(proxies: list[Candidate], ranges: list[tuple[int, int]]) -> list[Candidate]:
-    kept: list[Candidate] = []
+def filter_cn_proxies(
+    proxies: list[Candidate], ranges: list[tuple[int, int, str]]
+) -> list[tuple[Candidate, str]]:
+    """Keep candidates whose IPv4 is in REGION_PRIORITY; returns (candidate, country)."""
+    kept: list[tuple[Candidate, str]] = []
+    per_cc: dict[str, int] = {}
     for cand in proxies:
         host = cand[1].rsplit(":", 1)[0]
         try:
-            if ip_in_ranges(host, ranges):
-                kept.append(cand)
+            cc = ip_region(host, ranges)
         except (ValueError, ipaddress.AddressValueError):
             continue
-    n_http = sum(1 for s, _ in kept if s == "http")
-    log(f"CN proxies: {len(kept)} / {len(proxies)} ({n_http} http, {len(kept) - n_http} socks5)")
+        if cc:
+            kept.append((cand, cc))
+            per_cc[cc] = per_cc.get(cc, 0) + 1
+    n_http = sum(1 for c, _ in kept if c[0] == "http")
+    by_cc = ", ".join(f"{cc}={per_cc[cc]}" for cc in REGION_PRIORITY if cc in per_cc)
+    log(
+        f"regional proxies: {len(kept)} / {len(proxies)} ({n_http} http, "
+        f"{len(kept) - n_http} socks5; {by_cc})"
+    )
     return kept
 
 
@@ -412,7 +475,14 @@ def _decode_chunked(data: bytes) -> bytes:
     return out
 
 
-def check_plain_http(cand: Candidate, timeout: float = 20.0) -> tuple[bool, str, int, float]:
+def check_plain_http(
+    cand: Candidate,
+    timeout: float = 20.0,
+    path: str = PLAIN_HTTP_PATH,
+    range_header: str = RANGE_HEADER,
+    cap: int = 65536,
+    min_body: int = 1024,
+) -> tuple[bool, str, int, float]:
     """Plain HTTP GET (not CONNECT) of the update server through the proxy.
 
     Returns (ok, status, body_bytes, speed_bytes_per_s). Accepts only 200/206
@@ -428,15 +498,15 @@ def check_plain_http(cand: Candidate, timeout: float = 20.0) -> tuple[bool, str,
             sock = socket.create_connection((host, int(port_s)), timeout=6.0)
             sock.settimeout(timeout)
             socks5_handshake_connect(sock, f"{PLAIN_HTTP_HOST}:80")
-            request_target = PLAIN_HTTP_PATH
+            request_target = path
         else:
             sock = socket.create_connection((host, int(port_s)), timeout=6.0)
             sock.settimeout(timeout)
-            request_target = PLAIN_HTTP_URL
+            request_target = f"http://{PLAIN_HTTP_HOST}{path}"
         req = (
             f"GET {request_target} HTTP/1.1\r\n"
             f"Host: {PLAIN_HTTP_HOST}\r\n"
-            f"Range: {RANGE_HEADER}\r\n"
+            f"Range: {range_header}\r\n"
             f"User-Agent: {USER_AGENT}\r\n"
             f"Accept: */*\r\n"
             f"Connection: close\r\n"
@@ -465,11 +535,11 @@ def check_plain_http(cand: Candidate, timeout: float = 20.0) -> tuple[bool, str,
         chunked = "chunked" in headers.get("transfer-encoding", "").lower()
         want = None
         if not chunked and headers.get("content-length", "").isdigit():
-            want = min(int(headers["content-length"]), 65536)
+            want = min(int(headers["content-length"]), cap)
         while True:
             if want is not None and len(body) >= want:
                 break
-            if len(body) >= 65536 + 4096:
+            if len(body) >= cap + 4096:
                 break
             if time.time() > deadline:
                 break
@@ -486,7 +556,7 @@ def check_plain_http(cand: Candidate, timeout: float = 20.0) -> tuple[bool, str,
             body = _decode_chunked(body)
         if not body.startswith(SEVENZ_MAGIC):
             return False, f"plain_http_{code}_not_7z", len(body), 0.0
-        if len(body) < 1024:
+        if len(body) < min_body:
             return False, f"plain_http_{code}_short_body", len(body), 0.0
         speed = len(body) / elapsed
         return True, f"plain_http_{code}", len(body), speed
@@ -517,7 +587,7 @@ def check_https_tunnel(cand: Candidate) -> tuple[bool, str]:
 
 
 class Result:
-    __slots__ = ("cand", "ok", "status", "connect_s", "speed", "nbytes")
+    __slots__ = ("cand", "ok", "status", "connect_s", "speed", "nbytes", "cc", "https_ok", "lobby_ok")
 
     def __init__(self, cand: Candidate, ok: bool, status: str, connect_s: float, speed: float, nbytes: int):
         self.cand = cand
@@ -526,61 +596,41 @@ class Result:
         self.connect_s = connect_s
         self.speed = speed
         self.nbytes = nbytes
+        self.cc = ""
+        self.https_ok = False
+        self.lobby_ok = False
 
 
-def test_candidate(
-    cand: Candidate,
-    hold_seconds: float,
-    min_bytes: int,
-    stop_event: threading.Event,
-) -> Result:
-    if stop_event.is_set():
-        return Result(cand, False, "skipped", 0.0, 0.0, 0)
-    # (b) plain HTTP first: cheap, and rejects the common 407-on-plain-HTTP proxies
-    # before spending the 18s lobby hold.
-    ok, status, nbytes, speed = check_plain_http(cand)
-    if not ok:
-        return Result(cand, False, status, 0.0, 0.0, nbytes)
-    if stop_event.is_set():
-        return Result(cand, False, "skipped", 0.0, 0.0, nbytes)
-    # (c) HTTPS tunnel to ndown.ra2ol.com:443
-    ok_https, st_https = check_https_tunnel(cand)
-    if not ok_https:
-        return Result(cand, False, st_https, 0.0, speed, nbytes)
-    if stop_event.is_set():
-        return Result(cand, False, "skipped", 0.0, speed, nbytes)
-    # (a) lobby tunnel hold
-    ok_lobby, st_lobby, connect_s, _got = check_lobby_tunnel(cand, hold_seconds, min_bytes)
-    if not ok_lobby:
-        return Result(cand, False, st_lobby, connect_s, speed, nbytes)
-    return Result(cand, True, "ok", connect_s, speed, nbytes)
+def screen_candidate(cand: Candidate) -> Result:
+    """Stage 1: cheap plain-HTTP 7z probe of the update server."""
+    ok, status, nbytes, speed = check_plain_http(cand, timeout=12.0)
+    return Result(cand, ok, status, 0.0, speed, nbytes)
 
 
-def find_working_proxies(
-    proxies: list[Candidate],
-    *,
-    concurrency: int,
-    hold_seconds: float,
-    min_bytes: int,
-    want: int,
-    budget_seconds: float,
-) -> list[Result]:
-    working: list[Result] = []
-    stop_event = threading.Event()
-    tested = 0
-    rejected: dict[str, int] = {}
-    log(
-        f"testing {len(proxies)} CN proxies: plain HTTP GET {PLAIN_HTTP_URL} "
-        f"(Range {RANGE_HEADER}, must be 200/206 + 7z), HTTPS tunnel {HTTPS_TARGET}, "
-        f"lobby tunnel {TARGET} held {hold_seconds:.0f}s "
-        f"(concurrency={concurrency}, want={want}, budget={budget_seconds:.0f}s)"
+def bulk_candidate(res: Result, timeout: float) -> Result:
+    """Stage 2: ~1 MiB Range download of a real update file; measures sustained speed."""
+    ok, status, nbytes, speed = check_plain_http(
+        res.cand,
+        timeout=timeout,
+        path=BULK_HTTP_PATH,
+        range_header=BULK_RANGE,
+        cap=BULK_TARGET_BYTES,
+        min_body=131072,
     )
-    t_start = time.time()
+    if not ok:
+        res.ok = False
+        res.status = "bulk_" + status
+        return res
+    res.ok = True
+    res.status = "ok"
+    res.speed = speed
+    res.nbytes = nbytes
+    return res
+
+
+def _run_pool(fn, items, concurrency, budget_seconds, on_result, t_start) -> None:
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
-    futures = {
-        pool.submit(test_candidate, cand, hold_seconds, min_bytes, stop_event): cand
-        for cand in proxies
-    }
+    futures = {pool.submit(fn, item): item for item in items}
     try:
         for fut in concurrent.futures.as_completed(futures):
             if fut.cancelled():
@@ -589,62 +639,140 @@ def find_working_proxies(
                 res = fut.result()
             except Exception as exc:  # noqa: BLE001
                 res = Result(futures[fut], False, "err:" + type(exc).__name__, 0.0, 0.0, 0)
-            tested += 1
-            if res.ok:
-                working.append(res)
-                log(
-                    f"qualified {proxy_url(res.cand)} speed={res.speed / 1024:.1f} KiB/s "
-                    f"bytes={res.nbytes} connect={res.connect_s:.2f}s ({len(working)}/{want})"
-                )
-                if len(working) >= want:
-                    break
-            else:
-                key = res.status.split(":", 1)[0] if not res.status.startswith("plain_http_") else res.status
-                rejected[key] = rejected.get(key, 0) + 1
-                if tested % 50 == 0:
-                    log(
-                        f"progress tested={tested}/{len(proxies)} qualified={len(working)} "
-                        f"last={proxy_url(res.cand)} {res.status}"
-                    )
+            on_result(res)
             if time.time() - t_start > budget_seconds:
-                log(f"time budget {budget_seconds:.0f}s reached after testing {tested}")
                 break
     finally:
-        stop_event.set()
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+def find_working_proxies(
+    regional: list[tuple[Candidate, str]],
+    *,
+    concurrency: int,
+    hold_seconds: float,
+    min_bytes: int,
+    want: int,
+    budget_seconds: float,
+) -> list[Result]:
+    t_start = time.time()
+    survivors: list[Result] = []
+    rejected: dict[str, int] = {}
+    stop_event = threading.Event()
+
+    # Stage 1, region by region: CN first, then HK/TW/SG/JP/KR.
+    for cc in REGION_PRIORITY:
+        group = [c for c, ccc in regional if ccc == cc]
+        if not group:
+            continue
+        if time.time() - t_start > budget_seconds * 0.6:
+            log(f"stage 1 budget reached; skipping region {cc}")
+            break
+        random.shuffle(group)
+        log(
+            f"stage 1 [{cc}]: probing {len(group)} proxies with plain HTTP GET {PLAIN_HTTP_URL} "
+            f"(Range {RANGE_HEADER}, must be 200/206 + 7z)"
+        )
+        tested = 0
+        found_here = 0
+
+        def on_stage1(res: Result, cc=cc) -> None:
+            nonlocal tested, found_here
+            tested += 1
+            if res.ok:
+                res.cc = cc
+                survivors.append(res)
+                found_here += 1
+            elif res.status != "skipped":
+                key = res.status.split(":", 1)[0] if not res.status.startswith("plain_http_") else res.status
+                rejected[key] = rejected.get(key, 0) + 1
+            if tested % 250 == 0:
+                log(f"stage 1 [{cc}] progress tested={tested}/{len(group)} passed={found_here}")
+
+        _run_pool(screen_candidate, group, concurrency, budget_seconds * 0.6, on_stage1, t_start)
+        log(f"stage 1 [{cc}] done: tested={tested}/{len(group)} passed={found_here}")
+        # Enough CN survivors: don't spend budget on neighbouring regions.
+        if cc == "CN" and len(survivors) >= max(want * 3, 12):
+            break
+
     if rejected:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(rejected.items(), key=lambda kv: -kv[1])[:12])
-        log(f"rejections: {summary}")
-    # Fastest plain-HTTP download first.
-    working.sort(key=lambda r: (-r.speed, r.connect_s, r.cand))
-    return working
+        log(f"stage 1 rejections: {summary}")
+    if not survivors:
+        return []
+
+    # Stage 2: sustained throughput on a ~1 MiB slice of a real update archive.
+    log(f"stage 2: measuring {len(survivors)} survivors on {BULK_HTTP_PATH} (Range {BULK_RANGE})")
+    ranked: list[Result] = []
+    bulk_rejected: dict[str, int] = {}
+
+    def on_stage2(res: Result) -> None:
+        if res.ok:
+            ranked.append(res)
+        else:
+            bulk_rejected[res.status] = bulk_rejected.get(res.status, 0) + 1
+
+    remaining = max(30.0, budget_seconds - (time.time() - t_start))
+    _run_pool(lambda r: bulk_candidate(r, 25.0), survivors, min(concurrency, 48), remaining, on_stage2, time.time())
+    if bulk_rejected:
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(bulk_rejected.items(), key=lambda kv: -kv[1])[:12])
+        log(f"stage 2 rejections: {summary}")
+    if not ranked:
+        return []
+    ranked.sort(key=lambda r: (-r.speed, r.cand))
+
+    # Stage 3: annotate the best candidates with HTTPS + lobby tunnel capability.
+    top = ranked[: max(want * 2, 8)]
+
+    def annotate(res: Result) -> Result:
+        res.https_ok = check_https_tunnel(res.cand)[0]
+        if res.https_ok:
+            ok_lobby, _st, connect_s, _got = check_lobby_tunnel(res.cand, hold_seconds, min_bytes)
+            res.lobby_ok = ok_lobby
+            res.connect_s = connect_s
+        return res
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(top)) as pool:
+        top = list(pool.map(annotate, top))
+
+    # Prefer proxies that can also carry the lobby tunnel, as long as they are
+    # not drastically slower (>= 25% of the fastest measured throughput).
+    best_speed = top[0].speed if top else 0.0
+    top.sort(key=lambda r: (0 if (r.lobby_ok and r.speed >= best_speed * 0.25) else 1, -r.speed, r.cand))
+    return top
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Find a free mainland-China proxy that passes plain HTTP GET "
-        f"{PLAIN_HTTP_URL} (no 407), HTTPS {HTTPS_TARGET} and holds CONNECT {TARGET}."
+        description="Find free CN/HK/TW/SG/JP/KR proxies that download real 7z bytes from "
+        f"{PLAIN_HTTP_URL}; prints a comma-separated ranked list."
     )
-    parser.add_argument("--concurrency", type=int, default=120)
+    parser.add_argument("--concurrency", type=int, default=200)
     parser.add_argument("--hold-seconds", type=float, default=18.0)
     parser.add_argument("--min-bytes", type=int, default=800)
     parser.add_argument(
         "--want",
         type=int,
-        default=5,
-        help="stop after this many fully qualified proxies, then print the fastest (1-10)",
+        default=6,
+        help="target number of good proxies (also controls early stop after the CN wave)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=6,
+        help="maximum number of ranked proxies to print (1-10)",
     )
     parser.add_argument(
         "--budget-seconds",
         type=float,
         default=600.0,
-        help="stop scanning after this many seconds and use the best qualified proxy so far",
+        help="overall probing time budget",
     )
     parser.add_argument(
         "--max-test",
         type=int,
         default=0,
-        help="optional cap on CN proxies to test (0 = no cap)",
+        help="optional cap on regional proxies to test (0 = no cap)",
     )
     parser.add_argument(
         "--no-socks5",
@@ -657,6 +785,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     want = max(1, min(args.want, 10))
+    limit = max(1, min(args.limit, 10))
     hold_seconds = min(max(args.hold_seconds, 15.0), 25.0)
     min_bytes = max(500, args.min_bytes)
     concurrency = max(1, args.concurrency)
@@ -664,25 +793,24 @@ def main(argv: list[str] | None = None) -> int:
     try:
         proxies = collect_proxies()
         ranges = load_cn_ranges_with_fallback()
-        cn_proxies = filter_cn_proxies(proxies, ranges)
+        regional = filter_cn_proxies(proxies, ranges)
     except Exception as exc:  # noqa: BLE001
         log(f"error: {exc}")
         return 1
 
     if args.no_socks5:
-        cn_proxies = [c for c in cn_proxies if c[0] == "http"]
+        regional = [rc for rc in regional if rc[0][0] == "http"]
 
-    if not cn_proxies:
-        log("error: no mainland China proxies found in downloaded lists")
+    if not regional:
+        log("error: no CN/HK/TW/SG/JP/KR proxies found in downloaded lists")
         return 1
 
-    random.shuffle(cn_proxies)
     if args.max_test and args.max_test > 0:
-        cn_proxies = cn_proxies[: args.max_test]
-        log(f"testing a capped subset of {len(cn_proxies)} CN proxies")
+        regional = regional[: args.max_test]
+        log(f"testing a capped subset of {len(regional)} regional proxies")
 
     working = find_working_proxies(
-        cn_proxies,
+        regional,
         concurrency=concurrency,
         hold_seconds=hold_seconds,
         min_bytes=min_bytes,
@@ -691,22 +819,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not working:
         log(
-            "error: no free mainland China proxy passed all checks "
-            f"(plain HTTP {PLAIN_HTTP_URL} 200/206, HTTPS {HTTPS_TARGET}, lobby {TARGET})"
+            "error: no free proxy delivered real 7z bytes from "
+            f"http://{PLAIN_HTTP_HOST}{BULK_HTTP_PATH}"
         )
         return 1
 
     for res in working:
         log(
-            f"candidate {proxy_url(res.cand)} speed={res.speed / 1024:.1f} KiB/s "
-            f"connect={res.connect_s:.2f}s"
+            f"candidate {proxy_url(res.cand)} [{res.cc}] speed={res.speed / 1024:.1f} KiB/s "
+            f"bytes={res.nbytes} https={'ok' if res.https_ok else 'no'} "
+            f"lobby={'ok' if res.lobby_ok else 'no'}"
         )
-    best = working[0]
+    chosen = working[:limit]
     log(
-        f"selected fastest fully qualified proxy {proxy_url(best.cand)} "
-        f"({best.speed / 1024:.1f} KiB/s) among {len(working)} qualified"
+        f"selected {len(chosen)} ranked proxies, best {proxy_url(chosen[0].cand)} "
+        f"({chosen[0].speed / 1024:.1f} KiB/s) among {len(working)} checked"
     )
-    print(proxy_url(best.cand), flush=True)
+    print(",".join(proxy_url(r.cand) for r in chosen), flush=True)
     return 0
 
 
