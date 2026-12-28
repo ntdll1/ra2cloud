@@ -439,13 +439,14 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(epilog="Mock lobby for local testing only; do not run on a publicly reachable machine.")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--http-port", type=int, default=16080)
     ap.add_argument("--udp-port", type=int, default=50000)
     ap.add_argument("--udp-host", default=None,
                     help="bind address for the UDP tunnel (default: --host). Wine rewrites "
-                         "[Tunnel] Ip=127.0.0.1 to 0.0.0.127 in spawn.ini, so use 0.0.0.0 to receive those packets")
+                         "[Tunnel] Ip=127.0.0.1 to 0.0.0.127 in spawn.ini, so use 0.0.0.0 to receive those packets. "
+                         "LOCAL TESTING ONLY: do not run on a publicly reachable machine.")
     ap.add_argument("--token", default="")
     ap.add_argument("--fixture-dir", default=FIXTURE_DIR)
     ap.add_argument("--auto-enqueue", action="store_true")

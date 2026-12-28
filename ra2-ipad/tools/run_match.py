@@ -737,7 +737,8 @@ def main():
     ap.add_argument("--http-port", type=int, default=0, help="0 = pick a free port")
     ap.add_argument("--udp-port", type=int, default=50000)
     ap.add_argument("--udp-bind", default="0.0.0.0",
-                    help="UDP bind address of the mock tunnel relay")
+                    help="UDP bind address of the mock tunnel relay (default 0.0.0.0). "
+                         "LOCAL TESTING ONLY: do not run on a publicly reachable machine.")
     ap.add_argument("--tunnel-ip", default="127.0.0.1",
                     help="[Tunnel] Ip= written to spawn.ini (Wine rewrites 127.0.0.1 to 0.0.0.127)")
     ap.add_argument("--token", default="")
