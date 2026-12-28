@@ -1160,8 +1160,14 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 1, 1u);
             return;
         }
-        if (strcmp(sym, "GetCommandLineA") == 0) { stdcall_ret(c, 0, g_cmdline_a_va); return; }
-        if (strcmp(sym, "GetCommandLineW") == 0) { stdcall_ret(c, 0, g_cmdline_w_va); return; }
+        if (strcmp(sym, "GetCommandLineA") == 0) {
+            RA2_LOG(RA2_LOG_FILE, "    [CMD] GetCommandLineA(caller=0x%08x) -> '%s'\n", mem_r32(c, c->esp), (const char *)(c->mem + g_cmdline_a_va));
+            stdcall_ret(c, 0, g_cmdline_a_va); return;
+        }
+        if (strcmp(sym, "GetCommandLineW") == 0) {
+            RA2_LOG(RA2_LOG_FILE, "    [CMD] GetCommandLineW(caller=0x%08x) -> '%s'\n", mem_r32(c, c->esp), (const char *)(c->mem + g_cmdline_a_va));
+            stdcall_ret(c, 0, g_cmdline_w_va); return;
+        }
         if (strcmp(sym, "GetEnvironmentStrings") == 0 || strcmp(sym, "GetEnvironmentStringsA") == 0) {
             stdcall_ret(c, 0, g_env_a_va); return;
         }
@@ -1200,6 +1206,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "GetModuleFileNameA") == 0) {
             uint32_t hmod = arg(c, 1), buf = arg(c, 2), sz = arg(c, 3);
             const char *src = (hmod == 0x10000000u) ? "C:\\HTRA2Game\\HTEsprtb.dll" : g_exe_path;
+            RA2_LOG(RA2_LOG_FILE, "    [MOD] GetModuleFileNameA(caller=0x%08x, hmod=0x%08x) -> '%s'\n", mem_r32(c, c->esp), hmod, src);
             uint32_t len = (uint32_t)strlen(src);
             if (sz > 0) {
                 uint32_t n = (len < sz - 1) ? len : (sz - 1);
@@ -1213,6 +1220,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "GetModuleFileNameW") == 0) {
             uint32_t hmod = arg(c, 1), buf = arg(c, 2), sz = arg(c, 3);
             const char *src = (hmod == 0x10000000u) ? "C:\\HTRA2Game\\HTEsprtb.dll" : g_exe_path;
+            RA2_LOG(RA2_LOG_FILE, "    [MOD] GetModuleFileNameW(caller=0x%08x, hmod=0x%08x) -> '%s'\n", mem_r32(c, c->esp), hmod, src);
             uint32_t len = (uint32_t)strlen(src);
             if (sz > 0) {
                 uint32_t n = (len < sz - 1) ? len : (sz - 1);
