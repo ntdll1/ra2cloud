@@ -1,16 +1,16 @@
-# RA2 iPad 对战端 — 平台抽象层（HAL）、资产打包与壳工程文档（`ra2-ipad`）
+# RA2 平台抽象层（HAL）— Linux/QEMU 前端、资产打包与 iPadOS 壳工程文档（`ra2-hal`）
 
-> 维护者：`@ra2-ipad`  
+> 维护者：`@ra2-hal`（原 `@ra2-ipad`）  
 > 更新时间：2026-12-29 (UTC+8)
 
 ---
 
 ## 1. 分工与职责边界
 
-负责 RA2 iPad 对战端的平台适配层（HAL）、Linux/QEMU 验证前端、精简资产打包及 iPadOS 壳工程骨架：
+负责 RA2 平台适配层（HAL）及其两个宿主：Linux/ARM64 QEMU 模式（当前优先，供 `@ra2-aot` 的 `ra2_aot_runner` 实机跑图与 `@ra2-lobby` 跨架构联机验证）和 iPadOS 真机壳工程；另含精简资产打包：
 
 1. **C11 平台抽象层**（`ipad/`）：承接 `@a` 的 AOT 运行时与 `win32_shim.c`，屏蔽 `EDRAW`/`DSOUND`/`USER32`/`KERNEL32` 平台差异。
-2. **Linux / ARM64 QEMU 交互前端**（`ipad/linux_frontend/`）：在不改动 `ra2_hal_*.h` ABI 的前提下，将 C11 HAL 接到 SDL2 窗口、音频与键鼠，用于真机前在 `x86_64` 与 `qemu-aarch64` 上做可视化和联机验证。
+2. **Linux / ARM64 QEMU 模式**（`ipad/linux_frontend/`）：在不改动 `ra2_hal_*.h` ABI 的前提下，将 C11 HAL 接到 SDL2 窗口、音频与键鼠；负责 `x86_64` 与 `qemu-aarch64` 双架构构建目标（`make cross-test`）、无头（Xvfb/dummy 驱动）运行、帧/音频/输入问题排查，以及与 `ra2_aot_runner` 的接口对齐。
 3. **精简游戏资产打包**（`tools/pack_ipad_assets.py`、`tools/ipad_assets_manifest.json`）：从只读原目录提取 iPad 对战端必需的 `.mix`/`.ini`/字体/语音，自动脱敏并拦截凭据与 Windows 专有文件。
 4. **iPadOS Swift/Metal/CoreAudio 壳工程骨架**（`ipad/app/`）：接入 `@ra2` 的 `runtime/ra2_bridge_client.[ch]` 与 C11 HAL，预留 `@a` AOT 引擎入口。
 
