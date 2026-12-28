@@ -22,6 +22,8 @@ from capstone.x86 import (
     X86_REG_FS,
     X86_REG_ST0, X86_REG_ST1, X86_REG_ST2, X86_REG_ST3,
     X86_REG_ST4, X86_REG_ST5, X86_REG_ST6, X86_REG_ST7,
+    X86_REG_XMM0, X86_REG_XMM1, X86_REG_XMM2, X86_REG_XMM3,
+    X86_REG_XMM4, X86_REG_XMM5, X86_REG_XMM6, X86_REG_XMM7,
 )
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -47,6 +49,10 @@ REG8 = {
 ST_REGS = {
     X86_REG_ST0: 0, X86_REG_ST1: 1, X86_REG_ST2: 2, X86_REG_ST3: 3,
     X86_REG_ST4: 4, X86_REG_ST5: 5, X86_REG_ST6: 6, X86_REG_ST7: 7,
+}
+XMM_REGS = {
+    X86_REG_XMM0: 0, X86_REG_XMM1: 1, X86_REG_XMM2: 2, X86_REG_XMM3: 3,
+    X86_REG_XMM4: 4, X86_REG_XMM5: 5, X86_REG_XMM6: 6, X86_REG_XMM7: 7,
 }
 
 JCC_COND = {
@@ -501,6 +507,220 @@ class Lifter:
                 idx = get_st_idx(ops[1])
             if idx is not None:
                 return f'x87_fcomi_st(c, {idx}, {pop});'
+
+        return None
+
+
+    def lift_sse(self, mn, ops):
+        """Lift common SSE/SSE2 instructions (used by HTEsport.dll) using c->xmm[8][2]."""
+        def xmm_id(op):
+            return XMM_REGS.get(op.reg) if op.type == X86_OP_REG else None
+
+        if len(ops) != 2:
+            return None
+        d, s = ops[0], ops[1]
+        dx, sx = xmm_id(d), xmm_id(s)
+
+        # movd
+        if mn == 'movd':
+            if dx is not None:
+                src, _ = read_op(s, force_sz=4)
+                if src:
+                    return f'c->xmm[{dx}][0] = (uint64_t)(uint32_t)({src}); c->xmm[{dx}][1] = 0;'
+            if sx is not None:
+                w = write_op(d, f'(uint32_t)c->xmm[{sx}][0]')
+                if w:
+                    return w
+            return None
+
+        # movq
+        if mn == 'movq':
+            if dx is not None:
+                if sx is not None:
+                    return f'c->xmm[{dx}][0] = c->xmm[{sx}][0]; c->xmm[{dx}][1] = 0;'
+                if s.type == X86_OP_MEM:
+                    return f'c->xmm[{dx}][0] = mem_r64(c, {fmt_ea(s)}); c->xmm[{dx}][1] = 0;'
+            if sx is not None and d.type == X86_OP_MEM:
+                return f'mem_w64(c, {fmt_ea(d)}, c->xmm[{sx}][0]);'
+            return None
+
+        # movsd
+        if mn == 'movsd':
+            if dx is not None:
+                if sx is not None:
+                    return f'c->xmm[{dx}][0] = c->xmm[{sx}][0];'
+                if s.type == X86_OP_MEM:
+                    return f'c->xmm[{dx}][0] = mem_r64(c, {fmt_ea(s)}); c->xmm[{dx}][1] = 0;'
+            if sx is not None and d.type == X86_OP_MEM:
+                return f'mem_w64(c, {fmt_ea(d)}, c->xmm[{sx}][0]);'
+            return None
+
+        # movss
+        if mn == 'movss':
+            if dx is not None:
+                if sx is not None:
+                    return f'c->xmm[{dx}][0] = (c->xmm[{dx}][0] & 0xFFFFFFFF00000000ull) | (c->xmm[{sx}][0] & 0xFFFFFFFFull);'
+                if s.type == X86_OP_MEM:
+                    return f'c->xmm[{dx}][0] = (uint64_t)mem_r32(c, {fmt_ea(s)}); c->xmm[{dx}][1] = 0;'
+            if sx is not None and d.type == X86_OP_MEM:
+                return f'mem_w32(c, {fmt_ea(d)}, (uint32_t)c->xmm[{sx}][0]);'
+            return None
+
+        # movlpd / movlps
+        if mn in ('movlpd', 'movlps'):
+            if dx is not None and s.type == X86_OP_MEM:
+                return f'c->xmm[{dx}][0] = mem_r64(c, {fmt_ea(s)});'
+            if sx is not None and d.type == X86_OP_MEM:
+                return f'mem_w64(c, {fmt_ea(d)}, c->xmm[{sx}][0]);'
+            return None
+
+        # movhpd / movhps
+        if mn in ('movhpd', 'movhps'):
+            if dx is not None and s.type == X86_OP_MEM:
+                return f'c->xmm[{dx}][1] = mem_r64(c, {fmt_ea(s)});'
+            if sx is not None and d.type == X86_OP_MEM:
+                return f'mem_w64(c, {fmt_ea(d)}, c->xmm[{sx}][1]);'
+            return None
+
+        # 128-bit moves
+        if mn in ('movapd', 'movaps', 'movupd', 'movups', 'movdqa', 'movdqu'):
+            if dx is not None:
+                if sx is not None:
+                    return f'c->xmm[{dx}][0] = c->xmm[{sx}][0]; c->xmm[{dx}][1] = c->xmm[{sx}][1];'
+                if s.type == X86_OP_MEM:
+                    return f'{{ uint32_t _ea = {fmt_ea(s)}; c->xmm[{dx}][0] = mem_r64(c, _ea); c->xmm[{dx}][1] = mem_r64(c, _ea + 8u); }}'
+            if sx is not None and d.type == X86_OP_MEM:
+                return f'{{ uint32_t _ea = {fmt_ea(d)}; mem_w64(c, _ea, c->xmm[{sx}][0]); mem_w64(c, _ea + 8u, c->xmm[{sx}][1]); }}'
+            return None
+
+        # 128-bit bitwise ops
+        bit_ops = {
+            'xorps': '^', 'xorpd': '^', 'pxor': '^',
+            'andps': '&', 'andpd': '&', 'pand': '&',
+            'orps': '|', 'orpd': '|', 'por': '|',
+        }
+        if mn in bit_ops and dx is not None:
+            op_ch = bit_ops[mn]
+            if sx is not None:
+                return f'c->xmm[{dx}][0] {op_ch}= c->xmm[{sx}][0]; c->xmm[{dx}][1] {op_ch}= c->xmm[{sx}][1];'
+            if s.type == X86_OP_MEM:
+                return f'{{ uint32_t _ea = {fmt_ea(s)}; c->xmm[{dx}][0] {op_ch}= mem_r64(c, _ea); c->xmm[{dx}][1] {op_ch}= mem_r64(c, _ea + 8u); }}'
+            return None
+
+        if mn in ('andnps', 'andnpd', 'pandn') and dx is not None:
+            if sx is not None:
+                return f'c->xmm[{dx}][0] = (~c->xmm[{dx}][0]) & c->xmm[{sx}][0]; c->xmm[{dx}][1] = (~c->xmm[{dx}][1]) & c->xmm[{sx}][1];'
+            if s.type == X86_OP_MEM:
+                return f'{{ uint32_t _ea = {fmt_ea(s)}; c->xmm[{dx}][0] = (~c->xmm[{dx}][0]) & mem_r64(c, _ea); c->xmm[{dx}][1] = (~c->xmm[{dx}][1]) & mem_r64(c, _ea + 8u); }}'
+            return None
+
+        # Scalar double arithmetic
+        sd_ops = {'addsd': '+', 'subsd': '-', 'mulsd': '*', 'divsd': '/'}
+        if mn in sd_ops and dx is not None:
+            op_ch = sd_ops[mn]
+            s_expr = f'c->xmm[{sx}][0]' if sx is not None else (f'mem_r64(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'c->xmm[{dx}][0] = f64_to_u64(u64_to_f64(c->xmm[{dx}][0]) {op_ch} u64_to_f64({s_expr}));'
+            return None
+
+        if mn == 'sqrtsd' and dx is not None:
+            s_expr = f'c->xmm[{sx}][0]' if sx is not None else (f'mem_r64(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'c->xmm[{dx}][0] = f64_to_u64(sqrt(u64_to_f64({s_expr})));'
+            return None
+
+        # Packed 2x double arithmetic
+        pd_ops = {'addpd': '+', 'subpd': '-', 'mulpd': '*', 'divpd': '/'}
+        if mn in pd_ops and dx is not None:
+            op_ch = pd_ops[mn]
+            if sx is not None:
+                return (f'c->xmm[{dx}][0] = f64_to_u64(u64_to_f64(c->xmm[{dx}][0]) {op_ch} u64_to_f64(c->xmm[{sx}][0])); '
+                        f'c->xmm[{dx}][1] = f64_to_u64(u64_to_f64(c->xmm[{dx}][1]) {op_ch} u64_to_f64(c->xmm[{sx}][1]));')
+            if s.type == X86_OP_MEM:
+                return (f'{{ uint32_t _ea = {fmt_ea(s)}; '
+                        f'c->xmm[{dx}][0] = f64_to_u64(u64_to_f64(c->xmm[{dx}][0]) {op_ch} u64_to_f64(mem_r64(c, _ea))); '
+                        f'c->xmm[{dx}][1] = f64_to_u64(u64_to_f64(c->xmm[{dx}][1]) {op_ch} u64_to_f64(mem_r64(c, _ea + 8u))); }}')
+            return None
+
+        # Scalar float arithmetic
+        ss_ops = {'addss': '+', 'subss': '-', 'mulss': '*', 'divss': '/'}
+        if mn in ss_ops and dx is not None:
+            op_ch = ss_ops[mn]
+            s_expr = f'(uint32_t)c->xmm[{sx}][0]' if sx is not None else (f'mem_r32(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'c->xmm[{dx}][0] = (c->xmm[{dx}][0] & 0xFFFFFFFF00000000ull) | (uint64_t)f32_to_u32(u32_to_f32((uint32_t)c->xmm[{dx}][0]) {op_ch} u32_to_f32({s_expr}));'
+            return None
+
+        if mn == 'sqrtss' and dx is not None:
+            s_expr = f'(uint32_t)c->xmm[{sx}][0]' if sx is not None else (f'mem_r32(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'c->xmm[{dx}][0] = (c->xmm[{dx}][0] & 0xFFFFFFFF00000000ull) | (uint64_t)f32_to_u32(sqrtf(u32_to_f32({s_expr})));'
+            return None
+
+        # Conversions
+        if mn == 'cvtdq2pd' and dx is not None:
+            s_expr = f'c->xmm[{sx}][0]' if sx is not None else (f'mem_r64(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'{{ uint64_t _v = {s_expr}; c->xmm[{dx}][0] = f64_to_u64((double)(int32_t)(uint32_t)_v); c->xmm[{dx}][1] = f64_to_u64((double)(int32_t)(uint32_t)(_v >> 32)); }}'
+            return None
+
+        if mn == 'cvtsi2sd' and dx is not None:
+            src, _ = read_op(s, force_sz=4)
+            if src:
+                return f'c->xmm[{dx}][0] = f64_to_u64((double)(int32_t)({src}));'
+            return None
+
+        if mn == 'cvtsi2ss' and dx is not None:
+            src, _ = read_op(s, force_sz=4)
+            if src:
+                return f'c->xmm[{dx}][0] = (c->xmm[{dx}][0] & 0xFFFFFFFF00000000ull) | (uint64_t)f32_to_u32((float)(int32_t)({src}));'
+            return None
+
+        if mn == 'cvtsd2ss' and dx is not None:
+            s_expr = f'c->xmm[{sx}][0]' if sx is not None else (f'mem_r64(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'c->xmm[{dx}][0] = (c->xmm[{dx}][0] & 0xFFFFFFFF00000000ull) | (uint64_t)f32_to_u32((float)u64_to_f64({s_expr}));'
+            return None
+
+        if mn == 'cvtss2sd' and dx is not None:
+            s_expr = f'(uint32_t)c->xmm[{sx}][0]' if sx is not None else (f'mem_r32(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'c->xmm[{dx}][0] = f64_to_u64((double)u32_to_f32({s_expr}));'
+            return None
+
+        if mn in ('cvttsd2si', 'cvtsd2si') and d.type == X86_OP_REG and d.reg in REG32:
+            s_expr = f'c->xmm[{sx}][0]' if sx is not None else (f'mem_r64(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                fn = 'llrint' if mn == 'cvtsd2si' else '(int64_t)'
+                return f'{REG32[d.reg]} = (uint32_t)(int32_t){fn}(u64_to_f64({s_expr}));'
+            return None
+
+        if mn in ('cvttss2si', 'cvtss2si') and d.type == X86_OP_REG and d.reg in REG32:
+            s_expr = f'(uint32_t)c->xmm[{sx}][0]' if sx is not None else (f'mem_r32(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                fn = 'llrintf' if mn == 'cvtss2si' else '(int64_t)'
+                return f'{REG32[d.reg]} = (uint32_t)(int32_t){fn}(u32_to_f32({s_expr}));'
+            return None
+
+        # Comparisons
+        if mn in ('comisd', 'ucomisd') and dx is not None:
+            s_expr = f'c->xmm[{sx}][0]' if sx is not None else (f'mem_r64(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'sse_comisd(c, u64_to_f64(c->xmm[{dx}][0]), u64_to_f64({s_expr}));'
+            return None
+
+        if mn in ('comiss', 'ucomiss') and dx is not None:
+            s_expr = f'(uint32_t)c->xmm[{sx}][0]' if sx is not None else (f'mem_r32(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'sse_comiss(c, u32_to_f32((uint32_t)c->xmm[{dx}][0]), u32_to_f32({s_expr}));'
+            return None
+
+        # unpcklpd
+        if mn == 'unpcklpd' and dx is not None:
+            s_expr = f'c->xmm[{sx}][0]' if sx is not None else (f'mem_r64(c, {fmt_ea(s)})' if s.type == X86_OP_MEM else None)
+            if s_expr:
+                return f'c->xmm[{dx}][1] = {s_expr};'
+            return None
 
         return None
 
@@ -1071,6 +1291,12 @@ class Lifter:
             if fpu_c is not None:
                 self.stats['lifted'] += 1
                 return f'    {fpu_c}'
+
+        # SSE / SSE2 (used by HTEsport.dll)
+        sse_c = self.lift_sse(mn, ops)
+        if sse_c is not None:
+            self.stats['lifted'] += 1
+            return f'    {sse_c}'
 
         return emit_cold()
 

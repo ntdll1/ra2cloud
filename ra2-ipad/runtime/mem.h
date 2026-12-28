@@ -162,4 +162,35 @@ static inline void str_scas(CPU *c, uint32_t sz, int mode) {
     }
 }
 
+
+#include <math.h>
+
+static inline double u64_to_f64(uint64_t u) {
+    double d; memcpy(&d, &u, 8); return d;
+}
+static inline uint64_t f64_to_u64(double d) {
+    uint64_t u; memcpy(&u, &d, 8); return u;
+}
+static inline float u32_to_f32(uint32_t u) {
+    float f; memcpy(&f, &u, 4); return f;
+}
+static inline uint32_t f32_to_u32(float f) {
+    uint32_t u; memcpy(&u, &f, 4); return u;
+}
+static inline void sse_comisd(CPU *c, double a, double b) {
+    c->of = 0; c->sf = 0; c->af = 0;
+    if (isnan(a) || isnan(b)) {
+        c->zf = 1; c->pf = 1; c->cf = 1;
+    } else if (a > b) {
+        c->zf = 0; c->pf = 0; c->cf = 0;
+    } else if (a < b) {
+        c->zf = 0; c->pf = 0; c->cf = 1;
+    } else {
+        c->zf = 1; c->pf = 0; c->cf = 0;
+    }
+}
+static inline void sse_comiss(CPU *c, float a, float b) {
+    sse_comisd(c, (double)a, (double)b);
+}
+
 #endif /* RA2_MEM_H */
