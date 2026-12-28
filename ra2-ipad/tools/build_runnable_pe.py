@@ -1,49 +1,63 @@
 #!/usr/bin/env python3
 """
-Builds a directly runnable Wine-testable baked PE pair in /workspace/ra2-ipad/baked_pe/:
+Builds a directly runnable Wine-testable baked PE pair in baked_pe/:
   - gamemd-baked.exe  (all 69 HTEsport hooks statically baked, imports HTEsprtb.dll)
   - HTEsprtb.dll      (HTEsport.dll statically rebased to fixed 0x12000000, ASLR off,
                        DllMain runtime patching NOPed out so zero runtime code patching occurs)
 """
+import argparse
 import hashlib
 import os
-import re
 import struct
 import sys
 
-sys.path.insert(0, '/workspace/ra2-static-analysis')
-from pe import parse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pe_utils import find_crt_jmp_inits, parse_pe32, rva_to_off
 
-GAME_DIR = '/workspace/ra2ol/wine/prefix/drive_c/HTRA2Game'
-HT_ASM = '/workspace/ra2-static-analysis/htesport.asm'
-OUT_DIR = '/workspace/ra2-ipad/baked_pe'
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+DEFAULT_GAME_DIR = os.environ.get('RA2_GAME_DIR', '/workspace/HTRA2Game')
+DEFAULT_OUT_DIR = os.environ.get('RA2_BAKED_PE_DIR', os.path.join(_ROOT, 'baked_pe'))
 NEW_DLL_BASE = 0x12000000
 NEW_DLL_NAME = b'HTEsprtb.dll'  # exact same length (12 bytes) as b'HTEsport.dll'
 
 
-def rva_to_off(info, rva):
-    for s in info['sections']:
-        if s['va'] <= rva < s['va'] + max(s['vs'], s['rs']):
-            off = rva - s['va']
-            return s['rp'] + off if off < s['rs'] else None
-    return None
-
-
 def main():
-    exe_path = os.path.join(GAME_DIR, 'gamemd-spawn.exe')
-    dll_path = os.path.join(GAME_DIR, 'HTEsport.dll')
+    ap = argparse.ArgumentParser(description='Build Wine-testable baked PE pair (gamemd-baked.exe + HTEsprtb.dll)')
+    ap.add_argument('--game-dir', default=DEFAULT_GAME_DIR, help='Path to HTRA2Game directory')
+    ap.add_argument('--out-dir', default=DEFAULT_OUT_DIR, help='Output directory for baked PE pair')
+    ap.add_argument('--ht-asm', default=os.environ.get('RA2_HT_ASM') or None,
+                    help='Optional objdump listing of HTEsport.dll (auto-scanned from DLL binary if omitted)')
+    args = ap.parse_args()
 
-    exe_raw = bytearray(open(exe_path, 'rb').read())
-    dll_raw = bytearray(open(dll_path, 'rb').read())
-    exe_info = parse(exe_path)
-    dll_info = parse(dll_path)
+    exe_path = os.path.join(args.game_dir, 'gamemd-spawn.exe')
+    dll_path = os.path.join(args.game_dir, 'HTEsport.dll')
 
-    exe_ib = int(exe_info['imagebase'], 16)
-    old_dll_ib = int(dll_info['imagebase'], 16)
+    with open(exe_path, 'rb') as f:
+        exe_raw = bytearray(f.read())
+    with open(dll_path, 'rb') as f:
+        dll_orig = f.read()
+    dll_raw = bytearray(dll_orig)
+
+    exe_info = parse_pe32(exe_raw)
+    dll_info = parse_pe32(dll_orig)
+
+    exe_ib = exe_info['image_base_int']
+    old_dll_ib = dll_info['image_base_int']
     delta = NEW_DLL_BASE - old_dll_ib
 
+    # Resolve all 48 CRT jump initializers from original (unrebased) HTEsport.dll first
+    raw_inits = find_crt_jmp_inits(
+        dll_orig, dll_info,
+        exe_ib=exe_ib, exe_size=exe_info['size_of_image'],
+        asm_path=args.ht_asm,
+    )
+    inits = {
+        (dst + delta) & 0xFFFFFFFF: ((h + delta) & 0xFFFFFFFF, sub)
+        for dst, (h, sub) in raw_inits.items()
+    }
+
     # --- 1. Statically rebase HTEsport.dll to NEW_DLL_BASE (0x12000000) ---
-    e_lfanew = struct.unpack_from('<I', dll_raw, 0x3C)[0]
+    e_lfanew = dll_info['e_lfanew']
     reloc_rva, reloc_sz = struct.unpack_from('<II', dll_raw, e_lfanew + 0xA0)
     reloc_off = rva_to_off(dll_info, reloc_rva)
 
@@ -73,40 +87,19 @@ def main():
     struct.pack_into('<I', dll_raw, e_lfanew + 0x34, NEW_DLL_BASE)
     dll_chars = struct.unpack_from('<H', dll_raw, e_lfanew + 0x5E)[0]
     struct.pack_into('<H', dll_raw, e_lfanew + 0x5E, dll_chars & ~0x0040)
-    # Set IMAGE_FILE_RELOCS_STRIPPED (0x0001) and zero Base Relocation Directory
     file_chars = struct.unpack_from('<H', dll_raw, e_lfanew + 0x16)[0]
     struct.pack_into('<H', dll_raw, e_lfanew + 0x16, file_chars | 0x0001)
     struct.pack_into('<II', dll_raw, e_lfanew + 0xA0, 0, 0)
 
     # --- 2. NOP out runtime patching in HTEsport DllMain (RVA 0x1e0fc..0x1e112) ---
-    # Original bytes:
-    #   1e0fc: e8 cf fb ff ff        call 0x1001dcd0   (68 .ttopoo patches)
-    #   1e101: 68 39 c2 b7 00        push 0xb7c239
-    #   1e106: 68 23 c2 b7 00        push 0xb7c223
-    #   1e10b: e8 80 fc ff ff        call 0x1001dd90   (0xb7c223 -> 0xb7c239)
-    #   1e110: 83 c4 10              add  esp, 0x10    (8 bytes from 3f5f2 + 8 bytes from 1dd90)
     dm_off = rva_to_off(dll_info, 0x1E0FC)
     expected = bytes.fromhex('e8cffbffff6839c2b7006823c2b700e880fcffff83c410')
     actual = bytes(dll_raw[dm_off:dm_off + len(expected)])
     assert actual == expected, f"DllMain mismatch: {actual.hex()}"
-    patched_dm = (b'\x90' * 20) + b'\x83\xc4\x08'  # NOP 20 bytes + add esp, 8
+    patched_dm = (b'\x90' * 20) + b'\x83\xc4\x08'
     dll_raw[dm_off:dm_off + len(expected)] = patched_dm
 
-    # --- 3. Resolve all 48 CRT jump initializers targeting NEW_DLL_BASE ---
-    asm = open(HT_ASM, 'r').read()
-    pat = re.compile(
-        r'mov\s+eax,0x([0-9a-f]+)\n'
-        r'\s*[0-9a-f]+:\s+[0-9a-f ]+\tsub\s+eax,0x([0-9a-f]+)\n'
-        r'\s*[0-9a-f]+:\s+[0-9a-f ]+\tmov\s+ds:0x([0-9a-f]+),eax'
-    )
-    inits = {}
-    for h_hex, sub_hex, dst_hex in pat.findall(asm):
-        h_rebased = int(h_hex, 16) + delta
-        sub = int(sub_hex, 16)
-        dst_rebased = int(dst_hex, 16) + delta
-        inits[dst_rebased] = (h_rebased, sub)
-
-    # --- 4. Statically bake all 68 .ttopoo hooks + 0xb7c223 into gamemd-baked.exe ---
+    # --- 3. Statically bake all 68 .ttopoo hooks + 0xb7c223 into gamemd-baked.exe ---
     ttopoo = next(s for s in dll_info['sections'] if s['name'] == '.ttopoo')
     i = 0
     hook_count = 0
@@ -114,7 +107,6 @@ def main():
         tgt, size, ptr_rebased = struct.unpack_from('<III', dll_raw, ttopoo['rp'] + i)
         if tgt == 0:
             break
-        # Note: ptr was relocated to NEW_DLL_BASE during step 1!
         ptr_rva = ptr_rebased - NEW_DLL_BASE
         ptr_off = rva_to_off(dll_info, ptr_rva)
         payload = bytearray(dll_raw[ptr_off:ptr_off + size]) if ptr_off is not None else bytearray(size)
@@ -134,18 +126,20 @@ def main():
     exe_raw[ex_off:ex_off + 5] = b'\xE9' + struct.pack('<i', 0x00B7C239 - (0x00B7C223 + 5))
     hook_count += 1
 
-    # --- 5. Patch gamemd-baked.exe import DLL name HTEsport.dll -> HTEsprtb.dll ---
+    # --- 4. Patch gamemd-baked.exe import DLL name HTEsport.dll -> HTEsprtb.dll ---
     old_name = b'HTEsport.dll'
     idx = exe_raw.find(old_name)
     assert idx != -1, "HTEsport.dll import string not found in gamemd-spawn.exe"
     assert exe_raw.find(old_name, idx + 1) == -1, "Multiple HTEsport.dll strings found"
     exe_raw[idx:idx + len(old_name)] = NEW_DLL_NAME
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    out_exe = os.path.join(OUT_DIR, 'gamemd-baked.exe')
-    out_dll = os.path.join(OUT_DIR, 'HTEsprtb.dll')
-    open(out_exe, 'wb').write(exe_raw)
-    open(out_dll, 'wb').write(dll_raw)
+    os.makedirs(args.out_dir, exist_ok=True)
+    out_exe = os.path.join(args.out_dir, 'gamemd-baked.exe')
+    out_dll = os.path.join(args.out_dir, 'HTEsprtb.dll')
+    with open(out_exe, 'wb') as f:
+        f.write(exe_raw)
+    with open(out_dll, 'wb') as f:
+        f.write(dll_raw)
 
     print(f"Built {out_exe} ({len(exe_raw):,} bytes, sha256={hashlib.sha256(exe_raw).hexdigest()[:16]})")
     print(f"Built {out_dll} ({len(dll_raw):,} bytes, base=0x{NEW_DLL_BASE:08x}, relocs_applied={reloc_count}, sha256={hashlib.sha256(dll_raw).hexdigest()[:16]})")

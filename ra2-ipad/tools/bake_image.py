@@ -6,29 +6,29 @@ Produces flat virtual-address images for:
   - HTEsport.dll     @ 0x10000000 (preferred ImageBase, zero relocs needed)
   - manifest.json    (sections, entry points, combined IAT slots, baked hooks, hashes)
 """
+import argparse
 import hashlib
 import json
 import os
-import re
 import struct
 import sys
 
-sys.path.insert(0, '/workspace/ra2-static-analysis')
-from pe import parse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pe_utils import find_crt_jmp_inits, parse_pe32, rva_to_off
 
-GAME_DIR = '/workspace/ra2ol/wine/prefix/drive_c/HTRA2Game'
-HT_ASM = '/workspace/ra2-static-analysis/htesport.asm'
-OUT_DIR = '/workspace/ra2-ipad/baked'
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+DEFAULT_GAME_DIR = os.environ.get('RA2_GAME_DIR', '/workspace/HTRA2Game')
+DEFAULT_OUT_DIR = os.environ.get('RA2_BAKED_DIR', os.path.join(_ROOT, 'baked'))
 
 
 def load_pe_flat(path):
-    raw = open(path, 'rb').read()
-    info = parse(path)
-    ib = int(info['imagebase'], 16)
-    e_lfanew = struct.unpack_from('<I', raw, 0x3C)[0]
-    size_of_image = struct.unpack_from('<I', raw, e_lfanew + 0x50)[0]
-    size_of_headers = struct.unpack_from('<I', raw, e_lfanew + 0x54)[0]
-    entry_rva = struct.unpack_from('<I', raw, e_lfanew + 0x28)[0]
+    with open(path, 'rb') as f:
+        raw = f.read()
+    info = parse_pe32(raw)
+    ib = info['image_base_int']
+    size_of_image = info['size_of_image']
+    size_of_headers = info['size_of_headers']
+    entry_rva = info['entry_rva']
 
     img = bytearray(size_of_image)
     img[:size_of_headers] = raw[:size_of_headers]
@@ -46,26 +46,17 @@ def load_pe_flat(path):
             'rsize': rs,
             'chars': s.get('chars', 0),
         })
-    return img, ib, ib + entry_rva, secs, info
+    return raw, img, ib, ib + entry_rva, secs, info
 
 
-def parse_iat_slots(path):
+def parse_iat_slots(raw, info):
     """Parse exact IAT VA -> (dll, name_or_ordinal) from PE import directory."""
-    raw = open(path, 'rb').read()
-    info = parse(path)
-    ib = int(info['imagebase'], 16)
-    e_lfanew = struct.unpack_from('<I', raw, 0x3C)[0]
-    imp_rva, imp_size = struct.unpack_from('<II', raw, e_lfanew + 0x80)
-
-    def rva_to_off(rva):
-        for s in info['sections']:
-            if s['va'] <= rva < s['va'] + max(s['vs'], s['rs']):
-                off = rva - s['va']
-                return s['rp'] + off if off < s['rs'] else None
-        return None
+    ib = info['image_base_int']
+    e_lfanew = info['e_lfanew']
+    imp_rva, _imp_size = struct.unpack_from('<II', raw, e_lfanew + 0x80)
 
     def read_cstr(rva):
-        off = rva_to_off(rva)
+        off = rva_to_off(info, rva)
         if off is None:
             return ''
         end = raw.index(b'\x00', off)
@@ -74,14 +65,14 @@ def parse_iat_slots(path):
     slots = []
     if imp_rva == 0:
         return slots
-    off = rva_to_off(imp_rva)
+    off = rva_to_off(info, imp_rva)
     while True:
-        ilt_rva, ts, fwd, name_rva, iat_rva = struct.unpack_from('<IIIII', raw, off)
+        ilt_rva, _ts, _fwd, name_rva, iat_rva = struct.unpack_from('<IIIII', raw, off)
         if ilt_rva == 0 and name_rva == 0 and iat_rva == 0:
             break
         dll = read_cstr(name_rva)
         thunk_rva = ilt_rva if ilt_rva else iat_rva
-        t_off = rva_to_off(thunk_rva)
+        t_off = rva_to_off(info, thunk_rva)
         idx = 0
         while True:
             val = struct.unpack_from('<I', raw, t_off + idx * 4)[0]
@@ -104,23 +95,26 @@ def parse_iat_slots(path):
 
 
 def main():
-    exe_path = os.path.join(GAME_DIR, 'gamemd-spawn.exe')
-    dll_path = os.path.join(GAME_DIR, 'HTEsport.dll')
+    ap = argparse.ArgumentParser(description='Offline static baker for gamemd-spawn.exe + HTEsport.dll')
+    ap.add_argument('--game-dir', default=DEFAULT_GAME_DIR, help='Path to HTRA2Game directory')
+    ap.add_argument('--out-dir', default=DEFAULT_OUT_DIR, help='Output directory for baked images')
+    ap.add_argument('--ht-asm', default=os.environ.get('RA2_HT_ASM') or None,
+                    help='Optional objdump listing of HTEsport.dll (auto-scanned from DLL binary if omitted)')
+    args = ap.parse_args()
 
-    exe_img, exe_ib, exe_entry, exe_secs, _ = load_pe_flat(exe_path)
-    dll_img, dll_ib, dll_entry, dll_secs, _ = load_pe_flat(dll_path)
+    exe_path = os.path.join(args.game_dir, 'gamemd-spawn.exe')
+    dll_path = os.path.join(args.game_dir, 'HTEsport.dll')
 
-    # 1. Resolve all 48 CRT jump-offset initializers in HTEsport.dll (.data)
-    asm = open(HT_ASM, 'r').read()
-    pat = re.compile(
-        r'mov\s+eax,0x([0-9a-f]+)\n'
-        r'\s*[0-9a-f]+:\s+[0-9a-f ]+\tsub\s+eax,0x([0-9a-f]+)\n'
-        r'\s*[0-9a-f]+:\s+[0-9a-f ]+\tmov\s+ds:0x([0-9a-f]+),eax'
+    exe_raw, exe_img, exe_ib, exe_entry, exe_secs, exe_info = load_pe_flat(exe_path)
+    dll_raw, dll_img, dll_ib, dll_entry, dll_secs, dll_info = load_pe_flat(dll_path)
+
+    # 1. Resolve all 48 CRT jump-offset initializers directly from HTEsport.dll (.text)
+    inits = find_crt_jmp_inits(
+        dll_raw, dll_info,
+        exe_ib=exe_ib, exe_size=len(exe_img),
+        asm_path=args.ht_asm,
     )
-    inits = {}
-    for h_hex, sub_hex, dst_hex in pat.findall(asm):
-        h, sub, dst = int(h_hex, 16), int(sub_hex, 16), int(dst_hex, 16)
-        inits[dst] = (h, sub)
+    for dst, (h, sub) in inits.items():
         rel = (h - sub) & 0xFFFFFFFF
         struct.pack_into('<I', dll_img, dst - dll_ib, rel)
 
@@ -168,14 +162,16 @@ def main():
     })
 
     # 5. Extract full IAT maps
-    exe_iat = parse_iat_slots(exe_path)
-    dll_iat = parse_iat_slots(dll_path)
+    exe_iat = parse_iat_slots(exe_raw, exe_info)
+    dll_iat = parse_iat_slots(dll_raw, dll_info)
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    exe_out = os.path.join(OUT_DIR, 'gamemd_baked.bin')
-    dll_out = os.path.join(OUT_DIR, 'htesport_baked.bin')
-    open(exe_out, 'wb').write(exe_img)
-    open(dll_out, 'wb').write(dll_img)
+    os.makedirs(args.out_dir, exist_ok=True)
+    exe_out = os.path.join(args.out_dir, 'gamemd_baked.bin')
+    dll_out = os.path.join(args.out_dir, 'htesport_baked.bin')
+    with open(exe_out, 'wb') as f:
+        f.write(exe_img)
+    with open(dll_out, 'wb') as f:
+        f.write(dll_img)
 
     manifest = {
         'modules': {
@@ -204,8 +200,9 @@ def main():
         'baked_hooks_count': len(baked_hooks),
         'baked_hooks': baked_hooks,
     }
-    man_out = os.path.join(OUT_DIR, 'manifest.json')
-    open(man_out, 'w').write(json.dumps(manifest, indent=2))
+    man_out = os.path.join(args.out_dir, 'manifest.json')
+    with open(man_out, 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, indent=2)
 
     print(f"Baked gamemd_baked.bin:   {len(exe_img):,} bytes @ 0x{exe_ib:08x} (entry 0x{exe_entry:08x}, IAT={len(exe_iat)})")
     print(f"Baked htesport_baked.bin: {len(dll_img):,} bytes @ 0x{dll_ib:08x} (entry 0x{dll_entry:08x}, IAT={len(dll_iat)})")
