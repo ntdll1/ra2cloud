@@ -72,6 +72,20 @@ def main():
             d = int(h['jmp_dest'], 16)
             if in_exec(d):
                 seeds.add(d)
+        # Also decode any rel32/rel8 jmp/call patched into target_va (E8, E9, EB)
+        if 'target_va' in h and 'patched_hex' in h:
+            tva = int(h['target_va'], 16)
+            pbytes = bytes.fromhex(h['patched_hex'])
+            if len(pbytes) >= 5 and pbytes[0] in (0xE8, 0xE9):
+                rel = struct.unpack_from('<i', pbytes, 1)[0]
+                dest = (tva + 5 + rel) & 0xFFFFFFFF
+                if in_exec(dest):
+                    seeds.add(dest)
+            elif len(pbytes) >= 2 and pbytes[0] == 0xEB:
+                rel = struct.unpack_from('<b', pbytes, 1)[0]
+                dest = (tva + 2 + rel) & 0xFFFFFFFF
+                if in_exec(dest):
+                    seeds.add(dest)
         # Seed hook continuation address (target_va + size, plus after any trailing NOP pad)
         if 'target_va' in h and 'size' in h:
             ret_va = int(h['target_va'], 16) + int(h['size'])
@@ -82,6 +96,71 @@ def main():
                 cur += 1
             if cur != ret_va and in_exec(cur):
                 seeds.add(cur)
+
+    # Scan all executable sections for non-IAT 'jmp dword ptr [mem]' (FF 25) thunk sites,
+    # seeding their targets, thunk sites, post-jmp fallthroughs, and post-pad neighbor entries.
+    thunk_seeds = set()
+    for lo, hi, mod_name, sname in exec_ranges:
+        ib, raw = images[mod_name]
+        sec = raw[lo - ib : hi - ib]
+        for i in range(len(sec) - 6):
+            if sec[i] == 0xFF and sec[i + 1] == 0x25:
+                ptr = struct.unpack_from('<I', sec, i + 2)[0]
+                if ptr in iat_vas:
+                    continue
+                tgt = read_u32(ptr)
+                if tgt is None or not in_exec(tgt):
+                    continue
+                tb0 = get_slice(tgt, 1)
+                if not tb0 or tb0[0] in (0x00, 0xCC, 0x90):
+                    continue
+                va = lo + i
+                thunk_seeds.add(va)
+                thunk_seeds.add(tgt)
+                aft = va + 6
+                ab0 = get_slice(aft, 1)
+                if in_exec(aft) and ab0 and ab0[0] not in (0x00, 0xCC, 0x90):
+                    thunk_seeds.add(aft)
+                cur = aft
+                while in_exec(cur) and get_slice(cur, 1) in (b'\x90', b'\xcc'):
+                    cur += 1
+                nb0 = get_slice(cur, 1)
+                if cur != aft and in_exec(cur) and nb0 and nb0[0] not in (0x00, 0xCC, 0x90):
+                    thunk_seeds.add(cur)
+    seeds |= thunk_seeds
+
+    # Scan PE .reloc (IMAGE_REL_BASED_HIGHLOW) fixed dwords in all modules for code targets
+    # and embedded .text jump tables.
+    reloc_candidates = set()
+    reloc_jtbl_vas = set()
+    for mod_name, info in man['modules'].items():
+        ib, raw = images[mod_name]
+        for rs in info['sections']:
+            if rs['name'] != '.reloc' or rs['rsize'] == 0:
+                continue
+            pos = rs['va'] - ib
+            end = pos + rs['rsize']
+            while pos + 8 <= end:
+                page_rva, block_size = struct.unpack_from('<II', raw, pos)
+                if block_size < 8:
+                    break
+                count = (block_size - 8) // 2
+                for i in range(count):
+                    entry = struct.unpack_from('<H', raw, pos + 8 + i * 2)[0]
+                    if (entry >> 12) == 3:  # IMAGE_REL_BASED_HIGHLOW
+                        fix_va = ib + page_rva + (entry & 0xFFF)
+                        val = read_u32(fix_va)
+                        if val is not None and in_exec(val):
+                            b0 = get_slice(val, 1)
+                            if b0 and b0[0] not in (0x00, 0xCC, 0x90):
+                                # Distinguish embedded .text jump tables from actual code
+                                v0 = read_u32(val) if (val & 3) == 0 else None
+                                v1 = read_u32(val + 4) if (val & 3) == 0 else None
+                                if v0 is not None and v1 is not None and in_exec(v0) and in_exec(v1):
+                                    reloc_jtbl_vas.add(val)
+                                else:
+                                    reloc_candidates.add(val)
+                pos += block_size
 
     # Scan .rdata/.data for 32-bit pointers into executable sections
     ptr_candidates = set()
@@ -125,7 +204,10 @@ def main():
                 if val not in visited_insns:
                     work_q.append(val)
 
+    ptr_candidates |= reloc_candidates
     work = deque(seeds | ptr_candidates)
+    for tva in sorted(reloc_jtbl_vas):
+        scan_jump_table(tva, work)
     while work:
         bva = work.popleft()
         if bva in visited_insns or not in_exec(bva):
@@ -140,6 +222,9 @@ def main():
                 break
             visited_insns.add(addr)
             covered_bytes += size
+
+            if mn.startswith('notrack '):
+                mn = mn[8:]
 
             if mn == 'call':
                 if op_str.startswith('0x'):
@@ -168,10 +253,16 @@ def main():
                         work.append(tgt)
                 else:
                     indirect_jmps += 1
-                    if op_str.startswith('dword ptr [0x') and op_str.endswith(']'):
-                        disp = int(op_str[len('dword ptr ['):-1], 16)
+                    if (op_str.startswith('dword ptr [0x') or op_str.startswith('dword ptr ds:[0x')) and op_str.endswith(']'):
+                        disp = int(op_str[op_str.index('[') + 1:-1], 16)
                         if disp in iat_vas:
                             iat_call_sites += 1
+                        else:
+                            tgt = read_u32(disp)
+                            if tgt is not None and in_exec(tgt):
+                                direct_call_targets.add(tgt)
+                                if tgt not in visited_insns:
+                                    work.append(tgt)
                     elif op_str.startswith('dword ptr ['):
                         for hm in PAT_HEX.finditer(op_str):
                             tva = int(hm.group(1), 16)
@@ -204,6 +295,9 @@ def main():
         'discovered_insns': len(visited_insns),
         'direct_call_targets': len(direct_call_targets),
         'jump_table_targets': len(jtbl_targets),
+        'thunk_seeds': len(thunk_seeds),
+        'reloc_candidates': len(reloc_candidates),
+        'reloc_jump_tables': len(reloc_jtbl_vas),
         'data_ptr_candidates': len(ptr_candidates),
         'iat_call_sites': iat_call_sites,
         'indirect_calls': indirect_calls,

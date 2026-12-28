@@ -85,3 +85,4 @@ SDL_AUDIODRIVER=dummy DISPLAY=:7 qemu-aarch64 -L /usr/aarch64-linux-gnu \
 1. **ARM64 (QEMU) vs x86 (Wine) 跨架构联机零 OOS 验证**（交接 `@ra2-lobby`）：对接 `mock_lobby_harness.py` 与双人 `spawn.ini`，验证完整对局零不同步与 `stats.dmp` 逐字节一致。
 2. **iPadOS Xcode 壳工程合拢**（配合 `@ra2-ipad`）：将 `libra2_lifted.a`（arm64）+ `softfloat.a` + `runtime/` 接入 iPadOS Metal/Audio/Touch 宿主。
 3. **AOT 热路径优化（延后至零 OOS 锁步通过后）**：直接调用去查表、寄存器局部化消别名、按需标志位计算，每步以逐帧状态哈希校验确定性。
+4. **冷路径段前缀与 Hook/Thunk/Reloc 发现收尾**：`tools/lift_c.py` 已支持平坦模型 CS/DS/ES/SS 段覆盖（含 A0–A3 moffs 与 `notrack` 前缀，修复 `0x10011bbc` 等 HTEsport `ds:[...] ` hook 冷路径，剩余非串指令段覆盖冷点=0），`tools/discover_cfg.py` 已补全 `baked_hooks` 相对跳、`FF 25` thunk 及其邻居/落穿点、PE `.reloc` 代码目标与嵌入式跳转表（CFG 覆盖率 82.29%→88.43%，全量翻译 36,418 函数、冷点 7,966→7,363）。复现按第 3 节步骤 1–5；**待完成**：重编 `aarch64` `libra2_lifted.a`、`make -C ra2-ipad/runtime ARCH=aarch64 USE_SDL2=1 test-aarch64` 及 `qemu-aarch64` 战场 `xdotool` 鼠标点击回归。

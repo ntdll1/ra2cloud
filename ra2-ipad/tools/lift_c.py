@@ -19,7 +19,7 @@ from capstone.x86 import (
     X86_REG_SP, X86_REG_BP, X86_REG_SI, X86_REG_DI,
     X86_REG_AL, X86_REG_CL, X86_REG_DL, X86_REG_BL,
     X86_REG_AH, X86_REG_CH, X86_REG_DH, X86_REG_BH,
-    X86_REG_FS,
+    X86_REG_CS, X86_REG_DS, X86_REG_ES, X86_REG_SS, X86_REG_FS,
     X86_REG_ST0, X86_REG_ST1, X86_REG_ST2, X86_REG_ST3,
     X86_REG_ST4, X86_REG_ST5, X86_REG_ST6, X86_REG_ST7,
     X86_REG_XMM0, X86_REG_XMM1, X86_REG_XMM2, X86_REG_XMM3,
@@ -78,12 +78,15 @@ SZ_TYPE = {1: 'uint8_t', 2: 'uint16_t', 4: 'uint32_t'}
 SZ_BITS = {1: '8', 2: '16', 4: '32'}
 
 
+FLAT_SEGS = {0, X86_REG_CS, X86_REG_DS, X86_REG_ES, X86_REG_SS}
+
+
 def fmt_ea(op):
     m = op.mem
     parts = []
     if m.segment == X86_REG_FS:
         parts.append('c->fs_base')
-    elif m.segment != 0:
+    elif m.segment not in FLAT_SEGS:
         return None
     if m.base != 0:
         if m.base not in REG32:
@@ -222,6 +225,8 @@ class Lifter:
                     progressed = True
                     cur = insn.address + insn.size
                     mn = insn.mnemonic
+                    if mn.startswith('notrack '):
+                        mn = mn[8:]
                     if mn in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
                         ended = True
                         break
@@ -271,6 +276,8 @@ class Lifter:
                 insn = insn_map[cur]
                 blk.append(insn)
                 mn = insn.mnemonic
+                if mn.startswith('notrack '):
+                    mn = mn[8:]
                 if mn in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt', 'jmp') or                    mn in JCC_COND or mn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz'):
                     break
                 cur = insn.address + insn.size
@@ -735,9 +742,11 @@ class Lifter:
             self.cold_mnemonics[mn] += 1
             return f'    ra2_exec_cold(c, 0x{va:08x}u); /* {mn} {insn.op_str} */'
 
-        # Strip lock prefix
+        # Strip lock / notrack prefixes
         if mn.startswith('lock '):
             mn = mn[5:]
+        if mn.startswith('notrack '):
+            mn = mn[8:]
 
         # NOPs
         if mn in ('nop', 'data16'):
@@ -1224,7 +1233,7 @@ class Lifter:
                 tgt = op.imm & 0xFFFFFFFF
                 self.stats['lifted'] += 1
                 return f'    push32(c, 0x{nxt:08x}u); ra2_dispatch_call(c, 0x{tgt:08x}u);'
-            if op.type == X86_OP_MEM and op.mem.base == 0 and op.mem.index == 0 and op.mem.segment == 0:
+            if op.type == X86_OP_MEM and op.mem.base == 0 and op.mem.index == 0 and op.mem.segment in FLAT_SEGS:
                 disp = op.mem.disp & 0xFFFFFFFF
                 if disp in self.iat_map:
                     dll, sym = self.iat_map[disp]
@@ -1244,7 +1253,7 @@ class Lifter:
                 if tgt in local_labels:
                     return f'    goto L_{tgt:08x};'
                 return f'    ra2_dispatch_jmp(c, 0x{tgt:08x}u); return;'
-            if op.type == X86_OP_MEM and op.mem.base == 0 and op.mem.index == 0 and op.mem.segment == 0:
+            if op.type == X86_OP_MEM and op.mem.base == 0 and op.mem.index == 0 and op.mem.segment in FLAT_SEGS:
                 disp = op.mem.disp & 0xFFFFFFFF
                 if disp in self.iat_map:
                     dll, sym = self.iat_map[disp]
