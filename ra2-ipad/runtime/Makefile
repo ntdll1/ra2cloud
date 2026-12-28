@@ -53,7 +53,7 @@ endif
 
 RUNNER := $(OUT_DIR)/ra2_aot_runner
 
-.PHONY: all softfloat test test-aarch64 clean release
+.PHONY: all softfloat test test-aarch64 clean release ctx-test ctx-test-aarch64
 
 # Release: runtime at -O2 (default already), quiet logs unless RA2_LOG is set.
 release:
@@ -90,3 +90,16 @@ test-aarch64:
 
 clean:
 	rm -rf ../bin/obj-x86_64 ../bin/obj-aarch64 ../bin/ra2_aot_runner ../bin/aarch64
+
+# Context-switch tests. Outputs go to /tmp so the repository stays clean.
+CTX_TEST_DIR ?= /tmp/ra2-ctx-test
+
+ctx-test:
+	mkdir -p $(CTX_TEST_DIR)
+	gcc -std=c11 -O2 -Wall -Wextra -I. tests/test_ra2_ctx.c tests/test_ra2_ctx_regs_x86_64.S ra2_ctx_ucontext.c -o $(CTX_TEST_DIR)/test_ra2_ctx_x86_64
+	$(CTX_TEST_DIR)/test_ra2_ctx_x86_64
+
+ctx-test-aarch64:
+	mkdir -p $(CTX_TEST_DIR)
+	aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -DRA2_CTX_ASM -I. tests/test_ra2_ctx.c tests/test_ra2_ctx_regs_aarch64.S ra2_ctx_aarch64.S -o $(CTX_TEST_DIR)/test_ra2_ctx_aarch64
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(CTX_TEST_DIR)/test_ra2_ctx_aarch64
