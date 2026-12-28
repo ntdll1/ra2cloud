@@ -394,9 +394,12 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
                     return
                 # Canonical field is "stats_dmp" (docs/ARCHITECTURE.md, docker/http_bridge.py).
                 # The legacy "stats.dmp" key is still accepted, with a warning.
+                stats_field = None
                 if "stats_dmp" in data:
                     stats_b64 = data.get("stats_dmp") or ""
+                    stats_field = "stats_dmp"
                 elif "stats.dmp" in data:
+                    stats_field = "stats.dmp"
                     stats_b64 = data.get("stats.dmp") or ""
                     print(f"[{time.strftime('%H:%M:%S')}] WARNING job_id={job_id}: legacy field "
                           f"'stats.dmp' used in /api/done; send 'stats_dmp' instead", flush=True)
@@ -416,6 +419,7 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
                 state.results[job_id] = {
                     "rc": rc,
                     "stats_len": len(stats_bytes),
+                    "stats_field": stats_field,
                     "ok": ok,
                     "reason": reason,
                 }

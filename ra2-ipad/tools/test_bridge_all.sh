@@ -1,0 +1,14 @@
+#!/bin/sh
+# One-command regression for /api/done on both sides of the bridge.
+#   1. docker/http_bridge.py: stats_dmp / legacy stats.dmp / empty stats (fake Redis)
+#   2. runtime/ra2_bridge_client.c against mock_lobby_harness.py
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+rc=0
+echo "== http_bridge.py /api/done =="
+PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/docker/test_http_bridge_done.py" || rc=1
+echo "== ra2_bridge_client.c vs mock_lobby_harness.py =="
+PYTHONDONTWRITEBYTECODE=1 python3 "$HERE/test_bridge_done.py" || rc=1
+if [ "$rc" -eq 0 ]; then echo "bridge regression: PASS"; else echo "bridge regression: FAIL"; fi
+exit "$rc"

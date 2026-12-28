@@ -183,7 +183,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "invalid JSON"})
                 return
             rc = int(data.get("rc", 0))
-            stats_b64 = (data.get("stats_dmp") or "").strip()
+            # Canonical field is "stats_dmp". Older clients (early ra2_bridge_client.c
+            # builds) sent "stats.dmp"; accept it so their match results are not lost.
+            if data.get("stats_dmp"):
+                stats_b64 = str(data.get("stats_dmp")).strip()
+            elif data.get("stats.dmp"):
+                stats_b64 = str(data.get("stats.dmp")).strip()
+                log(f"WARNING job_id={job_id}: legacy field 'stats.dmp' used in /api/done; send 'stats_dmp' instead")
+            else:
+                stats_b64 = ""
+            if not stats_b64:
+                log(f"WARNING job_id={job_id}: /api/done without stats.dmp content (rc={data.get('rc', 0)})")
             lines = [f"rc={rc}"]
             if stats_b64:
                 lines.append(f"stats.dmp={stats_b64}")
