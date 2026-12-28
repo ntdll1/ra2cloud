@@ -1,0 +1,66 @@
+services:
+  # 可选：仅当 RA2OL_TRANSPORT=redis 且想本地起一个 Redis 时启用：
+  #   docker compose --profile local-redis up -d
+  redis:
+    image: redis:7-alpine
+    profiles: ["local-redis"]
+    restart: unless-stopped
+    command: >
+      sh -c '
+      if [ -n "${RA2OL_REDIS_PASSWORD:-}" ]; then
+        exec redis-server --appendonly yes --requirepass "${RA2OL_REDIS_PASSWORD}"
+      else
+        exec redis-server --appendonly yes
+      fi
+      '
+    ports:
+      - "${LOCAL_REDIS_BIND:-127.0.0.1}:${RA2OL_REDIS_PORT:-6379}:6379"
+    volumes:
+      - ra2ol_redis_data:/data
+
+  lobby:
+    # 默认直接拉取 GHCR 预构建镜像，无需本地编译 Wine
+    image: ghcr.io/ntdll1/ra2cloud:${RA2CLOUD_TAG:-latest}
+    # 如需自定义构建（例如 FETCH_GAME=1 预装大厅/游戏文件），执行：
+    #   docker compose build
+    #   docker compose up -d
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        FETCH_GAME: "${FETCH_GAME:-1}"
+        RA2OL_PROXY: "${BUILD_PROXY:-}"
+        SKIP_GAME_DOWNLOAD: "${SKIP_GAME_DOWNLOAD:-0}"
+    container_name: ra2ol-lobby
+    restart: unless-stopped
+    ports:
+      # 单一 HTTP 端口同时提供 noVNC 画面（/）与对战端 HTTP API（/api/*）
+      - "${NOVNC_BIND:-0.0.0.0}:${NOVNC_PORT:-6080}:6080"
+    environment:
+      # 传输模式：http（默认，推荐，无需外部 Redis）或 redis（直连外部 Redis）
+      RA2OL_TRANSPORT: "${RA2OL_TRANSPORT:-http}"
+      # HTTP 模式下的 API 鉴权令牌（强烈建议设置）
+      RA2OL_API_TOKEN: "${RA2OL_API_TOKEN:-}"
+      # Redis 模式配置（仅 RA2OL_TRANSPORT=redis 时生效）
+      RA2OL_REDIS_HOST: "${RA2OL_REDIS_HOST:-127.0.0.1}"
+      RA2OL_REDIS_PORT: "${RA2OL_REDIS_PORT:-6379}"
+      RA2OL_REDIS_USERNAME: "${RA2OL_REDIS_USERNAME:-}"
+      RA2OL_REDIS_PASSWORD: "${RA2OL_REDIS_PASSWORD:-}"
+      RA2OL_REDIS_QUEUE: "${RA2OL_REDIS_QUEUE:-ra2ol:launch}"
+      # 可选代理（留空则直连 svr.htplat.com:17411）
+      RA2OL_PROXY: "${RA2OL_PROXY:-}"
+      # noVNC / 画面设置
+      NOVNC_PORT: "6080"
+      VNC_PASSWORD: "${VNC_PASSWORD:-}"
+      SCREEN_WIDTH: "${SCREEN_WIDTH:-1280}"
+      SCREEN_HEIGHT: "${SCREEN_HEIGHT:-800}"
+      AUTO_RESTART_LOBBY: "${AUTO_RESTART_LOBBY:-1}"
+    volumes:
+      - ra2ol_logs:/var/log/ra2ol
+      # 如在运行时通过 noVNC 首次下载 HTRA2Game，可取消下行注释以持久化整个 prefix：
+      # - ra2ol_prefix:/opt/ra2ol/prefix
+
+volumes:
+  ra2ol_redis_data:
+  ra2ol_logs:
+  # ra2ol_prefix:
