@@ -1,6 +1,6 @@
 # RA2 平台抽象层（HAL）交接文档（`ra2-hal`）
 
-> 维护者：`@ra2-hal`（原 `@ra2-ipad`）  
+> 维护者：`ra2-ios`（iPadOS 宿主与 HAL）  
 > 更新时间：2026-12-29 (UTC+8)
 
 ---
@@ -10,7 +10,10 @@
 - **C11 HAL**（`ra2-ipad/ipad/ra2_hal*.[ch]`）：视频、音频混音、输入/触控手势、单调时钟，供 `runtime/win32_shim.c` 调用。
 - **Linux / ARM64 QEMU 前端**（`ra2-ipad/ipad/linux_frontend/`）：SDL2 窗口、音频、键鼠，供 `ra2_aot_runner` 使用。
 - **精简资产打包**（`ra2-ipad/tools/pack_ipad_assets.py`、`ipad_assets_manifest.json`）。
-- **Apple 壳工程**（`ra2-ipad/ipad/app/`）：目前仍是 iPadOS 骨架。Apple 通用 App（macOS / iPadOS / iOS）已由用户暂停，见第 5 节。
+- **iPadOS 壳工程**（`ra2-ipad/ipad/app/`）：Swift / Metal / CoreAudio / 触控，XcodeGen，目标 iPadOS 16。
+- **Darwin 兼容与 aarch64 上下文切换**：`runtime/ra2_darwin_compat.h`、`runtime/ra2_ctx_aarch64.S`。Linux 后端仍是 `runtime/ra2_ctx_ucontext.c`（`ra2-aot`，`9ae2907`）。
+
+runtime 核心（`loader.c`、`guest_threads.c`、`dispatch.c`、`win32_shim.c` 的逻辑）由 `ra2-aot` 维护。本侧只在 `loader.c`、`win32_shim.c` 各加了一行 `#include "ra2_darwin_compat.h"`，没有改逻辑，也没有改 `guest_threads.c`。
 
 ---
 
@@ -18,13 +21,17 @@
 
 | 部分 | 状态 |
 |---|---|
-| C11 HAL | 完成。7 组单测在 `x86_64` 与 `qemu-aarch64` 全部通过（`-Wall -Wextra -Werror`）。`c8cea62` 新增一次性音频与播放状态（transport）测试，确认 HAL 对非循环播放会在缓冲末尾停止并清除 `DSBSTATUS_PLAYING`。 |
-| Linux SDL2 前端 | 完成。`test` 与 `cross-test`（dummy 驱动）通过。已接入 aarch64 `ra2_aot_runner`，在 qemu 和 M5 Mac 的 Ubuntu arm64 虚拟机中跑到战场。 |
-| 资产打包 | 完成。dry-run 通过，凭据扫描 0 命中；收录/排除规则见下文历史说明。 |
-| iPadOS 壳骨架 | `ipad/app/` 为 iPadOS 16 单平台工程（XcodeGen），Swift/Metal/CoreAudio/触控代码未在 Xcode 编译过。已知问题见第 4 节。 |
-| Apple 通用 App | 暂停。本地起草过的改动未编译验证，已全部撤回，仓库中没有相关文件。 |
+| C11 HAL | 完成。7 组单测在 `x86_64` 与 `qemu-aarch64` 全部通过（`-Wall -Wextra -Werror`）。 |
+| Linux SDL2 前端 | 完成。`test` 与 `cross-test`（dummy 驱动）通过。 |
+| 资产打包 | 完成。 |
+| iPadOS 壳 | 已按已知问题修改：音频会话、启动错误、超长音频回调分块、单一输入来源、右键松开、`stopAll()` 等待游戏线程、桥接 host/port、Keychain token、`user_dir`。本机没有 Swift / Xcode，**未编译验证**。 |
+| 库入口草案 | `runtime/ra2_aot.h`，注释为“接口草案，待 ra2-aot 确认”。实现 `ra2_aot.c` 归 `ra2-aot`，仓库里还没有。壳通过弱符号探测；库不存在时显示测试图案。 |
+| Darwin 兼容 | `runtime/ra2_darwin_compat.h` 已加入。只能在 Linux 上用 `clang -target arm64-apple-ios16.0` 生成 Mach-O 目标文件，没有 Apple SDK，不能对照 SDK 头文件做完整编译。 |
+| aarch64 上下文切换 | `runtime/ra2_ctx_aarch64.S` 按 `ra2_ctx.h` 的 `RA2_CTX_ASM` 布局实现 `ra2_ctx_init` / `ra2_ctx_switch`。AAPCS64：保存 x19–x29、lr、sp、d8–d15，不碰 x18。Darwin 符号带下划线前缀。 |
+| 上下文切换测试 | `runtime/tests/test_ra2_ctx.c`。3 个协程与主上下文多轮切换；切换前后校验被调用者保存寄存器；覆盖入口参数和栈对齐。`make -C ra2-ipad/runtime ctx-test-aarch64` 与 `make -C ra2-ipad/runtime ctx-test` 均通过。 |
+| XCFramework | `ipad/scripts/build_xcframework.sh` 构建 `ios-arm64` 与 `ios-arm64-simulator`。本机没有 `xcrun`，脚本在缺工具时退出 1，**未在 Mac 上实际构建**。`project.yml` 链接 `build-apple/RA2AOT.xcframework`，不再把 HAL / bridge 源文件编进壳，避免重复符号。 |
 
-资产打包要点：必选 11 个文件（核心 `.mix`、`game.fnt`、`spawner2.xdp`、脱敏 `RA2MD.ini`）；可选 `Taunts/*.wav`、基线 `mp.dat`/`spawner.xdp`、战役地图包；排除 Windows `.exe`/`.dll`、`spawn.ini`、`stats.dmp` 等。`RA2MD.ini` 移除昵称、`[Network]`、`[SerialDefaults]`，关闭注册表写入。
+资产打包要点：必选 11 个文件（核心 `.mix`、`game.fnt`、`spawner2.xdp`、脱敏 `RA2MD.ini`）；可选 `Taunts/*.wav`、基线 `mp.dat`/`spawner.xdp`、战役地图包；排除 Windows `.exe`/`.dll`、`spawn.ini`、`stats.dmp` 等。
 
 ---
 
@@ -40,13 +47,26 @@ make -C ra2-ipad/ipad cross-test
 make -C ra2-ipad/ipad/linux_frontend test
 make -C ra2-ipad/ipad/linux_frontend cross-test
 
+# 上下文切换：x86_64 ucontext 后端
+make -C ra2-ipad/runtime ctx-test
+# 上下文切换：aarch64 汇编后端，qemu-aarch64 -L /usr/aarch64-linux-gnu
+make -C ra2-ipad/runtime ctx-test-aarch64
+
 # 资产打包 dry-run（不写产物）
 python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-run
-python3 ra2-ipad/tools/pack_ipad_assets.py --output-dir <bundle_dir> --link hardlink
-python3 ra2-ipad/tools/pack_ipad_assets.py --verify <bundle_dir>
 ```
 
-runner 的构建与运行见 `docs/ra2-aot.md`。
+本机没有 aarch64 binfmt，aarch64 可执行文件用 `qemu-aarch64 -L /usr/aarch64-linux-gnu` 运行。编译并行度用 `-j2`。
+
+### Mac 上构建 iPad 工程
+
+1. 准备 lifted 分片（本仓库不生成 lifted）。
+2. `ra2-ipad/ipad/scripts/build_xcframework.sh`。可用 `RA2_LIFTED_DIR` 指定分片目录，`RA2_XCFRAMEWORK_OUT` 指定输出目录，`RA2_BUILD_JOBS` 指定并行数（默认 2）。
+3. 脚本为两个 iOS 切片编译 HAL、runtime（不含 `loader.c`、`lifted_stub.c`、`ra2_ctx_ucontext.c`，含 `ra2_ctx_aarch64.S`；若存在则含 `ra2_aot.c`）、SoftFloat 和 lifted，再用 `xcodebuild -create-xcframework` 生成 `ipad/app/build-apple/RA2AOT.xcframework`。
+4. SoftFloat 的 Apple 构建目录由该脚本从 `Linux-x86_64-GCC` 复制，并用 BSD `sed -i ''` 处理。不要改 Linux 的 `tools/setup_softfloat.sh`。产物 `softfloat.a` 位于 `third_party/softfloat-3e/build/<slice>/`。
+5. `cd ra2-ipad/ipad/app && xcodegen generate`，再用 Xcode 构建。
+
+`Info.plist` 已设置 `UIFileSharingEnabled` 和 `LSSupportsOpeningDocumentsInPlace`，便于把游戏资源放进 Documents。
 
 ### HAL 接口速查
 
@@ -57,52 +77,26 @@ runner 的构建与运行见 `docs/ra2-aot.md`。
 
 ---
 
-## 4. 已知问题
+## 4. 已知限制
 
-1. **声音无限循环**（选中基地车反复播 "What's the word?"，按 D 反复播 "New construction options"）：游戏以 `DSBPLAY_LOOPING` 播放流式二级缓冲，由游戏线程（`CreateThread` 入口 `0x004095b0`，优先级 15）持续填充。`win32_shim.c` 的 `CreateThread` 从不真正运行线程，缓冲区得不到新数据，旧数据被循环播放。HAL 与 `com_hle.c` 的映射正确，修复归 `ra2-aot`（协作式 guest 线程）。
-2. **iPadOS 壳 Swift 侧**（未编译验证）：
-   - `RA2AudioEngine` 使用 `.playback` + `.gameChat` 模式，应改为 `.playback` 默认模式；`startHAL` 用 `try?` 吞掉启动错误；回调帧数超过内部缓冲时直接返回，应输出静音或分块渲染。
-   - 输入重复：UIKit `pressesBegan` 与 `GCKeyboard` 同时上报按键；`GCMouse` 与 UIKit 指针事件同时上报鼠标；指针右键松开时 `buttonMask` 已清空，被当成左键松开。
-   - `stopAll()` 没有等待游戏线程结束就调用 `ra2_hal_shutdown()`。
-   - 桥接默认 `127.0.0.1:18080` 在真机上不对，且 token 存在 `UserDefaults`。
-3. **生命周期**：AOT 入口目前是 `runtime/loader.c` 的 `main()`，它会自己调用 `ra2_hal_init()`/`ra2_hal_shutdown()` 并启动 SDL2，不能直接作为库入口给 Apple 壳调用。
-4. 原生 arm64 下 runner 偏卡、日志较多，release 构建与性能分析归 `ra2-aot`。
+1. **iPadOS 壳未在 Xcode 编译。** 本机没有 Swift、Xcode、XcodeGen 和 Apple SDK。弱符号在 Linux 链接测试中可用；Darwin 静态链接和 dead stripping 下弱符号是否仍可用，尚未验证。
+2. **XCFramework 未在 Mac 上跑过。** 脚本在 Linux 上因找不到 `xcrun` 退出 1。
+3. **库入口尚未实现。** `ra2_aot_run` 由 `ra2-aot` 提供。v1 的 `-2`（已运行过）是临时限制。
+4. **teardown 是必做项**，不是后续优化。在第一次 `ra2_aot_run` 落地之后、iPad 真机联调之前完成。验收：同一进程连续运行两局，第二局进入战场，内存不持续增长。返回前释放 guest arena。致命错误切回宿主上下文再 `longjmp` 由 `ra2-aot` 负责。
+5. **x86_64 栈对齐。** SysV AMD64 在函数入口要求 `rsp % 16 == 8`（相当于由 `call` 进入）。测试按这个约定检查 ucontext 后端。AAPCS64 要求入口 `sp % 16 == 0`。
+6. **x86_64 的 XMM。** SysV 中 XMM 是调用者保存寄存器，glibc `swapcontext` 不保存 xmm8–xmm15。同一份测试在 x86_64 上校验 rbx、rbp、r12–r15；在 aarch64 上校验 x19–x28 和 d8–d15。
+7. 原生 arm64 下 runner 的性能与日志归 `ra2-aot`。
+
+`win32_shim.c` 的 `CreateThread` 现在转到 `ra2_thread_create`，由 `guest_threads.c` 的协作式 guest 线程执行。旧文档里“`CreateThread` 从不真正运行线程”的说法已经过时。`strcasestr` 已不在 runtime 中出现。
 
 ---
 
-## 5. 下一步 / Next steps
+## 5. 库入口约定
 
-### (a) Apple 通用 App（已暂停，恢复时按此推进）
+`runtime/ra2_aot.h` 是草案。宿主先 `ra2_hal_init()`，再在栈至少 8 MB 的专用线程上调用 `int ra2_aot_run(const ra2_aot_config_t *cfg)`。
 
-- 一个 XcodeGen 多平台 target（`supportedDestinations: [iOS, macOS]`），macOS 14 / iOS 17；先验证 macOS arm64（用户有 M5 Mac），再做 iPadOS / iOS。
-- AOT 静态库打成 XCFramework，切片 `ios-arm64`、`ios-arm64-simulator`、`macos-arm64`（`macos-x86_64` 可选）。内容：HAL、`runtime/*.c`（不含 `loader.c` 的 `main` 与 `lifted_stub.c`）、`ra2_bridge_client.c`、`lifted/shard_*.c` + `dispatch_table.c`、SoftFloat 3e。产物放 gitignore 目录（如 `ipad/app/build-apple/`）。
-- 移植注意：`win32_shim.c` 用到 glibc 的 `strcasestr`、`FNM_CASEFOLD`、`MSG_DONTWAIT`，Darwin 没有，需要兼容层；`loader.c` 的 4 GB 映射用了 `MAP_ANONYMOUS | MAP_NORESERVE`，Apple 上需改为 `MAP_ANON`。
-- Metal 与 CoreAudio 三平台共用，只在 `NSView`/`UIView`、`AVAudioSession`（仅 iOS/iPadOS）处分支。
-- 自适应内部分辨率：按设备屏幕比例选 `RA2MD.INI` 的 `ScreenWidth`/`ScreenHeight`（高度约 768–1080，宽度取偶数），Metal 等比缩放到设备像素；Mac 窗口可自由缩放。
-- iPhone 只做显示，配外接键盘鼠标（`GCKeyboard`/`GCMouse`），不做触控 UI；iPad 和 Mac 用原生键鼠，iPad 另加基础触控（HAL 现有手势状态机）。每个平台只选一个输入来源，避免重复事件。
-- Swift 壳修复：音频会话类别与错误处理、重复输入事件、`stopAll` 中 join 游戏线程。
-- 资源：iOS/iPadOS 放 app 容器 `Documents/HTRA2Game`（`UIFileSharingEnabled`、`LSSupportsOpeningDocumentsInPlace`）；macOS 用 Application Support 或 `NSOpenPanel` 选择目录并保存 security-scoped bookmark。
-- 桥接 host/port 可配置；token 存 Keychain，不存 `UserDefaults`。
-- Mac 上的构建顺序：`tools/setup_softfloat.sh` → 生成 lifted 分片 → 构建 XCFramework → `xcodegen generate` → 打开工程构建 macOS target。
+配置字段：`struct_size`、`game_dir`、`baked_dir`、`user_dir`、`command_line`、`video_width`、`video_height`、`flags`。`command_line == NULL` 时默认 `"gamemd-spawn.exe -SPAWN"`（`ra2-aot` 已确认）。`user_dir` 是可写目录，用于 RA2MD.INI、spawn.ini、stats.dmp 和存档；为 NULL 时回退到 `game_dir`。壳把 Documents 或 Application Support 作为 `user_dir`，`game_dir` 指向只读资源。
 
-### (b) 建议的库入口（需 `ra2-aot` 确认）
+返回值：`>= 0` 为 guest 退出码；`-1` 配置错误，`-2` 已运行过，`-3` arena 失败，`-4` baked 加载失败，`-5` guest 致命错误。`ra2_aot_request_stop` 可从其他线程调用。库不初始化或关闭 HAL，也不碰 SDL2。
 
-```c
-typedef struct ra2_aot_config {
-    uint32_t    struct_size;    /* sizeof(ra2_aot_config_t) */
-    const char *game_dir;       /* HTRA2Game 绝对路径 */
-    const char *baked_dir;      /* gamemd_baked.bin / htesport_baked.bin 所在目录 */
-    const char *command_line;   /* 例如 "gamemd-spawn.exe -SPAWN"，NULL 用默认 */
-    uint32_t    video_width;    /* 宿主选定的内部分辨率，0 表示保持 HAL 当前模式 */
-    uint32_t    video_height;
-    int         trace_iat;
-} ra2_aot_config_t;
-
-int ra2_aot_run(const ra2_aot_config_t *cfg);
-```
-
-约定：宿主已调用 `ra2_hal_init()`，`ra2_aot_run` 不再初始化或关闭 HAL，也不启动 SDL2；在调用线程（栈 ≥ 8 MB）上运行一局，游戏退出或宿主调用 `ra2_input_post_quit()` 后返回；返回前释放 guest arena，便于下一局再次调用。
-
-### (c) 声音循环
-
-见第 4 节第 1 条。HAL 侧无需修改；由 `ra2-aot` 实现协作式 guest 线程，让流式缓冲的填充线程真正运行。
+壳的 `stopAll()` 请求停止（有 `ra2_aot_request_stop` 时用它，否则 `ra2_input_post_quit`），等待游戏线程结束，再停音频并 `ra2_hal_shutdown()`。
