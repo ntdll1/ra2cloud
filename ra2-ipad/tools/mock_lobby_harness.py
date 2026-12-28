@@ -202,6 +202,9 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
             if not self._auth_ok():
                 self._send_json(401, {"error": "unauthorized"})
                 return
+            if parsed.path == "/api/results":
+                self._send_json(200, {"results": state.results})
+                return
             if parsed.path == "/api/launch":
                 qs = parse_qs(parsed.query)
                 timeout = min(max(float(qs.get("timeout", ["25"])[0]), 0.1), 60.0)
@@ -233,15 +236,42 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
                 except Exception as e:
                     self._send_json(400, {"error": f"bad_json: {e}"})
                     return
-                stats_b64 = data.get("stats.dmp", "")
-                stats_bytes = base64.b64decode(stats_b64) if stats_b64 else b""
+                # Canonical field is "stats_dmp" (docs/ARCHITECTURE.md, docker/http_bridge.py).
+                # The legacy "stats.dmp" key is still accepted, with a warning.
+                if "stats_dmp" in data:
+                    stats_b64 = data.get("stats_dmp") or ""
+                elif "stats.dmp" in data:
+                    stats_b64 = data.get("stats.dmp") or ""
+                    print(f"[{time.strftime('%H:%M:%S')}] WARNING job_id={job_id}: legacy field "
+                          f"'stats.dmp' used in /api/done; send 'stats_dmp' instead", flush=True)
+                else:
+                    stats_b64 = ""
+                try:
+                    stats_bytes = base64.b64decode(stats_b64) if stats_b64 else b""
+                except Exception:
+                    stats_bytes = b""
+                rc = data.get("rc")
+                ok = bool(stats_bytes) and rc in (0, "0", None)
+                reason = None
+                if not stats_bytes:
+                    reason = "missing_or_empty_stats"
+                elif not ok:
+                    reason = f"nonzero_rc:{rc}"
                 state.results[job_id] = {
-                    "rc": data.get("rc"),
+                    "rc": rc,
                     "stats_len": len(stats_bytes),
+                    "ok": ok,
+                    "reason": reason,
                 }
+                if not ok:
+                    print(f"[{time.strftime('%H:%M:%S')}] RESULT FAIL job_id={job_id} rc={rc} "
+                          f"stats_len={len(stats_bytes)} reason={reason}", flush=True)
                 if job_id in state.done_events:
                     state.done_events[job_id].set()
-                self._send_json(200, {"ok": True, "job_id": job_id, "stats_len": len(stats_bytes)})
+                # Transport succeeded (HTTP 200, same as the real bridge); the match
+                # outcome is recorded in state.results and exposed via /api/results.
+                self._send_json(200, {"ok": True, "job_id": job_id, "stats_len": len(stats_bytes),
+                                      "result_ok": ok})
                 return
             self._send_json(404, {"error": "not_found"})
 

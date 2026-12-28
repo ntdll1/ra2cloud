@@ -1,4 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+/* Expose SO_NOSIGPIPE, which is hidden under a strict POSIX feature macro. */
+#define _DARWIN_C_SOURCE 1
+#endif
 #include "ra2_bridge_client.h"
 
 #include <arpa/inet.h>
@@ -93,6 +97,13 @@ static int tcp_connect(const char *host, int port) {
     for (struct addrinfo *p = res; p; p = p->ai_next) {
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+        /* Darwin has no MSG_NOSIGNAL: suppress SIGPIPE per socket instead. */
+        {
+            int one = 1;
+            (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        }
+#endif
         if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
         close(fd);
         fd = -1;
@@ -101,11 +112,18 @@ static int tcp_connect(const char *host, int port) {
     return fd;
 }
 
+/* A peer that closes early must not kill the process with SIGPIPE. */
+#if defined(MSG_NOSIGNAL)
+#define RA2_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define RA2_SEND_FLAGS 0
+#endif
+
 static int send_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, p + sent, len - sent, 0);
+        ssize_t n = send(fd, p + sent, len - sent, RA2_SEND_FLAGS);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             return -1;
@@ -338,6 +356,7 @@ int ra2_bridge_post_done(
 
     char *stats_b64 = NULL;
     size_t stats_b64_len = 0;
+    int have_stats = 0;
 
     char stats_path[1024];
     snprintf(stats_path, sizeof(stats_path), "%s/stats.dmp", game_dir);
@@ -351,6 +370,7 @@ int ra2_bridge_post_done(
             if (raw) {
                 if (fread(raw, 1, (size_t)sz, f) == (size_t)sz) {
                     stats_b64 = b64_encode(raw, (size_t)sz, &stats_b64_len);
+                    have_stats = (stats_b64 != NULL && stats_b64_len > 0);
                 }
                 free(raw);
             }
@@ -364,8 +384,9 @@ int ra2_bridge_post_done(
         free(stats_b64);
         return -1;
     }
+    /* Field name follows docs/ARCHITECTURE.md and docker/http_bridge.py. */
     int jlen = snprintf(json_body, json_cap,
-        "{\"rc\":%d,\"stats.dmp\":\"%s\"}",
+        "{\"rc\":%d,\"stats_dmp\":\"%s\"}",
         exit_code, stats_b64 ? stats_b64 : "");
     free(stats_b64);
 
@@ -378,5 +399,6 @@ int ra2_bridge_post_done(
     int rc = http_request(cfg, "POST", path, json_body, (size_t)jlen, &status, &resp, &resp_len);
     free(json_body);
     free(resp);
-    return (rc == 0 && status == 200) ? 0 : -1;
+    if (rc != 0 || status != 200) return RA2_BRIDGE_ERR;
+    return have_stats ? RA2_BRIDGE_OK : RA2_BRIDGE_NO_STATS;
 }

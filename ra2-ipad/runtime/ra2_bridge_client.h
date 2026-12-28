@@ -32,10 +32,16 @@ int ra2_bridge_poll_launch(
     const char *game_dir,
     ra2_launch_job_t *out_job);
 
+/* Return codes of ra2_bridge_post_done(). */
+#define RA2_BRIDGE_OK        0   /* HTTP 200 and a non-empty stats.dmp was sent */
+#define RA2_BRIDGE_ERR      -1   /* transport / HTTP / IO error */
+#define RA2_BRIDGE_NO_STATS -2   /* HTTP 200, but stats.dmp was missing or empty */
+
 /*
  * Report match completion via POST /api/done/<job_id>.
- * Reads <game_dir>/stats.dmp if present and sends base64-encoded payload.
- * Returns 0 on HTTP 200 OK, -1 on error.
+ * Reads <game_dir>/stats.dmp if present and sends it base64-encoded in the
+ * JSON field "stats_dmp".
+ * Returns RA2_BRIDGE_OK, RA2_BRIDGE_ERR or RA2_BRIDGE_NO_STATS (see above).
  */
 int ra2_bridge_post_done(
     const ra2_bridge_cfg_t *cfg,
