@@ -10,6 +10,10 @@ final class RA2GameViewController: UIViewController {
     private let touchView = RA2TouchInputView(frame: .zero)
     private let statusLabel = UILabel()
     private let hudStack = UIStackView()
+    private let assetPanel = UIView()
+    private let assetTextView = UITextView()
+    private let assetRetryButton = UIButton(type: .system)
+    private var checkingAssets = false
 
     private let engineController: RA2EngineController
 
@@ -21,7 +25,7 @@ final class RA2GameViewController: UIViewController {
             host: bridgeHost,
             port: bridgePort,
             token: token,
-            gameDir: RA2EngineController.defaultGameDirectory()
+            userDir: RA2EngineController.defaultUserDirectory()
         )
         self.engineController = RA2EngineController(bridgeConfig: cfg)
         super.init(nibName: nil, bundle: nil)
@@ -41,8 +45,96 @@ final class RA2GameViewController: UIViewController {
         engineController.onStatusUpdate = { [weak self] text in
             self?.statusLabel.text = "  \(text)  "
         }
+        setupAssetPanel()
+        engineController.onAssetProblems = { [weak self] problems in
+            self?.showAssetProblems(problems)
+        }
         engineController.startHAL(width: 800, height: 600)
-        engineController.startBridgePolling()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        recheckAssets()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func appDidBecomeActive() {
+        if engineController.assetsBlocked && !checkingAssets {
+            recheckAssets()
+        }
+    }
+
+    @objc private func recheckAssets() {
+        guard !checkingAssets else { return }
+        checkingAssets = true
+        assetRetryButton.isEnabled = false
+        if !assetPanel.isHidden {
+            assetTextView.text = "正在检查游戏资产……"
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let problems = RA2Assets.validate()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.checkingAssets = false
+                self.assetRetryButton.isEnabled = true
+                self.engineController.setAssetProblems(problems)
+                self.showAssetProblems(problems)
+            }
+        }
+    }
+
+    private func setupAssetPanel() {
+        assetPanel.translatesAutoresizingMaskIntoConstraints = false
+        assetPanel.backgroundColor = UIColor.black.withAlphaComponent(0.92)
+        assetPanel.layer.cornerRadius = 12
+        assetPanel.isHidden = true
+        view.addSubview(assetPanel)
+
+        assetTextView.translatesAutoresizingMaskIntoConstraints = false
+        assetTextView.backgroundColor = .clear
+        assetTextView.textColor = .white
+        assetTextView.font = .systemFont(ofSize: 17)
+        assetTextView.isEditable = false
+        assetPanel.addSubview(assetTextView)
+
+        assetRetryButton.translatesAutoresizingMaskIntoConstraints = false
+        assetRetryButton.setTitle("重新检查", for: .normal)
+        assetRetryButton.titleLabel?.font = .boldSystemFont(ofSize: 17)
+        assetRetryButton.addTarget(self, action: #selector(recheckAssets), for: .touchUpInside)
+        assetPanel.addSubview(assetRetryButton)
+
+        NSLayoutConstraint.activate([
+            assetPanel.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+            assetPanel.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
+            assetPanel.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.72),
+            assetPanel.heightAnchor.constraint(equalTo: view.safeAreaLayoutGuide.heightAnchor, multiplier: 0.78),
+
+            assetTextView.topAnchor.constraint(equalTo: assetPanel.topAnchor, constant: 16),
+            assetTextView.leadingAnchor.constraint(equalTo: assetPanel.leadingAnchor, constant: 16),
+            assetTextView.trailingAnchor.constraint(equalTo: assetPanel.trailingAnchor, constant: -16),
+            assetTextView.bottomAnchor.constraint(equalTo: assetRetryButton.topAnchor, constant: -8),
+
+            assetRetryButton.centerXAnchor.constraint(equalTo: assetPanel.centerXAnchor),
+            assetRetryButton.bottomAnchor.constraint(equalTo: assetPanel.bottomAnchor, constant: -12),
+            assetRetryButton.heightAnchor.constraint(equalToConstant: 44)
+        ])
+    }
+
+    private func showAssetProblems(_ problems: [String]) {
+        if problems.isEmpty {
+            assetPanel.isHidden = true
+            return
+        }
+        let nl = "\n"
+        let lines = problems.map { "• " + $0 }.joined(separator: nl)
+        assetTextView.text = "无法启动游戏" + nl + nl + RA2Assets.importInstructions + nl + nl + lines
+        assetPanel.isHidden = false
+        view.bringSubviewToFront(assetPanel)
     }
 
     override func viewDidAppear(_ animated: Bool) {

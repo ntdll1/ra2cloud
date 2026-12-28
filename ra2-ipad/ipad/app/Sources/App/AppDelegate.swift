@@ -8,6 +8,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
+        // RA2GameViewController reports any directory creation errors in its UI.
+        _ = RA2Assets.prepareDirectories()
         let win = UIWindow(frame: UIScreen.main.bounds)
         // host/port from UserDefaults, token from Keychain (migrates any legacy
         // UserDefaults token and deletes it).

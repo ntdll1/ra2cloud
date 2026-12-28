@@ -1,6 +1,7 @@
 import Foundation
 
 /// Swift wrapper over @ra2's C HTTP bridge client (runtime/ra2_bridge_client.[ch]).
+/// Uses user_dir (Library/Application Support/RA2/) for all match files.
 /// Handles long-polling GET /api/launch for spawn.ini + mp.dat + spawner.xdp
 /// and reporting match completion via POST /api/done/<job_id> (with stats.dmp).
 final class RA2BridgeSession {
@@ -8,7 +9,7 @@ final class RA2BridgeSession {
         var host: String
         var port: Int32
         var token: String
-        var gameDir: String
+        var userDir: String
     }
 
     struct LaunchJob {
@@ -63,7 +64,7 @@ final class RA2BridgeSession {
             self.notify(.reporting, "Posting stats for job \(jobId)")
             var cCfg = self.makeCConfig()
             let rc = jobId.withCString { jid in
-                self.config.gameDir.withCString { gdir in
+                self.config.userDir.withCString { gdir in
                     ra2_bridge_post_done(&cCfg, jid, exitCode, gdir)
                 }
             }
@@ -80,7 +81,7 @@ final class RA2BridgeSession {
         var cCfg = makeCConfig()
         var cJob = ra2_launch_job_t()
 
-        let rc = config.gameDir.withCString { gdir in
+        let rc = config.userDir.withCString { gdir in
             ra2_bridge_poll_launch(&cCfg, timeoutSec, gdir, &cJob)
         }
 

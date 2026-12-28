@@ -35,6 +35,18 @@ final class RA2EngineController {
     var aotEntryPoint: AOTEntryPoint?
 
     var onStatusUpdate: ((String) -> Void)?
+    var onAssetProblems: (([String]) -> Void)?
+    private(set) var assetsBlocked = true
+
+    /// Called on the main thread. Bridge polling starts only after assets pass validation.
+    func setAssetProblems(_ problems: [String]) {
+        assetsBlocked = !problems.isEmpty
+        if assetsBlocked {
+            bridge.stopPolling()
+        } else {
+            bridge.startPolling()
+        }
+    }
 
     init(bridgeConfig: RA2BridgeSession.Config) {
         self.bridge = RA2BridgeSession(config: bridgeConfig)
@@ -74,6 +86,7 @@ final class RA2EngineController {
     }
 
     func startBridgePolling() {
+        guard !assetsBlocked else { return }
         bridge.startPolling()
     }
 
@@ -83,11 +96,11 @@ final class RA2EngineController {
             host: host,
             port: port,
             token: token,
-            gameDir: RA2EngineController.defaultGameDirectory()
+            userDir: RA2EngineController.defaultUserDirectory()
         )
         bridge.updateConfig(cfg)
         bridge.stopPolling()
-        bridge.startPolling()
+        startBridgePolling()
     }
 
     /// Stops the bridge, asks the game to stop, waits until the engine thread has
@@ -123,6 +136,15 @@ final class RA2EngineController {
     }
 
     private func launchMatch(job: RA2BridgeSession.LaunchJob) {
+        let problems = RA2Assets.validate()
+        if !problems.isEmpty {
+            assetsBlocked = true
+            bridge.stopPolling()
+            onAssetProblems?(problems)
+            bridge.reportDone(jobId: job.jobId, exitCode: -1) { _ in }
+            return
+        }
+
         stateLock.lock()
         if engineRunning || stopRequested {
             stateLock.unlock()
@@ -227,22 +249,19 @@ final class RA2EngineController {
         }
     }
 
+    /// Read-only game assets.
     static func defaultGameDirectory() -> String {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = docs.appendingPathComponent("HTRA2Game", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.path
+        return RA2Assets.assetsURL.path
     }
 
+    /// Read-only baked images, stored alongside the game assets.
     static func defaultBakedDirectory() -> String {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = docs.appendingPathComponent("baked", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.path
+        return RA2Assets.assetsURL.path
     }
 
-    /// Writable directory: the app's Documents directory.
+    /// Writable directory excluded from iCloud backup.
+    /// Corresponds to ra2_aot_config_t.user_dir.
     static func defaultUserDirectory() -> String {
-        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
+        return RA2Assets.userURL.path
     }
 }

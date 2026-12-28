@@ -21,6 +21,7 @@ typedef struct {
 
 /*
  * Poll GET /api/launch?timeout=<timeout_sec>.
+ * On iPad, pass ra2_aot_config_t.user_dir as the directory argument.
  * Returns:
  *   1  = job received and files written into game_dir (spawn.ini, mp.dat, spawner.xdp)
  *   0  = 204 No Content (no job yet)
@@ -42,6 +43,7 @@ int ra2_bridge_poll_launch(
  * Reads <game_dir>/stats.dmp if present and sends it base64-encoded in the
  * JSON field "stats_dmp".
  * Returns RA2_BRIDGE_OK, RA2_BRIDGE_ERR or RA2_BRIDGE_NO_STATS (see above).
+ * On iPad, pass ra2_aot_config_t.user_dir as the directory argument.
  */
 int ra2_bridge_post_done(
     const ra2_bridge_cfg_t *cfg,

@@ -28,3 +28,7 @@ __pycache__/
 *.pyc
 .DS_Store
 ipad/app/build-apple/
+ipad/app/RA2Assets/
+ra2-mac-bundle/
+ra2-mac-bundle.tar
+ra2-mac-bundle.tar.sha256

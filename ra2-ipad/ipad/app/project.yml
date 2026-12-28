@@ -5,6 +5,17 @@ options:
     iOS: "16.0"
   xcodeVersion: "15.0"
 
+configs:
+  Debug: debug
+  Release: release
+  Debug-BundledAssets: debug
+
+# Asset placement:
+#   Debug / Release: user imports game assets and baked images into Documents/RA2/.
+#   Debug-BundledAssets: reads the development-only local folder ipad/app/RA2Assets/
+#     (ignored by Git), copied into the app as RA2Assets/.
+# All builds write user data to Library/Application Support/RA2/ (ra2_aot_config_t.user_dir).
+
 targets:
   RA2iPad:
     type: application
@@ -36,6 +47,41 @@ targets:
           - "-Wall"
           - "-Wextra"
         SUPPORTS_MACCATALYST: NO
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG"
+        Debug-BundledAssets:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG RA2_ASSETS_IN_BUNDLE"
+          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+          ENABLE_TESTABILITY: YES
+    # Normal Debug and Release builds never embed game assets or baked images.
+    # Development: select the Debug-BundledAssets configuration / scheme.
+    postBuildScripts:
+      - name: Copy development RA2 assets
+        shell: /bin/bash
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          dest="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/RA2Assets"
+          enabled=0
+          for condition in ${SWIFT_ACTIVE_COMPILATION_CONDITIONS:-}; do
+            if [ "$condition" = "RA2_ASSETS_IN_BUNDLE" ]; then
+              enabled=1
+            fi
+          done
+          if [ "$enabled" = "1" ]; then
+            rm -rf "$dest"
+            src="${SRCROOT}/RA2Assets"
+            if [ -d "$src" ]; then
+              mkdir -p "$dest"
+              /usr/bin/ditto "$src" "$dest"
+            else
+              echo "warning: RA2_ASSETS_IN_BUNDLE is enabled but $src does not exist; the app will show missing assets"
+            fi
+          else
+            rm -rf "$dest"
+          fi
     dependencies:
       - framework: build-apple/RA2AOT.xcframework
         embed: false
@@ -46,3 +92,27 @@ targets:
       - sdk: GameController.framework
       - sdk: UIKit.framework
       - sdk: Security.framework
+
+schemes:
+  RA2iPad:
+    build:
+      targets:
+        RA2iPad: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  RA2iPad-BundledAssets:
+    build:
+      targets:
+        RA2iPad: all
+    run:
+      config: Debug-BundledAssets
+    test:
+      config: Debug-BundledAssets
+    profile:
+      config: Debug-BundledAssets
+    analyze:
+      config: Debug-BundledAssets
+    archive:
+      config: Debug-BundledAssets

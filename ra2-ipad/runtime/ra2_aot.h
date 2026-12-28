@@ -31,7 +31,10 @@ typedef struct ra2_aot_config {
     const char *game_dir;       /* 游戏资源目录（可为只读），如 .../HTRA2Game */
     const char *baked_dir;      /* gamemd_baked.bin / htesport_baked.bin 所在目录 */
     const char *user_dir;       /* 可写目录：RA2MD.INI、spawn.ini、stats.dmp、存档；
-                                   NULL 时回退到 game_dir */
+                                   NULL 时回退到 game_dir。
+                                   读取先找 user_dir，找不到再找 game_dir；
+                                   所有写入落到 user_dir；baked_dir 只读。
+                                   iPad：Library/Application Support/RA2/ */
     const char *command_line;   /* NULL 时使用默认 "gamemd-spawn.exe -SPAWN" */
     uint32_t    video_width;    /* 宿主选定的内部分辨率，0 表示保持 HAL 当前模式 */
     uint32_t    video_height;
