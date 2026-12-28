@@ -54,7 +54,7 @@
      - 复现：先 `sudo ip addr replace 0.0.0.127/32 dev lo`（Wine 从该地址发包）；两端各用一个临时目录，软链游戏文件，复制 `RA2MD.INI`、`ddraw.ini`（`windowed=true`），并把地图复制为 `mp.dat`；两端 `spawn.ini` 的 `Seed` / `GameID` 相同，`[Other1]` 填对方端口。启动 harness：`python3 ra2-ipad/tools/mock_lobby_harness.py --http-port 18089 --udp-port 50000 --token <token>`（可设 `RA2_TUNNEL_LOG`）。先启动 ARM64 端，约 18 秒后再启动 Wine 端，避开 harness 待发包 15 秒 TTL 造成的早期丢包。
      - 下一步：等 `@ra2-aot` 的真实客户机线程（CreateThread / 同步原语，即声音循环的根因修复）上线后，**用新 runner 重新验收**，打一局到结算。投降可以在 Wine 端用 `xdotool getwindowgeometry` 加截图定位客户区里的按钮，也可以改在 ARM64 端操作。如果 qemu 太慢，先用 x86_64 原生 AOT runner 对 Wine 把结算 → `stats.dmp` → `/api/done` 链路跑通，最终验收仍以 aarch64 局为准。通过标准：0 丢包，`OOSY=0`，无 SYNC/EXCEPT 文件，`stats.dmp` 正常回传。
 
-### 联机验收工具更新（ra2-net，2026-12-29 07:42 UTC+8）
+### 联机验收工具更新（ra2-lobby，2026-12-29 07:42 UTC+8）
 - **/api/done 字段修复**：`ra2_bridge_client.c` 原先发送 `"stats.dmp"`，而 `docker/http_bridge.py`、`docs/ARCHITECTURE.md`、`game-client/ra2ol_game_cli.py` 使用 `"stats_dmp"`，正式桥接会返回 200 但丢弃结算数据。现 C 客户端改发 `stats_dmp`；mock 读 `stats_dmp`，仍接受旧字段 `stats.dmp` 但打印警告。
 - **缺少结算数据不再算成功**：`stats.dmp` 缺失或为空时，`ra2_bridge_post_done()` 仍回传结果，但返回 `RA2_BRIDGE_NO_STATS`（-2）；mock 把该结果记为 `ok=false, reason=missing_or_empty_stats`，可通过 `GET /api/results` 查看。
 - **SIGPIPE**：桥接客户端 `send()` 在 Linux 使用 `MSG_NOSIGNAL`，在 Darwin 对套接字设置 `SO_NOSIGPIPE`，对端提前关闭时返回错误而不是被信号终止。Darwin 分支未在 Apple 工具链上编译过。
@@ -72,7 +72,7 @@
 - **风险记录（只记录，不改）**：`ra2-ipad/runtime/Makefile` 在找不到 `libra2_lifted.a` 时会静默改用 `lifted_stub.o`，生成的 runner 不含翻译后的游戏代码。当前 `/workspace/ra2-build/bin/ra2_aot_runner` 与 `bin/aarch64/ra2_aot_runner` 的构建目录里有 `lifted_stub.o`，使用前需确认是否为 stub 构建。该 Makefile 归 ra2-aot 维护。
 - **当前阻塞**（07:42 记录，已过时）：当时 Wine 尚未安装，`/workspace/HTRA2Game` 尚不存在，baked 镜像尚未生成。现在 Wine 10.0 在 `/opt/wine-10.0`，资产在 `/workspace/HTRA2Game`，baked 在 `/workspace/ra2-build/baked`。aarch64 跨架构验收仍需 ra2-aot 提供包含最新提交的非 stub 新 runner。
 
-### 桥接字段兼容、回归测试与 Wine 对 Wine 基线（ra2-net，2026-12-29 08:00 UTC+8）
+### 桥接字段兼容、回归测试与 Wine 对 Wine 基线（ra2-lobby，2026-12-29 08:00 UTC+8）
 - **`docker/http_bridge.py` 兼容旧字段**：`POST /api/done/<job_id>` 优先读取 `stats_dmp`；没有 `stats_dmp` 时接受旧字段 `stats.dmp` 并打印 WARNING，这样旧 ra2ol-game CLI 和已发出的 runner 不会丢结算。两者都缺失或为空时仍按原大厅约定返回 HTTP 200，但打印 WARNING。
 - **回归测试，一条命令**：`sh ra2-ipad/tools/test_bridge_all.sh`
   - `docker/test_http_bridge_done.py`：只用 python 标准库，Redis 用内存 fake 替换。覆盖 `stats_dmp`、旧字段 `stats.dmp`（接受并警告）、两者同时出现时以 `stats_dmp` 为准、空 stats（200 并警告）、非法 job_id、鉴权。6 项通过。
