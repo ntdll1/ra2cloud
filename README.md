@@ -14,10 +14,12 @@ RA2Cloud 把鸿图对战平台（RA2OL / HTEsport 1.1.1.0）拆成可独立部�
 
 ```text
 .
-├── Dockerfile                         # 两阶段构建：编译打补丁 Wine 10.0 + 运行时镜像
+├── Dockerfile                         # 大厅应用镜像：基于 ghcr.io/ntdll1/ra2cloud-wine:10.0，不再编译 Wine
+├── Dockerfile.wine                    # Wine 基础镜像：编译打补丁 Wine 10.0（--disable-tests）+ htesport.dll + innoextract 1.10-dev
 ├── docker-compose.yml                 # 默认拉取 ghcr.io/ntdll1/ra2cloud；也可本地构建
 ├── .env.example                       # 运行时环境变量模板
-├── .github/workflows/docker-ghcr.yml  # 推送到 GHCR 的 GitHub Actions 工作流
+├── .github/workflows/docker-ghcr.yml  # 构建并推送大厅镜像 ghcr.io/ntdll1/ra2cloud
+├── .github/workflows/wine-base.yml    # 构建并推送 Wine 基础镜像 ghcr.io/ntdll1/ra2cloud-wine
 ├── docs/
 │   └── ARCHITECTURE.md                # 大厅 / 对战端解耦架构与 HTTP 协议
 ├── docker/
@@ -97,9 +99,30 @@ echo "$GITHUB_TOKEN" | docker login ghcr.io -u <github用户名> --password-stdi
 
 ---
 
+## 镜像拆分：Wine 基础镜像 + 大厅镜像
+
+为避免每次构建都重新编译 Wine，镜像拆成两层：
+
+- **Wine 基础镜像** `ghcr.io/ntdll1/ra2cloud-wine:10.0`（同时打 `:latest`）：由 `Dockerfile.wine` 构建，包含打补丁的 Wine 10.0（64 位与 32 位 `./configure` 均加了 `--disable-tests`，跳过单元测试编译）、`htesport.dll` 空壳、`innoextract` 1.10-dev，以及 Debian trixie 运行时依赖、`zh_CN.UTF-8` 与中文字体。由 `.github/workflows/wine-base.yml` 在 `Dockerfile.wine`、`docker/patches/**`、`lobby/wine_shims/**` 或该工作流本身变更并推送到 `main` 时构建，也可手动 `workflow_dispatch`。
+- **大厅镜像** `ghcr.io/ntdll1/ra2cloud:latest`：由 `Dockerfile` 以 `FROM ${WINE_BASE_IMAGE}` 基于上述基础镜像构建，只复制应用脚本、初始化 Wine prefix，并按 `FETCH_GAME` 决定是否预取大厅/游戏文件，**不再编译 Wine 或 innoextract**。由 `.github/workflows/docker-ghcr.yml` 构建；Wine 基础镜像构建成功后也会通过 `workflow_run` 自动重新构建大厅镜像。
+
+两个工作流都配置了 `concurrency`，同一分支上的新运行会自动取消旧的运行。若大厅镜像工作流运行时基础镜像尚未发布，会跳过构建（不会失败），等基础镜像发布后再自动构建。
+
+---
+
 ## 自定义构建
 
-本地构建适合需要改 Wine 补丁、预装大厅文件，或 CI 尚未发布完整镜像的情况。编译 Wine 10.0 需要较长时间。
+本地构建适合需要改 Wine 补丁、预装大厅文件，或 CI 尚未发布完整镜像的情况。默认直接使用 GHCR 上已发布的 Wine 基础镜像，无需本地编译 Wine。
+
+### 可选：本地构建 Wine 基础镜像
+
+只有修改了 Wine 补丁或 `htesport.dll` 空壳，或无法拉取 GHCR 基础镜像时才需要。编译 Wine 10.0 需要较长时间。
+
+```bash
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.wine -t ra2cloud-wine:local .
+```
+
+然后在下面的 `docker build` 命令中加上 `--build-arg WINE_BASE_IMAGE=ra2cloud-wine:local`，让大厅镜像基于本地基础镜像构建。不指定时默认 `WINE_BASE_IMAGE=ghcr.io/ntdll1/ra2cloud-wine:10.0`。
 
 ### 只构建基础镜像（与未配置 Secrets 时的 CI 相同）
 
@@ -165,6 +188,7 @@ docker compose up -d --build
 - push 到 `main`
 - 推送 `v*` 版本标签
 - 手动 `workflow_dispatch`（可选输入 `proxy`，以及 `fetch_game`：`auto` / `true` / `false`）
+- `wine-base.yml` 在 `main` 上成功完成后（`workflow_run`）
 
 工作流会先做语法检查，再构建并推送 `ghcr.io/ntdll1/ra2cloud`：
 

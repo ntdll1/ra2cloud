@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_run:
+    workflows: ["Build and push Wine base image to GHCR"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       proxy:
@@ -21,6 +25,10 @@ on:
           - "false"
         default: auto
 
+concurrency:
+  group: docker-ghcr-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   packages: write
@@ -30,6 +38,8 @@ env:
 
 jobs:
   build-and-push:
+    # Skip when the Wine base workflow finished unsuccessfully.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -186,19 +196,38 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check Wine base image
+        id: winebase
+        run: |
+          set -euo pipefail
+          owner_lower="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          image="ghcr.io/${owner_lower}/ra2cloud-wine:10.0"
+          if docker manifest inspect "${image}" >/dev/null 2>&1; then
+            echo "wine_base_ready=true" >> "$GITHUB_OUTPUT"
+            echo "Wine base image ${image} is available."
+          else
+            echo "wine_base_ready=false" >> "$GITHUB_OUTPUT"
+            echo "Wine base image ${image} is not published yet; skipping app build until wine-base.yml finishes and triggers workflow_run"
+            {
+              echo
+              echo "- Wine 基础镜像 \`${image}\` 尚未发布：本次跳过大厅镜像构建，等 `wine-base.yml` 完成后由 `workflow_run` 自动触发。"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Extract Docker metadata
         id: meta
+        if: steps.winebase.outputs.wine_base_ready == 'true'
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/ntdll1/ra2cloud
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_run' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
       - name: Build and push (FETCH_GAME=1)
-        if: steps.fetch.outputs.fetch_game == '1'
+        if: steps.winebase.outputs.wine_base_ready == 'true' && steps.fetch.outputs.fetch_game == '1'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -215,7 +244,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Build and push (FETCH_GAME=0)
-        if: steps.fetch.outputs.fetch_game != '1'
+        if: steps.winebase.outputs.wine_base_ready == 'true' && steps.fetch.outputs.fetch_game != '1'
         uses: docker/build-push-action@v6
         with:
           context: .

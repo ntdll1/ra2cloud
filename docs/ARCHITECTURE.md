@@ -166,6 +166,11 @@ Redis 不可用时返回 `503`。
 
 编译产物安装到 `/opt/wine-10.0`。同一套 Wine 也用于编译大厅空壳 `htesport.dll`。对战端在 Linux 上建议使用相同版本的打补丁 Wine。
 
+镜像分为两层：
+
+- `Dockerfile.wine` 生成独立的 Wine 基础镜像 `ghcr.io/ntdll1/ra2cloud-wine:10.0`：编译打补丁的 Wine 10.0（64 位与 32 位均使用 `--disable-tests`）、`htesport.dll` 空壳和 `innoextract` 1.10-dev，并安装 Debian trixie 运行时依赖。由 `.github/workflows/wine-base.yml` 单独构建推送。
+- `Dockerfile` 生成大厅镜像 `ghcr.io/ntdll1/ra2cloud:latest`，以 `ARG WINE_BASE_IMAGE=ghcr.io/ntdll1/ra2cloud-wine:10.0` / `FROM ${WINE_BASE_IMAGE}` 为基础，只加入应用脚本、初始化 Wine prefix，并按 `FETCH_GAME` 预取文件，不再编译 Wine。本地构建可用 `--build-arg WINE_BASE_IMAGE=<本地基础镜像>` 覆盖。
+
 ---
 
 ## 6. `binkw64.dll` 空壳
@@ -238,5 +243,7 @@ wine reg add 'HKCU\Software\Wine\AppDefaults\gamemd-spawn.exe\DllOverrides' \
 | `docker/entrypoint.sh` | 容器运行时编排 |
 | `docker/configure_prefix_fonts.py` | Wine 中文字体 |
 | `docker/patches/` | Wine 10.0 必需补丁 |
-| `Dockerfile` | 两阶段构建：编译 Wine + 运行时镜像 |
+| `Dockerfile.wine` | Wine 基础镜像：编译打补丁 Wine 10.0（`--disable-tests`）+ `htesport.dll` + `innoextract` 1.10-dev + 运行时依赖 |
+| `Dockerfile` | 大厅镜像：基于 `ghcr.io/ntdll1/ra2cloud-wine:10.0`，加入应用脚本与可选的 `FETCH_GAME` 预取 |
+| `.github/workflows/wine-base.yml` | 构建并推送 `ghcr.io/ntdll1/ra2cloud-wine` |
 | `.github/workflows/docker-ghcr.yml` | 构建并推送 `ghcr.io/ntdll1/ra2cloud` |

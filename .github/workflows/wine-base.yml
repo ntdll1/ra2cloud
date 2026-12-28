@@ -1,0 +1,56 @@
+name: Build and push Wine base image to GHCR
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile.wine'
+      - 'docker/patches/**'
+      - 'lobby/wine_shims/**'
+      - '.github/workflows/wine-base.yml'
+
+concurrency:
+  group: wine-base-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve lowercase image name
+        id: image
+        run: |
+          set -euo pipefail
+          owner_lower="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "name=ghcr.io/${owner_lower}/ra2cloud-wine" >> "$GITHUB_OUTPUT"
+          echo "Wine base image: ghcr.io/${owner_lower}/ra2cloud-wine:10.0"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Wine base image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.wine
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:10.0
+            ${{ steps.image.outputs.name }}:latest
+          cache-from: type=gha,scope=wine-base
+          cache-to: type=gha,mode=max,scope=wine-base
