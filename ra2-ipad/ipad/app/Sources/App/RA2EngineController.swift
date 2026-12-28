@@ -4,17 +4,34 @@ import Foundation
 ///   1. Initializes C11 HAL (video + audio + input)
 ///   2. Starts CoreAudio render engine (RA2AudioEngine)
 ///   3. Polls RA2BridgeSession for launch jobs (spawn.ini / mp.dat / spawner.xdp)
-///   4. Spawns the AOT engine thread (@a's entry point hook) and reports match completion
+///   4. Runs ra2_aot_run() on a dedicated 8 MB stack thread and reports match completion
 final class RA2EngineController {
-    typealias AOTEntryPoint = (_ gameDir: String, _ commandLine: String) -> Int32
+    /// Host-side launch parameters passed to ra2_aot_run().
+    struct AOTLaunch {
+        var gameDir: String
+        var bakedDir: String
+        /// Writable directory for RA2MD.INI, spawn.ini, stats.dmp and saves.
+        var userDir: String
+        /// nil lets the library use its default command line.
+        var commandLine: String?
+        var videoWidth: UInt32
+        var videoHeight: UInt32
+    }
+
+    typealias AOTEntryPoint = (_ launch: AOTLaunch) -> Int32
 
     private let audioEngine = RA2AudioEngine()
     private let bridge: RA2BridgeSession
     private var engineThread: Thread?
     private(set) var isHALReady = false
 
-    /// Hook for @a's AOT runtime entry point (e.g. loader + win32_init + dispatch loop).
-    /// Defaults to a test-pattern frame generator so the shell can be verified standalone on iPad.
+    /// Guards engineRunning / stopRequested.
+    private let stateLock = NSCondition()
+    private var engineRunning = false
+    private var stopRequested = false
+
+    /// Optional override of the engine entry. When nil, ra2_aot_run() is used if
+    /// the AOT library is linked; otherwise the standby placeholder loop runs.
     var aotEntryPoint: AOTEntryPoint?
 
     var onStatusUpdate: ((String) -> Void)?
@@ -36,11 +53,23 @@ final class RA2EngineController {
         cfg.video_width = width
         cfg.video_height = height
         cfg.video_format = RA2_PIXFMT_RGB565
-        if ra2_hal_init(&cfg) == 0 {
-            isHALReady = true
-            try? audioEngine.start()
-            renderStandbyPattern()
+        let rc = ra2_hal_init(&cfg)
+        guard rc == 0 else {
+            onStatusUpdate?("HAL init failed (\(rc))")
+            return
+        }
+        isHALReady = true
+        renderStandbyPattern()
+
+        do {
+            try audioEngine.start()
             onStatusUpdate?("HAL Ready (\(width)x\(height) RGB565)")
+        } catch {
+            // Report instead of swallowing: the game can still run without sound.
+            onStatusUpdate?("HAL Ready, audio failed: \(error.localizedDescription)")
+        }
+        if ra2_shell_aot_available() == 0 && aotEntryPoint == nil {
+            onStatusUpdate?("AOT library not linked; showing standby pattern")
         }
     }
 
@@ -48,9 +77,44 @@ final class RA2EngineController {
         bridge.startPolling()
     }
 
+    /// Applies new bridge host/port/token and restarts polling.
+    func updateBridgeConfig(host: String, port: Int32, token: String) {
+        let cfg = RA2BridgeSession.Config(
+            host: host,
+            port: port,
+            token: token,
+            gameDir: RA2EngineController.defaultGameDirectory()
+        )
+        bridge.updateConfig(cfg)
+        bridge.stopPolling()
+        bridge.startPolling()
+    }
+
+    /// Stops the bridge, asks the game to stop, waits until the engine thread has
+    /// returned, and only then shuts the HAL down.
     func stopAll() {
         bridge.stopPolling()
-        ra2_input_post_quit(0)
+
+        stateLock.lock()
+        stopRequested = true
+        let running = engineRunning
+        stateLock.unlock()
+
+        if running {
+            // Prefer the library stop request; fall back to posting WM_QUIT
+            // while the AOT entry is not linked.
+            if ra2_shell_aot_request_stop(0) == 0 {
+                ra2_input_post_quit(0)
+            }
+            stateLock.lock()
+            while engineRunning {
+                stateLock.wait()
+            }
+            stateLock.unlock()
+        } else {
+            ra2_input_post_quit(0)
+        }
+
         audioEngine.stop()
         if isHALReady {
             ra2_hal_shutdown()
@@ -59,19 +123,77 @@ final class RA2EngineController {
     }
 
     private func launchMatch(job: RA2BridgeSession.LaunchJob) {
-        let entry = aotEntryPoint ?? Self.placeholderStandbyLoop
-        let gameDir = Self.defaultGameDirectory()
+        stateLock.lock()
+        if engineRunning || stopRequested {
+            stateLock.unlock()
+            return
+        }
+        engineRunning = true
+        stateLock.unlock()
+
+        let launch = AOTLaunch(
+            gameDir: Self.defaultGameDirectory(),
+            bakedDir: Self.defaultBakedDirectory(),
+            userDir: Self.defaultUserDirectory(),
+            commandLine: job.commandLine.isEmpty ? nil : job.commandLine,
+            videoWidth: 0,
+            videoHeight: 0
+        )
+        let entry = aotEntryPoint ?? Self.defaultEntry
 
         let thread = Thread { [weak self] in
-            let exitCode = entry(gameDir, job.commandLine)
-            self?.bridge.reportDone(jobId: job.jobId, exitCode: exitCode) { _ in
-                self?.bridge.startPolling()
+            let exitCode = entry(launch)
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let stopping = self.stopRequested
+            self.stateLock.unlock()
+            if !stopping {
+                self.bridge.reportDone(jobId: job.jobId, exitCode: exitCode) { [weak self] _ in
+                    self?.bridge.startPolling()
+                }
             }
+            self.stateLock.lock()
+            self.engineRunning = false
+            self.stateLock.broadcast()
+            self.stateLock.unlock()
         }
         thread.name = "RA2-AOT-Engine"
         thread.stackSize = 8 * 1024 * 1024
         engineThread = thread
         thread.start()
+    }
+
+    /// Calls ra2_aot_run() when linked, otherwise the standby placeholder.
+    private static func defaultEntry(_ launch: AOTLaunch) -> Int32 {
+        if ra2_shell_aot_available() != 0 {
+            return runAOT(launch)
+        }
+        return placeholderStandbyLoop(launch)
+    }
+
+    private static func runAOT(_ launch: AOTLaunch) -> Int32 {
+        return launch.gameDir.withCString { gameDir in
+            launch.bakedDir.withCString { bakedDir in
+                launch.userDir.withCString { userDir in
+                    func call(_ commandLine: UnsafePointer<CChar>?) -> Int32 {
+                        var cfg = ra2_aot_config_t()
+                        cfg.struct_size = UInt32(MemoryLayout<ra2_aot_config_t>.size)
+                        cfg.game_dir = gameDir
+                        cfg.baked_dir = bakedDir
+                        cfg.user_dir = userDir
+                        cfg.command_line = commandLine
+                        cfg.video_width = launch.videoWidth
+                        cfg.video_height = launch.videoHeight
+                        cfg.flags = 0
+                        return ra2_shell_aot_run(&cfg)
+                    }
+                    if let commandLine = launch.commandLine {
+                        return commandLine.withCString { call($0) }
+                    }
+                    return call(nil)
+                }
+            }
+        }
     }
 
     /// Renders a simple RGB565 standby gradient so Metal presentation can be verified before AOT attaches.
@@ -93,7 +215,7 @@ final class RA2EngineController {
         ra2_video_present()
     }
 
-    private static func placeholderStandbyLoop(gameDir: String, commandLine: String) -> Int32 {
+    private static func placeholderStandbyLoop(_ launch: AOTLaunch) -> Int32 {
         var msg = ra2_win32_msg_t()
         while true {
             while ra2_input_pop_message(&msg) {
@@ -110,5 +232,17 @@ final class RA2EngineController {
         let dir = docs.appendingPathComponent("HTRA2Game", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.path
+    }
+
+    static func defaultBakedDirectory() -> String {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("baked", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.path
+    }
+
+    /// Writable directory: the app's Documents directory.
+    static func defaultUserDirectory() -> String {
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
     }
 }

@@ -48,3 +48,4 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: GameController.framework
       - sdk: UIKit.framework
+      - sdk: Security.framework

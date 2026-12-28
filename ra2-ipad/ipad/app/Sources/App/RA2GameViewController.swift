@@ -98,7 +98,8 @@ final class RA2GameViewController: UIViewController {
             ("Waypt",  #selector(tapWaypoint)),
             ("Sell",   #selector(tapSell)),
             ("Repair", #selector(tapRepair)),
-            ("1:1",    #selector(tapResetZoom))
+            ("1:1",    #selector(tapResetZoom)),
+            ("Bridge", #selector(tapBridgeSettings))
         ]
         for (title, action) in buttons {
             let btn = UIButton(type: .system)
@@ -134,6 +135,17 @@ final class RA2GameViewController: UIViewController {
     @objc private func tapSell() {
         ra2_input_key_event(UInt8(ascii: "X"), true, UInt32(UnicodeScalar("x").value))
         ra2_input_key_event(UInt8(ascii: "X"), false, 0)
+    }
+
+    @objc private func tapBridgeSettings() {
+        let settings = RA2BridgeSettingsViewController()
+        settings.onSave = { [weak self] values in
+            self?.engineController.updateBridgeConfig(
+                host: values.host, port: values.port, token: values.token)
+        }
+        let nav = UINavigationController(rootViewController: settings)
+        nav.modalPresentationStyle = .formSheet
+        present(nav, animated: true)
     }
 
     @objc private func tapRepair() {

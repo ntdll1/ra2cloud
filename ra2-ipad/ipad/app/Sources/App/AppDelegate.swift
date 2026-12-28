@@ -9,14 +9,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         let win = UIWindow(frame: UIScreen.main.bounds)
-        let host = UserDefaults.standard.string(forKey: "ra2_bridge_host") ?? "127.0.0.1"
-        let port = Int32(UserDefaults.standard.integer(forKey: "ra2_bridge_port"))
-        let token = UserDefaults.standard.string(forKey: "ra2_bridge_token") ?? ""
+        // host/port from UserDefaults, token from Keychain (migrates any legacy
+        // UserDefaults token and deletes it).
+        let settings = RA2BridgeSettings.load()
 
         let vc = RA2GameViewController(
-            bridgeHost: host,
-            bridgePort: port > 0 ? port : 18080,
-            token: token
+            bridgeHost: settings.host,
+            bridgePort: settings.port,
+            token: settings.token
         )
         win.rootViewController = vc
         win.makeKeyAndVisible()

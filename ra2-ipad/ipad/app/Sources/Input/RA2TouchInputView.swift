@@ -1,11 +1,18 @@
-import GameController
 import UIKit
 
 /// Transparent overlay view that routes iPad multi-touch, trackpad/mouse hover,
-/// UIKey presses, and GCKeyboard / GCMouse events directly into ra2_hal_input.
+/// and UIKey presses directly into ra2_hal_input.
+///
+/// Keyboard and pointer input come from UIKit only (pressesBegan/pressesEnded,
+/// indirect-pointer touches, hover and scroll gestures). GCKeyboard / GCMouse
+/// are deliberately not used: they report the same hardware events a second
+/// time.
 final class RA2TouchInputView: UIView {
     private var hoverPoint: CGPoint = .zero
-    private var mouseObserversInstalled = false
+    /// Buttons currently held on the indirect pointer: bit 0 = left, bit 1 = right.
+    /// UIKit clears event.buttonMask when a button is released, so the release
+    /// must use the button remembered at press time.
+    private var pointerButtonsDown: Int = 0
 
     override var canBecomeFirstResponder: Bool { true }
 
@@ -33,11 +40,6 @@ final class RA2TouchInputView: UIView {
         scroll.maximumNumberOfTouches = 0
         addGestureRecognizer(scroll)
 
-        installGameControllerObservers()
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: - Direct Multi-Touch -> ra2_input_touch_event
@@ -62,8 +64,13 @@ final class RA2TouchInputView: UIView {
         // If indirect pointer (external mouse/trackpad click), route directly as mouse button
         if let first = touches.first, first.type == .indirectPointer {
             let pt = first.location(in: self)
-            let isRight = (event?.buttonMask.contains(.secondary) ?? false)
-            ra2_input_mouse_button(isRight ? 1 : 0, true, Float(pt.x), Float(pt.y))
+            hoverPoint = pt
+            var mask = Self.pointerMask(event)
+            if mask == 0 { mask = 1 } // no mask reported: treat as left button
+            let pressed = mask & ~pointerButtonsDown
+            pointerButtonsDown |= mask
+            if pressed & 1 != 0 { ra2_input_mouse_button(0, true, Float(pt.x), Float(pt.y)) }
+            if pressed & 2 != 0 { ra2_input_mouse_button(1, true, Float(pt.x), Float(pt.y)) }
             return
         }
         dispatchTouches(touches, phase: RA2_TOUCH_BEGAN)
@@ -81,15 +88,38 @@ final class RA2TouchInputView: UIView {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         if let first = touches.first, first.type == .indirectPointer {
             let pt = first.location(in: self)
-            let isRight = (event?.buttonMask.contains(.secondary) ?? false)
-            ra2_input_mouse_button(isRight ? 1 : 0, false, Float(pt.x), Float(pt.y))
+            hoverPoint = pt
+            releasePointerButtons(stillDown: Self.pointerMask(event), at: pt)
             return
         }
         dispatchTouches(touches, phase: RA2_TOUCH_ENDED)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let first = touches.first, first.type == .indirectPointer {
+            releasePointerButtons(stillDown: 0, at: first.location(in: self))
+            return
+        }
         dispatchTouches(touches, phase: RA2_TOUCH_CANCELLED)
+    }
+
+    // MARK: - Indirect pointer buttons
+
+    private static func pointerMask(_ event: UIEvent?) -> Int {
+        guard let mask = event?.buttonMask else { return 0 }
+        var bits = 0
+        if mask.contains(.primary) { bits |= 1 }
+        if mask.contains(.secondary) { bits |= 2 }
+        return bits
+    }
+
+    /// Releases pointer buttons that are no longer held. If UIKit reports no
+    /// buttons (the usual case on release), every remembered button is released.
+    private func releasePointerButtons(stillDown: Int, at pt: CGPoint) {
+        let released = pointerButtonsDown & ~stillDown
+        pointerButtonsDown &= stillDown
+        if released & 1 != 0 { ra2_input_mouse_button(0, false, Float(pt.x), Float(pt.y)) }
+        if released & 2 != 0 { ra2_input_mouse_button(1, false, Float(pt.x), Float(pt.y)) }
     }
 
     // MARK: - Pointer Hover & Wheel
@@ -135,59 +165,6 @@ final class RA2TouchInputView: UIView {
         }
         if !handled {
             super.pressesEnded(presses, with: event)
-        }
-    }
-
-    // MARK: - GCKeyboard & GCMouse Pass-Through
-
-    private func installGameControllerObservers() {
-        guard !mouseObserversInstalled else { return }
-        mouseObserversInstalled = true
-
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(keyboardDidConnect(_:)),
-            name: .GCKeyboardDidConnect, object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(mouseDidConnect(_:)),
-            name: .GCMouseDidConnect, object: nil
-        )
-        if let kb = GCKeyboard.coalesced {
-            attachKeyboard(kb)
-        }
-        if let mouse = GCMouse.current {
-            attachMouse(mouse)
-        }
-    }
-
-    @objc private func keyboardDidConnect(_ note: Notification) {
-        if let kb = note.object as? GCKeyboard {
-            attachKeyboard(kb)
-        }
-    }
-
-    @objc private func mouseDidConnect(_ note: Notification) {
-        if let mouse = note.object as? GCMouse {
-            attachMouse(mouse)
-        }
-    }
-
-    private func attachKeyboard(_ kb: GCKeyboard) {
-        kb.keyboardInput?.keyChangedHandler = { _, _, keyCode, pressed in
-            if let vk = Self.win32VK(for: UIKeyboardHIDUsage(rawValue: keyCode.rawValue) ?? .keyboardErrorUndefined) {
-                ra2_input_key_event(vk, pressed, 0)
-            }
-        }
-    }
-
-    private func attachMouse(_ mouse: GCMouse) {
-        mouse.mouseInput?.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            guard let self = self else { return }
-            ra2_input_mouse_button(1, pressed, Float(self.hoverPoint.x), Float(self.hoverPoint.y))
-        }
-        mouse.mouseInput?.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            guard let self = self else { return }
-            ra2_input_mouse_button(2, pressed, Float(self.hoverPoint.x), Float(self.hoverPoint.y))
         }
     }
 
