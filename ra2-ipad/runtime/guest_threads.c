@@ -1,12 +1,13 @@
 #define _GNU_SOURCE
 #include "guest_threads.h"
+#include "ra2_ctx.h"
+#include "ra2_log.h"
 #include "mem.h"
 #include "win32_shim.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ucontext.h>
 #include <setjmp.h>
 #include <time.h>
 #include <errno.h>
@@ -44,7 +45,7 @@ typedef struct {
     int      is_main;
     int      suspend_count;
     CPU      cpu;
-    ucontext_t uc;
+    ra2_ctx_t ctx;
     void    *host_stack;
     jmp_buf  exit_jmp;
     uint32_t tid;
@@ -89,20 +90,15 @@ static cs_t      g_cs[MAX_CS];
 static int       g_cur = 0;
 static int       g_nth = 0;
 static int       g_sched_ready = 0;
-static ucontext_t g_sched_uc;
+static ra2_ctx_t g_sched_ctx;
 static void     *g_sched_stack = NULL;
 static uint32_t  g_next_tid = 0x1008u;
-static uint32_t  g_stack_alloc = 0x60000000u;
+static uint32_t  g_stack_alloc = 0x70000000u;
 static int       g_rr = 0;
-static int       g_log_threads = -1;
 uint64_t ra2_thread_switch_count = 0;
 
 int ra2_threads_log_enabled(void) {
-    if (g_log_threads < 0) {
-        const char *e = getenv("RA2_LOG");
-        g_log_threads = (e && (strstr(e, "thread") || strstr(e, "all"))) ? 1 : 0;
-    }
-    return g_log_threads;
+    return (ra2_log_mask & RA2_LOG_THREAD) != 0;
 }
 
 static uint64_t now_ns(void) {
@@ -197,6 +193,11 @@ static int wait_try_satisfy(int idx) {
     gthread_t *t = &g_th[idx];
     if (t->cs_wait) {
         cs_t *cs = cs_find(t->cs_wait, 1);
+        if (!cs) {
+            t->cs_wait = 0;
+            t->state = TH_RUNNABLE;
+            return 1;
+        }
         if (cs->owner < 0 || cs->owner == idx) {
             cs->owner = idx;
             cs->recursion++;
@@ -246,6 +247,14 @@ static int wait_try_satisfy(int idx) {
     return 0;
 }
 
+static void wake_waiters(void) {
+    for (int i = 0; i < MAX_GTHREADS; i++) {
+        if (g_th[i].state == TH_WAITING) {
+            (void)wait_try_satisfy(i);
+        }
+    }
+}
+
 static void wake_due(uint64_t now) {
     for (int i = 0; i < MAX_GTHREADS; i++) {
         gthread_t *t = &g_th[i];
@@ -270,7 +279,8 @@ static int pick_next(void) {
     return -1;
 }
 
-static void scheduler_loop(void) {
+static void scheduler_loop(void *arg) {
+    (void)arg;
     for (;;) {
         uint64_t now = now_ns();
         wake_due(now);
@@ -310,7 +320,7 @@ static void scheduler_loop(void) {
         g_rr = next;
         g_cur = next;
         ra2_thread_switch_count++;
-        swapcontext(&g_sched_uc, &g_th[next].uc);
+        ra2_ctx_switch(&g_sched_ctx, &g_th[next].ctx);
     }
 }
 
@@ -318,7 +328,7 @@ static void scheduler_loop(void) {
 static void switch_to_scheduler(void) {
     gthread_t *self = &g_th[g_cur];
     self->switches++;
-    swapcontext(&self->uc, &g_sched_uc);
+    ra2_ctx_switch(&self->ctx, &g_sched_ctx);
 }
 
 static int any_other_runnable(void) {
@@ -328,7 +338,8 @@ static int any_other_runnable(void) {
     return 0;
 }
 
-static void thread_trampoline(void) {
+static void thread_trampoline(void *arg) {
+    (void)arg;
     gthread_t *t = &g_th[g_cur];
     if (setjmp(t->exit_jmp) == 0) {
         ra2_dispatch_call(&t->cpu, t->entry);
@@ -352,12 +363,12 @@ void ra2_threads_init(CPU *main_cpu) {
     m->handle = 0xFFFFFFFEu;
     g_cur = 0;
     g_nth = 1;
+    g_rr = 0;
+    g_next_tid = 0x1008u;
+    g_stack_alloc = 0x70000000u;
+    ra2_thread_switch_count = 0;
     if (!g_sched_stack) g_sched_stack = malloc(HOST_STACK_BYTES);
-    getcontext(&g_sched_uc);
-    g_sched_uc.uc_stack.ss_sp = g_sched_stack;
-    g_sched_uc.uc_stack.ss_size = HOST_STACK_BYTES;
-    g_sched_uc.uc_link = NULL;
-    makecontext(&g_sched_uc, scheduler_loop, 0);
+    ra2_ctx_init(&g_sched_ctx, g_sched_stack, HOST_STACK_BYTES, scheduler_loop, NULL);
     g_sched_ready = 1;
 }
 
@@ -385,7 +396,7 @@ uint32_t *ra2_thread_tls(uint32_t idx) {
 }
 
 uint32_t ra2_thread_current_tid(void) { return g_th[g_cur].tid; }
-uint32_t ra2_thread_current_handle(void) { return g_th[g_cur].is_main ? 0xFFFFFFFEu : g_th[g_cur].handle; }
+uint32_t ra2_thread_current_handle(void) { return 0xFFFFFFFEu; }
 
 /* ---------------- public scheduling points ---------------- */
 
@@ -475,11 +486,7 @@ uint32_t ra2_thread_create(CPU *c, uint32_t stack_size, uint32_t entry, uint32_t
     if (h) g_ko[h - KOBJ_HANDLE_BASE].thread_index = slot;
     t->handle = h;
 
-    getcontext(&t->uc);
-    t->uc.uc_stack.ss_sp = t->host_stack;
-    t->uc.uc_stack.ss_size = HOST_STACK_BYTES;
-    t->uc.uc_link = NULL;
-    makecontext(&t->uc, thread_trampoline, 0);
+    ra2_ctx_init(&t->ctx, t->host_stack, HOST_STACK_BYTES, thread_trampoline, NULL);
 
     if (flags & CREATE_SUSPENDED_FLAG) {
         t->state = TH_SUSPENDED;
@@ -580,6 +587,7 @@ int ra2_kobj_set_event(uint32_t h) {
     kobj_t *k = kobj_from_handle(h);
     if (!k || k->type != KO_EVENT) return 0;
     k->signaled = 1;
+    wake_waiters();
     return 1;
 }
 
@@ -594,7 +602,7 @@ int ra2_kobj_release_mutex(uint32_t h) {
     kobj_t *k = kobj_from_handle(h);
     if (!k || k->type != KO_MUTEX) return 0;
     if (k->owner != g_cur) return 0;
-    if (--k->recursion <= 0) { k->owner = -1; k->recursion = 0; }
+    if (--k->recursion <= 0) { k->owner = -1; k->recursion = 0; wake_waiters(); }
     return 1;
 }
 
@@ -603,6 +611,7 @@ int ra2_kobj_release_semaphore(uint32_t h, int count, int32_t *prev) {
     if (!k || k->type != KO_SEM) return 0;
     if (prev) *prev = k->sem_count;
     k->sem_count += count;
+    wake_waiters();
     return 1;
 }
 
@@ -648,6 +657,7 @@ void ra2_cs_delete(uint32_t addr) {
 
 void ra2_cs_enter(uint32_t addr) {
     cs_t *cs = cs_find(addr, 1);
+    if (!cs) return;
     if (cs->owner < 0 || cs->owner == g_cur) {
         cs->owner = g_cur;
         cs->recursion++;
@@ -662,11 +672,23 @@ void ra2_cs_enter(uint32_t addr) {
     self->has_timeout = 0;
 }
 
-void ra2_cs_leave(uint32_t addr) {
+int ra2_cs_try_enter(uint32_t addr) {
     cs_t *cs = cs_find(addr, 1);
-    if (cs->owner != g_cur) return;
+    if (!cs) return 1;
+    if (cs->owner < 0 || cs->owner == g_cur) {
+        cs->owner = g_cur;
+        cs->recursion++;
+        return 1;
+    }
+    return 0;
+}
+
+void ra2_cs_leave(uint32_t addr) {
+    cs_t *cs = cs_find(addr, 0);
+    if (!cs || cs->owner != g_cur) return;
     if (--cs->recursion <= 0) {
         cs->owner = -1;
         cs->recursion = 0;
+        wake_waiters();
     }
 }

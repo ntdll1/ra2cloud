@@ -37,6 +37,7 @@ uint32_t ra2_kobj_wait(uint32_t count, const uint32_t *handles, int wait_all, ui
 void ra2_cs_init(uint32_t addr);
 void ra2_cs_delete(uint32_t addr);
 void ra2_cs_enter(uint32_t addr);
+int  ra2_cs_try_enter(uint32_t addr);
 void ra2_cs_leave(uint32_t addr);
 
 extern uint64_t ra2_thread_switch_count;

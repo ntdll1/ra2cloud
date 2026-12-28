@@ -5,19 +5,19 @@ ifeq ($(ARCH),aarch64)
   CC          := aarch64-linux-gnu-gcc
   AR          := aarch64-linux-gnu-ar
   SF_BUILD    := ../third_party/softfloat-3e/build/Linux-AArch64-GCC
-  OUT_DIR     := ../bin/aarch64
-  OBJ_DIR     := ../bin/obj-aarch64
-  LIFTED_LIB  := ../lifted/aarch64/libra2_lifted.a
+  OUT_DIR     ?= ../bin/aarch64
+  OBJ_DIR     ?= ../bin/obj-aarch64
+  LIFTED_LIB  ?= ../lifted/aarch64/libra2_lifted.a
   SDL2_CFLAGS := $(shell PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --cflags sdl2 2>/dev/null)
   SDL2_LIBS   := $(shell PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --libs sdl2 2>/dev/null)
-  RUNNER_RUN  := qemu-aarch64
+  RUNNER_RUN  ?= qemu-aarch64 -L /usr/aarch64-linux-gnu
 else
   CC          := gcc
   AR          := ar
   SF_BUILD    := ../third_party/softfloat-3e/build/Linux-x86_64-GCC
-  OUT_DIR     := ../bin
-  OBJ_DIR     := ../bin/obj-x86_64
-  LIFTED_LIB  := ../lifted/libra2_lifted.a
+  OUT_DIR     ?= ../bin
+  OBJ_DIR     ?= ../bin/obj-x86_64
+  LIFTED_LIB  ?= ../lifted/libra2_lifted.a
   SDL2_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
   SDL2_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null)
   RUNNER_RUN  :=
@@ -35,7 +35,8 @@ ifeq ($(USE_SDL2),1)
   LDFLAGS += $(SDL2_LIBS)
 endif
 
-RT_SRCS  := loader.c dispatch.c x87_fpu.c win32_shim.c com_hle.c blowfish.c guest_threads.c ra2_log.c
+CTX_SRCS ?= ra2_ctx_ucontext.c
+RT_SRCS  := loader.c dispatch.c x87_fpu.c win32_shim.c com_hle.c blowfish.c guest_threads.c ra2_log.c $(CTX_SRCS)
 HAL_SRCS := ../ipad/ra2_hal.c ../ipad/ra2_hal_video.c ../ipad/ra2_hal_audio.c ../ipad/ra2_hal_input.c
 SDL_SRCS := $(if $(filter 1,$(USE_SDL2)),../ipad/linux_frontend/ra2_linux_sdl2.c,)
 

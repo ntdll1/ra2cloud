@@ -9,7 +9,7 @@ static int has_token(const char *list, const char *tok) {
     size_t n = strlen(tok);
     for (const char *p = list; (p = strstr(p, tok)) != NULL; p += n) {
         int start_ok = (p == list) || p[-1] == ',' || p[-1] == ' ' || p[-1] == ':';
-        int end_ok = p[n] == '\0' || p[n] == ',' || p[n] == ' ';
+        int end_ok = p[n] == '\0' || p[n] == ',' || p[n] == ' ' || p[n] == ':';
         if (start_ok && end_ok) return 1;
     }
     return 0;

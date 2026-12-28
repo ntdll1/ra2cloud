@@ -1,5 +1,5 @@
-#include "ra2_log.h"
 #define _GNU_SOURCE
+#include "ra2_log.h"
 #include "win32_shim.h"
 #include "mem.h"
 #include "iat_table.h"
@@ -1430,6 +1430,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "InitializeCriticalSectionAndSpinCount") == 0) { ra2_cs_init(arg(c, 1)); stdcall_ret(c, 2, 1u); return; }
         if (strcmp(sym, "InitializeCriticalSectionEx") == 0) { ra2_cs_init(arg(c, 1)); stdcall_ret(c, 3, 1u); return; }
         if (strcmp(sym, "EnterCriticalSection") == 0) { ra2_cs_enter(arg(c, 1)); stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "TryEnterCriticalSection") == 0) { stdcall_ret(c, 1, ra2_cs_try_enter(arg(c, 1)) ? 1u : 0u); return; }
         if (strcmp(sym, "LeaveCriticalSection") == 0) { ra2_cs_leave(arg(c, 1)); stdcall_ret(c, 1, 0u); return; }
         if (strcmp(sym, "DeleteCriticalSection") == 0) { ra2_cs_delete(arg(c, 1)); stdcall_ret(c, 1, 0u); return; }
         if (strcmp(sym, "InterlockedIncrement") == 0) {
@@ -1483,6 +1484,18 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "SetEvent") == 0) { ra2_kobj_set_event(arg(c, 1)); stdcall_ret(c, 1, 1u); return; }
         if (strcmp(sym, "ResetEvent") == 0) { ra2_kobj_reset_event(arg(c, 1)); stdcall_ret(c, 1, 1u); return; }
+        if (strcmp(sym, "CreateSemaphoreA") == 0 || strcmp(sym, "CreateSemaphoreW") == 0) {
+            g_last_error = 0;
+            stdcall_ret(c, 4, ra2_kobj_create_semaphore((int)arg(c, 2), (int)arg(c, 3)));
+            return;
+        }
+        if (strcmp(sym, "ReleaseSemaphore") == 0) {
+            int32_t prev = 0;
+            int ok = ra2_kobj_release_semaphore(arg(c, 1), (int)arg(c, 2), &prev);
+            if (ok && arg(c, 3)) mem_w32(c, arg(c, 3), (uint32_t)prev);
+            stdcall_ret(c, 3, ok ? 1u : 0u);
+            return;
+        }
         if (strcmp(sym, "WaitForSingleObject") == 0) {
             uint32_t h = arg(c, 1);
             stdcall_ret(c, 2, ra2_kobj_wait(1u, &h, 0, arg(c, 2)));
