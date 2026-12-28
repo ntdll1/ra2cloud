@@ -6,8 +6,14 @@ Implements the exact ra2cloud single-port HTTP bridge contract:
   - GET  /api/health
   - GET  /api/launch?timeout=25   -> 204 or 200 JSON (optional gzip)
                                      {"job_id", "cmd", "files": {"spawn.ini", "mp.dat", "spawner.xdp"}}
-  - POST /api/done/<job_id>       -> {"rc": int, "stats.dmp": "<base64>"}
-  - POST /api/enqueue             -> (test helper) enqueue a launch job on demand
+  - GET  /api/launch?timeout=25&client_id=<id>
+                                  -> directed claim: only jobs enqueued with target=<id>
+  - POST /api/done/<job_id>       -> {"rc": int, "stats_dmp": "<base64>"} (legacy "stats.dmp" accepted)
+  - GET  /api/results             -> recorded /api/done results
+  - POST /api/enqueue             -> (test helper) enqueue a launch job on demand.
+                                     Body may be raw spawn.ini (legacy) or JSON
+                                     {"target", "spawn_ini" | "spawn_ini_b64", "files", "cmd"}.
+                                     Missing mp.dat / spawner.xdp are taken from the game dir.
 
 Also runs a local CnCNet/RA2OL UDP tunnel relay on UDP 127.0.0.1:<udp_port>
 (CnCNet tunnel packet format: 2-byte big-endian src_id + 2-byte big-endian dst_id + payload).
@@ -122,41 +128,153 @@ class UDPTunnelRelay(threading.Thread):
             pass
 
 
+def _find_ci(directory: str, names):
+    """Case-insensitive lookup of the first existing name inside directory."""
+    if not directory or not os.path.isdir(directory):
+        return None
+    try:
+        entries = {e.lower(): e for e in os.listdir(directory)}
+    except OSError:
+        return None
+    for n in names:
+        real = entries.get(n.lower())
+        if real:
+            path = os.path.join(directory, real)
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+    return None
+
+
+class FixtureError(Exception):
+    pass
+
+
 class LobbyState:
-    def __init__(self, token: str, fixture_dir: str, auto_enqueue: bool):
+    """Job queues.
+
+    Jobs without a target go to the legacy FIFO queue (old clients keep the old
+    behaviour).  Jobs with a target go to a per-client queue and are only handed
+    to GET /api/launch?...&client_id=<target>.
+    """
+
+    def __init__(self, token: str, fixture_dir: str, auto_enqueue: bool,
+                 game_dir: str = "", map_name: str = ""):
         self.token = token
         self.fixture_dir = fixture_dir
-        self.jobs = queue.Queue()
+        self.game_dir = game_dir
+        self.map_name = map_name
+        self.jobs = queue.Queue()          # legacy untargeted FIFO
+        self.targeted = {}                 # target -> [payload, ...]
+        self.cond = threading.Condition()
         self.results = {}
         self.done_events = {}
+        self.lock = threading.Lock()
         if auto_enqueue:
-            self.enqueue_fixture_job()
+            try:
+                self.enqueue_fixture_job()
+            except FixtureError as e:
+                print(f"[mock] WARNING --auto-enqueue skipped: {e}", flush=True)
 
-    def build_fixture_files(self, spawn_override: bytes = None):
-        files = {}
-        for name, src in [
-            ("spawn.ini", "spawn_2p_sample.ini"),
-            ("mp.dat", "mp.dat"),
-            ("spawner.xdp", "spawner.xdp"),
-        ]:
-            if name == "spawn.ini" and spawn_override is not None:
-                raw = spawn_override
+    # ---- fixtures -------------------------------------------------------
+    def _spawn_bytes(self):
+        path = _find_ci(self.fixture_dir, ["spawn_2p_sample.ini"])
+        if not path:
+            raise FixtureError(f"spawn_2p_sample.ini not found in fixture dir {self.fixture_dir}")
+        with open(path, "rb") as f:
+            return f.read()
+
+    def _map_bytes(self):
+        path = _find_ci(self.fixture_dir, ["mp.dat"])
+        if not path and self.map_name:
+            if os.path.isfile(self.map_name):
+                path = self.map_name
             else:
-                with open(os.path.join(self.fixture_dir, src), "rb") as f:
-                    raw = f.read()
-            files[name] = base64.b64encode(raw).decode("ascii")
-        return files
+                path = _find_ci(self.game_dir, [self.map_name])
+            if not path:
+                raise FixtureError(f"map {self.map_name!r} not found (game dir {self.game_dir!r})")
+        if not path:
+            path = _find_ci(self.game_dir, ["mp.dat"])
+        if not path:
+            raise FixtureError(
+                "no map for mp.dat: put mp.dat in the fixture dir, or pass --map <name.map> "
+                f"with the game assets available (game dir {self.game_dir!r}"
+                f"{'' if os.path.isdir(self.game_dir) else ' does not exist'}; override with --game-dir or RA2_GAME_DIR)")
+        with open(path, "rb") as f:
+            return f.read()
 
-    def enqueue_fixture_job(self, spawn_override: bytes = None):
-        job_id = f"mock-{uuid.uuid4().hex[:10]}"
-        payload = {
-            "job_id": job_id,
-            "cmd": "gamemd-spawn.exe -SPAWN",
-            "files": self.build_fixture_files(spawn_override),
+    def _spawner_bytes(self):
+        path = _find_ci(self.fixture_dir, ["spawner.xdp"]) or \
+            _find_ci(self.game_dir, ["spawner.xdp", "spawner2.xdp"])
+        if not path:
+            raise FixtureError(
+                "no spawner.xdp: put it in the fixture dir, or make the game assets available "
+                f"(looked for spawner.xdp / spawner2.xdp in game dir {self.game_dir!r}"
+                f"{'' if os.path.isdir(self.game_dir) else ', which does not exist'}; override with --game-dir or RA2_GAME_DIR)")
+        with open(path, "rb") as f:
+            return f.read()
+
+    def build_fixture_files(self, spawn_override: bytes = None, file_overrides: dict = None):
+        file_overrides = file_overrides or {}
+        raw = {
+            "spawn.ini": spawn_override if spawn_override is not None else None,
+            "mp.dat": None,
+            "spawner.xdp": None,
         }
-        self.done_events[job_id] = threading.Event()
-        self.jobs.put(payload)
-        return job_id
+        for name, b64 in file_overrides.items():
+            if name in raw:
+                raw[name] = base64.b64decode(b64)
+        if raw["spawn.ini"] is None:
+            raw["spawn.ini"] = self._spawn_bytes()
+        if raw["mp.dat"] is None:
+            raw["mp.dat"] = self._map_bytes()
+        if raw["spawner.xdp"] is None:
+            raw["spawner.xdp"] = self._spawner_bytes()
+        return {k: base64.b64encode(v).decode("ascii") for k, v in raw.items()}
+
+    # ---- queue ----------------------------------------------------------
+    def enqueue_fixture_job(self, spawn_override: bytes = None, target: str = None,
+                            file_overrides: dict = None, cmd: str = None):
+        payload = {
+            "job_id": f"mock-{uuid.uuid4().hex[:10]}",
+            "cmd": cmd or "gamemd-spawn.exe -SPAWN",
+            "files": self.build_fixture_files(spawn_override, file_overrides),
+        }
+        if target:
+            payload["target"] = target
+        with self.cond:
+            self.done_events[payload["job_id"]] = threading.Event()
+            if target:
+                self.targeted.setdefault(target, []).append(payload)
+            else:
+                self.jobs.put(payload)
+            self.cond.notify_all()
+        return payload["job_id"]
+
+    def claim(self, client_id: str, timeout: float):
+        """Return a job for client_id (or an untargeted job when client_id is empty)."""
+        deadline = time.time() + timeout
+        with self.cond:
+            while True:
+                if client_id:
+                    q = self.targeted.get(client_id)
+                    if q:
+                        return q.pop(0)
+                else:
+                    try:
+                        return self.jobs.get_nowait()
+                    except queue.Empty:
+                        pass
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return None
+                self.cond.wait(remaining)
+
+    def queue_summary(self):
+        with self.cond:
+            return {
+                "queued_jobs": self.jobs.qsize(),
+                "queued_targeted": {k: len(v) for k, v in self.targeted.items() if v},
+            }
 
 
 def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
@@ -190,7 +308,7 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
             if parsed.path == "/api/health":
                 self._send_json(200, {
                     "ok": True,
-                    "queued_jobs": state.jobs.qsize(),
+                    **state.queue_summary(),
                     "completed_jobs": len(state.results),
                     "udp_tunnel_port": tunnel.port if tunnel else None,
                     "udp_packets_forwarded": tunnel.packets_forwarded if tunnel else 0,
@@ -208,9 +326,11 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
             if parsed.path == "/api/launch":
                 qs = parse_qs(parsed.query)
                 timeout = min(max(float(qs.get("timeout", ["25"])[0]), 0.1), 60.0)
-                try:
-                    job = state.jobs.get(timeout=timeout)
-                except queue.Empty:
+                # Optional directed claim: only jobs enqueued with target == client_id.
+                # Without client_id the legacy untargeted FIFO queue is used.
+                client_id = (qs.get("client_id", [""])[0] or "").strip()
+                job = state.claim(client_id, timeout)
+                if job is None:
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -226,8 +346,44 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
             clen = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(clen) if clen > 0 else b"{}"
             if parsed.path == "/api/enqueue":
-                job_id = state.enqueue_fixture_job(body if body and body != b"{}" else None)
-                self._send_json(200, {"ok": True, "job_id": job_id})
+                target = None
+                spawn_override = None
+                file_overrides = None
+                cmd = None
+                stripped = body.strip()
+                if stripped.startswith(b"{"):
+                    # JSON form: {"target": "...", "spawn_ini": "<text>" | "spawn_ini_b64": "...",
+                    #             "files": {"spawn.ini"|"mp.dat"|"spawner.xdp": "<base64>"}, "cmd": "..."}
+                    try:
+                        spec = json.loads(stripped.decode("utf-8")) if stripped != b"{}" else {}
+                    except Exception as e:
+                        self._send_json(400, {"error": f"bad_json: {e}"})
+                        return
+                    if not isinstance(spec, dict):
+                        self._send_json(400, {"error": "enqueue body must be a JSON object"})
+                        return
+                    target = spec.get("target") or None
+                    if spec.get("spawn_ini_b64"):
+                        spawn_override = base64.b64decode(spec["spawn_ini_b64"])
+                    elif spec.get("spawn_ini") is not None:
+                        spawn_override = str(spec["spawn_ini"]).encode("utf-8")
+                    file_overrides = spec.get("files") or None
+                    cmd = spec.get("cmd") or None
+                elif body and body != b"{}":
+                    # Legacy form: raw spawn.ini bytes.
+                    spawn_override = body
+                if target is not None and not isinstance(target, str):
+                    self._send_json(400, {"error": "target must be a string"})
+                    return
+                try:
+                    job_id = state.enqueue_fixture_job(spawn_override, target, file_overrides, cmd)
+                except FixtureError as e:
+                    self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
+                    return
+                except Exception as e:
+                    self._send_json(400, {"error": f"enqueue_failed: {e}"})
+                    return
+                self._send_json(200, {"ok": True, "job_id": job_id, "target": target})
                 return
             if parsed.path.startswith("/api/done/"):
                 job_id = parsed.path[len("/api/done/"):]
@@ -286,12 +442,16 @@ def main():
     ap.add_argument("--token", default="")
     ap.add_argument("--fixture-dir", default=FIXTURE_DIR)
     ap.add_argument("--auto-enqueue", action="store_true")
+    ap.add_argument("--game-dir", default=os.environ.get("RA2_GAME_DIR", "/workspace/HTRA2Game"),
+                    help="game assets used to supply mp.dat / spawner.xdp when the fixture dir lacks them")
+    ap.add_argument("--map", default=os.environ.get("RA2_MAP", ""),
+                    help="map file name inside --game-dir (or a path) delivered as mp.dat")
     args = ap.parse_args()
 
     tunnel = UDPTunnelRelay(args.host, args.udp_port) if args.udp_port > 0 else None
     if tunnel:
         tunnel.start()
-    state = LobbyState(args.token, args.fixture_dir, args.auto_enqueue)
+    state = LobbyState(args.token, args.fixture_dir, args.auto_enqueue, args.game_dir, args.map)
     srv = ThreadingHTTPServer((args.host, args.http_port), make_handler(state, tunnel))
     print(f"Mock lobby listening on http://{args.host}:{args.http_port} (UDP tunnel: {args.udp_port})", flush=True)
     try:
