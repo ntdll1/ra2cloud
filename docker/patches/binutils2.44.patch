@@ -104,14 +104,4 @@ bug-debian: https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1101977
              output_rva( "%s", asm_name( import_desc ) );
  
              free( imp_name );
---- a/dlls/ntdll/loader.c
-+++ b/dlls/ntdll/loader.c
-@@ -3749,7 +3749,7 @@ void* WINAPI LdrResolveDelayLoadedAPI( v
-     HMODULE *phmod;
-     NTSTATUS nts;
-     FARPROC fp;
--    DWORD id;
-+    INT_PTR id;
- 
-     TRACE( "(%p, %p, %p, %p, %p, 0x%08lx)\n", base, desc, dllhook, syshook, addr, flags );
  
