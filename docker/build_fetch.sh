@@ -221,9 +221,15 @@ log "starting headless Xvfb + HTEsport login flow to fetch HTRA2Game..."
 
 # Optional proxy forwarder for svr.htplat.com:17411
 if [ -n "$PROXY" ]; then
-  if ! grep -qE '^127\.0\.0\.2[[:space:]]+svr\.htplat\.com' /etc/hosts; then
-    echo '127.0.0.2 svr.htplat.com' >> /etc/hosts
+  if grep -qE '^127\.0\.0\.2[[:space:]]+svr\.htplat\.com' /etc/hosts; then
+    :
+  elif [ -w /etc/hosts ] && echo '127.0.0.2 svr.htplat.com' >> /etc/hosts 2>/dev/null; then
     ADDED_HOSTS=1
+  else
+    # BuildKit mounts /etc/hosts read-only: don't abort the build. The lobby
+    # forwarder is then unreachable by name, so the optional HTRA2Game fetch may
+    # fall back to a direct lobby connection (it only warns on failure).
+    log "WARN: cannot map svr.htplat.com to 127.0.0.2 (/etc/hosts read-only); continuing without lobby forwarder mapping"
   fi
   printf '%s\n' "${PROXY_LIST[@]}" > "$TMPDIR/proxies.txt"
   python3 /opt/ra2ol/fwd_proxy.py \
