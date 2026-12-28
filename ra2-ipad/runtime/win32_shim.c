@@ -504,6 +504,131 @@ static int find_next_match(guest_find_t *gf, char *out_name, size_t out_sz) {
     return 0;
 }
 
+static void win32_dispatch_named(CPU *c, const char *dll, const char *sym);
+
+static void guest_wide_to_narrow(CPU *c, uint32_t va, char *out, size_t cap) {
+    size_t j = 0;
+    if (va) {
+        for (uint32_t i = 0; ; i++) {
+            uint16_t ch = mem_r16(c, va + 2u * i);
+            if (!ch) break;
+            if (ch < 0x80u) {
+                if (j + 1u >= cap) break;
+                out[j++] = (char)ch;
+            } else if (ch < 0x800u) {
+                if (j + 2u >= cap) break;
+                out[j++] = (char)(0xC0u | (ch >> 6));
+                out[j++] = (char)(0x80u | (ch & 0x3Fu));
+            } else {
+                if (j + 3u >= cap) break;
+                out[j++] = (char)(0xE0u | (ch >> 12));
+                out[j++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+                out[j++] = (char)(0x80u | (ch & 0x3Fu));
+            }
+        }
+    }
+    out[j] = 0;
+}
+
+/* Invoke another KERNEL32 shim below the current stack, preserving esp/eip. */
+static uint32_t kernel32_nested(CPU *c, const char *target, const uint32_t *args, uint32_t nargs) {
+    uint32_t base = c->esp, eip = c->eip;
+    for (uint32_t i = nargs; i > 0; i--) push32(c, args[i - 1u]);
+    push32(c, 0xDEADBEEFu);
+    win32_dispatch_named(c, "KERNEL32.dll", target);
+    c->esp = base;
+    c->eip = eip;
+    return c->eax;
+}
+
+static int kernel32_file_fd(uint32_t h) {
+    if (h < 0x00010000u || h >= 0x00010000u + MAX_FILES || !g_files[h - 0x00010000u].used) return -1;
+    return g_files[h - 0x00010000u].fd;
+}
+
+static uint32_t kernel32_locale_info(CPU *c, uint32_t type, uint32_t buf, int32_t cch) {
+    const char *v = "";
+    uint32_t num = 0;
+    switch (type & 0xFFFFu) {
+        case 0x0001: v = "0409"; num = 0x0409; break;       /* LOCALE_ILANGUAGE */
+        case 0x0002: v = "English (United States)"; break;
+        case 0x0003: v = "ENU"; break;
+        case 0x0004: v = "English"; break;
+        case 0x0005: v = "1"; num = 1; break;
+        case 0x0006: v = "United States"; break;
+        case 0x0007: v = "USA"; break;
+        case 0x0008: v = "United States"; break;
+        case 0x0009: v = "0409"; num = 0x0409; break;
+        case 0x000A: v = "1"; num = 1; break;
+        case 0x000B: v = "437"; num = 437; break;
+        case 0x000E: v = "."; break;
+        case 0x000F: v = ","; break;
+        case 0x0010: v = "3;0"; break;
+        case 0x0011: v = "2"; num = 2; break;
+        case 0x0012: v = "0"; break;
+        case 0x0014: v = "$"; break;
+        case 0x0015: v = "USD"; break;
+        case 0x0016: v = "."; break;
+        case 0x0017: v = ","; break;
+        case 0x0018: v = "3;0"; break;
+        case 0x0019: v = "2"; num = 2; break;
+        case 0x001D: v = "/"; break;
+        case 0x001E: v = ":"; break;
+        case 0x001F: v = "M/d/yyyy"; break;
+        case 0x0020: v = "dddd, MMMM d, yyyy"; break;
+        case 0x0028: v = "AM"; break;
+        case 0x0029: v = "PM"; break;
+        case 0x0050: v = ""; break;
+        case 0x0051: v = "-"; break;
+        case 0x0059: v = "en"; break;
+        case 0x005A: v = "US"; break;
+        case 0x005C: v = "en-US"; break;
+        case 0x0067: v = "eng"; break;
+        case 0x0068: v = "USA"; break;
+        case 0x0079: v = "h:mm tt"; break;
+        case 0x1001: v = "English"; break;
+        case 0x1002: v = "United States"; break;
+        case 0x1003: v = "h:mm:ss tt"; break;
+        case 0x1004: v = "1252"; num = 1252; break;
+        case 0x1009: v = "1"; num = 1; break;
+        case 0x100A: v = "1"; num = 1; break;
+        case 0x100C: v = "1"; num = 1; break;
+        case 0x1010: v = "1"; num = 1; break;
+        case 0x1011: v = "10000"; num = 10000; break;
+        case 0x1012: v = "1"; num = 1; break;
+        default: break;
+    }
+    if (cch < 0) { g_last_error = 87u; return 0; }
+    if (type & 0x20000000u) { /* LOCALE_RETURN_NUMBER */
+        if (cch == 0) return 2;
+        if (cch < 2 || !buf) { g_last_error = 122u; return 0; }
+        mem_w32(c, buf, num);
+        return 2;
+    }
+    uint32_t n = (uint32_t)strlen(v) + 1u;
+    if (cch == 0) return n;
+    if ((uint32_t)cch < n || !buf) { g_last_error = 122u; return 0; }
+    for (uint32_t i = 0; i < n; i++) mem_w16(c, buf + 2u * i, (uint8_t)v[i]);
+    return n;
+}
+
+static void fill_find_data_w(CPU *c, uint32_t out_va, const char *dir_path, const char *name) {
+    memset(c->mem + out_va, 0, 592); /* sizeof(WIN32_FIND_DATAW) */
+    char full[768];
+    snprintf(full, sizeof(full), "%s/%s", dir_path, name);
+    struct stat st;
+    uint32_t attr = 0x80u;
+    uint64_t fsz = 0;
+    if (stat(full, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) attr = 0x10u;
+        fsz = (uint64_t)st.st_size;
+    }
+    mem_w32(c, out_va + 0u, attr);
+    mem_w32(c, out_va + 28u, (uint32_t)(fsz >> 32));
+    mem_w32(c, out_va + 32u, (uint32_t)fsz);
+    for (uint32_t i = 0; i < 259u && name[i]; i++) mem_w16(c, out_va + 44u + 2u * i, (uint8_t)name[i]);
+}
+
 static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
     c->iat_count++;
     record_api(dll, sym);
@@ -515,6 +640,486 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
 
     /* ======================== KERNEL32 ======================== */
     if (strcasecmp(dll, "KERNEL32.dll") == 0 || strcasecmp(dll, "KERNEL32") == 0) {
+        /* One-time initialization. INIT_ONCE low bits: 0 = uninitialized,
+         * 1 = synchronous init in progress, 2 = completed (context | 2), 3 = async init in progress. */
+        if (strcmp(sym, "InitOnceInitialize") == 0) {
+            uint32_t once = arg(c, 1);
+            if (once) mem_w32(c, once, 0u);
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
+        if (strcmp(sym, "InitOnceBeginInitialize") == 0) {
+            uint32_t once = arg(c, 1), flags = arg(c, 2), pending = arg(c, 3), ctx = arg(c, 4);
+            uint32_t ok = 0;
+            if (!once || !pending || (flags & ~3u) || ((flags & 3u) == 3u)) {
+                g_last_error = 87u; /* ERROR_INVALID_PARAMETER */
+            } else {
+                uint32_t v = mem_r32(c, once), state = v & 3u;
+                if (state == 2u) {
+                    mem_w32(c, pending, 0u);
+                    if (ctx) mem_w32(c, ctx, v & ~3u);
+                    ok = 1;
+                } else if (flags & 1u) { /* INIT_ONCE_CHECK_ONLY */
+                    mem_w32(c, pending, 1u);
+                    g_last_error = 31u; /* ERROR_GEN_FAILURE */
+                } else if ((state == 1u && (flags & 2u)) || (state == 3u && !(flags & 2u))) {
+                    g_last_error = 87u;
+                } else {
+                    /* Uninitialized, async, or re-entered by the single guest thread. */
+                    mem_w32(c, once, (flags & 2u) ? 3u : 1u);
+                    mem_w32(c, pending, 1u);
+                    ok = 1;
+                }
+            }
+            stdcall_ret(c, 4, ok);
+            return;
+        }
+        if (strcmp(sym, "InitOnceComplete") == 0) {
+            uint32_t once = arg(c, 1), flags = arg(c, 2), ctx = arg(c, 3);
+            uint32_t ok = 0;
+            if (!once || (flags & ~6u) || (ctx & 3u) || ((flags & 4u) && (ctx || (flags & 2u)))) {
+                g_last_error = 87u;
+            } else {
+                uint32_t state = mem_r32(c, once) & 3u;
+                if (flags & 4u) { /* INIT_ONCE_INIT_FAILED */
+                    mem_w32(c, once, 0u);
+                    ok = 1;
+                } else if (state == 1u || (state == 3u && (flags & 2u))) {
+                    mem_w32(c, once, ctx | 2u);
+                    ok = 1;
+                } else {
+                    g_last_error = 31u;
+                }
+            }
+            stdcall_ret(c, 3, ok);
+            return;
+        }
+        if (strcmp(sym, "InitOnceExecuteOnce") == 0) {
+            uint32_t once = arg(c, 1), fn = arg(c, 2), param = arg(c, 3), ctx = arg(c, 4);
+            uint32_t ok = 0;
+            if (!once || !fn) {
+                g_last_error = 87u;
+            } else {
+                uint32_t v = mem_r32(c, once);
+                if ((v & 3u) == 2u) {
+                    if (ctx) mem_w32(c, ctx, v & ~3u);
+                    ok = 1;
+                } else if ((v & 3u) == 3u) {
+                    g_last_error = 87u;
+                } else {
+                    mem_w32(c, once, 1u);
+                    uint32_t saved_esp = c->esp, saved_eip = c->eip;
+                    uint32_t local_ctx = ctx;
+                    if (!local_ctx) { push32(c, 0u); local_ctx = c->esp; }
+                    else mem_w32(c, ctx, 0u);
+                    push32(c, local_ctx);
+                    push32(c, param);
+                    push32(c, once);
+                    push32(c, 0xDEADBEEFu);
+                    ra2_dispatch_call(c, fn);
+                    ok = c->eax;
+                    uint32_t result_ctx = mem_r32(c, local_ctx);
+                    c->esp = saved_esp;
+                    c->eip = saved_eip;
+                    if (ok && !(result_ctx & 3u)) {
+                        mem_w32(c, once, result_ctx | 2u);
+                        ok = 1;
+                    } else {
+                        if (ok) g_last_error = 87u;
+                        mem_w32(c, once, 0u);
+                        ok = 0;
+                    }
+                }
+            }
+            stdcall_ret(c, 4, ok);
+            return;
+        }
+
+        /* Single-threaded SRW locks and condition variables. */
+        if (strcmp(sym, "InitializeSRWLock") == 0 || strcmp(sym, "ReleaseSRWLockExclusive") == 0 ||
+            strcmp(sym, "ReleaseSRWLockShared") == 0 || strcmp(sym, "InitializeConditionVariable") == 0) {
+            uint32_t p = arg(c, 1);
+            if (p) mem_w32(c, p, 0u);
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
+        if (strcmp(sym, "AcquireSRWLockExclusive") == 0 || strcmp(sym, "AcquireSRWLockShared") == 0) {
+            uint32_t p = arg(c, 1);
+            if (p) mem_w32(c, p, 1u);
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
+        if (strcmp(sym, "TryAcquireSRWLockExclusive") == 0 || strcmp(sym, "TryAcquireSRWLockShared") == 0) {
+            uint32_t p = arg(c, 1);
+            uint32_t ok = (p && mem_r32(c, p) == 0u) ? 1u : 0u;
+            if (ok) mem_w32(c, p, 1u);
+            stdcall_ret(c, 1, ok);
+            return;
+        }
+        if (strcmp(sym, "WakeConditionVariable") == 0 || strcmp(sym, "WakeAllConditionVariable") == 0) {
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
+        if (strcmp(sym, "SleepConditionVariableCS") == 0 || strcmp(sym, "SleepConditionVariableSRW") == 0) {
+            /* No other guest thread can signal the condition. */
+            g_last_error = 1460u; /* ERROR_TIMEOUT */
+            stdcall_ret(c, strcmp(sym, "SleepConditionVariableCS") == 0 ? 3u : 4u, 0u);
+            return;
+        }
+        if (strcmp(sym, "FlushProcessWriteBuffers") == 0) { stdcall_ret(c, 0, 0u); return; }
+        if (strcmp(sym, "GetCurrentProcessorNumber") == 0) { stdcall_ret(c, 0, 0u); return; }
+        if (strcmp(sym, "GetTickCount64") == 0) {
+            uint64_t t = ra2_hal_time_ms();
+            c->edx = (uint32_t)(t >> 32);
+            stdcall_ret(c, 0, (uint32_t)t);
+            return;
+        }
+        if (strcmp(sym, "GetSystemTimeAsFileTime") == 0 || strcmp(sym, "GetSystemTimePreciseAsFileTime") == 0) {
+            uint32_t p = arg(c, 1);
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t ft = ((uint64_t)ts.tv_sec + 11644473600ULL) * 10000000ULL + (uint64_t)ts.tv_nsec / 100ULL;
+            if (p) mem_w64(c, p, ft);
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
+        if (strcmp(sym, "EncodePointer") == 0 || strcmp(sym, "DecodePointer") == 0) {
+            stdcall_ret(c, 1, arg(c, 1) ^ 0x5A5AC3C3u);
+            return;
+        }
+        if (strcmp(sym, "IsDebuggerPresent") == 0) { stdcall_ret(c, 0, 0u); return; }
+        if (strcmp(sym, "OutputDebugStringW") == 0) {
+            char text[1024];
+            guest_wide_to_narrow(c, arg(c, 1), text, sizeof(text));
+            if (ra2_trace_iat) fprintf(stderr, "[OutputDebugStringW] %s\n", text);
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
+        if (strcmp(sym, "WaitForSingleObjectEx") == 0) { stdcall_ret(c, 3, 0u); return; }
+        if (strcmp(sym, "CreateEventW") == 0) { stdcall_ret(c, 4, 0x00030002u); return; }
+        if (strcmp(sym, "CreateEventExW") == 0) { stdcall_ret(c, 4, 0x00030002u); return; }
+        if (strcmp(sym, "GetConsoleMode") == 0) {
+            g_last_error = 6u; /* ERROR_INVALID_HANDLE: no console attached */
+            stdcall_ret(c, 2, 0u);
+            return;
+        }
+        if (strcmp(sym, "GetConsoleOutputCP") == 0) { stdcall_ret(c, 0, 1252u); return; }
+        if (strcmp(sym, "WriteConsoleW") == 0) {
+            uint32_t buf = arg(c, 2), n = arg(c, 3), written = arg(c, 4);
+            for (uint32_t i = 0; buf && i < n; i++) {
+                uint16_t ch = mem_r16(c, buf + 2u * i);
+                fputc(ch < 128u ? (int)ch : '?', stderr);
+            }
+            if (written) mem_w32(c, written, n);
+            stdcall_ret(c, 5, 1u);
+            return;
+        }
+        if (strcmp(sym, "ReadConsoleW") == 0) {
+            uint32_t nread = arg(c, 4);
+            if (nread) mem_w32(c, nread, 0u);
+            stdcall_ret(c, 5, 1u);
+            return;
+        }
+        if (strcmp(sym, "SetStdHandle") == 0) { stdcall_ret(c, 2, 1u); return; }
+
+        /* x86 SLIST_HEADER: Next (4), Depth (2), Sequence (2). */
+        if (strcmp(sym, "InitializeSListHead") == 0) {
+            uint32_t p = arg(c, 1);
+            if (p) mem_w64(c, p, 0u);
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
+        if (strcmp(sym, "InterlockedFlushSList") == 0) {
+            uint32_t p = arg(c, 1), first = 0;
+            if (p) {
+                first = mem_r32(c, p);
+                uint16_t seq = mem_r16(c, p + 6u);
+                mem_w32(c, p, 0u);
+                mem_w16(c, p + 4u, 0u);
+                mem_w16(c, p + 6u, (uint16_t)(seq + 1u));
+            }
+            stdcall_ret(c, 1, first);
+            return;
+        }
+        if (strcmp(sym, "InterlockedPushEntrySList") == 0) {
+            uint32_t p = arg(c, 1), e = arg(c, 2);
+            uint32_t first = mem_r32(c, p);
+            mem_w32(c, e, first);
+            mem_w32(c, p, e);
+            mem_w16(c, p + 4u, (uint16_t)(mem_r16(c, p + 4u) + 1u));
+            mem_w16(c, p + 6u, (uint16_t)(mem_r16(c, p + 6u) + 1u));
+            stdcall_ret(c, 2, first);
+            return;
+        }
+        if (strcmp(sym, "InterlockedPopEntrySList") == 0) {
+            uint32_t p = arg(c, 1);
+            uint32_t first = mem_r32(c, p);
+            if (first) {
+                mem_w32(c, p, mem_r32(c, first));
+                mem_w16(c, p + 4u, (uint16_t)(mem_r16(c, p + 4u) - 1u));
+                mem_w16(c, p + 6u, (uint16_t)(mem_r16(c, p + 6u) + 1u));
+            }
+            stdcall_ret(c, 1, first);
+            return;
+        }
+
+        if (strcmp(sym, "GetModuleHandleExW") == 0) {
+            uint32_t flags = arg(c, 1), name = arg(c, 2), out = arg(c, 3);
+            uint32_t h = 0x00400000u;
+            if (flags & 4u) { /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */
+                if (name >= 0x10000000u && name < 0x20000000u) h = 0x10000000u;
+            } else if (name) {
+                char nm[260];
+                guest_wide_to_narrow(c, name, nm, sizeof(nm));
+                const char *base = strrchr(nm, '\\');
+                base = base ? base + 1 : nm;
+                if (strncasecmp(base, "HTEsport", 8) == 0 || strncasecmp(base, "HTEsprtb", 8) == 0) h = 0x10000000u;
+                else if (strncasecmp(base, "KERNEL32", 8) == 0) h = 0x7C800000u;
+                else if (strncasecmp(base, "USER32", 6) == 0) h = 0x7E410000u;
+                else if (strncasecmp(base, "WS2_32", 6) == 0 || strncasecmp(base, "WSOCK32", 7) == 0) h = 0x71AB0000u;
+            }
+            if (out) mem_w32(c, out, h);
+            stdcall_ret(c, 3, out ? 1u : 0u);
+            return;
+        }
+
+        if (strcmp(sym, "CreateFileW") == 0) {
+            char path[1024];
+            uint32_t wp = arg(c, 1);
+            if (!wp) { g_last_error = 87u; stdcall_ret(c, 7, 0xFFFFFFFFu); return; }
+            guest_wide_to_narrow(c, wp, path, sizeof(path));
+            uint32_t a[7];
+            for (uint32_t i = 0; i < 7u; i++) a[i] = arg(c, i + 1u);
+            uint32_t saved = c->esp;
+            uint32_t len = (uint32_t)strlen(path) + 1u;
+            c->esp = (c->esp - len) & ~3u;
+            a[0] = c->esp;
+            memcpy(c->mem + a[0], path, len);
+            uint32_t res = kernel32_nested(c, "CreateFileA", a, 7u);
+            c->esp = saved;
+            stdcall_ret(c, 7, res);
+            return;
+        }
+        if (strcmp(sym, "GetFileSizeEx") == 0) {
+            int fd = kernel32_file_fd(arg(c, 1));
+            uint32_t out = arg(c, 2), ok = 0;
+            struct stat st;
+            if (fd < 0) g_last_error = 6u;
+            else if (!out) g_last_error = 87u;
+            else if (fstat(fd, &st) == 0) { mem_w64(c, out, (uint64_t)st.st_size); ok = 1; }
+            stdcall_ret(c, 2, ok);
+            return;
+        }
+        if (strcmp(sym, "SetFilePointerEx") == 0) {
+            int fd = kernel32_file_fd(arg(c, 1));
+            int64_t dist = (int64_t)(((uint64_t)arg(c, 3) << 32) | arg(c, 2));
+            uint32_t out = arg(c, 4), method = arg(c, 5), ok = 0;
+            if (fd < 0) g_last_error = 6u;
+            else if (method > 2u) g_last_error = 87u;
+            else {
+                int whence = method == 1u ? SEEK_CUR : (method == 2u ? SEEK_END : SEEK_SET);
+                off_t pos = lseek(fd, (off_t)dist, whence);
+                if (pos < 0) g_last_error = 131u; /* ERROR_NEGATIVE_SEEK */
+                else { if (out) mem_w64(c, out, (uint64_t)pos); ok = 1; }
+            }
+            stdcall_ret(c, 5, ok);
+            return;
+        }
+        if (strcmp(sym, "SetEndOfFile") == 0) {
+            int fd = kernel32_file_fd(arg(c, 1));
+            uint32_t ok = 0;
+            if (fd < 0) g_last_error = 6u;
+            else {
+                off_t pos = lseek(fd, 0, SEEK_CUR);
+                if (pos >= 0 && ftruncate(fd, pos) == 0) ok = 1;
+            }
+            stdcall_ret(c, 1, ok);
+            return;
+        }
+        if (strcmp(sym, "FlushFileBuffers") == 0) {
+            uint32_t h = arg(c, 1);
+            int fd = kernel32_file_fd(h);
+            uint32_t ok = 0;
+            if (fd >= 0) ok = (fsync(fd) == 0) ? 1u : 0u;
+            else if (h >= 0x10u && h <= 0x12u) ok = 1;
+            else g_last_error = 6u;
+            stdcall_ret(c, 1, ok);
+            return;
+        }
+        if (strcmp(sym, "FindFirstFileExW") == 0) {
+            char path[1024], norm[512], dir_part[512] = ".";
+            uint32_t out = arg(c, 3), res = 0xFFFFFFFFu;
+            guest_wide_to_narrow(c, arg(c, 1), path, sizeof(path));
+            normalize_win_path(path, norm, sizeof(norm));
+            const char *base_pat = norm;
+            char *slash = strrchr(norm, '/');
+            if (slash) {
+                size_t dlen = (size_t)(slash - norm);
+                memcpy(dir_part, norm, dlen);
+                dir_part[dlen] = 0;
+                base_pat = slash + 1;
+            }
+            DIR *d = out ? opendir(dir_part) : NULL;
+            g_last_error = 2u;
+            if (d) {
+                for (uint32_t i = 0; i < MAX_FINDS; i++) {
+                    if (!g_finds[i].used) {
+                        g_finds[i].used = 1;
+                        g_finds[i].dir = d;
+                        snprintf(g_finds[i].dir_path, sizeof(g_finds[i].dir_path), "%s", dir_part);
+                        snprintf(g_finds[i].pattern, sizeof(g_finds[i].pattern), "%s", strcmp(base_pat, "*.*") == 0 ? "*" : base_pat);
+                        char matched[260];
+                        if (find_next_match(&g_finds[i], matched, sizeof(matched))) {
+                            fill_find_data_w(c, out, dir_part, matched);
+                            res = 0x00020000u + i;
+                            g_last_error = 0;
+                        } else {
+                            g_finds[i].used = 0;
+                        }
+                        break;
+                    }
+                }
+                if (res == 0xFFFFFFFFu) closedir(d);
+            }
+            stdcall_ret(c, 6, res);
+            return;
+        }
+        if (strcmp(sym, "FindNextFileW") == 0) {
+            uint32_t h = arg(c, 1), out = arg(c, 2), ok = 0;
+            char matched[260];
+            if (out && h >= 0x00020000u && h < 0x00020000u + MAX_FINDS && g_finds[h - 0x00020000u].used &&
+                find_next_match(&g_finds[h - 0x00020000u], matched, sizeof(matched))) {
+                fill_find_data_w(c, out, g_finds[h - 0x00020000u].dir_path, matched);
+                ok = 1;
+            } else {
+                g_last_error = 18u; /* ERROR_NO_MORE_FILES */
+            }
+            stdcall_ret(c, 2, ok);
+            return;
+        }
+
+        /* Locale */
+        if (strcmp(sym, "LCMapStringEx") == 0 || strcmp(sym, "CompareStringEx") == 0) {
+            uint32_t a[6] = { 0x0409u, arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6) };
+            uint32_t res = kernel32_nested(c, strcmp(sym, "LCMapStringEx") == 0 ? "LCMapStringW" : "CompareStringW", a, 6u);
+            stdcall_ret(c, 9, res);
+            return;
+        }
+        if (strcmp(sym, "GetLocaleInfoW") == 0 || strcmp(sym, "GetLocaleInfoEx") == 0) {
+            uint32_t res = kernel32_locale_info(c, arg(c, 2), arg(c, 3), (int32_t)arg(c, 4));
+            stdcall_ret(c, 4, res);
+            return;
+        }
+        if (strcmp(sym, "GetUserDefaultLCID") == 0 || strcmp(sym, "GetSystemDefaultLCID") == 0) {
+            stdcall_ret(c, 0, 0x0409u);
+            return;
+        }
+        if (strcmp(sym, "IsValidLocale") == 0) {
+            uint32_t lcid = arg(c, 1);
+            uint32_t ok = (lcid == 0x0409u || lcid == 0x0400u || lcid == 0x0800u || lcid == 0u) ? 1u : 0u;
+            stdcall_ret(c, 2, ok);
+            return;
+        }
+        if (strcmp(sym, "EnumSystemLocalesW") == 0) {
+            uint32_t fn = arg(c, 1);
+            if (fn) {
+                uint32_t saved = c->esp, saved_eip = c->eip;
+                const char *loc = "00000409";
+                c->esp -= 20u;
+                uint32_t str = c->esp;
+                for (uint32_t i = 0; i < 9u; i++) mem_w16(c, str + 2u * i, (uint8_t)loc[i]);
+                push32(c, str);
+                push32(c, 0xDEADBEEFu);
+                ra2_dispatch_call(c, fn);
+                c->esp = saved;
+                c->eip = saved_eip;
+            }
+            stdcall_ret(c, 2, fn ? 1u : 0u);
+            return;
+        }
+        if (strcmp(sym, "GetDateFormatW") == 0 || strcmp(sym, "GetTimeFormatW") == 0) {
+            int is_date = strcmp(sym, "GetDateFormatW") == 0;
+            uint32_t st_va = arg(c, 3), fmt_va = arg(c, 4), buf = arg(c, 5);
+            int32_t cch = (int32_t)arg(c, 6);
+            struct tm tm_val;
+            time_t now = time(NULL);
+            localtime_r(&now, &tm_val);
+            if (st_va) {
+                tm_val.tm_year = (int)mem_r16(c, st_va + 0u) - 1900;
+                tm_val.tm_mon  = (int)mem_r16(c, st_va + 2u) - 1;
+                tm_val.tm_wday = (int)mem_r16(c, st_va + 4u);
+                tm_val.tm_mday = (int)mem_r16(c, st_va + 6u);
+                tm_val.tm_hour = (int)mem_r16(c, st_va + 8u);
+                tm_val.tm_min  = (int)mem_r16(c, st_va + 10u);
+                tm_val.tm_sec  = (int)mem_r16(c, st_va + 12u);
+            }
+            char fmt[256], out[512];
+            if (fmt_va) guest_wide_to_narrow(c, fmt_va, fmt, sizeof(fmt));
+            else if (is_date) snprintf(fmt, sizeof(fmt), "%s", (arg(c, 2) & 2u) ? "dddd, MMMM d, yyyy" : "M/d/yyyy");
+            else snprintf(fmt, sizeof(fmt), "%s", (arg(c, 2) & 2u) ? "h:mm tt" : "h:mm:ss tt");
+            static const char *days[] = {"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+            static const char *months[] = {"January","February","March","April","May","June","July","August","September","October","November","December"};
+            size_t o = 0;
+            for (size_t i = 0; fmt[i] && o < sizeof(out) - 32u; ) {
+                char ch = fmt[i];
+                if (ch == '\'') {
+                    i++;
+                    if (fmt[i] == '\'') { out[o++] = '\''; i++; continue; }
+                    while (fmt[i] && fmt[i] != '\'' && o < sizeof(out) - 32u) out[o++] = fmt[i++];
+                    if (fmt[i] == '\'') i++;
+                    continue;
+                }
+                size_t n = 1;
+                while (fmt[i + n] == ch) n++;
+                char part[32];
+                part[0] = 0;
+                int handled = 1;
+                int hour12 = tm_val.tm_hour % 12; if (!hour12) hour12 = 12;
+                int wday = (tm_val.tm_wday >= 0 && tm_val.tm_wday < 7) ? tm_val.tm_wday : 0;
+                int mon = (tm_val.tm_mon >= 0 && tm_val.tm_mon < 12) ? tm_val.tm_mon : 0;
+                if (is_date && ch == 'd') {
+                    if (n == 1) snprintf(part, sizeof(part), "%d", tm_val.tm_mday);
+                    else if (n == 2) snprintf(part, sizeof(part), "%02d", tm_val.tm_mday);
+                    else if (n == 3) snprintf(part, sizeof(part), "%.3s", days[wday]);
+                    else snprintf(part, sizeof(part), "%s", days[wday]);
+                } else if (is_date && ch == 'M') {
+                    if (n == 1) snprintf(part, sizeof(part), "%d", mon + 1);
+                    else if (n == 2) snprintf(part, sizeof(part), "%02d", mon + 1);
+                    else if (n == 3) snprintf(part, sizeof(part), "%.3s", months[mon]);
+                    else snprintf(part, sizeof(part), "%s", months[mon]);
+                } else if (is_date && ch == 'y') {
+                    if (n <= 2) snprintf(part, sizeof(part), "%02d", (tm_val.tm_year + 1900) % 100);
+                    else snprintf(part, sizeof(part), "%d", tm_val.tm_year + 1900);
+                } else if (!is_date && ch == 'h') snprintf(part, sizeof(part), n == 1 ? "%d" : "%02d", hour12);
+                else if (!is_date && ch == 'H') snprintf(part, sizeof(part), n == 1 ? "%d" : "%02d", tm_val.tm_hour);
+                else if (!is_date && ch == 'm') snprintf(part, sizeof(part), n == 1 ? "%d" : "%02d", tm_val.tm_min);
+                else if (!is_date && ch == 's') snprintf(part, sizeof(part), n == 1 ? "%d" : "%02d", tm_val.tm_sec);
+                else if (!is_date && ch == 't') {
+                    const char *ap = tm_val.tm_hour < 12 ? "AM" : "PM";
+                    if (n == 1) snprintf(part, sizeof(part), "%.1s", ap);
+                    else snprintf(part, sizeof(part), "%s", ap);
+                } else handled = 0;
+                if (handled) {
+                    size_t l = strlen(part);
+                    memcpy(out + o, part, l);
+                    o += l;
+                    i += n;
+                } else {
+                    out[o++] = ch;
+                    i++;
+                }
+            }
+            out[o] = 0;
+            uint32_t need = (uint32_t)o + 1u, res = need;
+            if (cch < 0) { g_last_error = 87u; res = 0; }
+            else if (cch > 0) {
+                if ((uint32_t)cch < need || !buf) { g_last_error = 122u; res = 0; }
+                else for (uint32_t i = 0; i < need; i++) mem_w16(c, buf + 2u * i, (uint8_t)out[i]);
+            }
+            stdcall_ret(c, 6, res);
+            return;
+        }
+
         if (strcmp(sym, "DllGetVersion") == 0) {
             uint32_t p = arg(c, 1);
             if (p) {
