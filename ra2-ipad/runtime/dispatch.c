@@ -1,0 +1,182 @@
+#include "cpu_state.h"
+#include "mem.h"
+#include "win32_shim.h"
+#include "com_hle.h"
+#include "iat_table.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;
+extern const ra2_fn_entry_t ra2_fn_table[];
+extern const size_t ra2_fn_table_count;
+
+jmp_buf ra2_halt_jmp;
+int ra2_halt_jmp_valid = 0;
+
+/* Open-addressed hash table: 65536 slots for ~25k functions (O(1) lookup) */
+#define HT_BITS 17
+#define HT_SIZE (1u << HT_BITS)
+#define HT_MASK (HT_SIZE - 1u)
+
+static uint32_t    ht_va[HT_SIZE];
+static lifted_fn_t ht_fn[HT_SIZE];
+
+static inline uint32_t hash_va(uint32_t va) {
+    va ^= va >> 16;
+    va *= 0x85ebca6bu;
+    va ^= va >> 13;
+    return va & HT_MASK;
+}
+
+void ra2_dispatch_init(void) {
+    memset(ht_va, 0, sizeof(ht_va));
+    memset(ht_fn, 0, sizeof(ht_fn));
+    for (size_t i = 0; i < ra2_fn_table_count; i++) {
+        uint32_t va = ra2_fn_table[i].va;
+        uint32_t idx = hash_va(va);
+        while (ht_va[idx] != 0 && ht_va[idx] != va) {
+            idx = (idx + 1u) & HT_MASK;
+        }
+        ht_va[idx] = va;
+        ht_fn[idx] = ra2_fn_table[i].fn;
+    }
+}
+
+void ra2_iat_populate_memory(CPU *c) {
+    for (size_t i = 0; i < ra2_iat_table_count; i++) {
+        uint32_t stub_va = 0x7F000000u + (uint32_t)(i * 4u);
+        mem_w32(c, ra2_iat_table[i].va, stub_va);
+    }
+}
+
+static inline lifted_fn_t lookup_fn(uint32_t va) {
+    uint32_t idx = hash_va(va);
+    while (ht_va[idx] != 0) {
+        if (ht_va[idx] == va) return ht_fn[idx];
+        idx = (idx + 1u) & HT_MASK;
+    }
+    return NULL;
+}
+
+void ra2_halt(CPU *c, uint32_t code, const char *reason) {
+    c->halted = 1;
+    c->exit_code = code;
+    if (reason) {
+        fprintf(stderr, "[HALT] %s (code=0x%08x, calls=%llu, iat=%llu)\n",
+                reason, code,
+                (unsigned long long)c->call_count,
+                (unsigned long long)c->iat_count);
+    }
+    if (ra2_halt_jmp_valid) {
+        longjmp(ra2_halt_jmp, 1);
+    }
+    exit((int)code);
+}
+
+static void dump_bytes(const CPU *c, uint32_t va) {
+    fprintf(stderr, "  bytes @ 0x%08x:", va);
+    for (int i = 0; i < 16; i++) {
+        fprintf(stderr, " %02x", c->mem[va + (uint32_t)i]);
+    }
+    fprintf(stderr, "\n");
+    fprintf(stderr, "  regs: eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
+            c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
+}
+
+void ra2_dispatch_call(CPU *c, uint32_t target_va) {
+    /* Bypass htesport.dll SSE2 cosmetic FPS counter (pusha; call 0x1001dbf0; popa) */
+    if (target_va == 0x1001dbf0u) { c->eip = pop32(c); return; }
+    if (c->halted) return;
+    c->call_count++;
+
+    /* Synthetic IAT stub (from indirect call via cached [iat_slot]) */
+    if (target_va >= 0x7F000000u && target_va < 0x7F010000u) {
+        uint32_t idx = (target_va - 0x7F000000u) >> 2;
+        win32_call_iat_index(c, idx);
+        return;
+    }
+        /* Synthetic COM HLE method thunk */
+    if (target_va >= 0x7F100000u && target_va < 0x7F110000u) {
+        com_hle_call(c, target_va);
+        return;
+    }
+    /* Synthetic GetProcAddress stub */
+    if (target_va >= 0x7E000000u && target_va < 0x7E010000u) {
+        win32_call_proc_stub(c, target_va);
+        return;
+    }
+
+    lifted_fn_t fn = lookup_fn(target_va);
+    if (!fn) {
+        uint32_t ret_va = mem_r32(c, c->esp);
+        fprintf(stderr, "[UNMAPPED CALL] target=0x%08x caller_ret=0x%08x\n", target_va, ret_va);
+        dump_bytes(c, target_va);
+        ra2_halt(c, 0xDEAD0002u, "unmapped call target");
+        return;
+    }
+    c->eip = target_va;
+    fn(c);
+}
+
+void ra2_dispatch_jmp(CPU *c, uint32_t target_va) {
+    if (c->halted) return;
+    c->call_count++;
+
+    if (target_va >= 0x7F000000u && target_va < 0x7F010000u) {
+        uint32_t idx = (target_va - 0x7F000000u) >> 2;
+        win32_call_iat_index(c, idx);
+        return;
+    }
+    /* Synthetic COM HLE method thunk */
+    if (target_va >= 0x7F100000u && target_va < 0x7F110000u) {
+        com_hle_call(c, target_va);
+        return;
+    }
+    if (target_va >= 0x7E000000u && target_va < 0x7E010000u) {
+        win32_call_proc_stub(c, target_va);
+        return;
+    }
+
+    lifted_fn_t fn = lookup_fn(target_va);
+    if (!fn) {
+        uint32_t ret_va = mem_r32(c, c->esp);
+        fprintf(stderr, "[UNMAPPED JMP] target=0x%08x top_of_stack=0x%08x\n", target_va, ret_va);
+        dump_bytes(c, target_va);
+        ra2_halt(c, 0xDEAD0003u, "unmapped jmp target");
+        return;
+    }
+    c->eip = target_va;
+    fn(c);
+}
+
+void ra2_call_iat(CPU *c, uint32_t iat_slot_va) {
+    if (c->halted) return;
+    win32_call_iat_slot(c, iat_slot_va);
+}
+
+void ra2_exec_cold(CPU *c, uint32_t insn_va) {
+    /* Fast-path common redundant DS: (0x3E) prefix instructions */
+    uint8_t b0 = c->mem[insn_va], b1 = c->mem[insn_va + 1u];
+    if (b0 == 0x3Eu && b1 == 0xA1u) {
+        c->eax = mem_r32(c, mem_r32(c, insn_va + 2u));
+        return;
+    }
+    if (b0 == 0x3Eu && b1 == 0xA3u) {
+        mem_w32(c, mem_r32(c, insn_va + 2u), c->eax);
+        return;
+    }
+    if (b0 == 0x3Eu && (b1 == 0x8Bu || b1 == 0x89u)) {
+        uint8_t modrm = c->mem[insn_va + 2u];
+        if ((modrm & 0xC7u) == 0x05u) {
+            uint32_t addr = mem_r32(c, insn_va + 3u);
+            uint32_t *regs[8] = { &c->eax, &c->ecx, &c->edx, &c->ebx, &c->esp, &c->ebp, &c->esi, &c->edi };
+            uint8_t r = (modrm >> 3) & 7u;
+            if (b1 == 0x8Bu) *regs[r] = mem_r32(c, addr);
+            else mem_w32(c, addr, *regs[r]);
+            return;
+        }
+    }
+    fprintf(stderr, "[COLD OPCODE] unlifted insn @ 0x%08x\n", insn_va);
+    dump_bytes(c, insn_va);
+    ra2_halt(c, 0xDEAD0001u, "unlifted cold opcode");
+}

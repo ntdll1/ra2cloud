@@ -1,0 +1,29 @@
+# Build outputs & binaries
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.dll
+*.bin
+bin/
+lifted/
+baked/
+baked_pe/
+third_party/
+ipad/aarch64/
+ipad/tests/test_hal
+ipad/linux_frontend/test_sdl2_frontend
+
+# Logs, traces, temporary test artifacts & screenshots
+*.log
+*.txt
+*.ppm
+*.png
+*.dmp
+iat-trace/
+mock-e2e/
+.packtest/
+__pycache__/
+*.pyc
+.DS_Store
