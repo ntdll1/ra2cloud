@@ -47,4 +47,9 @@
   - Wine 10.0 基础镜像推送 GHCR
   - GHCR 主镜像 `ghcr.io/ntdll1/ra2cloud:latest` 预装 HTRA2Game 并推送（Run #11）
 - **进行中 / 待验证**：
-  1. **ARM64 QEMU vs x86 原版双人跨架构零 OOS 联机验证**：等待 `@a` 完成 Milestone 3（`WSOCK32` POSIX UDP shim + `aarch64` QEMU 构建）后，直接接入 `mock_lobby_harness.py`（`127.0.0.1:16080` / `50000`）与 Wine 原版 x86 `gamemd-spawn.exe` 联机实测。
+  1. **第二步：ARM64 QEMU vs x86 原版跨架构零 OOS 联机（未最终验收）**
+     - 组合：qemu-aarch64 `ra2_aot_runner`（Player2，`Port=28582`）对 Wine 10.0 原版 `gamemd-spawn.exe`（Player1，`Port=28581`），经 `mock_lobby_harness.py` 的 `[Tunnel] 127.0.0.1:50000` 中继，官方地图。
+     - 已验证（runner 含 `935fecc` / `90634ee`）：多局 1v1 与 2P+2AI 均进入实战，最长 240 秒 / 3,322 帧；每局中继丢包为 0；两端均无 `SYNC*.TXT` / `EXCEPT.TXT`；未再遇到未实现的 IAT 导致 HALT。
+     - 未验证：尚无一局打到结算，因此 `OOSY`、`stats.dmp` 生成及 `POST /api/done/<job_id>` 回传未确认。原因是 qemu 下锁步帧率较低（约 10–20 fps），且 Wine 端用 xdotool 投降的坐标未点中。
+     - 复现：先 `sudo ip addr replace 0.0.0.127/32 dev lo`（Wine 从该地址发包）；两端各用一个临时目录，软链游戏文件，复制 `RA2MD.INI`、`ddraw.ini`（`windowed=true`），并把地图复制为 `mp.dat`；两端 `spawn.ini` 的 `Seed` / `GameID` 相同，`[Other1]` 填对方端口。启动 harness：`python3 ra2-ipad/tools/mock_lobby_harness.py --http-port 18089 --udp-port 50000 --token <token>`（可设 `RA2_TUNNEL_LOG`）。先启动 ARM64 端，约 18 秒后再启动 Wine 端，避开 harness 待发包 15 秒 TTL 造成的早期丢包。
+     - 下一步：等 `@ra2-aot` 的真实客户机线程（CreateThread / 同步原语，即声音循环的根因修复）上线后，**用新 runner 重新验收**，打一局到结算。投降可以在 Wine 端用 `xdotool getwindowgeometry` 加截图定位客户区里的按钮，也可以改在 ARM64 端操作。如果 qemu 太慢，先用 x86_64 原生 AOT runner 对 Wine 把结算 → `stats.dmp` → `/api/done` 链路跑通，最终验收仍以 aarch64 局为准。通过标准：0 丢包，`OOSY=0`，无 SYNC/EXCEPT 文件，`stats.dmp` 正常回传。
