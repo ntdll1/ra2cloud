@@ -356,6 +356,19 @@ int main(int argc, char **argv) {
     cpu.esp = 0x0018FFF0u;
     push32(&cpu, 0xDEADBEEFu);
 
+    /* Baked images must be mapped BEFORE IAT stubs / HLE state are written
+     * into guest memory, otherwise load_bin() overwrites the IAT slots. */
+    if (!smoke_mode) {
+        char path_exe[512], path_dll[512];
+        snprintf(path_exe, sizeof(path_exe), "%s/gamemd_baked.bin", baked_dir);
+        snprintf(path_dll, sizeof(path_dll), "%s/htesport_baked.bin", baked_dir);
+        if (load_bin(arena, path_exe, 0x00400000u) != 0 ||
+            load_bin(arena, path_dll, 0x10000000u) != 0) {
+            munmap(arena, (size_t)1ULL << 32);
+            return 1;
+        }
+    }
+
     ra2_dispatch_init();
     ra2_iat_populate_memory(&cpu);
     ra2_hal_config_t hal_cfg;
@@ -372,20 +385,6 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    char path_exe[512], path_dll[512];
-    snprintf(path_exe, sizeof(path_exe), "%s/gamemd_baked.bin", baked_dir);
-    snprintf(path_dll, sizeof(path_dll), "%s/htesport_baked.bin", baked_dir);
-
-    if (load_bin(arena, path_exe, 0x00400000u) != 0) {
-        ra2_hal_shutdown();
-        munmap(arena, (size_t)1ULL << 32);
-        return 1;
-    }
-    if (load_bin(arena, path_dll, 0x10000000u) != 0) {
-        ra2_hal_shutdown();
-        munmap(arena, (size_t)1ULL << 32);
-        return 1;
-    }
 
 #ifdef RA2_USE_SDL2
     if (use_sdl2) {
