@@ -68,6 +68,23 @@
   - 验收项：已结算、Tunnel 丢包为 0 且有转发、两端 `stats.dmp` 非空、`OOSY=0`、无 `SYNC*.TXT` / `EXCEPT.TXT`、大厅记录的回传长度与文件一致。退出码：0 通过，1 未通过，2 前置缺失或准备失败，3 超时未结算。
   - `--dry-run`：只生成配置并打印将执行的命令和前置问题，不启动任何进程。
   - 投降钩子：`--surrender-after SEC` 到时用 xdotool 点击，`--surrender-side`、`--surrender-window`、`--surrender-clicks "x,y;x,y"` 可配置。默认坐标只是按窗口比例估算的占位值，**投降按钮位置仍待截图定位**。
-  - 已验证：`--dry-run`；用假 Wine 脚本代替两端跑完整流程（定向投递、Tunnel 转发、结算检测、`/api/done` 回传、JSON 摘要、退出码 0），以及无 `stats.dmp`、`OOSY=1` 两种失败路径（退出码 1）。**尚未用真实 Wine / AOT runner 跑过对局。**
+  - 已验证：`--dry-run`；用假 Wine 脚本代替两端跑完整流程（定向投递、Tunnel 转发、结算检测、`/api/done` 回传、JSON 摘要、退出码 0），以及无 `stats.dmp`、`OOSY=1` 两种失败路径（退出码 1）。当时尚未用真实 Wine / AOT runner 跑过对局；后续 Wine 对 Wine 基线见下文。
 - **风险记录（只记录，不改）**：`ra2-ipad/runtime/Makefile` 在找不到 `libra2_lifted.a` 时会静默改用 `lifted_stub.o`，生成的 runner 不含翻译后的游戏代码。当前 `/workspace/ra2-build/bin/ra2_aot_runner` 与 `bin/aarch64/ra2_aot_runner` 的构建目录里有 `lifted_stub.o`，使用前需确认是否为 stub 构建。该 Makefile 归 ra2-aot 维护。
-- **当前阻塞**：Wine 尚未安装，`/workspace/HTRA2Game` 尚不存在，baked 镜像尚未生成；aarch64 跨架构验收还需 ra2-aot 提供包含最新提交的新 runner。
+- **当前阻塞**（07:42 记录，已过时）：当时 Wine 尚未安装，`/workspace/HTRA2Game` 尚不存在，baked 镜像尚未生成。现在 Wine 10.0 在 `/opt/wine-10.0`，资产在 `/workspace/HTRA2Game`，baked 在 `/workspace/ra2-build/baked`。aarch64 跨架构验收仍需 ra2-aot 提供包含最新提交的非 stub 新 runner。
+
+### 桥接字段兼容、回归测试与 Wine 对 Wine 基线（ra2-net，2026-12-29 08:00 UTC+8）
+- **`docker/http_bridge.py` 兼容旧字段**：`POST /api/done/<job_id>` 优先读取 `stats_dmp`；没有 `stats_dmp` 时接受旧字段 `stats.dmp` 并打印 WARNING，这样旧 ra2ol-game CLI 和已发出的 runner 不会丢结算。两者都缺失或为空时仍按原大厅约定返回 HTTP 200，但打印 WARNING。
+- **回归测试，一条命令**：`sh ra2-ipad/tools/test_bridge_all.sh`
+  - `docker/test_http_bridge_done.py`：只用 python 标准库，Redis 用内存 fake 替换。覆盖 `stats_dmp`、旧字段 `stats.dmp`（接受并警告）、两者同时出现时以 `stats_dmp` 为准、空 stats（200 并警告）、非法 job_id、鉴权。6 项通过。
+  - `ra2-ipad/tools/test_bridge_done.py`：编译 `test_bridge_client.c`，对 `mock_lobby_harness.py` 验证 C 客户端发出的字段是 `stats_dmp`；`stats.dmp` 缺失或为空时 mock 记为 `ok=false, reason=missing_or_empty_stats`；mock 接受旧字段并警告。全部通过。
+  - 脚本末尾输出 `bridge regression: PASS`，退出码 0。
+- **mock 记录字段名**：`GET /api/results` 增加 `stats_field`（`stats_dmp` 或 `stats.dmp`）。
+- **Tunnel 收不到包的原因与修复**：Wine 启动后把 `spawn.ini` 的 `[Tunnel] Ip=127.0.0.1` 改写成 `0.0.0.127`，游戏向 `0.0.0.127:50000` 发包；harness 原来把 UDP 绑在 `127.0.0.1`，所以一个包也收不到。harness 新增 `--udp-host`（默认沿用 `--host`）；`run_match.py` 默认用 `--udp-bind 0.0.0.0` 启动中继，HTTP 仍只监听 127.0.0.1。另加 `--tunnel-ip` 可改写入 spawn.ini 的 Tunnel 地址。
+- **stats.dmp 是二进制分块文件**，不是 INI 文本：4 字节头，之后每条记录为 4 字节键、大端 uint16 类型、大端 uint16 长度、值（多字节整数为大端），值按 4 字节对齐。`run_match.py` 现在按此格式读取 `OOSY` / `DURA` / `PLRS` / `FINI`，文本格式仍兼容。
+- **run_match.py 其他改动**：`--wine-prefix-template` / `RA2_WINE_PREFIX_TEMPLATE` 复制一个已初始化的 Wine prefix（新建 prefix 会卡在 `wineboot --init`）；`--aot-split-user-dir`、`--aot-user-dir-args`、`--aot-user-dir-env`（默认 `RA2_USER_DIR`）为以后 AOT runner 的可写 `user_dir` 预留，`user_dir` 可与 `game_dir` 分开；收到 SIGTERM/SIGINT 时清理子进程；Xvfb 默认 `1024x768x16`。
+- **Wine 对 Wine 基线**（`/tmp/ra2net-w2w-c`，官方地图，prefix 模板 `/workspace/ra2-dl/prefix-test2`）：
+  `python3 ra2-ipad/tools/run_match.py --p1 wine --p2 wine --map /workspace/ra2-dl/ht/x_all/RA2/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --wine-prefix-template /workspace/ra2-dl/prefix-test2 --start-delay 5 --timeout 420 --settle-grace 15 --work-dir /tmp/ra2net-w2w-c`
+  - 结果：`outcome=settled`，耗时 86 秒，退出码 0，全部验收项通过。Tunnel 收到 591 包、转发 589 包、丢包 0（另有 46 包在对端登记前暂存）；两端 `stats.dmp` 各 1716 字节，`OOSY=0`、`DURA=74`、`PLRS=2`；无 `SYNC*.TXT` / `EXCEPT.TXT`；两端 `/api/done` 均 HTTP 200，字段 `stats_dmp`，mock `result_ok=true`。
+  - 两端 stats 大小相同但不逐字节相同（差异在玩家各自的统计字段），这不作为失败条件。
+  - 修复前的一次基线（`/tmp/ra2net-w2w-b`）Tunnel 转发为 0，p2 在 7 秒后结束，不能算有效对局。
+- **仍未验证**：Wine 对 AOT（x86_64 / aarch64 qemu）的跨实现、跨架构对局；当前 runner 可能是 stub 构建，需等 ra2-aot 的新 runner。投降按钮坐标仍未定位。Darwin 的 `SO_NOSIGPIPE` 分支未编译。SIGTERM 清理逻辑未单独复测。
