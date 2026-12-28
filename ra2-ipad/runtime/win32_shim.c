@@ -80,6 +80,8 @@ typedef struct {
     uint32_t async_hwnd;
     uint32_t async_msg;
     uint32_t async_events;
+    uint8_t  read_armed;   /* FD_READ may be posted (cleared on post, set on recv/recvfrom) */
+    uint8_t  write_armed;  /* FD_WRITE may be posted (cleared on post, set on WSAEWOULDBLOCK send) */
 } wsock_slot_t;
 
 static wsock_slot_t g_wsocks[MAX_WSOCKS];
@@ -140,23 +142,78 @@ static void wsock_write_sockaddr(CPU *c, uint32_t va, const struct sockaddr_in *
     mem_w32(c, va + 12u, 0u);
 }
 
-static int wsock_poll_async_msg(uint32_t *out_hwnd, uint32_t *out_msg, uint32_t *out_wp, uint32_t *out_lp) {
-    for (int i = 0; i < MAX_WSOCKS; i++) {
-        if (!g_wsocks[i].used || g_wsocks[i].async_msg == 0) continue;
-        if (!(g_wsocks[i].async_events & 0x01u /* FD_READ */)) continue;
-        struct pollfd pfd;
-        pfd.fd = g_wsocks[i].fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-            *out_hwnd = g_wsocks[i].async_hwnd ? g_wsocks[i].async_hwnd : 0x00060001u;
-            *out_msg  = g_wsocks[i].async_msg;
-            *out_wp   = WSOCK_HANDLE_BASE + (uint32_t)i;
-            *out_lp   = 0x0001u; /* FD_READ, error=0 */
-            return 1;
+/* Posted-message queue (PostMessageA + WSAAsyncSelect notifications), FIFO. */
+#define MAX_POSTED_MSGS 256
+typedef struct { uint32_t hwnd, msg, wp, lp; } posted_msg_t;
+static posted_msg_t g_posted[MAX_POSTED_MSGS];
+static uint32_t g_posted_head = 0, g_posted_count = 0;
+
+static int posted_push(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (g_posted_count >= MAX_POSTED_MSGS) return 0;
+    g_posted[(g_posted_head + g_posted_count) % MAX_POSTED_MSGS] = (posted_msg_t){ hwnd, msg, wp, lp };
+    g_posted_count++;
+    return 1;
+}
+
+static int posted_msg_matches(uint32_t hwnd, uint32_t m, uint32_t fmin, uint32_t fmax) {
+    (void)hwnd;
+    return (fmin == 0u && fmax == 0u) || (m >= fmin && m <= fmax);
+}
+
+/* Fetch the first queued posted message matching the filter; remove it if requested. */
+static int posted_fetch(uint32_t hwnd_filter, uint32_t fmin, uint32_t fmax, int remove, posted_msg_t *out) {
+    for (uint32_t i = 0; i < g_posted_count; i++) {
+        uint32_t idx = (g_posted_head + i) % MAX_POSTED_MSGS;
+        posted_msg_t *m = &g_posted[idx];
+        if (hwnd_filter && m->hwnd != hwnd_filter) continue;
+        if (!posted_msg_matches(m->hwnd, m->msg, fmin, fmax)) continue;
+        *out = *m;
+        if (remove) {
+            for (uint32_t j = i; j + 1u < g_posted_count; j++) {
+                g_posted[(g_posted_head + j) % MAX_POSTED_MSGS] =
+                    g_posted[(g_posted_head + j + 1u) % MAX_POSTED_MSGS];
+            }
+            g_posted_count--;
         }
+        return 1;
     }
     return 0;
+}
+
+#define WSOCK_FD_READ  0x01u
+#define WSOCK_FD_WRITE 0x02u
+
+/* Poll WSAAsyncSelect sockets (timeout 0) and queue pending FD_READ / FD_WRITE notifications.
+ * Windows semantics: FD_READ is posted once and re-armed by recv/recvfrom; FD_WRITE is posted
+ * once when async select is enabled and re-armed when send/sendto fails with WSAEWOULDBLOCK. */
+static void wsock_collect_async_events(void) {
+    for (int i = 0; i < MAX_WSOCKS; i++) {
+        wsock_slot_t *s = &g_wsocks[i];
+        if (!s->used || s->async_msg == 0 || s->async_events == 0) continue;
+        int want_read  = (s->async_events & WSOCK_FD_READ) && s->read_armed;
+        int want_write = (s->async_events & WSOCK_FD_WRITE) && s->write_armed;
+        if (!want_read && !want_write) continue;
+        struct pollfd pfd;
+        pfd.fd = s->fd;
+        pfd.events = (short)((want_read ? POLLIN : 0) | (want_write ? POLLOUT : 0));
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, 0);
+        if (rc <= 0) continue;
+        uint32_t h = WSOCK_HANDLE_BASE + (uint32_t)i;
+        uint32_t hwnd = s->async_hwnd ? s->async_hwnd : 0x00060001u;
+        if (want_read && (pfd.revents & (POLLIN | POLLERR | POLLHUP))) {
+            if (posted_push(hwnd, s->async_msg, h, WSOCK_FD_READ)) {
+                s->read_armed = 0;
+                fprintf(stderr, "[WSOCK] post FD_READ h=0x%x msg=0x%x\n", h, s->async_msg);
+            }
+        }
+        if (want_write && (pfd.revents & POLLOUT)) {
+            if (posted_push(hwnd, s->async_msg, h, WSOCK_FD_WRITE)) {
+                s->write_armed = 0;
+                fprintf(stderr, "[WSOCK] post FD_WRITE h=0x%x msg=0x%x\n", h, s->async_msg);
+            }
+        }
+    }
 }
 
 
@@ -1380,6 +1437,20 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 5, 1u);
             return;
         }
+        if (strcmp(sym, "SendMessageA") == 0 || strcmp(sym, "SendMessageW") == 0) {
+            uint32_t hwnd = arg(c, 1), msg = arg(c, 2), wp = arg(c, 3), lp = arg(c, 4);
+            stdcall_ret(c, 4, 0u);
+            if (g_wndproc_va) {
+                c->eax = call_guest_wndproc(c, hwnd, msg, wp, lp);
+            }
+            return;
+        }
+        if (strcmp(sym, "PostMessageA") == 0 || strcmp(sym, "PostMessageW") == 0) {
+            uint32_t hwnd = arg(c, 1), msg = arg(c, 2), wp = arg(c, 3), lp = arg(c, 4);
+            int ok = posted_push(hwnd ? hwnd : 0x00060001u, msg, wp, lp);
+            stdcall_ret(c, 4, ok ? 1u : 0u);
+            return;
+        }
         if (strcmp(sym, "PeekMessageA") == 0) {
             uint32_t msg_va = arg(c, 1), fmin = arg(c, 3), fmax = arg(c, 4), rm = arg(c, 5);
             if (g_ui_poll_cb) {
@@ -1402,21 +1473,20 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                 return;
             }
             {
-                uint32_t sh, sm, sw, sl;
-                if (wsock_poll_async_msg(&sh, &sm, &sw, &sl)) {
-                    if ((fmin == 0 && fmax == 0) || (sm >= fmin && sm <= fmax)) {
-                        if (msg_va) {
-                            mem_w32(c, msg_va + 0u, sh);
-                            mem_w32(c, msg_va + 4u, sm);
-                            mem_w32(c, msg_va + 8u, sw);
-                            mem_w32(c, msg_va + 12u, sl);
-                            mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
-                            mem_w32(c, msg_va + 20u, 0u);
-                            mem_w32(c, msg_va + 24u, 0u);
-                        }
-                        stdcall_ret(c, 5, 1u);
-                        return;
+                posted_msg_t pm;
+                wsock_collect_async_events();
+                if (posted_fetch(arg(c, 2), fmin, fmax, (rm & 0x0001u /* PM_REMOVE */) != 0u, &pm)) {
+                    if (msg_va) {
+                        mem_w32(c, msg_va + 0u, pm.hwnd);
+                        mem_w32(c, msg_va + 4u, pm.msg);
+                        mem_w32(c, msg_va + 8u, pm.wp);
+                        mem_w32(c, msg_va + 12u, pm.lp);
+                        mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
+                        mem_w32(c, msg_va + 20u, 0u);
+                        mem_w32(c, msg_va + 24u, 0u);
                     }
+                    stdcall_ret(c, 5, 1u);
+                    return;
                 }
             }
             stdcall_ret(c, 5, 0u);
@@ -1440,6 +1510,23 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                 }
                 stdcall_ret(c, 4, (m.msg == RA2_WM_QUIT) ? 0u : 1u);
                 return;
+            }
+            {
+                posted_msg_t pm;
+                wsock_collect_async_events();
+                if (posted_fetch(arg(c, 2), arg(c, 3), arg(c, 4), 1, &pm)) {
+                    if (msg_va) {
+                        mem_w32(c, msg_va + 0u, pm.hwnd);
+                        mem_w32(c, msg_va + 4u, pm.msg);
+                        mem_w32(c, msg_va + 8u, pm.wp);
+                        mem_w32(c, msg_va + 12u, pm.lp);
+                        mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
+                        mem_w32(c, msg_va + 20u, 0u);
+                        mem_w32(c, msg_va + 24u, 0u);
+                    }
+                    stdcall_ret(c, 4, 1u);
+                    return;
+                }
             }
             stdcall_ret(c, 4, 0u);
             return;
@@ -1894,8 +1981,10 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t hwnd = arg(c, 2), wmsg = arg(c, 3), lev = arg(c, 4);
             if (!s) { g_wsa_last_error = 10038u; stdcall_ret(c, 4, WIN_SOCKET_ERROR); return; }
             s->async_hwnd = hwnd;
-            s->async_msg = wmsg;
+            s->async_msg = (lev != 0) ? wmsg : 0u;
             s->async_events = lev;
+            s->read_armed = 1;
+            s->write_armed = 1;
             int fl = fcntl(s->fd, F_GETFL, 0);
             if (lev != 0) {
                 fcntl(s->fd, F_SETFL, fl | O_NONBLOCK);
@@ -1944,13 +2033,15 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 5, 0u);
             return;
         }
-        if (strcmp(sym, "ord#20") == 0 || strcmp(sym, "sendto") == 0) {
+        if (strcmp(sym, "ord#19") == 0 || strcmp(sym, "send") == 0 ||
+            strcmp(sym, "ord#20") == 0 || strcmp(sym, "sendto") == 0) {
+            int is_send = (strcmp(sym, "ord#19") == 0 || strcmp(sym, "send") == 0);
             wsock_slot_t *s = wsock_get(arg(c, 1));
             uint32_t buf_va = arg(c, 2), len = arg(c, 3), to_va = arg(c, 5);
-            if (!s || !buf_va) { g_wsa_last_error = 10038u; stdcall_ret(c, 6, WIN_SOCKET_ERROR); return; }
+            if (!s || !buf_va) { g_wsa_last_error = 10038u; stdcall_ret(c, is_send ? 4 : 6, WIN_SOCKET_ERROR); return; }
             struct sockaddr_in sa;
             ssize_t n;
-            if (to_va) {
+            if (to_va && !is_send) {
                 wsock_read_sockaddr(c, to_va, &sa);
                 n = sendto(s->fd, c->mem + buf_va, len, MSG_DONTWAIT, (struct sockaddr *)&sa, sizeof(sa));
             } else {
@@ -1958,31 +2049,35 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             }
             if (n < 0) {
                 g_wsa_last_error = errno_to_wsa(errno);
-                stdcall_ret(c, 6, WIN_SOCKET_ERROR);
+                if (g_wsa_last_error == 10035u) s->write_armed = 1; /* re-arm FD_WRITE */
+                stdcall_ret(c, is_send ? 4 : 6, WIN_SOCKET_ERROR);
                 return;
             }
             g_wsock_sendto_cnt++;
             g_wsa_last_error = 0;
-            stdcall_ret(c, 6, (uint32_t)n);
+            stdcall_ret(c, is_send ? 4 : 6, (uint32_t)n);
             return;
         }
-        if (strcmp(sym, "ord#17") == 0 || strcmp(sym, "recvfrom") == 0) {
+        if (strcmp(sym, "ord#16") == 0 || strcmp(sym, "recv") == 0 ||
+            strcmp(sym, "ord#17") == 0 || strcmp(sym, "recvfrom") == 0) {
+            int is_recv = (strcmp(sym, "ord#16") == 0 || strcmp(sym, "recv") == 0);
             wsock_slot_t *s = wsock_get(arg(c, 1));
             uint32_t buf_va = arg(c, 2), len = arg(c, 3), from_va = arg(c, 5), fromlen_va = arg(c, 6);
-            if (!s || !buf_va) { g_wsa_last_error = 10038u; stdcall_ret(c, 6, WIN_SOCKET_ERROR); return; }
+            if (!s || !buf_va) { g_wsa_last_error = 10038u; stdcall_ret(c, is_recv ? 4 : 6, WIN_SOCKET_ERROR); return; }
             struct sockaddr_in sa;
             socklen_t slen = sizeof(sa);
             ssize_t n = recvfrom(s->fd, c->mem + buf_va, len, MSG_DONTWAIT, (struct sockaddr *)&sa, &slen);
+            s->read_armed = 1; /* recv/recvfrom re-enables FD_READ notification */
             if (n < 0) {
                 g_wsa_last_error = errno_to_wsa(errno);
-                stdcall_ret(c, 6, WIN_SOCKET_ERROR);
+                stdcall_ret(c, is_recv ? 4 : 6, WIN_SOCKET_ERROR);
                 return;
             }
-            if (from_va) wsock_write_sockaddr(c, from_va, &sa);
-            if (fromlen_va) mem_w32(c, fromlen_va, 16u);
+            if (!is_recv && from_va) wsock_write_sockaddr(c, from_va, &sa);
+            if (!is_recv && fromlen_va) mem_w32(c, fromlen_va, 16u);
             g_wsock_recvfrom_cnt++;
             g_wsa_last_error = 0;
-            stdcall_ret(c, 6, (uint32_t)n);
+            stdcall_ret(c, is_recv ? 4 : 6, (uint32_t)n);
             return;
         }
         if (strcmp(sym, "ord#18") == 0 || strcmp(sym, "select") == 0) {

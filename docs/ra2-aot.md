@@ -34,7 +34,7 @@
 | 80-bit x87 确定性浮点 | `runtime/x87_fpu.[ch]` | 基于 Berkeley SoftFloat 3e（`SPECIALIZE_TYPE=8086-SSE`，`-DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN`），`1.0 / 3.0` 与 `sqrt(2)` 10 字节输出与原生 x87 逐位一致。 |
 | CPU / 内存 / 加载与分发 | `runtime/cpu_state.h`、`mem.h`、`loader.c`、`dispatch.c`、`iat_table.h` | 4 GB `MAP_NORESERVE` 客户机地址空间 + 合成 IAT/COM 虚表 thunk 分发（加载烘焙镜像位于 `ra2_dispatch_init()` 之前，确保 IAT stub 不被覆盖）；支持 `--dump-frames` 与 `--dump-last-frame`。 |
 | `IBlowfish` 与 COM HLE | `runtime/blowfish.[ch]`、`runtime/com_hle.[ch]` | 逆向对齐 Westwood `Blowfish.dll` 虚表与大端块序，实测解密 `RA2MD.MIX`、`RA2.MIX`、`LANGUAGE.MIX`、`LANGMD.MIX` 等主包及嵌套加密子 `.mix`（18–20 把密钥、3,173+ 解密块）。 |
-| Win32 & HAL 对接 | `runtime/win32_shim.[ch]` | 覆盖 133 个实测命中 API；`EDRAW`/`DSOUND`/`USER32`/时钟已直连 `@ra2-ipad` 的 `libra2_ipad_hal.a` 与 SDL2 交互前端；已实现 `WSOCK32` 非阻塞 POSIX UDP 适配层。 |
+| Win32 & HAL 对接 | `runtime/win32_shim.[ch]` | 覆盖 133 个实测命中 API；`EDRAW`/`DSOUND`/`USER32`/时钟已直连 `@ra2-ipad` 的 `libra2_ipad_hal.a` 与 SDL2 交互前端；已实现 `WSOCK32` 非阻塞 POSIX UDP 适配层。`USER32!SendMessageA/W` 同步调用已注册的 WndProc，`PostMessageA/W` 进入投递队列；`WSAAsyncSelect` 在 `PeekMessageA`/`GetMessageA` 中以零超时 poll 套接字，按 Windows 语义投递 `FD_READ`（recv/recvfrom 后重新使能）与 `FD_WRITE`（启用时一次，send/sendto 返回 `WSAEWOULDBLOCK` 后再使能），`wParam`=套接字句柄，`lParam`=事件；另补 `recv`/`send`。 |
 
 ### 2.3 无 Wine 实机跑通结果（x86_64 原生 & ARM64 `qemu-aarch64`）
 
