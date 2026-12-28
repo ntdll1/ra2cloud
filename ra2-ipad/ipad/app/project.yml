@@ -14,17 +14,12 @@ targets:
       - path: Sources
       - path: ..
         includes:
-          - "ra2_hal.c"
-          - "ra2_hal_video.c"
-          - "ra2_hal_audio.c"
-          - "ra2_hal_input.c"
           - "ra2_hal.h"
           - "ra2_hal_video.h"
           - "ra2_hal_audio.h"
           - "ra2_hal_input.h"
       - path: ../../runtime
         includes:
-          - "ra2_bridge_client.c"
           - "ra2_bridge_client.h"
     settings:
       base:
@@ -42,6 +37,8 @@ targets:
           - "-Wextra"
         SUPPORTS_MACCATALYST: NO
     dependencies:
+      - framework: build-apple/RA2AOT.xcframework
+        embed: false
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: AVFoundation.framework

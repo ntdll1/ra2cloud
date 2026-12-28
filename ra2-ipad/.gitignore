@@ -27,3 +27,4 @@ mock-e2e/
 __pycache__/
 *.pyc
 .DS_Store
+ipad/app/build-apple/
