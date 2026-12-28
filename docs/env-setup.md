@@ -1,6 +1,6 @@
 # 共享 Linux 机器（Debian 13 trixie）环境与资产准备
 
-记录 ra2-env 在共享机器上的安装方式，便于复现。游戏资产、baked/lifted/bin 产物均不入库。
+记录 ra2-lobby 在共享机器上的安装方式，便于复现。游戏资产、baked/lifted/bin 产物均不入库。
 
 ## 1. 工具链
 

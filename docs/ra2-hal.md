@@ -1,6 +1,6 @@
 # RA2 平台抽象层（HAL）交接文档（`ra2-hal`）
 
-> 维护者：`ra2-ios`（iPadOS 宿主与 HAL）  
+> 维护者：`ra2-hal`（iPadOS 宿主与 HAL）  
 > 更新时间：2026-12-29 (UTC+8)
 
 ---
@@ -60,13 +60,63 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 
 ### Mac 上构建 iPad 工程
 
-1. 准备 lifted 分片（本仓库不生成 lifted）。
-2. `ra2-ipad/ipad/scripts/build_xcframework.sh`。可用 `RA2_LIFTED_DIR` 指定分片目录，`RA2_XCFRAMEWORK_OUT` 指定输出目录，`RA2_BUILD_JOBS` 指定并行数（默认 2）。
-3. 脚本为两个 iOS 切片编译 HAL、runtime（不含 `loader.c`、`lifted_stub.c`、`ra2_ctx_ucontext.c`，含 `ra2_ctx_aarch64.S`；若存在则含 `ra2_aot.c`）、SoftFloat 和 lifted，再用 `xcodebuild -create-xcframework` 生成 `ipad/app/build-apple/RA2AOT.xcframework`。
-4. SoftFloat 的 Apple 构建目录由该脚本从 `Linux-x86_64-GCC` 复制，并用 BSD `sed -i ''` 处理。不要改 Linux 的 `tools/setup_softfloat.sh`。产物 `softfloat.a` 位于 `third_party/softfloat-3e/build/<slice>/`。
-5. `cd ra2-ipad/ipad/app && xcodegen generate`，再用 Xcode 构建。
+**Linux：打包传输文件**
 
-`Info.plist` 已设置 `UIFileSharingEnabled` 和 `LSSupportsOpeningDocumentsInPlace`，便于把游戏资源放进 Documents。
+```bash
+RA2_SOFTFLOAT_SRC=/path/to/softfloat-3e ra2-ipad/ipad/scripts/pack_for_mac.sh
+cd /workspace/ra2-build/mac-bundle
+sha256sum -c ra2-mac-bundle.tar.sha256
+```
+
+- `RA2_LIFTED_DIR` 默认 `/workspace/ra2-build/lifted`。该目录顶层是 x86_64 产物，只打包并编译其 `aarch64/` 子目录中的 C 源码和头文件。`RA2_LIFTED_DIR/aarch64` 不存在、为空或缺少 `dispatch_table.c` 时脚本报错，不会回退到 x86_64。
+- `RA2_BAKED_DIR` 默认 `/workspace/ra2-build/baked`，打包 `gamemd_baked.bin`、`htesport_baked.bin` 和 `manifest.json`，并按 manifest 校验大小和 SHA-256。
+- `RA2_SOFTFLOAT_SRC` 默认 `ra2-ipad/third_party/softfloat-3e`。只打包源码和构建模板。
+- `RA2_MAC_BUNDLE_DIR` 默认 `/workspace/ra2-build/mac-bundle`。输出 `ra2-mac-bundle.tar` 和 `ra2-mac-bundle.tar.sha256`；tar 内的 `SHA256SUMS` 列出每个文件的校验值。
+- 传输包包含游戏派生数据，只能放在仓库外，不能提交到 Git。脚本会拒绝写入本仓库或其他 Git 工作区。
+
+**Mac：解包并构建**
+
+把上述两个文件复制到 Mac 上仓库外的目录，例如 `$HOME/ra2-mac`：
+
+```bash
+cd "$HOME/ra2-mac"
+shasum -a 256 -c ra2-mac-bundle.tar.sha256
+tar -xf ra2-mac-bundle.tar
+cd ra2-mac-bundle
+shasum -a 256 -c SHA256SUMS
+
+export RA2_LIFTED_DIR="$PWD/lifted"
+export RA2_BAKED_DIR="$PWD/baked"
+export RA2_SOFTFLOAT_SRC="$PWD/softfloat-3e"
+
+cd /path/to/ra2cloud
+ra2-ipad/ipad/scripts/build_xcframework.sh
+
+cd ra2-ipad/ipad/app
+xcodegen generate
+```
+
+然后用 Xcode 打开并构建。`RA2_XCFRAMEWORK_OUT` 可指定输出目录，`RA2_BUILD_JOBS` 可指定并行数（默认 2）。
+
+构建脚本为 `ios-arm64` 和 `ios-arm64-simulator` 编译 HAL、runtime（不含 `loader.c`、`lifted_stub.c`、`ra2_ctx_ucontext.c`，含 `ra2_ctx_aarch64.S`；若存在则含 `ra2_aot.c`）、SoftFloat 和 aarch64 lifted，再用 `xcodebuild -create-xcframework` 生成 `ipad/app/build-apple/RA2AOT.xcframework`。脚本只校验 `RA2_BAKED_DIR`，不会把 baked 文件或游戏资产嵌入 App。显式设置了不存在的 SoftFloat 目录时直接报错，不会自动下载。
+
+SoftFloat 每次都在各切片自己的 `<output>/<slice>/softfloat/` 中新建构建目录，只从 `Linux-x86_64-GCC` 复制 `Makefile` 和 `platform.h`，不复制宿主目标文件。`CC`、`AR`、`COMPILE_C`、`MAKELIB` 全部改为对应 SDK 的 xcrun 工具，并指定 iOS target 和 sysroot。`SPECIALIZE_TYPE=8086-SSE` 表示客机的浮点语义，不会启用 x86 指令。生成 XCFramework 前，用 `lipo -info` 和 `vtool -show-build` 检查每个静态库的架构和平台。Linux 上仍使用原来的 `tools/setup_softfloat.sh`。
+
+### 资产放置
+
+默认的 Debug 和 Release 构建不把游戏资产包和 baked `.bin` 打进 App。`Info.plist` 已设置 `UIFileSharingEnabled` 和 `LSSupportsOpeningDocumentsInPlace`。
+
+| `ra2_aot_config_t` 字段 | 默认位置 | 用途 |
+|---|---|---|
+| `game_dir` | `Documents/RA2/` | 用户通过“文件”App 导入的游戏资产，运行时只读 |
+| `baked_dir` | `Documents/RA2/` | 用户导入的 `gamemd_baked.bin`、`htesport_baked.bin`、baked `manifest.json`，只读 |
+| `user_dir` | `Library/Application Support/RA2/` | 可写目录，保存 `RA2MD.INI`、`spawn.ini`、`mp.dat`、`spawner.xdp`、`stats.dmp` 和存档；启动时自动创建，并设置 `isExcludedFromBackup`，不备份到 iCloud |
+
+ra2-aot 确认的运行时语义：读文件时先找 `user_dir`，找不到再找 `game_dir`；所有写入（CREATE_ALWAYS、OPEN_ALWAYS、以写权限打开）都落到 `user_dir`；`baked_dir` 只读。Swift 壳不会把 `game_dir` 的内容复制到 `user_dir`。桥接领取对局时，把 `spawn.ini` 以及同一请求中的 `mp.dat`、`spawner.xdp` 写入 `user_dir`；回传结算时从 `user_dir/stats.dmp` 读取。
+
+开发用构建：把游戏资产和三个 baked 文件放进本机 `ra2-ipad/ipad/app/RA2Assets/`（Git 忽略），生成工程后选择 `RA2iPad-BundledAssets` scheme，或使用 `Debug-BundledAssets` 配置。该配置启用 Swift 编译开关 `RA2_ASSETS_IN_BUNDLE`，构建脚本把这些文件复制到 App 的 `RA2Assets/`，`game_dir` 和 `baked_dir` 都改为读取这里；`user_dir` 不变。也可以在其他配置中手动给 `SWIFT_ACTIVE_COMPILATION_CONDITIONS` 加上 `RA2_ASSETS_IN_BUNDLE`。不要用这个开发配置发布 App。
+
+启动时以及每次启动对局前，壳校验 `pack_ipad_assets.py` 的 11 个必需文件：`ra2.mix`、`ra2md.mix`、`language.mix`、`langmd.mix`、`multi.mix`、`multimd.mix`、`expandSPAWN06.mix`、`ares.mix`、`game.fnt`、`spawner2.xdp`、`RA2MD.ini`。`RA2MD.ini` 等游戏文件按相同的 user_dir → game_dir 顺序查找。壳还检查 baked `manifest.json` 中两个镜像的文件名、大小和 SHA-256。缺少或损坏时，界面列出问题并提供“重新检查”，不会启动对局或轮询桥接；用户导入文件并返回 App 后会自动重新检查。
 
 ### HAL 接口速查
 
@@ -95,8 +145,14 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 
 `runtime/ra2_aot.h` 是草案。宿主先 `ra2_hal_init()`，再在栈至少 8 MB 的专用线程上调用 `int ra2_aot_run(const ra2_aot_config_t *cfg)`。
 
-配置字段：`struct_size`、`game_dir`、`baked_dir`、`user_dir`、`command_line`、`video_width`、`video_height`、`flags`。`command_line == NULL` 时默认 `"gamemd-spawn.exe -SPAWN"`（`ra2-aot` 已确认）。`user_dir` 是可写目录，用于 RA2MD.INI、spawn.ini、stats.dmp 和存档；为 NULL 时回退到 `game_dir`。壳把 Documents 或 Application Support 作为 `user_dir`，`game_dir` 指向只读资源。
+配置字段：`struct_size`、`game_dir`、`baked_dir`、`user_dir`、`command_line`、`video_width`、`video_height`、`flags`。`command_line == NULL` 时默认 `"gamemd-spawn.exe -SPAWN"`（`ra2-aot` 已确认）。`user_dir` 是可写目录，用于 RA2MD.INI、spawn.ini、stats.dmp 和存档；为 NULL 时回退到 `game_dir`。iPad 壳把 `Library/Application Support/RA2/` 作为 `user_dir`；`game_dir` 和 `baked_dir` 默认都指向只读的 `Documents/RA2/`。详见“资产放置”。
 
 返回值：`>= 0` 为 guest 退出码；`-1` 配置错误，`-2` 已运行过，`-3` arena 失败，`-4` baked 加载失败，`-5` guest 致命错误。`ra2_aot_request_stop` 可从其他线程调用。库不初始化或关闭 HAL，也不碰 SDL2。
 
 壳的 `stopAll()` 请求停止（有 `ra2_aot_request_stop` 时用它，否则 `ra2_input_post_quit`），等待游戏线程结束，再停音频并 `ra2_hal_shutdown()`。
+
+## 6. 协作负责人
+
+- `ra2-hal`：iPadOS 宿主与 HAL。
+- `ra2-aot`：runtime 核心、lifted 产物与库入口。
+- `ra2-lobby`：大厅、桥接服务及共享机器环境（包含原有的大厅和共享环境职责）。
