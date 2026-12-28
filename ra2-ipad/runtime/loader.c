@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <execinfo.h>
+#include "ra2_darwin_compat.h"
 
 static CPU *g_sig_cpu = NULL;
 static const char *g_dump_frames_dir = NULL;

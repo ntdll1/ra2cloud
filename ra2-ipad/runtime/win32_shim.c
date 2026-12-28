@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <fnmatch.h>
+#include "ra2_darwin_compat.h"
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
