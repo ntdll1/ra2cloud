@@ -1,0 +1,86 @@
+ARCH      ?= x86_64
+USE_SDL2  ?= 1
+
+ifeq ($(ARCH),aarch64)
+  CC          := aarch64-linux-gnu-gcc
+  AR          := aarch64-linux-gnu-ar
+  SF_BUILD    := ../third_party/softfloat-3e/build/Linux-AArch64-GCC
+  OUT_DIR     := ../bin/aarch64
+  OBJ_DIR     := ../bin/obj-aarch64
+  LIFTED_LIB  := ../lifted/aarch64/libra2_lifted.a
+  SDL2_CFLAGS := $(shell PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --cflags sdl2 2>/dev/null)
+  SDL2_LIBS   := $(shell PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig pkg-config --libs sdl2 2>/dev/null)
+  RUNNER_RUN  := qemu-aarch64
+else
+  CC          := gcc
+  AR          := ar
+  SF_BUILD    := ../third_party/softfloat-3e/build/Linux-x86_64-GCC
+  OUT_DIR     := ../bin
+  OBJ_DIR     := ../bin/obj-x86_64
+  LIFTED_LIB  := ../lifted/libra2_lifted.a
+  SDL2_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
+  SDL2_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null)
+  RUNNER_RUN  :=
+endif
+
+SF_INC := ../third_party/softfloat-3e/source/include
+SF_LIB := $(SF_BUILD)/softfloat.a
+
+CFLAGS  := -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -I. -I../ipad -I$(SF_INC) -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN
+LDFLAGS := -pthread -lm
+
+ifeq ($(USE_SDL2),1)
+  CFLAGS  += -DRA2_USE_SDL2 $(SDL2_CFLAGS)
+  LDFLAGS += $(SDL2_LIBS)
+endif
+
+RT_SRCS  := loader.c dispatch.c x87_fpu.c win32_shim.c com_hle.c blowfish.c
+HAL_SRCS := ../ipad/ra2_hal.c ../ipad/ra2_hal_video.c ../ipad/ra2_hal_audio.c ../ipad/ra2_hal_input.c
+SDL_SRCS := $(if $(filter 1,$(USE_SDL2)),../ipad/linux_frontend/ra2_linux_sdl2.c,)
+
+RT_OBJS  := $(patsubst %.c,$(OBJ_DIR)/rt_%.o,$(RT_SRCS))
+HAL_OBJS := $(patsubst ../ipad/%.c,$(OBJ_DIR)/hal_%.o,$(HAL_SRCS))
+SDL_OBJS := $(patsubst ../ipad/linux_frontend/%.c,$(OBJ_DIR)/sdl_%.o,$(SDL_SRCS))
+
+HAS_LIFTED := $(wildcard $(LIFTED_LIB))
+ifeq ($(HAS_LIFTED),)
+  LIFTED_INPUT := $(OBJ_DIR)/lifted_stub.o
+else
+  LIFTED_INPUT := $(LIFTED_LIB)
+endif
+
+RUNNER := $(OUT_DIR)/ra2_aot_runner
+
+.PHONY: all softfloat test test-aarch64 clean
+
+all: softfloat $(RUNNER)
+
+softfloat:
+	@if [ ! -f "$(SF_LIB)" ]; then ../tools/setup_softfloat.sh $(ARCH); fi
+
+$(OBJ_DIR) $(OUT_DIR):
+	mkdir -p $@
+
+$(OBJ_DIR)/rt_%.o: %.c | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/hal_%.o: ../ipad/%.c | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/sdl_%.o: ../ipad/linux_frontend/%.c | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/lifted_stub.o: lifted_stub.c | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(RUNNER): $(RT_OBJS) $(HAL_OBJS) $(SDL_OBJS) $(LIFTED_INPUT) $(SF_LIB) | $(OUT_DIR)
+	$(CC) $(CFLAGS) -o $@ $(RT_OBJS) $(HAL_OBJS) $(SDL_OBJS) $(LIFTED_INPUT) $(SF_LIB) $(LDFLAGS)
+
+test: all
+	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy $(RUNNER_RUN) $(RUNNER) --smoke
+
+test-aarch64:
+	$(MAKE) ARCH=aarch64 USE_SDL2=$(USE_SDL2) test
+
+clean:
+	rm -rf ../bin/obj-x86_64 ../bin/obj-aarch64 ../bin/ra2_aot_runner ../bin/aarch64

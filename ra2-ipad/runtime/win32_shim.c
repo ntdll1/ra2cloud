@@ -26,6 +26,11 @@
 #include <time.h>
 
 int ra2_trace_iat = 0;
+static ra2_ui_poll_fn g_ui_poll_cb = NULL;
+
+void win32_set_ui_poll_callback(ra2_ui_poll_fn fn) {
+    g_ui_poll_cb = fn;
+}
 
 /* ==================== In-Process COM Class Factory Registry ==================== */
 #define MAX_COM_CLASSES 256
@@ -1377,7 +1382,11 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "PeekMessageA") == 0) {
             uint32_t msg_va = arg(c, 1), fmin = arg(c, 3), fmax = arg(c, 4), rm = arg(c, 5);
-            ra2_hal_tick();
+            if (g_ui_poll_cb) {
+                (void)g_ui_poll_cb();
+            } else {
+                ra2_hal_tick();
+            }
             ra2_win32_msg_t m;
             if (ra2_input_peek_message(&m, fmin, fmax, rm)) {
                 if (msg_va) {
@@ -1415,6 +1424,9 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "GetMessageA") == 0) {
             uint32_t msg_va = arg(c, 1);
+            if (g_ui_poll_cb) {
+                (void)g_ui_poll_cb();
+            }
             ra2_win32_msg_t m;
             if (ra2_input_pop_message(&m)) {
                 if (msg_va) {

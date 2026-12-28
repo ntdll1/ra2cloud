@@ -24,8 +24,9 @@ from capstone.x86 import (
     X86_REG_ST4, X86_REG_ST5, X86_REG_ST6, X86_REG_ST7,
 )
 
-BAKED_DIR = '/workspace/ra2-ipad/baked'
-OUT_DIR = '/workspace/ra2-ipad/lifted'
+_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+BAKED_DIR = os.environ.get('RA2_BAKED_DIR', os.path.join(_ROOT, 'baked'))
+OUT_DIR = os.environ.get('RA2_LIFTED_DIR', os.path.join(_ROOT, 'lifted'))
 
 REG32 = {
     X86_REG_EAX: 'c->eax', X86_REG_ECX: 'c->ecx', X86_REG_EDX: 'c->edx', X86_REG_EBX: 'c->ebx',

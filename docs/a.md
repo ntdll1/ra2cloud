@@ -1,6 +1,6 @@
 # RA2 iPad 对战端 — 静态烘焙、x86→C11 AOT 翻译器与 Win32 HLE 运行时文档（`a`）
 
-> 维护者：`@a`  
+> 维护者：`@ra2-aot`（原 `@a`）  
 > 更新时间：2026-12-29 (UTC+8)
 
 ---
@@ -57,8 +57,9 @@ python3 tools/bake_image.py
 python3 tools/discover_cfg.py
 python3 tools/lift_c.py
 
-# 3. 编译 C11 HAL、SoftFloat 3e、runtime/*.c 与 lifted 分片，链接 bin/ra2_aot_runner
-make -C ipad
+# 3. 编译 SoftFloat 3e + runtime + HAL + SDL2 前端（支持 x86_64 与 aarch64）
+make -C ra2-ipad/runtime test          # x86_64 + SDL2 冒烟自测
+make -C ra2-ipad/runtime test-aarch64  # aarch64 交叉编译 + qemu-aarch64 + SDL2 冒烟自测
 ```
 
 ---
@@ -67,6 +68,6 @@ make -C ipad
 
 按用户最新要求，在真机 iPadOS 之前先完成 **ARM64 QEMU 全链路验证**：
 
-1. **接通 Linux/QEMU 交互窗口**：将 `ra2_aot_runner` 链接到 `@ra2-ipad` 已就绪的 `ipad/linux_frontend/libra2_linux_sdl2.a`，实现实时窗口画面、键鼠操作与音频输出。
-2. **交叉编译 `aarch64` 并在 `qemu-aarch64` 下实测**：用本机已就绪的 `aarch64-linux-gnu-gcc` 编译 SoftFloat 3e + `libra2_lifted.a` + `runtime/` + `ipad/aarch64/libra2_ipad_hal.a`，在 `qemu-aarch64` 里验证单机实操与渲染。
+1. **接通 Linux/QEMU 交互窗口（✅ 已完成）**：`runtime/loader.c` 与 `win32_shim.[ch]` 已接入 `ipad/linux_frontend/ra2_linux_sdl2.[ch]`（`PeekMessageA`/`GetMessageA`/`on_video_present` 事件与呈递泵，支持 `--sdl2`/`--no-sdl2`/`--no-audio`/`--window-size`/`--smoke`）。
+2. **交叉编译 `aarch64` 并在 `qemu-aarch64` 下实测（✅ 编译与无资产冒烟已通，待 `HTRA2Game` 全量实测）**：新增 `tools/setup_softfloat.sh` 与 `runtime/Makefile`（含 `-DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN` ABI 对齐修复）；`bin/ra2_aot_runner`（x86_64）与 `bin/aarch64/ra2_aot_runner`（ARM aarch64）均已链接 SoftFloat 3e + HAL + SDL2 并在 `qemu-aarch64` 下通过 `--smoke`（4 GB `MAP_NORESERVE`、SoftFloat 3e 80-bit `1/3` 与 `sqrt(2)` 逐位一致、3 帧 640×480 RGB565 呈递、音频混音全绿）。
 3. **ARM64 (QEMU) vs x86 (原版) 跨架构联机验证**：对接 `@ra2` 的 `mock_lobby_harness.py` 与 `spawn_p1_combat.ini`/`spawn_p2_combat.ini`，打满双人锁步对局并验证零 OOS 与一致 `stats.dmp`，通过后再合拢 iPadOS Xcode 壳工程。

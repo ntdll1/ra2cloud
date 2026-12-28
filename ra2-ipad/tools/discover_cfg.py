@@ -10,7 +10,7 @@ import time
 from collections import deque
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32
 
-BAKED_DIR = '/workspace/ra2-ipad/baked'
+BAKED_DIR = os.environ.get('RA2_BAKED_DIR', os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'baked')))
 
 COND_JMPS = {
     'ja','jae','jb','jbe','jc','jcxz','jecxz','je','jg','jge','jl','jle',

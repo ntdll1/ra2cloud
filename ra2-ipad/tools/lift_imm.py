@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lift all code-pointer immediate candidates + transitive closure into shard_imm_0..7.c."""
 import glob, json, os, re, sys, time
-sys.path.insert(0, '/workspace/ra2-ipad/tools')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lift_c import Lifter, BAKED_DIR, OUT_DIR
 
 t0 = time.time()

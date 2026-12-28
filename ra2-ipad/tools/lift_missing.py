@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Close all missing literal ra2_dispatch_jmp / ra2_dispatch_call targets into shard_extra.c."""
 import glob, json, os, re, sys
-sys.path.insert(0, '/workspace/ra2-ipad/tools')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lift_c import Lifter, BAKED_DIR, OUT_DIR
 
 lifter = Lifter()

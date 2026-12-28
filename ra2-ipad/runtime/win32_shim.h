@@ -3,6 +3,7 @@
 
 #include "cpu_state.h"
 #include <setjmp.h>
+#include <stdbool.h>
 
 extern jmp_buf ra2_halt_jmp;
 extern int ra2_halt_jmp_valid;
@@ -20,5 +21,9 @@ void win32_call_iat_slot(CPU *c, uint32_t iat_slot_va);
 void win32_call_iat_index(CPU *c, uint32_t idx);
 void win32_call_proc_stub(CPU *c, uint32_t stub_va);
 void win32_print_stats(void);
+
+/* Optional host UI poll hook (e.g. SDL2 event + present pump) */
+typedef bool (*ra2_ui_poll_fn)(void);
+void win32_set_ui_poll_callback(ra2_ui_poll_fn fn);
 
 #endif /* RA2_WIN32_SHIM_H */
