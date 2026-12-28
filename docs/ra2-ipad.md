@@ -41,8 +41,9 @@
 
 - 确定性清单：`tools/ipad_assets_manifest.json`（SHA-256、大小、分类、必选/可选标记）。
 - 收录资产：**97 个文件，772.105 MB**
-  - 必选 15 个（768.733 MB）：核心 `.mix`、`game.fnt`、`spawner2.xdp`、脱敏后 `RA2MD.ini`。
-  - 可选 82 个（3.371 MB）：80 个 `Taunts/*.wav`（2.271 MB，可用 `--no-taunts` 裁剪至 17 文件 / 769.833 MB；源目录没有 `Taunts/*.wav` 时必须传入 `--no-taunts`）+ 基线 `mp.dat` 与 `spawner.xdp`（1.100 MB）。
+  - 必选 11 个（752.506 MB）：核心 `.mix`、`game.fnt`、`spawner2.xdp`、脱敏后 `RA2MD.ini`。多人资源 `multi.mix`/`multimd.mix` 与平台扩展 `expandSPAWN06.mix` 仍为必选。
+  - 可选 86 个（19.599 MB）：80 个 `Taunts/*.wav`（2.271 MB，可用 `--no-taunts` 裁剪至 17 文件 / 769.833 MB；源目录没有 `Taunts/*.wav` 时必须传入 `--no-taunts`）+ 基线 `mp.dat` 与 `spawner.xdp`（1.100 MB）+ 战役地图包 `maps01.mix`、`maps02.mix`、`mapsmd03.mix`、`expandmd01.mix`（16.228 MB）。
+  - 战役地图包为可选：缺失时跳过并写入清单 notes；0 字节占位同样跳过、不复制、不报错。任意标为可选的 0 字节文件都按占位跳过。已对照 HTEsport 在线精简包验证：缺少 `maps01.mix`、`maps02.mix`、`expandmd01.mix`，`mapsmd03.mix` 为 0 字节时 dry-run 退出码为 0。多人地图来自 `mp.dat`。
 - 排除资产：**24 个文件，34.233 MB**（Windows `.exe`/`.dll`/`Ares.dll.inj`/`install.hash`、`ddraw.ini`、`license.txt`、运行时 `spawn.ini`/`stats.dmp`、0 字节 `movies01.mix`/`movmd03.mix`）。
 - 脱敏与防泄漏：`RA2MD.ini` 移除 `[MultiPlayer]` 昵称/槽位、`[Network]`、`[SerialDefaults]`，分辨率改为 `1024x768` 并关闭注册表写入；97 个收录文件凭据扫描 0 命中，完整通过 `--verify`、篡改拦截与敏感键注入拦截测试。
 

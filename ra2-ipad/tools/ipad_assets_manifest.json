@@ -249,9 +249,9 @@
     },
     {
       "category": "expansion-archive",
-      "note": "YR expansion MIX",
+      "note": "optional YR campaign/expansion MIX; omitted by the HTEsport online slim package",
       "path": "expandmd01.mix",
-      "required": true,
+      "required": false,
       "sanitized": false,
       "sha256": "0c0a64e741bdecdc3843a0beb6bb1f58aa2df5b86eb3bc4a953821ec98f3d6ec",
       "size": 4813968
@@ -294,27 +294,27 @@
     },
     {
       "category": "map-archive",
-      "note": "multiplayer maps",
+      "note": "optional campaign map pack; omitted by the HTEsport online slim package",
       "path": "maps01.mix",
-      "required": true,
+      "required": false,
       "sanitized": false,
       "sha256": "b9093c9ef7efc1d24c6259196fbe90c8b78a15d0af27c93c12e1c755e5196d74",
       "size": 3823604
     },
     {
       "category": "map-archive",
-      "note": "multiplayer maps",
+      "note": "optional campaign map pack; omitted by the HTEsport online slim package",
       "path": "maps02.mix",
-      "required": true,
+      "required": false,
       "sanitized": false,
       "sha256": "8ff61284f726a67760563c7a278c9034ff44baa5ca86a6790eddeb273301b11f",
       "size": 3170324
     },
     {
       "category": "map-archive",
-      "note": "YR multiplayer maps",
+      "note": "optional YR campaign map pack; often a 0-byte stub in the HTEsport online slim package",
       "path": "mapsmd03.mix",
-      "required": true,
+      "required": false,
       "sanitized": false,
       "sha256": "6c36a0af05e2e9f86967308c77cf90fae9976d920e320aad8b9e4aa2e99e86a3",
       "size": 4419780
@@ -1117,7 +1117,8 @@
   "notes": [
     "movies01.mix and movmd03.mix are 0-byte stubs in the source and are omitted; the multiplayer intro is disabled ([Intro] Play=no). If a runtime probe shows the engine requires the filenames to exist, add empty placeholders.",
     "spawn.ini is never packaged: the lobby bridge writes it per match.",
-    "ddraw.ini is omitted: only the Windows cnc-ddraw DLLs (edraw.dll/ddraw.dll) read it."
+    "ddraw.ini is omitted: only the Windows cnc-ddraw DLLs (edraw.dll/ddraw.dll) read it.",
+    "maps01.mix, maps02.mix, mapsmd03.mix and expandmd01.mix are optional campaign map packs; the HTEsport online slim package omits them or ships a 0-byte stub, which is skipped."
   ],
   "options": {
     "include_taunts": true
@@ -1320,16 +1321,16 @@
       "mib": 736.336
     },
     "included_optional": {
-      "bytes": 3371499,
-      "count": 82,
-      "mb": 3.371,
-      "mib": 3.215
+      "bytes": 19599175,
+      "count": 86,
+      "mb": 19.599,
+      "mib": 18.691
     },
     "included_required": {
-      "bytes": 768733193,
-      "count": 15,
-      "mb": 768.733,
-      "mib": 733.121
+      "bytes": 752505517,
+      "count": 11,
+      "mb": 752.506,
+      "mib": 717.645
     },
     "source_total": {
       "bytes": 806337593,

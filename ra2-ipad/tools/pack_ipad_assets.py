@@ -62,10 +62,14 @@ STATIC_INCLUDE = {
     "langmd.mix": ("language-archive", True, "YR language/strings/speech"),
     "multi.mix": ("multiplayer-archive", True, "RA2 multiplayer assets"),
     "multimd.mix": ("multiplayer-archive", True, "YR multiplayer assets"),
-    "maps01.mix": ("map-archive", True, "multiplayer maps"),
-    "maps02.mix": ("map-archive", True, "multiplayer maps"),
-    "mapsmd03.mix": ("map-archive", True, "YR multiplayer maps"),
-    "expandmd01.mix": ("expansion-archive", True, "YR expansion MIX"),
+    "maps01.mix": ("map-archive", False,
+                   "optional campaign map pack; omitted by the HTEsport online slim package"),
+    "maps02.mix": ("map-archive", False,
+                   "optional campaign map pack; omitted by the HTEsport online slim package"),
+    "mapsmd03.mix": ("map-archive", False,
+                     "optional YR campaign map pack; often a 0-byte stub in the HTEsport online slim package"),
+    "expandmd01.mix": ("expansion-archive", False,
+                       "optional YR campaign/expansion MIX; omitted by the HTEsport online slim package"),
     "expandspawn06.mix": ("expansion-archive", True, "platform spawner expansion MIX"),
     "ares.mix": ("engine-extension-archive", True, "Ares strings/assets (ares.mix referenced by Ares.dll)"),
     "game.fnt": ("font", True, "bitmap font referenced by gamemd"),
@@ -379,6 +383,7 @@ def build_plan(source, include_taunts, fixtures_dir=None):
     problems = []
     seen = set()
     generated = {}
+    skip_notes = []
 
     for rel, ap in entries:
         low = rel.lower()
@@ -402,6 +407,11 @@ def build_plan(source, include_taunts, fixtures_dir=None):
             continue
         if low in STATIC_INCLUDE:
             cat, req, note = STATIC_INCLUDE[low]
+            if size == 0 and not req:
+                excluded.append({"path": rel, "size": 0,
+                                 "reason": "0-byte stub of optional asset; skipped"})
+                skip_notes.append("%s is a 0-byte stub (optional; skipped)" % rel)
+                continue
             if size == 0:
                 problems.append("required asset is empty: %s" % rel)
             included.append({"path": rel, "size": size, "sha256": sha256_file(ap),
@@ -410,12 +420,22 @@ def build_plan(source, include_taunts, fixtures_dir=None):
             continue
         if low in MATCH_PAYLOAD:
             cat, req, note = MATCH_PAYLOAD[low]
+            if size == 0 and not req:
+                excluded.append({"path": rel, "size": 0,
+                                 "reason": "0-byte stub of optional asset; skipped"})
+                skip_notes.append("%s is a 0-byte stub (optional; skipped)" % rel)
+                continue
             included.append({"path": rel, "size": size, "sha256": sha256_file(ap),
                              "category": cat, "required": req, "sanitized": False,
                              "note": note, "_src": ap})
             continue
         if TAUNT_RE.match(low):
             if include_taunts:
+                if size == 0:
+                    excluded.append({"path": rel, "size": 0,
+                                     "reason": "0-byte stub of optional asset; skipped"})
+                    skip_notes.append("%s is a 0-byte stub (optional; skipped)" % rel)
+                    continue
                 included.append({"path": rel, "size": size, "sha256": sha256_file(ap),
                                  "category": "taunt-audio", "required": False, "sanitized": False,
                                  "note": "multiplayer taunt voice clip", "_src": ap})
@@ -438,8 +458,13 @@ def build_plan(source, include_taunts, fixtures_dir=None):
     # Required assets missing from the source.
     missing = []
     for key in list(STATIC_INCLUDE) + [SANITIZED_INI]:
-        if key not in seen:
+        if key in seen:
+            continue
+        req = True if key == SANITIZED_INI else STATIC_INCLUDE[key][1]
+        if req:
             missing.append(key)
+        else:
+            skip_notes.append("%s absent (optional; skipped)" % key)
     if include_taunts and not any(TAUNT_RE.match(r.lower()) for r, _ in entries):
         missing.append("Taunts/*.wav")
 
@@ -460,6 +485,7 @@ def build_plan(source, include_taunts, fixtures_dir=None):
 
     included.sort(key=lambda e: e["path"].lower())
     excluded.sort(key=lambda e: e["path"].lower())
+    fixture_notes = skip_notes + fixture_notes
     return included, excluded, missing, problems, generated, fixture_notes
 
 
@@ -540,6 +566,8 @@ def make_manifest(source, included, excluded, include_taunts, srep, scanned, fix
             "engine requires the filenames to exist, add empty placeholders.",
             "spawn.ini is never packaged: the lobby bridge writes it per match.",
             "ddraw.ini is omitted: only the Windows cnc-ddraw DLLs (edraw.dll/ddraw.dll) read it.",
+            "maps01.mix, maps02.mix, mapsmd03.mix and expandmd01.mix are optional campaign map packs; "
+            "the HTEsport online slim package omits them or ships a 0-byte stub, which is skipped.",
         ] + fixture_notes,
     }
     return manifest
