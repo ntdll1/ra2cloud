@@ -193,6 +193,114 @@ static void test_audio_mixing_resampling_and_clamping(void) {
     ra2_audio_shutdown();
 }
 
+static void assert_audio_silent(const int16_t *out, uint32_t first, uint32_t frames) {
+    for (uint32_t i = first * 2u; i < frames * 2u; ++i) {
+        assert(out[i] == 0);
+    }
+}
+
+static void test_audio_one_shot_and_transport(void) {
+    const uint32_t rates[] = { 44100u, 22050u, 32000u };
+    for (size_t r = 0; r < sizeof(rates) / sizeof(rates[0]); ++r) {
+        assert(ra2_audio_init(44100) == 0);
+        ra2_audio_desc_t d = { rates[r], 1, 16, 8u * 2u };
+        ra2_audio_buf_t b = ra2_audio_create_buffer(&d);
+        assert(b >= 0);
+        int16_t pcm[8];
+        for (int i = 0; i < 8; ++i) pcm[i] = (int16_t)(1000 * (i + 1));
+        assert(ra2_audio_write(b, 0, pcm, sizeof(pcm)) == 0);
+        assert(ra2_audio_get_status(b) == 0u);
+
+        int16_t out[64 * 2];
+        uint32_t pc = 0, wc = 0;
+        assert(ra2_audio_play(b, 0) == 0);
+        assert(ra2_audio_get_status(b) == RA2_AUDIO_STATUS_PLAYING);
+        ra2_audio_render_frames(out, 64);
+
+        uint32_t expected = (8u * 44100u + rates[r] - 1u) / rates[r];
+        for (uint32_t i = 0; i < expected; ++i) {
+            assert(out[i * 2u] > 0);
+            assert(out[i * 2u + 1u] > 0);
+        }
+        assert_audio_silent(out, expected, 64);
+        assert(ra2_audio_get_status(b) == 0u);
+        assert(ra2_audio_get_position(b, &pc, &wc) == 0);
+        assert(pc == 0u);
+
+        for (int n = 0; n < 3; ++n) {
+            memset(out, 0x7f, sizeof(out));
+            ra2_audio_render_frames(out, 64);
+            assert_audio_silent(out, 0, 64);
+            assert(ra2_audio_get_status(b) == 0u);
+            assert(ra2_audio_get_position(b, &pc, &wc) == 0);
+            assert(pc == 0u);
+        }
+
+        /* An explicit new Play starts the completed buffer once more. */
+        assert(ra2_audio_play(b, 0) == 0);
+        ra2_audio_render_frames(out, 64);
+        assert(out[0] == 1000);
+        assert_audio_silent(out, expected, 64);
+        assert(ra2_audio_get_status(b) == 0u);
+        ra2_audio_shutdown();
+    }
+
+    assert(ra2_audio_init(44100) == 0);
+    ra2_audio_desc_t d = { 44100, 1, 16, 8u * 2u };
+    ra2_audio_buf_t b = ra2_audio_create_buffer(&d);
+    assert(b >= 0);
+    int16_t pcm[8] = { 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000 };
+    assert(ra2_audio_write(b, 0, pcm, sizeof(pcm)) == 0);
+    int16_t out[16 * 2];
+    uint32_t pc = 0, wc = 0;
+
+    /* Play while already playing continues from the current cursor. */
+    assert(ra2_audio_play(b, 0) == 0);
+    ra2_audio_render_frames(out, 3);
+    assert(ra2_audio_play(b, 0) == 0);
+    assert(ra2_audio_get_position(b, &pc, &wc) == 0 && pc == 6u);
+    ra2_audio_render_frames(out, 1);
+    assert(out[0] == 4000);
+
+    /* Stop preserves the cursor; the next Play resumes there. */
+    assert(ra2_audio_stop(b) == 0);
+    assert(ra2_audio_get_status(b) == 0u);
+    ra2_audio_render_frames(out, 16);
+    assert_audio_silent(out, 0, 16);
+    assert(ra2_audio_get_position(b, &pc, &wc) == 0 && pc == 8u);
+    assert(ra2_audio_play(b, 0) == 0);
+    ra2_audio_render_frames(out, 1);
+    assert(out[0] == 5000);
+
+    /* Seeking while playing does not change the playing state. */
+    assert(ra2_audio_set_position(b, 12u) == 0);
+    assert(ra2_audio_get_status(b) == RA2_AUDIO_STATUS_PLAYING);
+    ra2_audio_render_frames(out, 1);
+    assert(out[0] == 7000);
+
+    /* The latest Play flags replace earlier ones without restarting. */
+    assert(ra2_audio_play(b, RA2_AUDIO_PLAY_LOOPING) == 0);
+    assert(ra2_audio_get_status(b) == (RA2_AUDIO_STATUS_PLAYING | RA2_AUDIO_STATUS_LOOPING));
+    ra2_audio_render_frames(out, 2);
+    assert(out[0] == 8000 && out[2] == 1000);
+    assert(ra2_audio_play(b, 0) == 0);
+    assert(ra2_audio_get_status(b) == RA2_AUDIO_STATUS_PLAYING);
+    ra2_audio_render_frames(out, 16);
+    assert(out[0] == 2000 && out[12] == 8000);
+    assert_audio_silent(out, 7, 16);
+    assert(ra2_audio_get_status(b) == 0u);
+
+    /* Seeking a stopped buffer leaves it stopped. */
+    assert(ra2_audio_set_position(b, 4u) == 0);
+    assert(ra2_audio_get_status(b) == 0u);
+    ra2_audio_render_frames(out, 16);
+    assert_audio_silent(out, 0, 16);
+    assert(ra2_audio_play(b, 0) == 0);
+    ra2_audio_render_frames(out, 1);
+    assert(out[0] == 3000);
+    ra2_audio_shutdown();
+}
+
 static void test_input_touch_keyboard_and_peek(void) {
     assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
     ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
@@ -443,6 +551,7 @@ int main(void) {
     RUN_TEST(test_video_held_frames_and_concurrency);
     RUN_TEST(test_video_coordinate_mapping);
     RUN_TEST(test_audio_mixing_resampling_and_clamping);
+    RUN_TEST(test_audio_one_shot_and_transport);
     RUN_TEST(test_input_touch_keyboard_and_peek);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
