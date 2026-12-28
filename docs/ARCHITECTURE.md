@@ -196,7 +196,7 @@ wine reg add 'HKCU\Software\Wine\AppDefaults\gamemd-spawn.exe\DllOverrides' \
 `Dockerfile` 默认 `ARG FETCH_GAME=0`：
 
 - **`FETCH_GAME=0`**：跳过 `docker/build_fetch.sh`。镜像仍包含 Wine 10.0、Xvfb、noVNC、nginx、HTTP bridge 和 `htesport.dll` 空壳，但不预装 HTEsport 客户端和 HTRA2Game。GitHub Actions 在尚未配置 `RA2OL_USER` / `RA2OL_PASS` 时走这条路径，保证首次推送到 GHCR 能够成功。
-- **`FETCH_GAME=1`**：运行 `build_fetch.sh`，下载并组装官方 HTEsport 1.1.1.0。若通过 BuildKit secrets 提供了测试账号，还会尝试无头登录并触发“从网络下载”以获取 HTRA2Game。脚本退出前会清空 `config.data`、日志和临时文件。
+- **`FETCH_GAME=1`**：运行 `build_fetch.sh`，下载并组装官方 HTEsport 1.1.1.0。该安装包由 Inno Setup 6.3.0 制作，Debian 自带的 `innoextract` 1.9 无法解开，因此镜像会从源码构建支持 6.3.x 的 `innoextract` 1.10-dev。若通过 BuildKit secrets 提供了测试账号，还会尝试无头登录并触发“从网络下载”以获取 HTRA2Game。脚本退出前会清空 `config.data`、日志和临时文件。
 
 `HTRA2Game` 没有独立直链安装包，只能通过大厅客户端下载。即使构建期没有预装游戏文件，也可以在容器启动后打开 noVNC，登录并手动点一次“从网络下载”。建议此时挂载 `/opt/ra2ol/prefix` 以免重建容器后丢失。
 
