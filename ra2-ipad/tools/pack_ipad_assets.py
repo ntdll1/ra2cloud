@@ -34,6 +34,7 @@ import zipfile
 TOOL_VERSION = "1.0.0"
 MANIFEST_SCHEMA = "ra2-ipad-assets/1"
 DEFAULT_SOURCE = "/workspace/ra2ol/wine/prefix/drive_c/HTRA2Game"
+DEFAULT_FIXTURES = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures"))
 MANIFEST_NAME = "manifest.json"
 
 EXIT_OK = 0
@@ -709,7 +710,7 @@ def parse_args(argv):
         description="Slim and package RA2 assets for the iPad client.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--source", default=DEFAULT_SOURCE, help="HTRA2Game install directory")
-    p.add_argument("--fixtures", default="/workspace/ra2-ipad/fixtures",
+    p.add_argument("--fixtures", default=DEFAULT_FIXTURES,
                    help="fallback dir for baseline mp.dat / spawner.xdp if absent from --source")
     p.add_argument("--manifest-out", help="write deterministic JSON manifest here")
     p.add_argument("--output-dir", help="materialize bundle (assets + sanitized RA2MD.ini + manifest.json)")

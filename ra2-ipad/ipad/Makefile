@@ -8,7 +8,7 @@ HAL_OBJS := $(HAL_SRCS:.c=.o)
 LIB      := libra2_ipad_hal.a
 TEST_BIN := tests/test_hal
 
-.PHONY: all test clean bridge-check
+.PHONY: all test clean bridge-check cross cross-test
 
 all: $(LIB)
 
@@ -30,3 +30,17 @@ test: $(TEST_BIN) bridge-check
 
 clean:
 	rm -f $(HAL_OBJS) $(LIB) $(TEST_BIN)
+	rm -rf aarch64
+
+CROSS_CC ?= aarch64-linux-gnu-gcc
+CROSS_AR ?= aarch64-linux-gnu-ar
+QEMU     ?= qemu-aarch64 -L /usr/aarch64-linux-gnu
+
+cross:
+	mkdir -p aarch64
+	set -e; for s in $(HAL_SRCS); do $(CROSS_CC) $(CFLAGS) -c $$s -o aarch64/$${s%.c}.o; done
+	$(CROSS_AR) rcs aarch64/$(LIB) $(addprefix aarch64/,$(HAL_OBJS))
+
+cross-test: cross
+	$(CROSS_CC) $(CFLAGS) tests/test_hal.c aarch64/$(LIB) -o aarch64/test_hal $(LDFLAGS)
+	$(QEMU) ./aarch64/test_hal

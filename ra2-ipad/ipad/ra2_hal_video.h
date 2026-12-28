@@ -58,7 +58,8 @@ typedef struct {
 int  ra2_video_init(uint32_t width, uint32_t height, ra2_pixel_format_t fmt);
 void ra2_video_shutdown(void);
 
-/* Reconfigure surface resolution / pixel format (DirectDraw SetDisplayMode). */
+/* Reconfigure surface resolution / pixel format (DirectDraw SetDisplayMode).
+ * A previously acquired frame remains valid until ra2_video_release_frame(). */
 int  ra2_video_set_mode(uint32_t width, uint32_t height, ra2_pixel_format_t fmt);
 void ra2_video_get_size(uint32_t *out_w, uint32_t *out_h, ra2_pixel_format_t *out_fmt);
 
@@ -77,7 +78,9 @@ int  ra2_video_present(void);
 /* Register optional push callback fired on every ra2_video_present(). */
 void ra2_video_set_present_callback(ra2_video_present_cb cb, void *user_data);
 
-/* Pull API for Metal MTKView draw(in:): pair every acquire with release. */
+/* Pull API for Metal MTKView draw(in:): pair every acquire with release.
+ * Frames presented while a frame is held are coalesced; the latest one is
+ * published when the held frame is released. */
 bool ra2_video_acquire_frame(ra2_frame_view_t *out_frame);
 void ra2_video_release_frame(void);
 

@@ -26,7 +26,7 @@
 | 视频渲染 | `ipad/ra2_hal_video.[ch]` | 支持 `RGB565`/`XRGB1555`/`BGRA8888`/`INDEX8`（256 色调色板）、脏矩形追踪、双缓冲 `BGRA8888` 原子发布、推/拉式 Metal 呈递、等比黑边 + 缩放平移坐标映射 | 已与 `@a` `win32_shim.c` 零冲突直连，实测提交 3 帧（`1920x1080x16`） |
 | 音频混音 | `ipad/ra2_hal_audio.[ch]` | 最多 32 路 DSOUND 二级缓冲（8/16-bit、单/双声道、任意采样率）、环形双段 `Lock/Unlock`、dB 音量与声像衰减、`ra2_audio_render_frames` 零堆分配实时线性重采样混音 | 宿主 + `qemu-aarch64` 单测通过，`DSOUND!ord#1` 已调通 |
 | 输入与手势 | `ipad/ra2_hal_input.[ch]` | 512 条 Win32 消息队列（`PeekMessageA` `PM_NOREMOVE`/`PM_REMOVE` + 范围过滤）、256 键状态表（`0x8000`/`0x0001` 语义）、iPad 多点触控手势状态机（单指点选/框选、双指右键/平移缩放、长按强攻 `Ctrl+LMB`）与外接键鼠透传 | 宿主 + `qemu-aarch64` 单测通过 |
-| 单测与构建 | `ipad/Makefile`、`ipad/tests/test_hal.c` | 5 组 HAL 单测 + `runtime/ra2_bridge_client.c` 联合编译检查 | `-std=c11 -Wall -Wextra -Werror` 零警告，`x86_64` 与 `qemu-aarch64` 均 5/5 通过 |
+| 单测与构建 | `ipad/Makefile`、`ipad/tests/test_hal.c` | 6 组 HAL 单测 + `runtime/ra2_bridge_client.c` 联合编译检查 | `-std=c11 -Wall -Wextra -Werror` 零警告，`x86_64` 与 `qemu-aarch64` 均 6/6 通过 |
 
 ### 2.2 Linux / ARM64 QEMU 交互前端（`ipad/linux_frontend/`）
 
@@ -42,7 +42,7 @@
 - 确定性清单：`tools/ipad_assets_manifest.json`（SHA-256、大小、分类、必选/可选标记）。
 - 收录资产：**97 个文件，772.105 MB**
   - 必选 15 个（768.733 MB）：核心 `.mix`、`game.fnt`、`spawner2.xdp`、脱敏后 `RA2MD.ini`。
-  - 可选 82 个（3.371 MB）：80 个 `Taunts/*.wav`（2.271 MB，可用 `--no-taunts` 裁剪至 17 文件 / 769.833 MB）+ 基线 `mp.dat` 与 `spawner.xdp`（1.100 MB）。
+  - 可选 82 个（3.371 MB）：80 个 `Taunts/*.wav`（2.271 MB，可用 `--no-taunts` 裁剪至 17 文件 / 769.833 MB；源目录没有 `Taunts/*.wav` 时必须传入 `--no-taunts`）+ 基线 `mp.dat` 与 `spawner.xdp`（1.100 MB）。
 - 排除资产：**24 个文件，34.233 MB**（Windows `.exe`/`.dll`/`Ares.dll.inj`/`install.hash`、`ddraw.ini`、`license.txt`、运行时 `spawn.ini`/`stats.dmp`、0 字节 `movies01.mix`/`movmd03.mix`）。
 - 脱敏与防泄漏：`RA2MD.ini` 移除 `[MultiPlayer]` 昵称/槽位、`[Network]`、`[SerialDefaults]`，分辨率改为 `1024x768` 并关闭注册表写入；97 个收录文件凭据扫描 0 命中，完整通过 `--verify`、篡改拦截与敏感键注入拦截测试。
 
@@ -69,19 +69,23 @@
 ## 4. 构建与测试命令
 
 ```bash
-# 1. C11 HAL 宿主编译与 5 组单测
-make -C /workspace/ra2-ipad/ipad test
+# 1. C11 HAL 宿主编译与 6 组单测
+make -C /workspace/ra2cloud/ra2-ipad/ipad test
 
 # 2. Linux/QEMU SDL2 交互前端编译与无头自测
-make -C /workspace/ra2-ipad/ipad/linux_frontend test
+make -C /workspace/ra2cloud/ra2-ipad/ipad/linux_frontend test
+
+# ARM64 交叉编译并在 qemu-aarch64 下测试（产物位于 ipad/aarch64/）
+make -C /workspace/ra2cloud/ra2-ipad/ipad cross-test
+make -C /workspace/ra2cloud/ra2-ipad/ipad/linux_frontend cross-test
 
 # 3. 资产清单生成 / 打包 / 完整性校验
-python3 /workspace/ra2-ipad/tools/pack_ipad_assets.py --manifest-out /workspace/ra2-ipad/tools/ipad_assets_manifest.json
-python3 /workspace/ra2-ipad/tools/pack_ipad_assets.py --output-dir <bundle_dir> --link hardlink
-python3 /workspace/ra2-ipad/tools/pack_ipad_assets.py --verify <bundle_dir>
+python3 /workspace/ra2cloud/ra2-ipad/tools/pack_ipad_assets.py --manifest-out /workspace/ra2cloud/ra2-ipad/tools/ipad_assets_manifest.json
+python3 /workspace/ra2cloud/ra2-ipad/tools/pack_ipad_assets.py --output-dir <bundle_dir> --link hardlink
+python3 /workspace/ra2cloud/ra2-ipad/tools/pack_ipad_assets.py --verify <bundle_dir>
 
 # 4. macOS 生成 iPadOS Xcode 工程
-cd /workspace/ra2-ipad/ipad/app && xcodegen generate
+cd /workspace/ra2cloud/ra2-ipad/ipad/app && xcodegen generate
 ```
 
 ---

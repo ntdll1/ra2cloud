@@ -4,6 +4,9 @@
 
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -267,6 +270,162 @@ static void test_input_touch_keyboard_and_peek(void) {
     ra2_video_shutdown();
 }
 
+static void present_uniform_bgra(uint32_t value) {
+    ra2_surface_lock_t lock;
+    assert(ra2_video_lock(&lock) == 0);
+    assert(lock.format == RA2_PIXFMT_BGRA8888);
+    for (uint32_t y = 0; y < lock.height; ++y) {
+        uint8_t *row = (uint8_t *)lock.pixels + (size_t)y * lock.pitch;
+        for (uint32_t x = 0; x < lock.width; ++x) {
+            memcpy(row + (size_t)x * 4u, &value, sizeof(value));
+        }
+    }
+    ra2_video_unlock(NULL);
+    assert(ra2_video_present() == 0);
+}
+
+static uint32_t frame_pixel(const ra2_frame_view_t *f, uint32_t x, uint32_t y) {
+    uint32_t value;
+    memcpy(&value, f->bgra_pixels + (size_t)y * f->pitch + (size_t)x * 4u, sizeof(value));
+    return value;
+}
+
+static void check_uniform_frame(const ra2_frame_view_t *f, uint32_t value) {
+    assert(f->bgra_pixels != NULL);
+    for (uint32_t y = 0; y < f->height; ++y) {
+        for (uint32_t x = 0; x < f->width; ++x) {
+            assert(frame_pixel(f, x, y) == value);
+        }
+    }
+}
+
+static void present_single_pixel(uint32_t x, uint32_t value) {
+    ra2_surface_lock_t lock;
+    assert(ra2_video_lock(&lock) == 0);
+    memcpy((uint8_t *)lock.pixels + (size_t)x * 4u, &value, sizeof(value));
+    ra2_rect_t dirty = { (int32_t)x, 0, 1, 1 };
+    ra2_video_unlock(&dirty);
+    assert(ra2_video_present() == 0);
+}
+
+#define VIDEO_STRESS_FRAMES 600u
+
+static atomic_bool g_video_producer_done;
+
+static void *video_producer_thread(void *arg) {
+    (void)arg;
+    for (uint32_t i = 1; i <= VIDEO_STRESS_FRAMES; ++i) {
+        if (i % 20u == 0u) {
+            if ((i / 20u) % 2u == 1u) {
+                assert(ra2_video_set_mode(8, 3, RA2_PIXFMT_BGRA8888) == 0);
+            } else {
+                assert(ra2_video_set_mode(4, 4, RA2_PIXFMT_BGRA8888) == 0);
+            }
+        }
+        present_uniform_bgra(i);
+        if (i % 8u == 0u) sched_yield();
+    }
+    atomic_store(&g_video_producer_done, true);
+    return NULL;
+}
+
+static void test_video_held_frames_and_concurrency(void) {
+    present_capture_t cap;
+    memset(&cap, 0, sizeof(cap));
+    assert(ra2_video_init(4, 4, RA2_PIXFMT_BGRA8888) == 0);
+    ra2_video_set_present_callback(on_present, &cap);
+
+    ra2_frame_view_t held, view;
+    present_uniform_bgra(10);
+    assert(ra2_video_acquire_frame(&held));
+    assert(held.frame_seq == 1);
+
+    /* Presenting while a frame is held keeps that frame stable. */
+    present_uniform_bgra(20);
+    present_uniform_bgra(30);
+    assert(held.frame_seq == 1);
+    check_uniform_frame(&held, 10);
+    assert(cap.call_count == 3 && cap.last_seq == 3 && cap.sample_px[0] == 30);
+
+    /* The latest frame becomes available on release without another present. */
+    ra2_video_release_frame();
+    assert(ra2_video_acquire_frame(&view));
+    assert(view.frame_seq == 3);
+    check_uniform_frame(&view, 30);
+
+    /* Coalesced partial updates must reach both buffers. */
+    present_single_pixel(0, 101);
+    present_single_pixel(1, 102);
+    present_single_pixel(2, 103);
+    check_uniform_frame(&view, 30);
+    ra2_video_release_frame();
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass > 0) present_single_pixel(3, 104);
+        assert(ra2_video_acquire_frame(&view));
+        assert(frame_pixel(&view, 0, 0) == 101);
+        assert(frame_pixel(&view, 1, 0) == 102);
+        assert(frame_pixel(&view, 2, 0) == 103);
+        assert(frame_pixel(&view, 3, 0) == (pass > 0 ? 104u : 30u));
+        assert(frame_pixel(&view, 0, 1) == 30);
+        ra2_video_release_frame();
+    }
+
+    /* Mode changes succeed immediately and retain the reader's old buffer. */
+    present_uniform_bgra(40);
+    assert(ra2_video_acquire_frame(&held));
+    uint64_t held_seq = held.frame_seq;
+    present_uniform_bgra(50);
+    assert(ra2_video_set_mode(8, 3, RA2_PIXFMT_BGRA8888) == 0);
+    check_uniform_frame(&held, 40);
+    present_uniform_bgra(60);
+    assert(ra2_video_set_mode(4, 4, RA2_PIXFMT_BGRA8888) == 0);
+    present_uniform_bgra(70);
+    assert(held.width == 4 && held.height == 4 && held.frame_seq == held_seq);
+    check_uniform_frame(&held, 40);
+    ra2_video_release_frame();
+    assert(ra2_video_acquire_frame(&view));
+    assert(view.width == 4 && view.height == 4);
+    check_uniform_frame(&view, 70);
+    ra2_video_release_frame();
+
+    ra2_video_set_present_callback(NULL, NULL);
+    atomic_store(&g_video_producer_done, false);
+    pthread_t producer;
+    assert(pthread_create(&producer, NULL, video_producer_thread, NULL) == 0);
+
+    uint64_t last_seq = 0;
+    uint32_t last_value = 0;
+    for (;;) {
+        bool done = atomic_load(&g_video_producer_done);
+        assert(ra2_video_acquire_frame(&view));
+        assert((view.width == 4 && view.height == 4) || (view.width == 8 && view.height == 3));
+        assert(view.pitch == view.width * 4u);
+        uint32_t value = frame_pixel(&view, 0, 0);
+        check_uniform_frame(&view, value);
+        assert(view.frame_seq >= last_seq);
+        last_seq = view.frame_seq;
+        if (value != 0 && view.frame_seq > held_seq + 3u) {
+            assert(value >= last_value);
+            assert(view.frame_seq == held_seq + 3u + value);
+            last_value = value;
+        }
+        sched_yield();
+        check_uniform_frame(&view, value);
+        ra2_video_release_frame();
+        if (done) break;
+    }
+    assert(pthread_join(producer, NULL) == 0);
+    assert(ra2_video_acquire_frame(&view));
+    check_uniform_frame(&view, VIDEO_STRESS_FRAMES);
+    assert(view.frame_seq == held_seq + 3u + VIDEO_STRESS_FRAMES);
+
+    /* Shutdown also defers freeing a frame that is still held. */
+    ra2_video_shutdown();
+    check_uniform_frame(&view, VIDEO_STRESS_FRAMES);
+    ra2_video_release_frame();
+    assert(!ra2_video_acquire_frame(&view));
+}
+
 static void test_monotonic_clock(void) {
     ra2_hal_config_t cfg;
     ra2_hal_default_config(&cfg);
@@ -281,6 +440,7 @@ static void test_monotonic_clock(void) {
 
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
+    RUN_TEST(test_video_held_frames_and_concurrency);
     RUN_TEST(test_video_coordinate_mapping);
     RUN_TEST(test_audio_mixing_resampling_and_clamping);
     RUN_TEST(test_input_touch_keyboard_and_peek);

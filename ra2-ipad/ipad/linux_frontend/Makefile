@@ -5,7 +5,7 @@ SDL2_CFLAGS := $(shell sdl2-config --cflags)
 SDL2_LIBS   := $(shell sdl2-config --libs)
 HAL_LIB     := ../libra2_ipad_hal.a
 
-.PHONY: all test clean
+.PHONY: all test clean cross cross-test
 
 all: libra2_linux_sdl2.a
 
@@ -23,3 +23,17 @@ test: test_sdl2_frontend
 
 clean:
 	rm -f ra2_linux_sdl2.o libra2_linux_sdl2.a test_sdl2_frontend
+	rm -f ../aarch64/ra2_linux_sdl2.o ../aarch64/libra2_linux_sdl2.a ../aarch64/test_sdl2_frontend
+
+CROSS_CC ?= aarch64-linux-gnu-gcc
+CROSS_AR ?= aarch64-linux-gnu-ar
+QEMU     ?= qemu-aarch64 -L /usr/aarch64-linux-gnu
+
+cross:
+	$(MAKE) -C .. cross CROSS_CC=$(CROSS_CC) CROSS_AR=$(CROSS_AR)
+	$(CROSS_CC) $(CFLAGS) $$(aarch64-linux-gnu-pkg-config --cflags sdl2) -c -o ../aarch64/ra2_linux_sdl2.o ra2_linux_sdl2.c
+	$(CROSS_AR) rcs ../aarch64/libra2_linux_sdl2.a ../aarch64/ra2_linux_sdl2.o
+
+cross-test: cross
+	$(CROSS_CC) $(CFLAGS) $$(aarch64-linux-gnu-pkg-config --cflags sdl2) -o ../aarch64/test_sdl2_frontend test_sdl2_frontend.c ../aarch64/libra2_linux_sdl2.a ../aarch64/libra2_ipad_hal.a $$(aarch64-linux-gnu-pkg-config --libs sdl2) -lpthread -lm
+	SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy $(QEMU) ../aarch64/test_sdl2_frontend

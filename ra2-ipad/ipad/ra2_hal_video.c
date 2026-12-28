@@ -24,14 +24,24 @@ typedef struct {
     uint8_t             *src_buf;       /* Native game surface (INDEX8 / RGB565 / XRGB1555 / BGRA8888) */
     uint8_t             *bgra_buf[2];   /* Double-buffered BGRA8888 for tear-free Metal presentation */
     int                  front_idx;     /* Currently published buffer index (0 or 1) */
-    bool                 front_in_use;  /* True while Metal holds ra2_video_acquire_frame() */
-    uint64_t             frame_seq;
+    uint64_t             frame_seq;     /* Sequence of the published, acquirable frame */
+    uint64_t             submitted_seq; /* Sequence assigned to the latest present */
+    ra2_frame_view_t     published;
+    bool                 pending;       /* Back buffer holds a frame waiting for release */
+    ra2_frame_view_t     pending_view;
+
+    bool                 reader_held;
+    bool                 reader_detached;
+    ra2_frame_view_t     reader_view;
+    bool                 callback_held;
+    bool                 callback_detached;
+    const uint8_t       *callback_ptr;
 
     bool                 surface_locked;
     bool                 has_dirty;
     bool                 full_sync_needed[2];
+    ra2_rect_t           buffer_dirty[2]; /* Changes not yet converted into each buffer */
     ra2_rect_t           dirty_rect;
-    ra2_rect_t           last_present_dirty;
 
     uint32_t             palette[256];  /* 0xAARRGGBB -> bytes [B, G, R, A] on little-endian */
 
@@ -92,6 +102,36 @@ static void clamp_viewport_locked(void) {
     if (g_vid.viewport.pan_y >  max_pan) g_vid.viewport.pan_y =  max_pan;
 }
 
+static bool buffer_held_locked(const uint8_t *buf) {
+    if (!buf) return false;
+    return (g_vid.reader_held && g_vid.reader_view.bgra_pixels == buf) ||
+           (g_vid.callback_held && g_vid.callback_ptr == buf);
+}
+
+/* Free a buffer now, or leave it alive until its last holder releases it. */
+static void retire_buffer_locked(uint8_t *buf) {
+    if (!buf) return;
+    bool held = false;
+    if (g_vid.reader_held && g_vid.reader_view.bgra_pixels == buf) {
+        g_vid.reader_detached = true;
+        held = true;
+    }
+    if (g_vid.callback_held && g_vid.callback_ptr == buf) {
+        g_vid.callback_detached = true;
+        held = true;
+    }
+    if (!held) free(buf);
+}
+
+static void publish_pending_locked(void) {
+    if (g_vid.pending && !buffer_held_locked(g_vid.bgra_buf[g_vid.front_idx])) {
+        g_vid.front_idx = 1 - g_vid.front_idx;
+        g_vid.published = g_vid.pending_view;
+        g_vid.frame_seq = g_vid.published.frame_seq;
+        g_vid.pending = false;
+    }
+}
+
 static int alloc_surfaces_locked(uint32_t width, uint32_t height, ra2_pixel_format_t fmt) {
     uint32_t bpp = bpp_for_format(fmt);
     if (bpp == 0 || width == 0 || height == 0 || width > RA2_VIDEO_MAX_DIM || height > RA2_VIDEO_MAX_DIM) {
@@ -114,8 +154,8 @@ static int alloc_surfaces_locked(uint32_t width, uint32_t height, ra2_pixel_form
     }
 
     free(g_vid.src_buf);
-    free(g_vid.bgra_buf[0]);
-    free(g_vid.bgra_buf[1]);
+    retire_buffer_locked(g_vid.bgra_buf[0]);
+    retire_buffer_locked(g_vid.bgra_buf[1]);
 
     g_vid.width        = width;
     g_vid.height       = height;
@@ -126,13 +166,22 @@ static int alloc_surfaces_locked(uint32_t width, uint32_t height, ra2_pixel_form
     g_vid.bgra_buf[0]  = new_bgra0;
     g_vid.bgra_buf[1]  = new_bgra1;
     g_vid.front_idx    = 0;
-    g_vid.front_in_use = false;
+    g_vid.pending      = false;
     g_vid.surface_locked = false;
     g_vid.has_dirty    = true;
     g_vid.dirty_rect   = (ra2_rect_t){ 0, 0, (int32_t)width, (int32_t)height };
-    g_vid.last_present_dirty = g_vid.dirty_rect;
     g_vid.full_sync_needed[0] = true;
     g_vid.full_sync_needed[1] = true;
+    g_vid.buffer_dirty[0] = (ra2_rect_t){ 0, 0, 0, 0 };
+    g_vid.buffer_dirty[1] = (ra2_rect_t){ 0, 0, 0, 0 };
+    g_vid.published = (ra2_frame_view_t){
+        .bgra_pixels = new_bgra0,
+        .pitch = bgra_pitch,
+        .width = width,
+        .height = height,
+        .frame_seq = g_vid.frame_seq,
+        .dirty_rect = g_vid.dirty_rect
+    };
     return 0;
 }
 
@@ -156,6 +205,8 @@ int ra2_video_init(uint32_t width, uint32_t height, ra2_pixel_format_t fmt) {
     }
 
     g_vid.frame_seq         = 0;
+    g_vid.submitted_seq     = 0;
+    g_vid.published.frame_seq = 0;
     g_vid.present_cb        = NULL;
     g_vid.present_user_data = NULL;
     g_vid.viewport.screen_width  = (float)width;
@@ -174,11 +225,13 @@ void ra2_video_shutdown(void) {
     }
     pthread_mutex_lock(&g_vid.lock);
     free(g_vid.src_buf);
-    free(g_vid.bgra_buf[0]);
-    free(g_vid.bgra_buf[1]);
+    retire_buffer_locked(g_vid.bgra_buf[0]);
+    retire_buffer_locked(g_vid.bgra_buf[1]);
     g_vid.src_buf           = NULL;
     g_vid.bgra_buf[0]       = NULL;
     g_vid.bgra_buf[1]       = NULL;
+    g_vid.pending           = false;
+    memset(&g_vid.published, 0, sizeof(g_vid.published));
     g_vid.present_cb        = NULL;
     g_vid.present_user_data = NULL;
     g_vid.initialized       = false;
@@ -367,14 +420,24 @@ int ra2_video_present(void) {
     int back_idx = 1 - g_vid.front_idx;
     ra2_rect_t full = { 0, 0, (int32_t)g_vid.width, (int32_t)g_vid.height };
     ra2_rect_t conv_rect;
+
+    /* Only a callback that is still running can hold the back buffer. */
+    if (buffer_held_locked(g_vid.bgra_buf[back_idx])) {
+        pthread_mutex_unlock(&g_vid.lock);
+        return -1;
+    }
+
+    ra2_rect_t reported_dirty = g_vid.has_dirty ? g_vid.dirty_rect : (ra2_rect_t){ 0, 0, 0, 0 };
+    if (g_vid.has_dirty) {
+        for (int i = 0; i < 2; ++i) {
+            g_vid.buffer_dirty[i] = union_rect(g_vid.buffer_dirty[i], g_vid.dirty_rect);
+        }
+    }
     if (g_vid.full_sync_needed[back_idx]) {
         conv_rect = full;
         g_vid.full_sync_needed[back_idx] = false;
-    } else if (g_vid.has_dirty) {
-        /* Union with previous present's dirty rect so back buffer stays coherent */
-        conv_rect = union_rect(g_vid.dirty_rect, g_vid.last_present_dirty);
     } else {
-        conv_rect = g_vid.last_present_dirty;
+        conv_rect = g_vid.buffer_dirty[back_idx];
     }
 
     ra2_video_convert_rect(
@@ -386,35 +449,53 @@ int ra2_video_present(void) {
         g_vid.bgra_pitch,
         conv_rect);
 
-    ra2_rect_t reported_dirty = g_vid.has_dirty ? g_vid.dirty_rect : (ra2_rect_t){ 0, 0, 0, 0 };
-    g_vid.last_present_dirty = reported_dirty;
+    g_vid.buffer_dirty[back_idx] = (ra2_rect_t){ 0, 0, 0, 0 };
     g_vid.has_dirty = false;
     g_vid.dirty_rect = (ra2_rect_t){ 0, 0, 0, 0 };
 
-    /* Swap front buffer only if Metal is not currently reading front; otherwise keep writing back */
-    if (!g_vid.front_in_use) {
-        g_vid.front_idx = back_idx;
-    }
-    g_vid.frame_seq++;
-
-    view.bgra_pixels = g_vid.bgra_buf[g_vid.front_idx];
+    g_vid.submitted_seq++;
+    view.bgra_pixels = g_vid.bgra_buf[back_idx];
     view.pitch       = g_vid.bgra_pitch;
     view.width       = g_vid.width;
     view.height      = g_vid.height;
-    view.frame_seq   = g_vid.frame_seq;
+    view.frame_seq   = g_vid.submitted_seq;
     view.dirty_rect  = reported_dirty;
+
+    if (buffer_held_locked(g_vid.bgra_buf[g_vid.front_idx])) {
+        /* Keep the held frame unchanged; publish the latest frame on release. */
+        if (g_vid.pending) {
+            view.dirty_rect = union_rect(g_vid.pending_view.dirty_rect, reported_dirty);
+        }
+        g_vid.pending = true;
+        g_vid.pending_view = view;
+    } else {
+        g_vid.front_idx = back_idx;
+        g_vid.published = view;
+        g_vid.frame_seq = view.frame_seq;
+        g_vid.pending = false;
+    }
 
     cb    = g_vid.present_cb;
     cb_ud = g_vid.present_user_data;
     if (cb) {
-        g_vid.front_in_use = true;
+        g_vid.callback_held = true;
+        g_vid.callback_detached = false;
+        g_vid.callback_ptr = view.bgra_pixels;
     }
     pthread_mutex_unlock(&g_vid.lock);
 
     if (cb) {
         cb(&view, cb_ud);
         pthread_mutex_lock(&g_vid.lock);
-        g_vid.front_in_use = false;
+        const uint8_t *released = g_vid.callback_ptr;
+        bool detached = g_vid.callback_detached;
+        g_vid.callback_held = false;
+        g_vid.callback_detached = false;
+        g_vid.callback_ptr = NULL;
+        if (detached && !buffer_held_locked(released)) {
+            free((void *)released);
+        }
+        publish_pending_locked();
         pthread_mutex_unlock(&g_vid.lock);
     }
     return 0;
@@ -435,17 +516,20 @@ bool ra2_video_acquire_frame(ra2_frame_view_t *out_frame) {
         return false;
     }
     pthread_mutex_lock(&g_vid.lock);
-    if (!g_vid.initialized || !g_vid.bgra_buf[g_vid.front_idx]) {
+    if (g_vid.reader_held) {
+        /* Preserve the existing hold; each acquire is expected to be paired with a release. */
+        *out_frame = g_vid.reader_view;
+        pthread_mutex_unlock(&g_vid.lock);
+        return true;
+    }
+    if (!g_vid.initialized || !g_vid.published.bgra_pixels) {
         pthread_mutex_unlock(&g_vid.lock);
         return false;
     }
-    g_vid.front_in_use     = true;
-    out_frame->bgra_pixels = g_vid.bgra_buf[g_vid.front_idx];
-    out_frame->pitch       = g_vid.bgra_pitch;
-    out_frame->width       = g_vid.width;
-    out_frame->height      = g_vid.height;
-    out_frame->frame_seq   = g_vid.frame_seq;
-    out_frame->dirty_rect  = g_vid.last_present_dirty;
+    g_vid.reader_held = true;
+    g_vid.reader_detached = false;
+    g_vid.reader_view = g_vid.published;
+    *out_frame = g_vid.reader_view;
     pthread_mutex_unlock(&g_vid.lock);
     return true;
 }
@@ -455,7 +539,17 @@ void ra2_video_release_frame(void) {
         return;
     }
     pthread_mutex_lock(&g_vid.lock);
-    g_vid.front_in_use = false;
+    if (g_vid.reader_held) {
+        const uint8_t *released = g_vid.reader_view.bgra_pixels;
+        bool detached = g_vid.reader_detached;
+        g_vid.reader_held = false;
+        g_vid.reader_detached = false;
+        memset(&g_vid.reader_view, 0, sizeof(g_vid.reader_view));
+        if (detached && !buffer_held_locked(released)) {
+            free((void *)released);
+        }
+        publish_pending_locked();
+    }
     pthread_mutex_unlock(&g_vid.lock);
 }
 
