@@ -1,15 +1,17 @@
 #!/bin/bash
 # build_fetch.sh - Run during 'docker build' to install HTEsport 1.1.1.0 and
-# optionally log in with a build-time test account to fetch HTRA2Game.
+# pre-install HTRA2Game from the official game.7z (no login required).
 #
-# Credentials (ONLY used during build, wiped before the RUN layer finishes):
-#   Preferred: Docker BuildKit secrets /run/secrets/ra2ol_user and /run/secrets/ra2ol_pass
-#   Fallback:  env RA2OL_BUILD_USER / RA2OL_BUILD_PASS (not recommended; visible in build args)
+# No account is needed: HTRA2Game is downloaded directly from the official
+# game.7z URL, assembled with the HTEsport resource packs, and registered in
+# HKLM\\Software\\HTESport "GamePath" so the lobby treats it as installed.
 # Optional proxy:
 #   RA2OL_PROXY=http://[user:pass@]host:port or socks5://[user:pass@]host:port
 #     (or a comma-separated ranked list; each is tried in order, then direct)
 # Optional skip game download:
 #   SKIP_GAME_DOWNLOAD=1 (only installs HTEsport 1.1.1.0; user downloads HTRA2Game via noVNC)
+# Game archive URL override:
+#   GAME_7Z_URL (default http://8.140.28.142:90/game.7z)
 set -euo pipefail
 
 WINE_PREFIX=/opt/wine-10.0
@@ -73,19 +75,6 @@ if [ -n "$PROXY" ]; then
 fi
 if [ "${#PROXY_LIST[@]}" -gt 0 ]; then
   log "using ${#PROXY_LIST[@]} build-time proxy candidate(s), direct download as last resort"
-fi
-
-BUILD_USER=""
-BUILD_PASS=""
-if [ -s /run/secrets/ra2ol_user ]; then
-  BUILD_USER="$(tr -d '\r\n' < /run/secrets/ra2ol_user)"
-elif [ -n "${RA2OL_BUILD_USER:-}" ]; then
-  BUILD_USER="$RA2OL_BUILD_USER"
-fi
-if [ -s /run/secrets/ra2ol_pass ]; then
-  BUILD_PASS="$(tr -d '\r\n' < /run/secrets/ra2ol_pass)"
-elif [ -n "${RA2OL_BUILD_PASS:-}" ]; then
-  BUILD_PASS="$RA2OL_BUILD_PASS"
 fi
 
 CURL_COMMON=(-fL --connect-timeout 12 --speed-limit 20480 --speed-time 30)
@@ -205,138 +194,89 @@ cp -a "$TMPDIR/x_all/." "$HT_DIR/"
 log "HTEsport 1.1.1.0 installed to $HT_DIR"
 md5sum "$HT_DIR/HTEsport.Client.exe"
 
-# ---------- 3. Optionally fetch HTRA2Game via headless HTEsport login ----------
+# ---------- 3. Pre-install HTRA2Game from the official game.7z (no login) ----------
+# HTEsport decides whether the game is installed from the registry value
+# HKLM\Software\HTESport "GamePath" (REG_SZ). When it is empty, the lobby shows
+# the first-run game-not-found / download-from-network prompt even if
+# C:\HTRA2Game exists. (config.data is a plain CRLF INI, but its GamePath entry
+# is not what the lobby checks.)
+GAME_7Z_URL="${GAME_7Z_URL:-http://8.140.28.142:90/game.7z}"
+
+write_clean_config() {
+  cat > "$HT_DIR/config.data" <<'CFG'
+[Settings]
+MultiClick=10
+OldHT=
+SkipScoreScreen=1
+[Account]
+LastUser=
+LastPwd=
+CFG
+}
+
+register_game_path() {
+  WINEPREFIX="$PREFIX" WINEDEBUG=-all "$WINE_PREFIX/bin/wine" reg add \
+    'HKLM\Software\HTESport' /v GamePath /t REG_SZ /d 'C:\HTRA2Game' /f >/dev/null
+  WINEPREFIX="$PREFIX" "$WINE_PREFIX/bin/wineserver" -w 2>/dev/null || true
+  if grep -q '"GamePath"="C:\\\\HTRA2Game"' "$PREFIX/system.reg"; then
+    log "registered HKLM\\Software\\HTESport GamePath=C:\\HTRA2Game"
+  else
+    log "ERROR: failed to register GamePath in the Wine registry"
+    return 1
+  fi
+}
+
 if [ "${SKIP_GAME_DOWNLOAD:-0}" = "1" ]; then
   log "SKIP_GAME_DOWNLOAD=1: skipping HTRA2Game fetch during build (download via noVNC on first run)"
   exit 0
 fi
 
-if [ -z "$BUILD_USER" ] || [ -z "$BUILD_PASS" ]; then
-  log "No build-time test account provided (ra2ol_user / ra2ol_pass); skipping HTRA2Game fetch."
-  log "You can either rebuild with BuildKit secrets, or download HTRA2Game interactively in noVNC."
-  exit 0
-fi
+log "downloading HTRA2Game from ${GAME_7Z_URL} (no login required)"
+download "$GAME_7Z_URL" "$TMPDIR/game.7z"
 
-log "starting headless Xvfb + HTEsport login flow to fetch HTRA2Game..."
+mkdir -p "$GAME_DIR"
+7z x -y -o"$GAME_DIR" "$TMPDIR/game.7z" >/dev/null
+rm -f "$TMPDIR/game.7z"
+log "game.7z extracted to $GAME_DIR"
 
-# Optional proxy forwarder for svr.htplat.com:17411
-if [ -n "$PROXY" ]; then
-  if grep -qE '^127\.0\.0\.2[[:space:]]+svr\.htplat\.com' /etc/hosts; then
-    :
-  elif [ -w /etc/hosts ] && echo '127.0.0.2 svr.htplat.com' >> /etc/hosts 2>/dev/null; then
-    ADDED_HOSTS=1
+RES="$HT_DIR/RA2/Res"
+for pack in InstallN.dat InstallMN.dat InstallMN2.dat ares2.dat cncddraw.dat; do
+  if [ ! -f "$RES/$pack" ]; then
+    log "ERROR: missing HTEsport resource pack $RES/$pack"
+    exit 1
+  fi
+  7z x -y -o"$GAME_DIR" "$RES/$pack" >/dev/null
+  log "overlaid $pack"
+done
+
+TX="$HT_DIR/RA2/Map/Packge/tx.ra2pk"
+if [ -f "$TX" ]; then
+  mkdir -p "$TMPDIR/tx"
+  7z x -y -o"$TMPDIR/tx" "$TX" >/dev/null
+  if [ -f "$TMPDIR/tx/expandmd06.mix" ]; then
+    cp -f "$TMPDIR/tx/expandmd06.mix" "$GAME_DIR/expandSPAWN06.mix"
+    log "installed expandSPAWN06.mix from tx.ra2pk"
   else
-    # BuildKit mounts /etc/hosts read-only: don't abort the build. The lobby
-    # forwarder is then unreachable by name, so the optional HTRA2Game fetch may
-    # fall back to a direct lobby connection (it only warns on failure).
-    log "WARN: cannot map svr.htplat.com to 127.0.0.2 (/etc/hosts read-only); continuing without lobby forwarder mapping"
+    log "WARN: expandmd06.mix not found inside tx.ra2pk"
   fi
-  printf '%s\n' "${PROXY_LIST[@]}" > "$TMPDIR/proxies.txt"
-  python3 /opt/ra2ol/fwd_proxy.py \
-    --listen 127.0.0.2:17411 \
-    --target svr.htplat.com:17411 \
-    --proxies "$TMPDIR/proxies.txt" \
-    --log "$LOG_DIR/fwd_proxy.log" &
-  BG_PIDS+=($!)
-  sleep 1
-fi
-
-export DISPLAY=:98
-Xvfb :98 -screen 0 1280x800x24 -ac +extension GLX +render >"$LOG_DIR/xvfb.log" 2>&1 &
-BG_PIDS+=($!)
-sleep 1
-
-fluxbox >"$LOG_DIR/fluxbox.log" 2>&1 &
-BG_PIDS+=($!)
-sleep 1
-
-# Launch HTEsport.Client.exe
-(
-  cd "$HT_DIR"
-  WINEPREFIX="$PREFIX" DISPLAY=:98 LANG=zh_CN.UTF-8 LC_ALL=zh_CN.UTF-8 WINEDEBUG=-all \
-    "$WINE_PREFIX/bin/wine" HTEsport.Client.exe >"$LOG_DIR/htesport.log" 2>&1
-) &
-BG_PIDS+=($!)
-
-# Wait for the HTEsport login window to appear (up to 60s)
-WIN_ID=""
-for _ in $(seq 1 60); do
-  WIN_ID="$(DISPLAY=:98 xdotool search --onlyvisible --class "htesport" 2>/dev/null | head -n 1 || true)"
-  if [ -z "$WIN_ID" ]; then
-    WIN_ID="$(DISPLAY=:98 xdotool search --onlyvisible --name "鸿图" 2>/dev/null | head -n 1 || true)"
-  fi
-  [ -n "$WIN_ID" ] && break
-  sleep 1
-done
-
-if [ -z "$WIN_ID" ]; then
-  log "WARN: HTEsport login window did not appear within 60s; skipping automated game fetch."
-  exit 0
-fi
-
-log "found HTEsport window id=$WIN_ID; submitting build-time test account..."
-sleep 3
-DISPLAY=:98 xdotool windowactivate --sync "$WIN_ID" 2>/dev/null || true
-
-# Query window geometry so clicks are relative to the login window
-eval "$(DISPLAY=:98 xdotool getwindowgeometry --shell "$WIN_ID")"
-# Approximate coordinates of username input, password input, and login button in HTEsport 1.1.1.0 WPF window
-UX=$((X + WIDTH * 50 / 100))
-UY=$((Y + HEIGHT * 44 / 100))
-PX=$((X + WIDTH * 50 / 100))
-PY=$((Y + HEIGHT * 54 / 100))
-LX=$((X + WIDTH * 50 / 100))
-LY=$((Y + HEIGHT * 68 / 100))
-
-DISPLAY=:98 xdotool mousemove "$UX" "$UY" click 1 sleep 0.3
-DISPLAY=:98 xdotool key --clearmodifiers ctrl+a BackSpace
-DISPLAY=:98 xdotool type --delay 30 -- "$BUILD_USER"
-sleep 0.3
-
-DISPLAY=:98 xdotool mousemove "$PX" "$PY" click 1 sleep 0.3
-DISPLAY=:98 xdotool key --clearmodifiers ctrl+a BackSpace
-DISPLAY=:98 xdotool type --delay 30 -- "$BUILD_PASS"
-sleep 0.3
-
-DISPLAY=:98 xdotool mousemove "$LX" "$LY" click 1
-DISPLAY=:98 xdotool key Return
-
-# Wait up to 30s for login confirmation in client logs
-LOGIN_OK=0
-for _ in $(seq 1 30); do
-  if grep -qs "登录成功" "$HT_DIR/Logs/"*.log 2>/dev/null; then
-    LOGIN_OK=1
-    break
-  fi
-  sleep 1
-done
-
-if [ "$LOGIN_OK" = "1" ]; then
-  log "login succeeded; attempting to trigger first-run '从网络下载' for HTRA2Game..."
-  sleep 3
-  # Click "从网络下载" button in the first-run dialog (center-right area)
-  DL_WIN="$(DISPLAY=:98 xdotool search --onlyvisible --name ".*下载.*|.*游戏.*|.*鸿图.*" 2>/dev/null | tail -n 1 || echo "$WIN_ID")"
-  eval "$(DISPLAY=:98 xdotool getwindowgeometry --shell "$DL_WIN")"
-  DISPLAY=:98 xdotool windowactivate --sync "$DL_WIN" 2>/dev/null || true
-  DISPLAY=:98 xdotool mousemove $((X + WIDTH * 50 / 100)) $((Y + HEIGHT * 60 / 100)) click 1
-
-  # Wait up to 10 minutes for gamemd-spawn.exe to appear in C:\HTRA2Game
-  for i in $(seq 1 300); do
-    if [ -f "$GAME_DIR/gamemd-spawn.exe" ]; then
-      log "HTRA2Game downloaded successfully ($GAME_DIR/gamemd-spawn.exe present)!"
-      md5sum "$GAME_DIR/gamemd-spawn.exe"
-      break
-    fi
-    if [ $((i % 15)) -eq 0 ]; then
-      log "waiting for HTRA2Game download... (${i}x2s)"
-    fi
-    sleep 2
-  done
 else
-  log "WARN: automated login did not confirm within 30s (UI layout or network/proxy issue)."
+  log "WARN: $TX not found; expandSPAWN06.mix not installed"
 fi
 
-if [ ! -f "$GAME_DIR/gamemd-spawn.exe" ]; then
-  log "WARN: HTRA2Game not yet present after build-time fetch."
-  log "Image still has HTEsport 1.1.1.0 + Wine 10.0 + Redis shim ready; click '从网络下载' once in noVNC after starting the container."
+missing=0
+for f in gamemd-spawn.exe HTEsport.dll ra2.mix ra2md.mix game.fnt spawner2.xdp RA2MD.INI; do
+  if [ -s "$GAME_DIR/$f" ]; then
+    log "verified $f ($(stat -c %s "$GAME_DIR/$f") bytes)"
+  else
+    log "ERROR: required game file missing or empty: $GAME_DIR/$f"
+    missing=1
+  fi
+done
+if [ "$missing" != "0" ]; then
+  exit 1
 fi
+md5sum "$GAME_DIR/gamemd-spawn.exe"
+
+register_game_path
+write_clean_config
+log "HTRA2Game pre-installed and registered ($(du -sh "$GAME_DIR" | cut -f1))"

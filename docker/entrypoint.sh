@@ -187,6 +187,20 @@ else
   log "RA2OL_PROXY not set -> direct connection to svr.htplat.com:17411"
 fi
 
+# 7b. If HTRA2Game is baked in (or was downloaded earlier) but the lobby has no
+# registered game path, register C:\HTRA2Game so HTEsport skips the first-run
+# "download game" prompt. HTEsport reads HKLM\Software\HTESport "GamePath".
+GAME_DIR="$PREFIX/drive_c/HTRA2Game"
+if [ -s "$GAME_DIR/gamemd-spawn.exe" ]; then
+  if grep -q '"GamePath"="C:\\\\HTRA2Game"' "$PREFIX/system.reg" 2>/dev/null; then
+    log "HTEsport GamePath already registered (C:\HTRA2Game)"
+  else
+    "$WINE_PREFIX/bin/wine" reg add 'HKLM\Software\HTESport' /v GamePath /t REG_SZ /d 'C:\HTRA2Game' /f >/dev/null 2>&1 || true
+    "$WINE_PREFIX/bin/wineserver" -w 2>/dev/null || true
+    log "registered HTEsport GamePath=C:\HTRA2Game"
+  fi
+fi
+
 # 8. Ensure gamemd-spawn.exe DllOverrides is present (safe if prefix is mounted as a volume)
 "$WINE_PREFIX/bin/wine" reg add \
   'HKCU\Software\Wine\AppDefaults\gamemd-spawn.exe\DllOverrides' \

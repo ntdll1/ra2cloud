@@ -16,7 +16,7 @@ on:
         type: string
         default: ""
       fetch_game:
-        description: "Fetch HTEsport/HTRA2Game during build (auto uses secrets when both RA2OL_USER and RA2OL_PASS are set)"
+        description: "Fetch HTEsport/HTRA2Game during build (auto = true; game.7z needs no account)"
         required: false
         type: choice
         options:
@@ -87,19 +87,12 @@ jobs:
               FETCH_GAME=0
               ;;
             true|1)
-              if [ "$HAS_CREDS" = true ]; then
-                FETCH_GAME=1
-              else
-                FETCH_GAME=0
-                echo "fetch_game=true requested but RA2OL_USER/RA2OL_PASS are empty; falling back to FETCH_GAME=0"
-              fi
+              # HTRA2Game is fetched directly from the official game.7z; no account needed.
+              FETCH_GAME=1
               ;;
             auto|*)
-              if [ "$HAS_CREDS" = true ]; then
-                FETCH_GAME=1
-              else
-                FETCH_GAME=0
-              fi
+              # Default: bake HTEsport + HTRA2Game (game.7z, no login) into the image.
+              FETCH_GAME=1
               ;;
           esac
 
@@ -125,19 +118,14 @@ jobs:
               echo "### 本次构建为基础镜像（FETCH_GAME=0）"
               echo
               echo "镜像包含打补丁的 Wine 10.0、Xvfb、noVNC、nginx、HTTP bridge 与 \`htesport.dll\` Wine 空壳，**不会**预下载大厅客户端或游戏文件。"
+              echo "本次通过 workflow_dispatch 显式选择了 fetch_game=false。默认（auto）会以 FETCH_GAME=1 构建。"
               echo
-              echo "若要将 HTEsport / HTRA2Game 烘焙进镜像，请："
-              echo "1. 打开仓库 **Settings → Secrets and variables → Actions**"
-              echo "2. 新增 Secrets：\`RA2OL_USER\` 与 \`RA2OL_PASS\`（两者都必须为非空）"
-              echo "3. 如需固定代理，可再添加可选 Secret \`RA2OL_PROXY\`；留空时工作流会自动发现免费中国大陆 HTTP 代理"
-              echo "4. 重新运行本工作流（push \`main\`、推送 \`v*\` 标签，或手动 \`workflow_dispatch\`）"
               echo
-              echo "账号只会通过 BuildKit secrets（\`ra2ol_user\` / \`ra2ol_pass\`）传入，构建层结束前会清理凭据，不会写入 \`docker history\`。"
             else
               echo
               echo "### 本次构建将预取大厅/游戏文件（FETCH_GAME=1）"
               echo
-              echo "已检测到非空的 \`RA2OL_USER\` 与 \`RA2OL_PASS\`，将通过 BuildKit secrets 传入，并设置 \`FETCH_GAME=1\`。"
+              echo "安装 HTEsport 1.1.1.0 后直接下载官方 \`game.7z\` 组装 \`C:\\HTRA2Game\`，并写入注册表 \`HKLM\\Software\\HTESport\` 的 \`GamePath=C:\\HTRA2Game\`，无需登录账号。"
               echo "GitHub-hosted runner 位于海外，\`svr.htplat.com:17411\` 会在约 8 秒后断开直连。若未提供 \`RA2OL_PROXY\`，下一步会运行 \`docker/find_free_cn_proxy.py\`。"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
