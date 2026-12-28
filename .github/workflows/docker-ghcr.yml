@@ -39,6 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m py_compile docker/*.py game-client/*.py
+          python3 -m py_compile docker/find_free_cn_proxy.py
           bash -n docker/*.sh
           bash -n lobby/wine_shims/build.sh
           bash -n game-client/wine_shims_game/build.sh
@@ -102,7 +103,13 @@ jobs:
             echo "- 镜像：\`ghcr.io/ntdll1/ra2cloud\`"
             echo "- FETCH_GAME：\`${FETCH_GAME}\`"
             echo "- 构建期账号 Secrets：$( [ "$HAS_CREDS" = true ] && echo '已配置' || echo '未配置' )"
-            echo "- 构建期代理：$( [ -n "$PROXY" ] && echo '已设置' || echo '未设置' )"
+            if [ -n "$PROXY" ]; then
+              echo "- 构建期代理：已设置（workflow_dispatch \`proxy\` 或 Secret \`RA2OL_PROXY\`）"
+            elif [ "$FETCH_GAME" = "1" ]; then
+              echo "- 构建期代理：未设置，将自动发现可用的免费中国大陆 HTTP 代理"
+            else
+              echo "- 构建期代理：未设置"
+            fi
             if [ "$FETCH_GAME" = "0" ]; then
               echo
               echo "### 本次构建为基础镜像（FETCH_GAME=0）"
@@ -112,7 +119,7 @@ jobs:
               echo "若要将 HTEsport / HTRA2Game 烘焙进镜像，请："
               echo "1. 打开仓库 **Settings → Secrets and variables → Actions**"
               echo "2. 新增 Secrets：\`RA2OL_USER\` 与 \`RA2OL_PASS\`（两者都必须为非空）"
-              echo "3. 如 GitHub Runner 无法直连下载源，可再添加可选 Secret \`RA2OL_PROXY\`"
+              echo "3. 如需固定代理，可再添加可选 Secret \`RA2OL_PROXY\`；留空时工作流会自动发现免费中国大陆 HTTP 代理"
               echo "4. 重新运行本工作流（push \`main\`、推送 \`v*\` 标签，或手动 \`workflow_dispatch\`）"
               echo
               echo "账号只会通过 BuildKit secrets（\`ra2ol_user\` / \`ra2ol_pass\`）传入，构建层结束前会清理凭据，不会写入 \`docker history\`。"
@@ -121,7 +128,52 @@ jobs:
               echo "### 本次构建将预取大厅/游戏文件（FETCH_GAME=1）"
               echo
               echo "已检测到非空的 \`RA2OL_USER\` 与 \`RA2OL_PASS\`，将通过 BuildKit secrets 传入，并设置 \`FETCH_GAME=1\`。"
+              echo "GitHub-hosted runner 位于海外，\`svr.htplat.com:17411\` 会在约 8 秒后断开直连。若未提供 \`RA2OL_PROXY\`，下一步会运行 \`docker/find_free_cn_proxy.py\`。"
             fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve build proxy
+        id: proxy
+        env:
+          FETCH_GAME: ${{ steps.fetch.outputs.fetch_game }}
+          INPUT_PROXY: ${{ inputs.proxy }}
+          RA2OL_PROXY_SECRET: ${{ secrets.RA2OL_PROXY }}
+        run: |
+          set -euo pipefail
+
+          PROXY="${INPUT_PROXY:-}"
+          if [ -z "$PROXY" ]; then
+            PROXY="${RA2OL_PROXY_SECRET:-}"
+          fi
+          SOURCE=none
+          if [ -n "$PROXY" ]; then
+            SOURCE=explicit
+          elif [ "${FETCH_GAME}" = "1" ]; then
+            echo "FETCH_GAME=1 and no explicit RA2OL_PROXY; discovering a free mainland China HTTP proxy"
+            PROXY="$(python3 docker/find_free_cn_proxy.py)"
+            SOURCE=discovered
+          fi
+
+          if [ -z "$PROXY" ] && [ "${FETCH_GAME}" = "1" ]; then
+            echo "error: FETCH_GAME=1 requires a working build proxy" >&2
+            exit 1
+          fi
+
+          PROXY="$(printf '%s' "$PROXY" | tr -d '\r\n')"
+
+          if [ -n "$PROXY" ]; then
+            echo "::add-mask::${PROXY}"
+          fi
+
+          {
+            echo "proxy=${PROXY}"
+            echo "source=${SOURCE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "build proxy source=${SOURCE}"
+          {
+            echo
+            echo "- 最终构建期代理来源：\`${SOURCE}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Docker Buildx
@@ -155,7 +207,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             FETCH_GAME=1
-            RA2OL_PROXY=${{ inputs.proxy || secrets.RA2OL_PROXY }}
+            RA2OL_PROXY=${{ steps.proxy.outputs.proxy }}
           secrets: |
             ra2ol_user=${{ secrets.RA2OL_USER }}
             ra2ol_pass=${{ secrets.RA2OL_PASS }}
@@ -172,6 +224,6 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             FETCH_GAME=0
-            RA2OL_PROXY=${{ inputs.proxy || secrets.RA2OL_PROXY }}
+            RA2OL_PROXY=${{ steps.proxy.outputs.proxy }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
