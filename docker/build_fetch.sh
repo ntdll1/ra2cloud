@@ -83,7 +83,15 @@ fi
 download() {
   local url=$1 dest=$2
   log "downloading $(basename "$dest")"
-  curl "${CURL_ARGS[@]}" -o "$dest.part" "$url"
+  if [ -n "$PROXY" ]; then
+    if curl "${CURL_ARGS[@]}" -o "$dest.part" "$url"; then
+      mv "$dest.part" "$dest"
+      return 0
+    fi
+    log "proxy download failed for $(basename "$dest") (e.g. HTTP 407 on plain HTTP); retrying direct..."
+    rm -f "$dest.part"
+  fi
+  curl -fL --retry 3 --retry-delay 2 -o "$dest.part" "$url"
   mv "$dest.part" "$dest"
 }
 
