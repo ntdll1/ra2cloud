@@ -115,6 +115,11 @@ final class RA2TouchInputView: UIView {
 
     /// Releases pointer buttons that are no longer held. If UIKit reports no
     /// buttons (the usual case on release), every remembered button is released.
+    /// Releases any held indirect pointer buttons (e.g. when resigning active).
+    func releaseAllInputs() {
+        releasePointerButtons(stillDown: 0, at: hoverPoint)
+    }
+
     private func releasePointerButtons(stillDown: Int, at pt: CGPoint) {
         let released = pointerButtonsDown & ~stillDown
         pointerButtonsDown &= stillDown
@@ -165,6 +170,19 @@ final class RA2TouchInputView: UIView {
         }
         if !handled {
             super.pressesEnded(presses, with: event)
+        }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        var handled = false
+        for press in presses {
+            if let key = press.key, let vk = Self.win32VK(for: key.keyCode) {
+                ra2_input_key_event(vk, false, 0)
+                handled = true
+            }
+        }
+        if !handled {
+            super.pressesCancelled(presses, with: event)
         }
     }
 

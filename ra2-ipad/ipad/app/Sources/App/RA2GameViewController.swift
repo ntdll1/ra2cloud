@@ -50,10 +50,24 @@ final class RA2GameViewController: UIViewController {
             self?.showAssetProblems(problems)
         }
         engineController.startHAL(width: 800, height: 600)
-        NotificationCenter.default.addObserver(
+        metalView.syncViewportBounds()
+        let nc = NotificationCenter.default
+        nc.addObserver(
             self,
             selector: #selector(appDidBecomeActive),
             name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(appWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(appDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
         recheckAssets()
@@ -63,10 +77,49 @@ final class RA2GameViewController: UIViewController {
         NotificationCenter.default.removeObserver(self)
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        metalView.syncViewportBounds()
+    }
+
+    override func viewWillTransition(
+        to size: CGSize,
+        with coordinator: UIViewControllerTransitionCoordinator
+    ) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            self?.metalView.syncViewportBounds()
+        }, completion: { [weak self] _ in
+            self?.metalView.syncViewportBounds()
+        })
+    }
+
+    func shutdownForTermination() {
+        metalView.isPaused = true
+        touchView.releaseAllInputs()
+        engineController.stopAll()
+    }
+
     @objc private func appDidBecomeActive() {
+        metalView.isPaused = false
+        metalView.syncViewportBounds()
+        ra2_input_set_app_active(true)
+        engineController.resumeAudioIfNeeded()
         if engineController.assetsBlocked && !checkingAssets {
             recheckAssets()
         }
+    }
+
+    @objc private func appWillResignActive() {
+        touchView.releaseAllInputs()
+        ra2_input_set_app_active(false)
+    }
+
+    @objc private func appDidEnterBackground() {
+        // iPadOS kills apps that commit Metal command buffers in the background.
+        metalView.isPaused = true
+        touchView.releaseAllInputs()
+        ra2_input_set_app_active(false)
     }
 
     @objc private func recheckAssets() {
@@ -145,6 +198,7 @@ final class RA2GameViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        touchView.releaseAllInputs()
         ra2_input_set_app_active(false)
     }
 

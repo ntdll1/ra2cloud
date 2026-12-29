@@ -3,6 +3,7 @@ import UIKit
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
+    private weak var gameViewController: RA2GameViewController?
 
     func application(
         _ application: UIApplication,
@@ -20,6 +21,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             bridgePort: settings.port,
             token: settings.token
         )
+        gameViewController = vc
         win.rootViewController = vc
         win.makeKeyAndVisible()
         window = win
@@ -32,5 +34,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         ra2_input_set_app_active(true)
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        gameViewController?.shutdownForTermination()
     }
 }

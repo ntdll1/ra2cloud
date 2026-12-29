@@ -241,3 +241,69 @@ mkdir -p /tmp/ra2-mac-check && tar -xf ra2-mac-bundle.tar -C /tmp/ra2-mac-check
 - 共享 Linux 构建机（box）上没有 clang / Apple SDK；语法检查只能使用 `aarch64-linux-gnu-gcc -fsyntax-only`。
 - 共享 Linux 构建机（box）没有 aarch64 binfmt，运行 aarch64 程序必须用 `qemu-aarch64 -L /usr/aarch64-linux-gnu <程序>`。
 - 游戏派生数据（baked、lifted、mac-bundle 传输包）以及游戏资产都不能入库，只能放在仓库外。
+---
+
+## 8. 真机侧载、资产导入与大厅联调（GitHub Actions 产物）
+
+本节面向直接从 GitHub Actions 下载未签名 `.ipa` 进行真机侧载联调的流程（不依赖本地 Mac 编译）。
+
+### 8.1 从 GitHub Actions 获取 `RA2iPad-unsigned.ipa`
+
+1. 在仓库 Actions 页面打开 **iOS / iPadOS Unsigned Build**（`.github/workflows/ios-build.yml`），选择一次成功的运行记录。
+2. 下载对应 Artifact：
+   - `RA2iPad-unsigned-full`（`mode=full`）：链接完整 lifted AOT 产物的未签名 `RA2iPad-unsigned.ipa`，用于真机实战运行。
+   - `RA2iPad-unsigned-stub`（`mode=stub`）：仅链接 `lifted_stub.c` 的未签名 `.ipa`，仅用于验证壳工程编译、签名与 UI 冒烟，不能开局。
+3. 解压 Artifact 得到 `RA2iPad-unsigned.ipa`（内含 `Payload/RA2iPad.app`）。
+
+### 8.2 重签与侧载（注意 `extended-virtual-addressing` 权限限制）
+
+`RA2iPad-unsigned.ipa` 为未签名包（`CODE_SIGNING_ALLOWED=NO`），安装到非越狱 iPad 前需使用个人或团队证书重签：
+
+- **常见侧载方式**：
+  - **Sideloadly / AltStore / SideStore**（Windows / macOS / iPad 本地重签安装）。
+  - **Xcode / `ios-app-signer` / `codesign`**（有 Mac 与 Apple Developer 证书时手动重签并安装）。
+  - **TrollStore**（若设备系统版本支持永久免签安装，可直接保留原始 `entitlements`）。
+- **重要：`com.apple.developer.kernel.extended-virtual-addressing` 与免费 Apple ID 限制**：
+  - AOT 运行时需要为 32 位 guest 保留 **4 GB 虚拟地址空间**，因此工程在 `ra2-ipad/ipad/app/RA2iPad.entitlements` 中声明了 `com.apple.developer.kernel.extended-virtual-addressing = true`。
+  - **免费 Apple ID（Personal Team / 7 天签名）的描述文件不支持该 entitlement**；AltStore / SideStore / Sideloadly 等工具在用免费账号重签时通常会剥离该权限，导致 App 虽能启动但真机开局映射 4 GB guest arena 时可能失败。
+  - 真机完整运行建议优先使用 **付费 Apple Developer 账号**（在 App ID 中勾选 *Extended Virtual Addressing* 能力并生成对应 Provisioning Profile），或在支持保留自定义 entitlement 的安装环境（如 TrollStore / 企业签名）下安装。
+
+### 8.3 游戏资产放入 iPad `Documents/RA2/` 目录
+
+首次启动后，App 会自动创建 `Documents/RA2/`（只读资产目录）和 `Library/Application Support/RA2/`（可写用户目录，已排除 iCloud 备份）。
+
+通过 iPadOS **“文件”App → 我的 iPad → RA2 iPad → RA2**（或连接电脑通过 Finder / iTunes 文件共享进入 `RA2 iPad` 的 `RA2/` 文件夹），将以下文件**直接平铺**放入 `Documents/RA2/`：
+
+```text
+Documents/RA2/
+├── ra2.mix                  # 11 个必选游戏资产（文件名不区分大小写）
+├── ra2md.mix
+├── language.mix
+├── langmd.mix
+├── multi.mix
+├── multimd.mix
+├── expandSPAWN06.mix
+├── ares.mix
+├── game.fnt
+├── spawner2.xdp
+├── RA2MD.ini                # 建议先经 pack_ipad_assets.py 脱敏
+├── gamemd_baked.bin         # baked 镜像（与构建所用版本一致）
+├── htesport_baked.bin       # baked 镜像
+├── manifest.json            # baked 清单（启动时校验大小与 SHA-256）
+└── Taunts/                  # 可选：嘲讽语音等附加资产
+```
+
+- 也可先在构建机运行 `python3 ra2-ipad/tools/pack_ipad_assets.py` 生成精简游戏资产，再连同 `gamemd_baked.bin`、`htesport_baked.bin`、`manifest.json` 一起拷入 `Documents/RA2/`。
+- 放入完毕后回到 App 点 **“重新检查”**（或切回前台自动触发校验）；缺失或 SHA-256 不匹配的文件会逐条列在界面上，全部通过前不会开始轮询大厅。
+
+### 8.4 大厅 Bridge 配置与联调步骤
+
+1. 在游戏画面左侧 HUD 点击 **`Bridge`** 打开配置表单：
+   - **Host**：仅填写主机名或 IP（如 `192.168.1.10` 或 Tailscale / 隧道主机名），**不要带 `http://`/`https://`、路径、空格或 `:port`**。当前协议为**明文 HTTP**，仅建议在受信任局域网或加密隧道（Tailscale / WireGuard / SSH 端口转发）中使用。
+   - **Port**：Bridge 监听端口（默认 `18080`，范围 `1–65535`）。
+   - **Token**：可选 Bearer Token，保存后写入 iOS **Keychain**（不落盘到 `UserDefaults`）。
+2. 点 **Save** 后，若资产校验已通过，状态栏会切换为 `Polling Bridge: Waiting for match on <host>:<port>`，持续长轮询 `GET /api/launch`。
+3. 大厅下发对局后，客户端自动把 `spawn.ini`、`mp.dat`、`spawner.xdp` 写入 `Library/Application Support/RA2/` 并启动 `ra2_aot_run()`。
+4. 对局结束（包括 `stopAll()` / App 终止或拒绝重入开局）时，客户端会自动调用 `POST /api/done/<job_id>` 上报 `rc` 与 `stats.dmp`：
+   - 返回 `0`（含 `stats.dmp`）与 `-2`（无 `stats.dmp` 但服务端已 HTTP 200 收到）均视为上报成功。
+   - 网络瞬断（`-1`）会自动按 `1s / 2s / 4s` 退避重试 3 次，避免云端大厅卡死等待 `job_id`。
