@@ -44,6 +44,14 @@ int main(int argc, char **argv) {
         printf("poll=%d job_id=%s files=%d\n", rc, job.job_id, job.files_written);
         return 0;
     }
+    if (!strcmp(op, "pollcmd")) {
+        ra2_launch_job_t job;
+        int rc = ra2_bridge_poll_launch(&cfg, 2, dir, &job);
+        printf("poll=%d cmdhex=", rc);
+        for (size_t i = 0; job.cmd[i]; i++) printf("%02x", (unsigned char)job.cmd[i]);
+        printf("\n");
+        return 0;
+    }
     if (!strcmp(op, "done") && argc >= 8) {
         int rc = ra2_bridge_post_done(&cfg, argv[6], atoi(argv[7]), dir);
         printf("done=%d\n", rc);

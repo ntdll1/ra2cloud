@@ -15,7 +15,7 @@ typedef struct {
 
 typedef struct {
     char job_id[128];
-    char cmd[256];
+    char cmd[256]; /* Decoded command line, ready for the runtime (wire value is Base64). */
     int  files_written;
 } ra2_launch_job_t;
 

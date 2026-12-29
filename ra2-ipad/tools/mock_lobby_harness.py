@@ -5,7 +5,7 @@ Local Mock Lobby HTTP Bridge + CnCNet/RA2OL UDP Tunnel Relay for RA2 iPad AOT te
 Implements the exact ra2cloud single-port HTTP bridge contract:
   - GET  /api/health
   - GET  /api/launch?timeout=25   -> 204 or 200 JSON (optional gzip)
-                                     {"job_id", "cmd", "files": {"spawn.ini", "mp.dat", "spawner.xdp"}}
+                                     {"job_id", "cmd" (Base64), "files": {"spawn.ini", "mp.dat", "spawner.xdp"}}
   - GET  /api/launch?timeout=25&client_id=<id>
                                   -> directed claim: only jobs enqueued with target=<id>
   - POST /api/done/<job_id>       -> {"rc": int, "stats_dmp": "<base64>"} (legacy "stats.dmp" accepted)
@@ -13,6 +13,8 @@ Implements the exact ra2cloud single-port HTTP bridge contract:
   - POST /api/enqueue             -> (test helper) enqueue a launch job on demand.
                                      Body may be raw spawn.ini (legacy) or JSON
                                      {"target", "spawn_ini" | "spawn_ini_b64", "files", "cmd"}.
+                                     /api/enqueue takes cmd as a plain command line and the
+                                     harness encodes it as Base64, like the real lobby shim.
                                      Missing mp.dat / spawner.xdp are taken from the game dir.
 
 Also runs a local CnCNet/RA2OL UDP tunnel relay on UDP 127.0.0.1:<udp_port>
@@ -273,7 +275,7 @@ class LobbyState:
                             file_overrides: dict = None, cmd: str = None):
         payload = {
             "job_id": f"mock-{uuid.uuid4().hex[:10]}",
-            "cmd": cmd or "gamemd-spawn.exe -SPAWN",
+            "cmd": base64.b64encode((cmd or "gamemd-spawn.exe -SPAWN").encode("utf-8")).decode("ascii"),
             "files": self.build_fixture_files(spawn_override, file_overrides),
         }
         if target:

@@ -69,7 +69,7 @@
 - `Authorization: Bearer <token>`，或
 - `X-Token: <token>`
 
-未设置令牌时接口不鉴权，公网部署应始终设置。
+未设置令牌时接口不鉴权，公网部署应始终设置。真机 iPad 接入步骤见 [IPAD_LAN_CHECKLIST.md](IPAD_LAN_CHECKLIST.md)。
 
 ### 3.1 `GET /api/health`
 
@@ -100,7 +100,7 @@ Redis 不可用时返回 `503`。
 ```json
 {
   "job_id": "20261228_153000_42",
-  "cmd": "<gamemd-spawn.exe 命令行的 Base64>",
+  "cmd": "Z2FtZW1kLXNwYXduLmV4ZSAtU1BBV04=",
   "files": {
     "spawn.ini": "<Base64>",
     "mp.dat": "<Base64>",
@@ -109,7 +109,18 @@ Redis 不可用时返回 `503`。
 }
 ```
 
-这些字段来自大厅空壳写入 Redis 队列 `ra2ol:launch` 的 `key=value` 文本。桥接进程执行 `BLPOP`，再转换成上述 JSON。
+这些字段来自大厅空壳写入 Redis 队列 `ra2ol:launch`（可由 `RA2OL_REDIS_QUEUE` 修改）的 `key=value` 文本。Redis 中保存的不是 JSON。桥接进程执行 `BLPOP`，再转换成上述 JSON。各 Base64 字段原样转发。
+
+#### `cmd` 的编码
+
+无论是 Redis 队列中的 `cmd=` 行，还是 `GET /api/launch` 返回的 JSON 字段 `cmd`，**`cmd` 都是命令行原始字节的 Base64**。
+
+- 生产端：`lobby/wine_shims/htesport_shim.c` 在 `DllMain` 中读取 `GetCommandLineA()` 的原始字节（不含结尾 NUL），编码后 `RPUSH` 到队列。
+- 格式：RFC 4648 第 4 节的标准字母表（`A-Z a-z 0-9 + /`，用 `=` 补齐），单行、无换行。不使用 URL-safe Base64，也不对内容做转码。`GetCommandLineA()` 返回的是 Wine 进程所用 ANSI 代码页的字节。
+- 示例：`Z2FtZW1kLXNwYXduLmV4ZSAtU1BBV04=` 解码一次得到 `gamemd-spawn.exe -SPAWN`。路径、引号、反斜杠、空格和非 ASCII 字节都保留在解码结果中。空字符串表示没有命令行（缺少该字段也按空字符串转发）。
+- iPad 消费端：`ra2-ipad/runtime/ra2_bridge_client.c` 解码后写入 `ra2_launch_job_t.cmd`（最多 255 字节加 NUL），Swift 和运行时直接使用这个**已解码**的命令行。解码结果超过 255 字节或包含 NUL 时，客户端在写文件前返回 -1。
+- Linux 消费端：`game-client/ra2ol_game_cli.py` 不执行收到的 `cmd`，HTTP 和 Redis 模式都固定启动本地的 `gamemd-spawn.exe -SPAWN`。
+- 兼容旧数据：C 客户端仍接受旧版 mock 发送的明文 `cmd`，例如 `gamemd-spawn.exe -SPAWN`。只有当字段不是合法的规范 Base64 时才按明文保留；合法且规范的 Base64 一律解码。因此新的生产端必须发送 Base64。`mock_lobby_harness.py` 现在也发送 Base64；它的测试接口 `POST /api/enqueue` 仍接收明文 `cmd` 并负责编码。
 
 ### 3.3 `POST /api/done/<job_id>`
 
@@ -216,7 +227,7 @@ wine reg add 'HKCU\Software\Wine\AppDefaults\gamemd-spawn.exe\DllOverrides' \
 1. 用 HTTPS 访问大厅源站（或平台提供的反向代理）。
 2. 调用 `GET /api/health` 确认连通与鉴权。
 3. 循环 `GET /api/launch?timeout=25`，带上 `Authorization: Bearer <token>` 和 `Accept-Encoding: gzip`。
-4. 收到 200 后 gunzip、解析 JSON，把 `files` 里的 Base64 内容写成 `spawn.ini`、`mp.dat`、`spawner.xdp`。
+4. 收到 200 后 gunzip、解析 JSON，解码 `cmd` 的 Base64 得到命令行，把 `files` 里的 Base64 内容写成 `spawn.ini`、`mp.dat`、`spawner.xdp`。
 5. 在该平台可用的运行时中启动游戏（iPad 上通常是已有的红警 2 兼容层 / 移植版本），对局结束后读取 `stats.dmp`。
 6. `POST /api/done/<job_id>`，提交 `{ "rc": ..., "stats_dmp": "..." }`。
 

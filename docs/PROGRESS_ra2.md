@@ -232,7 +232,7 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2net-reuse -- \
 1. `RA2BridgeSession.reportDone` 用 `rc == 0` 判断成功。游戏崩溃或异常退出且没有 `stats.dmp` 时，C 客户端返回 `RA2_BRIDGE_NO_STATS`（-2），但上报其实已经送达（HTTP 200）。Swift 会把它显示成 “POST /api/done failed”。建议把 -2 当作“已上报，但缺少 stats”单独显示。
 2. `reportDone` 失败后不重试，结算结果会丢失。建议做有限次数的重试。
 3. `RA2EngineController.launchMatch`：如果资产校验失败，会上报 `exitCode: -1`，这一点没问题。但如果此时 `engineRunning || stopRequested`，函数直接返回，既不启动游戏也不上报 `/api/done`，大厅会一直等这个 job。另外 `stopAll()` 期间结束的对局也不会上报。
-4. `docs/ARCHITECTURE.md` 写的是 `cmd` 为命令行的 Base64，但 mock 下发的是明文 `gamemd-spawn.exe -SPAWN`。C 客户端和 Swift 都把 `cmd` 原样当作命令行使用。如果真实大厅下发的是 Base64，iPad 会拿到错误的命令行。需要和大厅确认实际格式。
+4. `docs/ARCHITECTURE.md` 写的是 `cmd` 为命令行的 Base64，但 mock 下发的是明文 `gamemd-spawn.exe -SPAWN`。C 客户端和 Swift 都把 `cmd` 原样当作命令行使用。如果真实大厅下发的是 Base64，iPad 会拿到错误的命令行。需要和大厅确认实际格式。 **已解决，见下一节。**
 5. 设置页允许输入任意 host 字符串。如果填入 `http://...`、`https://...` 或带路径的地址，C 客户端无法解析；它也不支持 HTTPS，经 TLS 反向代理访问时需要额外的 TLS 层或明文入口。
 
 **新增回归**：`ra2-ipad/tools/test_bridge_edges.py` 和驱动 `ra2-ipad/tools/test_bridge_edge_client.c`，已接入 `test_bridge_all.sh`。覆盖内容：
@@ -252,3 +252,12 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2net-reuse -- \
 - mock 上 token 错误返回 401。
 
 `sh ra2-ipad/tools/test_bridge_all.sh`：三部分全部通过，最后输出 `bridge regression: PASS`。
+
+### cmd 编码统一与真机 iPad 部署审计（wip/net，基于 origin/main `073aead`）
+
+- **`cmd`**：真实生产端 `lobby/wine_shims/htesport_shim.c` 把 `GetCommandLineA()` 的原始字节编码为标准 Base64，写入 Redis 队列 `ra2ol:launch`（仓库中没有 `ra2ol:jobs` 队列）。`docker/http_bridge.py` 和 `game-client/ra2ol_game_cli.py` 原样读取；`ra2ol-game` 固定启动 `gamemd-spawn.exe -SPAWN`。传输格式保持 Base64 不变。原来的 C 客户端把收到的值直接交给游戏，现改为解码一次；仍兼容旧 mock 的明文。`mock_lobby_harness.py` 现在也发送 Base64。`docs/ARCHITECTURE.md` 补充了完整格式说明。`ra2-ipad/ipad/app` 未修改，Swift 通过 C 客户端自动获得解码后的命令行。
+- **监听**：容器内桥接默认 `127.0.0.1:6081`，nginx 对外提供 6080，Compose 通过 `NOVNC_BIND` / `NOVNC_PORT` 发布；这些默认值保持不变。桥接新增 `--bind` 的 IPv6 支持，非回环地址且未设置令牌时记录警告。
+- **认证与 CORS**：使用 `Authorization: Bearer` 或 `X-Token`。非 ASCII 认证头原来会触发异常断开，现在按字节比较；错误令牌返回 401。nginx 显式转发这两个头。未开启跨域 CORS：原生客户端不需要，保持浏览器跨域请求被拒绝。
+- **连接**：客户端 socket 原来没有超时，现在为 30 秒。未读完请求体的错误请求会关闭连接，避免剩余内容被当成下一个请求。截断的请求体、非 ASCII 或含换行的 `stats_dmp`、不支持的 `Transfer-Encoding` 返回 400。Redis 增加连接超时 5 秒、读写超时 65 秒、keepalive 和健康检查。退出时等待进行中的请求最多 2 秒，再关闭客户端连接和 Redis 连接池。
+- **日志**：桥接原来会记录完整查询参数和错误请求行；现在不记录查询参数，并隐去已知令牌和密码。entrypoint 改为通过已导出的环境变量传递 API 令牌和代理地址，不再放进进程参数。nginx 的 `/api/` 访问日志不记录查询参数。`fwd_proxy.py` 的无效代理地址错误不再回显原 URL。
+- **文档与测试**：新增 [IPAD_LAN_CHECKLIST.md](IPAD_LAN_CHECKLIST.md)。新增 `ra2-ipad/tools/test_bridge_deploy.py`（11 项），已接入 `test_bridge_all.sh`。`sh ra2-ipad/tools/test_bridge_all.sh`：`bridge regression: PASS`。本轮未在真机 iPad 或 Docker 容器中复测。
