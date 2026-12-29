@@ -57,6 +57,43 @@ class UDPTunnelRelay(threading.Thread):
         self.pending = {}
         self.pending_ttl = 15.0
         self.packets_queued = 0
+        # Lobby reuse: client_id -> endpoint mappings survive the end of a match.
+        # A mapping whose local UDP port is no longer bound by any socket is stale
+        # (that game process has exited), so packets for it are queued like packets
+        # for an unknown destination instead of being sent to a dead port.
+        self.stale_mappings_cleared = 0
+
+    @staticmethod
+    def _bound_udp_ports():
+        """Local UDP ports currently bound on this host, or None if unknown."""
+        ports = set()
+        seen = False
+        for path in ("/proc/net/udp", "/proc/net/udp6"):
+            try:
+                with open(path) as f:
+                    lines = f.read().splitlines()[1:]
+            except OSError:
+                continue
+            seen = True
+            for line in lines:
+                parts = line.split()
+                if len(parts) > 1 and ":" in parts[1]:
+                    try:
+                        ports.add(int(parts[1].rsplit(":", 1)[1], 16))
+                    except ValueError:
+                        pass
+        return ports if seen else None
+
+    def _drop_stale_target(self, dst_id):
+        target = self.clients.get(dst_id)
+        if not target:
+            return None
+        bound = self._bound_udp_ports()
+        if bound is not None and target[1] not in bound:
+            del self.clients[dst_id]
+            self.stale_mappings_cleared += 1
+            return None
+        return target
 
     def run(self):
         self.sock.settimeout(0.5)
@@ -82,7 +119,7 @@ class UDPTunnelRelay(threading.Thread):
                 # Registration / keepalive to the tunnel server itself: learn endpoint, no forward.
                 action = "keepalive"
             else:
-                target = self.clients.get(dst_id)
+                target = self._drop_stale_target(dst_id)
                 if target:
                     self.sock.sendto(data, target)
                     self.packets_forwarded += 1

@@ -156,3 +156,49 @@ python3 /workspace/wt/net/ra2-ipad/tools/run_match.py \
 **game_dir**：修复后两局开始前与全部结束后，`find /workspace/HTRA2Game -maxdepth 2 -printf '%P %s %T@\n' | sort` 完全一致。`gamemd-spawn.exe` MD5 `4ba642ae693d31be6055ab599c9efd43`。
 
 `sh ra2-ipad/tools/test_bridge_all.sh`：`bridge regression: PASS`。
+
+### 纯 AOT 跨架构联机 + 同一大厅连续 2 局复用（wip/net，基于 origin/main `80a7f40`）
+
+**纯 AOT：aot-x86_64 (p1) vs aot-aarch64 (p2, qemu-aarch64)**，工作目录 `/tmp/ra2net-aot2aot`，2026-12-29 11:13:45–11:18:24 UTC+8，自然打完结算，`run_match.py` 无需改动：
+
+```bash
+python3 ra2-ipad/tools/run_match.py \
+  --p1 aot-x86_64 --p2 aot-aarch64 \
+  --map /workspace/ra2-dl/ht/x_all/RA2/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --aot-split-user-dir --aot-user-dir-args=--user-dir \
+  --start-delay 18 --timeout 600 --settle-grace 20 \
+  --work-dir /tmp/ra2net-aot2aot
+```
+
+- `ok=true`，`outcome=settled`，`duration_sec=260.0`，双方 `exit_code=0`（日志均为 `ExitProcess(0)`）。
+- Tunnel：`udp_packets_forwarded=584`，`udp_packets_received=584`，`udp_packets_dropped=0`，`udp_packets_queued_initially=20`。
+- p1 aot-x86_64 `stats.dmp` 1716 B：`OOSY=0` `DURA=184` `PLRS=2` `FINI=0` `LCN0=0` `LCN1=0`。
+- p2 aot-aarch64 `stats.dmp` 1716 B：`OOSY=0` `DURA=214` `PLRS=2` `FINI=0` `LCN0=0` `LCN1=0`。
+- `stats.dmp` 只在 `user_p1/` 和 `user_p2/`，`p1/`、`p2/` 游戏目录里没有。
+- 无 `SYNC*.TXT` / `EXCEPT.TXT`。
+- 双方 `/api/done` HTTP 200，`result_ok=true`，`stats_field="stats_dmp"`，`stats_len=1716`，job `mock-2baec0e88e` / `mock-1b4a94ed5f`。
+
+**同一 `mock_lobby_harness.py` 连续 2 局（aot-x86_64 vs aot-x86_64）**，工作目录 `/tmp/ra2net-reuse`，2026-12-29 11:21:03–11:23:32 UTC+8。
+
+为了复用大厅，做了三处改动：
+- `run_match.py` 新增 `--harness-url`：使用外部已启动的 mock 大厅，不自己启动，结束时也不停止它（配合 `--token`）。
+- 新增 `ra2-ipad/tools/test_lobby_reuse.py`：启动一个 `mock_lobby_harness.py`（HTTP 随机端口 + UDP 50000），依次用 `--harness-url` 跑 N 局 `run_match.py`，每局结束后记录 `/api/health` 和 `/api/results`，写出 `reuse_report.json`。
+- `mock_lobby_harness.py` 修复复用隐患：UDP 中继的 `client_id -> (ip, port)` 映射在一局结束后不会清除。下一局如果先启动的一方在对方注册前就向对方发包，这些包会被转发到上一局已经退出的端口而丢失，而且 `sendto` 成功，不会计入 `udp_packets_dropped`。现在转发前检查目标端口是否仍在 `/proc/net/udp[6]` 中绑定；未绑定时视为过期映射并删除，该包按“目标未知”进入 pending 队列，等对方注册后再投递。
+
+```bash
+python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2net-reuse -- \
+  --p1 aot-x86_64 --p2 aot-x86_64 \
+  --map /workspace/ra2-dl/ht/x_all/RA2/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --aot-split-user-dir --aot-user-dir-args=--user-dir \
+  --start-delay 5 --timeout 600 --settle-grace 20
+```
+
+- 复用脚本退出码 0，`ok=true`；所有检查通过：两局均通过、job_id 互不相同、同一个 harness 进程（pid 233421）全程存活、每局后队列为空、结果累积、`completed_jobs` 依次为 2 和 4、累计 0 丢包。
+- 第 1 局：`rc=0`，`ok=true`，`settled`，`duration_sec=68.0`，双方 `exit_code=0`。job `mock-74b1fe5aff` / `mock-c024a87139`。双方 `stats.dmp` 1716 B，`OOSY=0`，`DURA=56/56`，`PLRS=2`，`FINI=0`，`LCN0=0`，`LCN1=0`，位于 `round1/user_p1`、`round1/user_p2`。双方 `/api/done` 200，`result_ok=true`，`stats_field="stats_dmp"`。无 SYNC/EXCEPT。局后 health：`queued_jobs=0`，`queued_targeted={}`，`completed_jobs=2`，tunnel 累计 forwarded 588 / received 588 / dropped 0，queued_initially 47。
+- 第 2 局：`rc=0`，`ok=true`，`settled`，`duration_sec=64.0`，双方 `exit_code=0`。job `mock-c17b3d1185` / `mock-c8c1dd161d`，与第 1 局不同。双方 `stats.dmp` 1716 B，`OOSY=0`，`DURA=52/53`，`PLRS=2`，`FINI=0`，`LCN0=0`，`LCN1=0`，位于 `round2/user_p1`、`round2/user_p2`。双方 `/api/done` 200，`result_ok=true`，`stats_field="stats_dmp"`。无 SYNC/EXCEPT。局后 health：`queued_jobs=0`，`queued_targeted={}`，`completed_jobs=4`，`/api/results` 含全部 4 个 job。
+- Tunnel 复用：第 2 局开始时 `tunnel.log` 记录 `#600 ... src=28581 dst=28582 queued_unknown_dst fwd_total=588`，说明上一局的过期映射已被识别，握手包进入队列而不是发往旧端口；之后正常转发。两局合计 forwarded 1179 / received 1179 / dropped 0，queued_initially 94。
+- 两局 aot-x86_64 对局都在约 1 分钟内自然结束（`DURA` 52–56），双方都写出了完整的 1716 B `stats.dmp` 并正常 `ExitProcess(0)`。
+
+**game_dir**：全部对局开始前与结束后，`/workspace/HTRA2Game` 的元数据（路径、类型、大小、mtime、权限）、所有文件的 SHA-256 以及符号链接目标三份清单逐字节一致，零修改。
+
+`sh ra2-ipad/tools/test_bridge_all.sh`：`bridge regression: PASS`。

@@ -612,6 +612,8 @@ class Runner:
             return 2
 
         base = f"http://127.0.0.1:{http_port}"
+        if a.harness_url:
+            base = a.harness_url.rstrip("/")
         rc_exit = 1
 
         def _on_term(signum, frame):
@@ -628,8 +630,13 @@ class Runner:
                     wm_cmd = [wm, "--compositor=off"] if wm == "xfwm4" else [wm]
                     self.start("wm", wm_cmd, env=dict(os.environ, DISPLAY=display), logname="wm.log")
                     time.sleep(0.5)
-            henv = dict(os.environ, RA2_TUNNEL_LOG=os.path.join(self.work, "tunnel.log"))
-            self.start("harness", harness_cmd, env=henv, logname="harness.log")
+            if a.harness_url:
+                # Reuse a long-lived lobby/tunnel started outside this run; never stop it.
+                base = a.harness_url.rstrip("/")
+                log(f"reusing external harness at {base}")
+            else:
+                henv = dict(os.environ, RA2_TUNNEL_LOG=os.path.join(self.work, "tunnel.log"))
+                self.start("harness", harness_cmd, env=henv, logname="harness.log")
             for _ in range(50):
                 try:
                     st, _h = http("GET", f"{base}/api/health", timeout=2)
@@ -818,6 +825,9 @@ def main():
                          "LOCAL TESTING ONLY: do not run on a publicly reachable machine.")
     ap.add_argument("--tunnel-ip", default="127.0.0.1",
                     help="[Tunnel] Ip= written to spawn.ini (Wine rewrites 127.0.0.1 to 0.0.0.127)")
+    ap.add_argument("--harness-url", default="",
+                    help="reuse an already running mock_lobby_harness.py at this URL instead of "
+                         "starting (and stopping) a private one; pass its --token via --token")
     ap.add_argument("--token", default="")
     ap.add_argument("--display", default="", help="use an existing X display instead of starting Xvfb")
     ap.add_argument("--screen", default="1024x768x16")
