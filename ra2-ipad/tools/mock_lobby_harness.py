@@ -197,8 +197,9 @@ class LobbyState:
     """
 
     def __init__(self, token: str, fixture_dir: str, auto_enqueue: bool,
-                 game_dir: str = "", map_name: str = ""):
+                 game_dir: str = "", map_name: str = "", spawn_ini: str = ""):
         self.token = token
+        self.spawn_ini = spawn_ini
         self.fixture_dir = fixture_dir
         self.game_dir = game_dir
         self.map_name = map_name
@@ -216,6 +217,12 @@ class LobbyState:
 
     # ---- fixtures -------------------------------------------------------
     def _spawn_bytes(self):
+        if self.spawn_ini:
+            # --spawn-ini: explicit default spawn.ini (e.g. a 1P-vs-AI fixture).
+            if not os.path.isfile(self.spawn_ini):
+                raise FixtureError(f"--spawn-ini file not found: {self.spawn_ini}")
+            with open(self.spawn_ini, "rb") as f:
+                return f.read()
         path = _find_ci(self.fixture_dir, ["spawn_2p_sample.ini"])
         if not path:
             raise FixtureError(f"spawn_2p_sample.ini not found in fixture dir {self.fixture_dir}")
@@ -489,19 +496,26 @@ def main():
     ap.add_argument("--token", default="")
     ap.add_argument("--fixture-dir", default=FIXTURE_DIR)
     ap.add_argument("--auto-enqueue", action="store_true")
+    ap.add_argument("--spawn-ini", default="",
+                    help="spawn.ini used for --auto-enqueue and for /api/enqueue requests without a "
+                         "spawn_ini (default: spawn_2p_sample.ini in --fixture-dir)")
     ap.add_argument("--game-dir", default=os.environ.get("RA2_GAME_DIR", "/workspace/HTRA2Game"),
                     help="game assets used to supply mp.dat / spawner.xdp when the fixture dir lacks them")
     ap.add_argument("--map", default=os.environ.get("RA2_MAP", ""),
                     help="map file name inside --game-dir (or a path) delivered as mp.dat")
     args = ap.parse_args()
+    if args.spawn_ini and not os.path.isfile(args.spawn_ini):
+        ap.error(f"--spawn-ini file not found: {args.spawn_ini}")
 
     tunnel = UDPTunnelRelay(args.udp_host or args.host, args.udp_port) if args.udp_port > 0 else None
     if tunnel:
         tunnel.start()
-    state = LobbyState(args.token, args.fixture_dir, args.auto_enqueue, args.game_dir, args.map)
+    state = LobbyState(args.token, args.fixture_dir, args.auto_enqueue, args.game_dir, args.map,
+                       args.spawn_ini)
     srv = ThreadingHTTPServer((args.host, args.http_port), make_handler(state, tunnel))
     print(f"Mock lobby listening on http://{args.host}:{args.http_port} "
-          f"(UDP tunnel: {args.udp_host or args.host}:{args.udp_port})", flush=True)
+          f"(UDP tunnel: {args.udp_host or args.host}:{args.udp_port}; default spawn.ini: "
+          f"{args.spawn_ini or os.path.join(args.fixture_dir, 'spawn_2p_sample.ini')})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
