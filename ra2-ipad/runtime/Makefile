@@ -53,7 +53,7 @@ endif
 
 RUNNER := $(OUT_DIR)/ra2_aot_runner
 
-.PHONY: all softfloat test test-aarch64 clean release ctx-test ctx-test-aarch64 lib-test lib-test-aarch64
+.PHONY: all softfloat test test-aarch64 clean release ctx-test ctx-test-aarch64 lib-test lib-test-aarch64 cpu-speed-test
 
 # Release: runtime at -O2 (default already), quiet logs unless RA2_LOG is set.
 release:
@@ -134,3 +134,11 @@ lib-test-a64-build:
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_fatal_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_coro_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_coro_fatal_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_multirun.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_multirun_a64
+
+# fn_005cafc0 divide-by-zero regression. Needs the real lifted library:
+#   make cpu-speed-test [ARCH=aarch64] LIFTED_LIB=/path/to/libra2_lifted.a
+cpu-speed-test: softfloat
+	@test -f "$(LIFTED_LIB)" || { echo "cpu-speed-test: LIFTED_LIB not found: $(LIFTED_LIB)"; exit 2; }
+	mkdir -p $(LIB_TEST_DIR)
+	$(CC) $(LIB_TEST_CF) -Wl,--wrap=ra2_hal_time_ns tests/test_ra2_cpu_speed.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(LIFTED_LIB) $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_cpu_speed_$(ARCH)
+	$(RUNNER_RUN) $(LIB_TEST_DIR)/test_ra2_cpu_speed_$(ARCH)

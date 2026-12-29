@@ -83,6 +83,26 @@ static void hle_audio_shutdown_00409ff0(CPU *c) {
     c->eip = pop32(c);
 }
 
+/* Fixed-result replacement for gamemd fn_005cafc0 (CPU MHz measurement).
+ * With our 1 GHz QueryPerformanceFrequency the original computes
+ * (dt_ns * 100000) mod 2^32 / 100000000, which is 0 for some dt >= 42950 ns,
+ * then divides by it. That halted the guest silently while writing stats.dmp.
+ * The result was synthetic anyway (rdtsc is derived from call_count) and only
+ * feeds the stats CPS field and the startup machine profile text. */
+#define RA2_FIXED_CPU_MHZ 2000u
+static void hle_cpu_mhz_005cafc0(CPU *c) {
+    c->eax = RA2_FIXED_CPU_MHZ;
+    c->eip = pop32(c);
+}
+
+static lifted_fn_t hle_override(uint32_t va) {
+    switch (va) {
+    case 0x00409ff0u: return hle_audio_shutdown_00409ff0;
+    case 0x005cafc0u: return hle_cpu_mhz_005cafc0;
+    default:          return NULL;
+    }
+}
+
 void ra2_dispatch_init(void) {
     memset(ht, 0, sizeof(ht));
     memset(dc, 0, sizeof(dc));
@@ -93,7 +113,8 @@ void ra2_dispatch_init(void) {
             idx = (idx + 1u) & HT_MASK;
         }
         ht[idx].va = va;
-        ht[idx].fn = (va == 0x00409ff0u) ? hle_audio_shutdown_00409ff0 : ra2_fn_table[i].fn;
+        lifted_fn_t hle = hle_override(va);
+        ht[idx].fn = hle ? hle : ra2_fn_table[i].fn;
     }
 }
 
