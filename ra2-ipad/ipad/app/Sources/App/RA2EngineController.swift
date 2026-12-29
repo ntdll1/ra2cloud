@@ -181,7 +181,10 @@ final class RA2EngineController {
             RA2HostLog.mark("engine thread start: ra2_aot_run game=\(launch.gameDir) baked=\(launch.bakedDir) user=\(launch.userDir) cmd=\(launch.commandLine ?? "<default>")")
             let started = Date()
             ra2_shell_frame_stats_reset_total()
+            RA2HostLog.matchLastGameFrame = 0
             let exitCode = entry(launch)
+            let secs = Date().timeIntervalSince(started)
+            RA2HostLog.mark(String(format: "match logic frames: last_game_frame=%u over %.1f s -> avg logic_fps=%.1f (heartbeat-sampled)", RA2HostLog.matchLastGameFrame, secs, secs > 0 ? Double(RA2HostLog.matchLastGameFrame) / secs : 0.0))
             var ft = ra2_shell_frame_stats_t()
             ra2_shell_frame_stats_total(&ft)
             RA2HostLog.mark(String(format: "match frame time: frames=%llu avg=%.1f ms p50=%.1f ms p99=%.1f ms max=%.1f ms fps=%.1f", ft.frames, ft.avg_ms, ft.p50_ms, ft.p99_ms, ft.max_ms, ft.avg_ms > 0 ? 1000.0 / ft.avg_ms : 0.0))

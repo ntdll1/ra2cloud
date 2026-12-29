@@ -13,6 +13,12 @@ enum RA2HostLog {
     private static let t0 = Date()
     private static var heartbeat: DispatchSourceTimer?
     private static var beats = 0
+    /// Guest Unsorted::CurrentFrame (gamemd YR 1.001 layout), read via ra2_aot_peek_u32.
+    static let gameFrameVA: UInt32 = 0x00A8_ED84
+    private static var lastGameFrame: UInt32 = 0
+    private static var lastGameFrameT: TimeInterval = 0
+    /// Highest game frame seen by the heartbeat during the current match.
+    static var matchLastGameFrame: UInt32 = 0
 
     static var documentsRoot: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -128,7 +134,16 @@ enum RA2HostLog {
             let ftText = ft.frames > 0
                 ? String(format: " ft[n=%llu avg=%.1f p50=%.1f p99=%.1f max=%.1f ms]", ft.frames, ft.avg_ms, ft.p50_ms, ft.p99_ms, ft.max_ms)
                 : " ft[n=0]"
-            RA2HostLog.log("beat" + ftText + " aot_presented=\(d.aot_presented) nonblack=\(d.aot_nonblack) metal_draws=\(d.metal_draws) uploads=\(d.metal_uploads) skips=\(d.metal_skips) video=\(w)x\(h) fmt=\(fmt.rawValue) footprint=\(d.phys_footprint / 1_048_576)MB resident=\(d.resident / 1_048_576)MB avail=\(d.avail_mem / 1_048_576)MB")
+            let gf = ra2_aot_peek_u32(gameFrameVA)
+            let now = Date().timeIntervalSince(t0)
+            var gfText = " game_frame=\(gf)"
+            if gf > 0 && gf >= lastGameFrame && lastGameFrame > 0 && now > lastGameFrameT {
+                gfText += String(format: " logic_fps=%.1f", Double(gf - lastGameFrame) / (now - lastGameFrameT))
+            }
+            if gf > matchLastGameFrame { matchLastGameFrame = gf }
+            lastGameFrame = gf
+            lastGameFrameT = now
+            RA2HostLog.log("beat" + gfText + ftText + " aot_presented=\(d.aot_presented) nonblack=\(d.aot_nonblack) metal_draws=\(d.metal_draws) uploads=\(d.metal_uploads) skips=\(d.metal_skips) video=\(w)x\(h) fmt=\(fmt.rawValue) footprint=\(d.phys_footprint / 1_048_576)MB resident=\(d.resident / 1_048_576)MB avail=\(d.avail_mem / 1_048_576)MB")
         }
         timer.resume()
         heartbeat = timer
