@@ -111,7 +111,7 @@ job 超时 180 分钟。
 
 1. 下载成功的 `mode=full` artifact，解压得到 `RA2iPad-unsigned.ipa`。
 2. 重签安装：Sideloadly / AltStore / SideStore，或 Xcode / `codesign`，或 TrollStore。
-3. **`extended-virtual-addressing`**：运行时要为 32 位 guest 保留 4 GB 虚拟地址空间。免费 Apple ID 的描述文件不支持该 entitlement，重签时通常会被剥离，开局映射 4 GB 时可能失败。建议用付费开发者账号（App ID 勾选 Extended Virtual Addressing），或 TrollStore。真机上 4 GB 映射是否成功**未验证**。
+3. **`extended-virtual-addressing`**：运行时要为 32 位 guest 保留 4 GB 虚拟地址空间。免费 Apple ID 的描述文件不支持该 entitlement，重签时通常会被剥离，开局映射 4 GB 时可能失败。建议用付费开发者账号（App ID 勾选 Extended Virtual Addressing），或 TrollStore。经 TrollStore 安装的包在真机上已能进局；其他重签方式**未验证**。
 4. 通过“文件”App → 我的 iPad → RA2 iPad → RA2，把 11 个必需文件、三个 baked 文件平铺放入 `Documents/RA2/`；`Taunts/` 可选。baked 要与构建所用版本一致。也可先用 `pack_ipad_assets.py` 生成精简资产。
 5. 回到 App 点“重新检查”。
 6. 点游戏画面左侧 HUD 的 `Bridge`：Host 只填 IP 或主机名，Port 填大厅端口（默认 `6080`，App 初始值 `18080` 要改），Token 存 Keychain。详见 [IPAD_LAN_CHECKLIST.md](IPAD_LAN_CHECKLIST.md)。

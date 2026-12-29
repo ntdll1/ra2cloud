@@ -13,7 +13,8 @@
 | `sh ra2-ipad/tools/test_bridge_all.sh` | 通过 |
 | Wine 对 Wine 基线 | 通过：39.6 s 结算，OOSY=0，0 丢包 |
 | 0-OOS 回归第一次 | Wine 对 aot-x86_64 通过：43.6 s，OOSY=0，0 丢包；第二局中途被终止 |
-| 0-OOS 回归完整重跑 | <!-- PM:REGRESS --> |
+| 0-OOS 回归第二次 | **未通过**：Wine 对 aot-x86_64 通过（43.6 s，OOSY=0）；aot-x86_64 对 aot-aarch64 中 aarch64 端结算时卡死，见 [ra2-aot.md](ra2-aot.md#已知问题与坑) |
+| 0-OOS 回归（修复后） | <!-- PM:REGRESS --> |
 | iOS CI [52551160748](https://github.com/ntdll1/ra2cloud/actions/runs/52551160748)（`mode=full`，`macos-15-intel`） | 成功，约 18 分钟。IPA sha256 `b6b228e5…43e2`，entitlements 含 `extended-virtual-addressing` |
 
 日志：`/workspace/ios-check/hal-9e0dd38/`、`/workspace/ra2-build/test-logs-9e0dd38/`、`/workspace/ra2-build/logs/`（`bridge-9e0dd38.log`、`wine_vs_wine/`、`regress-9e0dd38/`、`regress-9e0dd38-run2/`）、`/workspace/ios-check/52551160748/verify.log`。
@@ -46,8 +47,10 @@
 6. step2 无收益原因；性能热点。
 7. Tailscale 接入（要用户批准）。
 8. 重写单人测试脚本。
+9. 整数除零时打日志并报错退出，不再静默卡死。
+10. 交接完成后在 GitHub 撤销或轮换开发用的临时 PAT。
 
-3–7 在合并后再讨论。
+3–9 在合并后再讨论。
 
 ## 关键约定
 

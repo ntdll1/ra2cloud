@@ -73,6 +73,8 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy qemu-aarch64 -L /usr/aarch64-linux-g
 
 - `lift_missing.py` 必须在 `lift_imm.py` 之后运行，否则 `shard_imm` 中的跳转表不闭合（曾出现未映射跳转 `0x00409f7d`）。
 - 找不到 `LIFTED_LIB` 时会静默链接 `lifted_stub`，见 [env-setup.md](env-setup.md#链接-runner)。
+- **结算时可能卡死（`9e0dd38` 仍存在）**：写统计数据时 `fn_006c7bb1` 调用测 CPU 主频的 `fn_005cafc0`。计时器频率报为 1 GHz，“纳秒差 × 100000”在差值达到 42.95 微秒后溢出 32 位，换算结果可能为 0，在 `0x5cb0d1` 触发整数除零。现象是没有 `stats.dmp`、进程不退出、占满一个核。2026-12-29 的 0-OOS 重跑中 aarch64（qemu）端出现；真机上是否会遇到**未验证**。
+- 整数除零时运行时只设置 `halted` 和退出码 `0xC0000094`，不打日志也不结束对局，之后的调用都直接返回，表现为静默卡死（`cpu_state.h` 的 `alu_div*` / `alu_idiv*`）。
 - `CopyFileA` 在 IAT 中但未实现，调用会走未实现 IAT 的致命错误（-5）。没有 `MoveFile*`。
 - 网络握手等待期间不响应停止请求：`ra2_aot_run()` 5 秒内不返回，薄壳以 142 退出。需要在 wsock 接收/等待循环中调用 `ra2_aot_check_stop()`。未修复。
 - SIGALRM 处理器调用 `ra2_aot_request_stop()`，后者会锁 HAL 输入互斥锁，不是严格异步信号安全的；理论上可能死锁，未观察到。
