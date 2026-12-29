@@ -214,7 +214,7 @@ mkdir -p /tmp/ra2-mac-check && tar -xf ra2-mac-bundle.tar -C /tmp/ra2-mac-check
 ```
 
 - 产物为共享 Linux 构建机（box）上的 `/workspace/ra2-build/mac-bundle/ra2-mac-bundle.tar`，278,947,840 字节（约 266 MiB），567 个普通文件。
-- SHA-256：`f7e9ede4556b48fe76898fd88e2db9eae1848d0a28749b13ced3294b2d01dcdb`。重新打包后 tar 或时间戳可能变化，校验值以当时生成的 `.sha256` 为准。
+- 最新打包（2026-12-29，含新生成的 80 个 `shard_*.c` + `dispatch_table.c`、`baked`、`softfloat-3e`，共 566 个普通文件，266 MiB）：SHA-256 `e8256788464420a27acc6f281987e34cbe1f8bc3b6965ad83b83c6120fbea763`，解包后 `SHA256SUMS` 全部通过。重新打包后 tar 或时间戳可能变化，校验值以当时生成的 `.sha256` 为准。
 - 包含 81 个 lifted 文件：80 个 `shard_*.c` 和 `dispatch_table.c`。两个 iOS 切片的 stub 构建都处理了这 81 个文件。
 - 用 Apple 切片相同的宏和 include 路径，以 2 个并行任务执行 `aarch64-linux-gnu-gcc -std=c11 -O2 -DRA2_CTX_ASM -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN -I ra2-ipad/runtime -I ra2-ipad/ipad -I /tmp/ra2-mac-check/ra2-mac-bundle/softfloat-3e/source/include -Wno-unused-label -Wno-unused-variable -fsyntax-only <分片.c>`，抽查 27 个文件（含全部 8 个最大的 `shard_imm_*.c` 和 `dispatch_table.c`）全部通过。没有做全量编译。
 
@@ -228,9 +228,9 @@ mkdir -p /tmp/ra2-mac-check && tar -xf ra2-mac-bundle.tar -C /tmp/ra2-mac-check
 
 1. **接入正式的 `ra2_aot_run`（代码已改，Swift 未编译）。** 壳的默认入口直接调用 `ra2_aot_run`，`stopAll()` 直接调用 `ra2_aot_request_stop`，弱符号探测和库缺失时的占位循环已去掉。`build_xcframework.sh` 会编译 `ra2_aot.c` 和 `ra2_fs.c`，缺文件时失败。原先的待办： 等 `ra2-aot` 的正式版（`wip/aot` 上 `a03ccc8..58a0a2d` 一带）合入 `main` 后，拉取并比对 `ra2-ipad/runtime/ra2_aot.h`。把 `RA2EngineController.swift` 中的 `AOTEntryPoint` 接到真实入口，更新停止请求的调用，去掉 `RA2AOTShim.c`、桥接头文件中不再需要的弱符号占位，确认 `build_xcframework.sh` 编译了真实的入口源码。
 2. **在 Mac 上首次完整构建。** 按第 3 节校验并解包 `ra2-mac-bundle.tar`，设置 `RA2_LIFTED_DIR`、`RA2_BAKED_DIR`、`RA2_SOFTFLOAT_SRC`，运行 `ra2-ipad/ipad/scripts/build_xcframework.sh`。然后在 `ra2-ipad/ipad/app` 运行 `xcodegen generate`，用 Xcode 编译：**先 iOS 模拟器，再 iPad 真机**。修复 7.2 中可能暴露的 Swift 和链接问题。
-3. **teardown。** 由 `ra2-aot` 实现同一进程连续运行两局；合入后，在 iPad 上验收“回大厅再开一局”：第二局能进入战场，内存不持续增长。这是真机联调前的必做项。
+3. **teardown（runtime 已合入 `0bd1b50`，待 iPad 真机验收）。** `ra2-aot` 的多局 teardown（`a3f1638`）已合入 `main`；Linux 侧已用 stub `xcrun` 实编验证两个 Apple 切片链接 `RA2AOTShim.c` 并连续调用两次 `ra2_shell_aot_run` 通过。待 Mac 编译后在 iPad 上验收“回大厅再开一局”：第二局能进入战场，内存不持续增长。
 4. **真机联调。** 依次检查触控映射、Metal 呈现、音频延迟，以及桥接连接真实大厅（与 `ra2-lobby` 配合），确认 `spawn.ini` 写入和 `stats.dmp` 读取都使用 `user_dir`。
-5. **4 GB guest arena（待验证）。** 在 iPad 真机上验证能否用 `mmap` 保留 4 GB guest arena；可能需要 `com.apple.developer.kernel.extended-virtual-addressing` 权限。尚未验证是否必须添加该权限，也未验证映射是否成功。
+5. **4 GB guest arena（已加权限配置，待真机验证）。** 已新增 `ra2-ipad/ipad/app/RA2iPad.entitlements`（启用 `com.apple.developer.kernel.extended-virtual-addressing`）并在 `project.yml` 中配置 `CODE_SIGN_ENTITLEMENTS: RA2iPad.entitlements`；同时在 `Info.plist` 补齐 `NSLocalNetworkUsageDescription`、`UILaunchScreen` 和 `UIApplicationSupportsIndirectInputEvents`。在 Mac 上给真机签名时，需确保 Apple Developer 账号与对应 Provisioning Profile 勾选 **Extended Virtual Addressing** 能力（iOS 模拟器不受此签名限制；若临时用免费 Personal Team 签名无法附带该能力，可在 Xcode 的 Signing & Capabilities 中先移除该项以测试真机无权限时是否仍能 `mmap` 4 GB）。尚未在真机上验证映射是否成功。
 
 ### 7.4 已知问题和坑
 

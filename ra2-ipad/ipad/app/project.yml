@@ -31,12 +31,14 @@ targets:
           - "ra2_hal_input.h"
       - path: ../../runtime
         includes:
+          - "ra2_aot.h"
           - "ra2_bridge_client.h"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ra2ipad.client
         TARGETED_DEVICE_FAMILY: "2"
         INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: RA2iPad.entitlements
         SWIFT_VERSION: "5.9"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridging/RA2Bridging-Header.h
         HEADER_SEARCH_PATHS:
