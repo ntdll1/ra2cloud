@@ -202,3 +202,53 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2net-reuse -- \
 **game_dir**：全部对局开始前与结束后，`/workspace/HTRA2Game` 的元数据（路径、类型、大小、mtime、权限）、所有文件的 SHA-256 以及符号链接目标三份清单逐字节一致，零修改。
 
 `sh ra2-ipad/tools/test_bridge_all.sh`：`bridge regression: PASS`。
+
+### iPad 大厅协议审计与边界回归（wip/net，基于 `63e7635`）
+
+审计范围：`docker/http_bridge.py`、`ra2-ipad/runtime/ra2_bridge_client.[ch]`、`ra2-ipad/tools/mock_lobby_harness.py`，以及 `ra2-ipad/ipad/app` 的 Swift 调用端（只读，未修改）。
+
+**已修复的问题**
+
+- `ra2_bridge_client.c` 原来没有任何 socket 超时：服务端接受连接后不回复时，`recv` 会一直阻塞，Swift 轮询线程卡死。现在连接改为非阻塞 `connect` + `poll`，上限 10 秒；收发超时为：轮询 `timeout + 15` 秒（`timeout` 先按服务端规则限制在 1–55），`/api/done` 为 30 秒。
+- 原来不校验 `Content-Length`：响应在 body 中途断开时，客户端会拿截断的 JSON 继续解析，可能写出残缺的 `spawn.ini` / `mp.dat`。现在长度不符直接返回 -1。
+- 原来不支持 `Transfer-Encoding: chunked`（反向代理可能使用）：现在会解码，格式错误或被截断时返回 -1。收到 `Content-Encoding: gzip` 时返回 -1（客户端请求的是 identity）。
+- IPv6：原来 `::1` 会被写成非法的 `Host: ::1:port`，`[::1]` 形式 `getaddrinfo` 解析失败。现在两种写法都能连接，`Host` 统一写成 `[::1]:port`。
+- 启动任务缺少 `spawn.ini` / `mp.dat` / `spawner.xdp` 中任何一个时，原来只要写出 1 个文件就返回 1，可能带着上一局残留的文件开局。现在必须 3 个文件都写出才返回 1。缺少的那几个文件之前已经写出的部分仍会留在目录里。
+- `ra2_bridge_post_done` 原来不检查 `job_id` 字符集，现在只接受 `[A-Za-z0-9_.-]{1,128}`，与桥接端一致。
+- `docker/http_bridge.py`：`/api/done` 的 JSON 不是对象（如数组）时原来抛异常返回 500；`rc` 不是整数时 `int()` 抛异常返回 500。现在都返回 400。
+- SIGPIPE：Linux 上发送使用 `MSG_NOSIGNAL`，Apple 上设置 `SO_NOSIGPIPE`，原有逻辑保留。用 4 MiB 的 `stats.dmp` 向提前关闭的对端 POST，连续 5 次都没有崩溃。
+
+**审计结论（无需修改）**
+
+- 204：客户端返回 0，Swift 立即再次轮询。401（token 缺失或错误）：轮询和上报都返回 -1，Swift 显示错误并在 3 秒后重试。
+- 连接被拒绝、服务端在响应前或响应中途关闭：都返回 -1。大厅在同一端口重启后，下一次轮询可以正常领取任务。
+- 非 `127.0.0.1` 地址：`getaddrinfo` 使用 `AF_UNSPEC`，`localhost`、`127.0.0.2`、IPv6 都能解析；`Host` 头带端口。客户端只支持明文 HTTP，没有 TLS。
+- 异常退出上报：客户端总是发送 `{"rc": <exit_code>, "stats_dmp": ...}`。有非空 `stats.dmp` 时返回 0；`stats.dmp` 缺失或为空时仍会上报，返回 `RA2_BRIDGE_NO_STATS`（-2）。`http_bridge.py` 对非零 `rc` 照样写入 `ra2ol:done:<job_id>` 并返回 200；mock 记录 `ok=false`，原因为 `nonzero_rc:<rc>` 或 `missing_or_empty_stats`，HTTP 仍为 200。
+- `[Tunnel]`：`http_bridge.py` 和客户端都不改写 `spawn.ini` 的 `[Tunnel]`，内容由大厅写入的 payload 决定。局域网 iPad 必须拿到大厅可达的 Tunnel 地址；本仓库里没有按客户端来源地址改写 Tunnel 的逻辑。
+- `http_bridge.py` 用 `BLPOP` 取任务：任务一旦发出，如果客户端在收到响应前断开，这个任务就丢了，协议里没有确认机制。
+
+**给 ra2-hal 的 iPad Swift 壳问题（`ra2-ipad/ipad/app` 未改动）**
+
+1. `RA2BridgeSession.reportDone` 用 `rc == 0` 判断成功。游戏崩溃或异常退出且没有 `stats.dmp` 时，C 客户端返回 `RA2_BRIDGE_NO_STATS`（-2），但上报其实已经送达（HTTP 200）。Swift 会把它显示成 “POST /api/done failed”。建议把 -2 当作“已上报，但缺少 stats”单独显示。
+2. `reportDone` 失败后不重试，结算结果会丢失。建议做有限次数的重试。
+3. `RA2EngineController.launchMatch`：如果资产校验失败，会上报 `exitCode: -1`，这一点没问题。但如果此时 `engineRunning || stopRequested`，函数直接返回，既不启动游戏也不上报 `/api/done`，大厅会一直等这个 job。另外 `stopAll()` 期间结束的对局也不会上报。
+4. `docs/ARCHITECTURE.md` 写的是 `cmd` 为命令行的 Base64，但 mock 下发的是明文 `gamemd-spawn.exe -SPAWN`。C 客户端和 Swift 都把 `cmd` 原样当作命令行使用。如果真实大厅下发的是 Base64，iPad 会拿到错误的命令行。需要和大厅确认实际格式。
+5. 设置页允许输入任意 host 字符串。如果填入 `http://...`、`https://...` 或带路径的地址，C 客户端无法解析；它也不支持 HTTPS，经 TLS 反向代理访问时需要额外的 TLS 层或明文入口。
+
+**新增回归**：`ra2-ipad/tools/test_bridge_edges.py` 和驱动 `ra2-ipad/tools/test_bridge_edge_client.c`，已接入 `test_bridge_all.sh`。覆盖内容：
+- 204 长轮询返回 0；
+- 401：token 错误或缺失时轮询返回 -1，token 错误时 `post_done` 返回 -1，`/api/done` 返回 401；
+- 启动任务缺少 `spawner.xdp` 时返回 -1；
+- 在同一个 `http_bridge.py` 上连续完成 2 个 job，之后队列为空，返回 204；
+- `rc=139` 分别在有、无 `stats.dmp` 时上报到 `http_bridge.py` 和 mock；
+- 非法 JSON、JSON 数组、非数字 `rc`、对象类型 `rc`、超过 16 MiB 的 body 都返回 400；
+- 连接被拒绝时轮询和上报都返回 -1；
+- 服务端在响应前关闭、在响应头中途关闭、body 被截断；
+- 服务端不回复时约 16 秒后 socket 超时；
+- 对端提前关闭时发送大 POST，不会因 SIGPIPE 崩溃；
+- chunked 响应能正确解码；
+- 大厅停掉后在同一端口重启，下一次轮询成功；
+- `localhost`、`127.0.0.2`、`::1`、`[::1]` 以及对应的 `Host` 头；
+- mock 上 token 错误返回 401。
+
+`sh ra2-ipad/tools/test_bridge_all.sh`：三部分全部通过，最后输出 `bridge regression: PASS`。
