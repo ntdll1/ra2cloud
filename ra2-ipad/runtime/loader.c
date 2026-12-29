@@ -129,6 +129,7 @@ static void on_sig(int s) {
     { void *bt[20]; int n = backtrace(bt, 20); backtrace_symbols_fd(bt, n, 2); }
     win32_print_stats();
     com_hle_print_stats();
+    ra2_threads_print_stats();
     _exit(s == SIGALRM ? 0 : (128 + s));
 }
 

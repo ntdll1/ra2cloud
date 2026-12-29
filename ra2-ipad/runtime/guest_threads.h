@@ -41,4 +41,5 @@ int  ra2_cs_try_enter(uint32_t addr);
 void ra2_cs_leave(uint32_t addr);
 
 extern uint64_t ra2_thread_switch_count;
+void ra2_threads_print_stats(void);
 #endif

@@ -692,3 +692,17 @@ void ra2_cs_leave(uint32_t addr) {
         wake_waiters();
     }
 }
+
+void ra2_threads_print_stats(void) {
+    if (!(ra2_log_mask & (RA2_LOG_THREAD | RA2_LOG_STATS))) return;
+    fprintf(stderr, "=== Guest Threads (total_switches=%llu) ===\n",
+            (unsigned long long)ra2_thread_switch_count);
+    for (int i = 0; i < MAX_GTHREADS; i++) {
+        if (g_th[i].state == TH_FREE) continue;
+        fprintf(stderr, "  thread[%d] tid=0x%x entry=0x%08x state=%d switches=%llu calls=%llu iat=%llu\n",
+                i, g_th[i].tid, g_th[i].entry, g_th[i].state,
+                (unsigned long long)g_th[i].switches,
+                (unsigned long long)g_th[i].cpu.call_count,
+                (unsigned long long)g_th[i].cpu.iat_count);
+    }
+}
