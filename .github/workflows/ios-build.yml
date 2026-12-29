@@ -88,7 +88,7 @@ jobs:
             RESOLVED_URL="$RA2_GAME_CACHE_URL"
             if printf '%s' "$RESOLVED_URL" | grep -qE '^https?://tmpfiles\.org/[^/]+/'; then
               if ! printf '%s' "$RESOLVED_URL" | grep -qE '^https?://tmpfiles\.org/dl/'; then
-                RESOLVED_URL="$(curl -sSL "$RESOLVED_URL" | grep -oE 'https?://tmpfiles\.org/dl/[^"''' <>]+' | head -n 1 || true)"
+                RESOLVED_URL="$(curl -sSL "$RESOLVED_URL" | grep -oE "https?://tmpfiles\.org/dl/[^\"'<> ]+" | head -n 1 || true)"
               fi
             fi
             if [ -n "$RESOLVED_URL" ] && curl -fSL --retry 3 --connect-timeout 15 --max-time 180 "$RESOLVED_URL" -o "$DL_DIR/game-cache.bin"; then
