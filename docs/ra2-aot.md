@@ -60,8 +60,8 @@ python3 ra2-ipad/tools/bake_image.py --game-dir /workspace/HTRA2Game --out-dir "
 # 2. 静态控制流发现与全量分片翻译为 C11（含跳转表、hook 续点与立即数闭包）
 python3 ra2-ipad/tools/discover_cfg.py
 python3 ra2-ipad/tools/lift_c.py
-python3 ra2-ipad/tools/lift_missing.py
 python3 ra2-ipad/tools/lift_imm.py
+python3 ra2-ipad/tools/lift_missing.py
 
 # 3. 编译 lifted 分片（8 核共享机建议 -P6；x86_64 与 aarch64 分别输出到 $RA2_LIFTED_DIR/ 与 $RA2_LIFTED_DIR/aarch64/）
 cd ra2-ipad
@@ -73,7 +73,7 @@ aarch64-linux-gnu-ar rcs "$RA2_LIFTED_DIR/aarch64/libra2_lifted.a" "$RA2_LIFTED_
 
 # 4. 链接 SoftFloat 3e + runtime + HAL + SDL2 前端并跑冒烟自测
 make -C runtime ARCH=x86_64 USE_SDL2=1 \
-  OUT_DIR="$RA2_BIN_DIR" OBJ_DIR="$RA2_BIN_DIR/obj-x86_64" \
+  OUT_DIR="$RA2_BIN_DIR/x86_64" OBJ_DIR="$RA2_BIN_DIR/obj-x86_64" \
   LIFTED_LIB="$RA2_LIFTED_DIR/libra2_lifted.a" test
 make -C runtime ARCH=aarch64 USE_SDL2=1 \
   OUT_DIR="$RA2_BIN_DIR/aarch64" OBJ_DIR="$RA2_BIN_DIR/obj-aarch64" \
@@ -91,15 +91,17 @@ SDL_AUDIODRIVER=dummy DISPLAY=:7 qemu-aarch64 -L /usr/aarch64-linux-gnu \
 
 ## 4. 下一步计划
 
-1. **ARM64 (QEMU) vs x86 (Wine) 跨架构联机零 OOS 验证**（交接 `@ra2-lobby`）：对接 `mock_lobby_harness.py` 与双人 `spawn.ini`，验证完整对局零不同步与 `stats.dmp` 逐字节一致。
-2. **iPadOS Xcode 壳工程合拢**（配合 `@ra2-ipad`）：将 `libra2_lifted.a`（arm64）+ `softfloat.a` + `runtime/` 接入 iPadOS Metal/Audio/Touch 宿主。
-3. **AOT 热路径优化（延后至零 OOS 锁步通过后）**：直接调用去查表、寄存器局部化消别名、按需标志位计算，每步以逐帧状态哈希校验确定性。
-4. **冷路径段前缀与 Hook/Thunk/Reloc 发现收尾**：`tools/lift_c.py` 已支持平坦模型 CS/DS/ES/SS 段覆盖（含 A0–A3 moffs 与 `notrack` 前缀，修复 `0x10011bbc` 等 HTEsport `ds:[...] ` hook 冷路径，剩余非串指令段覆盖冷点=0），`tools/discover_cfg.py` 已补全 `baked_hooks` 相对跳、`FF 25` thunk 及其邻居/落穿点、PE `.reloc` 代码目标与嵌入式跳转表（CFG 覆盖率 82.29%→88.43%，全量翻译 36,418 函数、冷点 7,966→7,363）。复现按第 3 节步骤 1–5；**待完成**：重编 `aarch64` `libra2_lifted.a`、`make -C ra2-ipad/runtime ARCH=aarch64 USE_SDL2=1 test-aarch64` 及 `qemu-aarch64` 战场 `xdotool` 鼠标点击回归。
+1. **ARM64 (QEMU) vs x86 (Wine) 跨架构联机零 OOS 验证**（交接 `@ra2-lobby`）：使用 `/workspace/ra2-build/bin/x86_64/ra2_aot_runner` 与 `/workspace/ra2-build/bin/aarch64/ra2_aot_runner` 对接 `run_match.py` / `mock_lobby_harness.py`，验证完整对局零不同步与 `stats.dmp` 逐字节一致。
+2. **iPadOS Xcode 壳工程合拢与 `ra2_aot_run` 库化**（配合 `@ra2-hal`）：将 `libra2_lifted.a`（arm64）+ `softfloat.a` + `runtime/`（含 `RA2_CTX_ASM` + `ra2_ctx_aarch64.S`）接入 iPadOS Metal/Audio/Touch 宿主。
+3. **多局复用 teardown（必做）**：在 `ra2_aot_run` 第一版合入之后、iPad 真机联调之前完成完整运行时 teardown；**验收标准**：同一进程连续 `ra2_aot_run` 两局，第二局能正常进入战场，内存不持续上涨。
+4. **默认命令行统一收尾**：证据审计已完成（见下方实测结论），`HTEsport.dll` 不依赖进程名，可将 `loader.c` 默认命令行与 `g_exe_path` 统一为 `gamemd-spawn.exe -SPAWN`（待随下一批提交合入并回归确认）。
+5. **AOT 热路径优化（延后至零 OOS 锁步通过后）**：直接调用去查表、寄存器局部化消别名、按需标志位计算，每步以逐帧状态哈希校验确定性。
 
-5. **多局复用 teardown（必做）**：在 `ra2_aot_run` 第一版合入之后、iPad 真机联调之前完成完整运行时 teardown；**验收标准**：同一进程连续 `ra2_aot_run` 两局，第二局能正常进入战场，内存不持续上涨。
-6. **默认命令行证据化确认**：待 `/workspace/HTRA2Game` 就绪后，检索 `HTEsport.dll` / `gamemd-spawn.exe` 中 `"gamemd"` 字符串引用并开启 `RA2_LOG=file` 检查 `GetModuleFileNameA/W` 与 `GetCommandLineA/W` 调用方与返回值，依据实测结果最终确定默认命令行（`gamemd-spawn.exe -SPAWN` 或其他）。
-
-> **最新实测进度（2026-12-29 UTC+8）**：
-> - **协程上下文接口与协作式线程（已通过单元测试 + 双架构 smoke test）**：已将 `ucontext` 抽离为 `runtime/ra2_ctx.h` + `runtime/ra2_ctx_ucontext.c`（预留 `RA2_CTX_ASM` 编译开关供 `@ra2-hal` 接入 AAPCS64 汇编，保存 `x19–x29, lr, sp, d8–d15` 且不碰 `x18`），`runtime/guest_threads.[ch]` 改用 `ra2_ctx_t`。修复了 `win32_shim.c` 中 `#define _GNU_SOURCE` 顺序导致的编译失败、将 guest 线程栈分配基址由 `0x60000000` 移至 `0x70000000`（避开 `VirtualAlloc` 区间）、`SetEvent`/`ReleaseMutex`/`ReleaseSemaphore`/`LeaveCriticalSection` 立即唤醒等待线程防止丢失唤醒/饥饿、补齐 `TryEnterCriticalSection`/`CreateSemaphoreA/W`/`ReleaseSemaphore` 及 `ra2_log.c` 的 `:` 分隔符对称解析。
-> - **实测验证结果**：独立单元测试（覆盖 `CreateThread`、`CREATE_SUSPENDED`/`ResumeThread`、自动/手动复位事件、互斥量、信号量、临界区竞争、`WaitForMultipleObjects`、`Sleep` 超时、`ExitThread` 与线程 TLS/LastError 隔离及 `RA2_LOG` 掩码）在 **x86_64 原生** 与 **aarch64（`qemu-aarch64`）** 均 100% 通过（`switches=15`）；双架构 SoftFloat 3e + runtime + HAL + SDL2 `--smoke` 均通过（`presented=3 nonblack=3`）。
-> - **待完成（等待 `@ra2-lobby` 就绪 `/workspace/HTRA2Game` 与 `/workspace/ra2-build/baked`）**：全量重 lift（`773e228`+）与编译 x86_64 / aarch64 `libra2_lifted.a` + runner → 验证音频流线程 `0x004095b0` 调度与 DirectSound 锁/播行为（单机战场点击选基地车确认语音只播一次不循环）→ 验证 release 构建 `RA2_LOG` 默认静默与环境变量开关 → 完成 `GetModuleFileNameA`/`GetCommandLineA` 证据化审计 → x86_64 与 `qemu-aarch64` 战场点击回归。
+> **协作式线程、声音循环根因与双架构全量重 Lift 实测结论（2026-12-29 UTC+8）**：
+> - **全量重 Lift 与跳转表闭合**：基于 `/workspace/HTRA2Game/gamemd-spawn.exe`（MD5 `4ba642ae693d31be6055ab599c9efd43`）与 `/workspace/ra2-build/baked`（含 `773e228` 段覆盖/moffs 与 hook/thunk/reloc CFG 改进），`discover_cfg.py` 覆盖率 **88.43%**（196,754 基本块、1,255,592 条指令），`lift_c.py` 直译 **2,830,604 / 2,834,434 条指令（99.86%）**；发现 `shard_imm_*.c` 中的音频跳转表 `0x00409fdc -> 0x00409f7d` 需在 `lift_imm.py` 之后再跑 `lift_missing.py` 闭合（补齐 859 个跳转表/目标，共扫描 437 张跳转表），最终产物 **36,709 个函数**、81 个 C 分片，并行 `-P6` 编译为 `/workspace/ra2-build/lifted/libra2_lifted.a`（118 MB）与 `/workspace/ra2-build/lifted/aarch64/libra2_lifted.a`（125 MB）。
+> - **协程上下文接口与协作式线程（`ra2_ctx.h` + `guest_threads.[ch]`）**：已将 `ucontext` 抽离为 `runtime/ra2_ctx.h` + `runtime/ra2_ctx_ucontext.c`，并兼容 `@ra2-hal` 合入的 `RA2_CTX_ASM` + `ra2_ctx_aarch64.S`（`make ctx-test` 与 `make ctx-test-aarch64` 均通过：`coroutines=3 rounds=6 checks=27`；`guest_threads.c` 在 `-DRA2_CTX_ASM` 下零警告通过编译）。修复了 `win32_shim.c` `#define _GNU_SOURCE` 顺序编译错误、guest 线程栈基址由 `0x60000000` 迁至 `0x70000000`（避开 `VirtualAlloc`）、`SetEvent`/`ReleaseMutex`/`ReleaseSemaphore`/`LeaveCriticalSection` 立即唤醒等待线程防止丢失唤醒/饥饿、补齐 `TryEnterCriticalSection`/`CreateSemaphoreA/W`/`ReleaseSemaphore` 及 `ra2_log.c` `:` 分隔符对称解析。独立单元测试在 x86_64 与 `qemu-aarch64` 均通过（`switches=15`）；双架构 `--smoke` 均通过（`presented=3 nonblack=3`）。
+> - **单机战场与音频流线程 `0x004095b0` 实测（`XDustbowl.MAP`，1P + 1 AI，`SDL_AUDIODRIVER=dummy`，Xvfb + `xdotool` 点击，零崩溃、零未映射调用、零冷指令）**：
+>   - **x86_64 原生（`/workspace/ra2-build/bin/x86_64/ra2_aot_runner`，18s）**：呈递 **830 帧**，DirectDraw 锁 **22,115 次**，Win32 IAT 覆盖 **134 个 API**，IBlowfish 18 把密钥 / 3,173 解密块；协作式线程切换 **1,806 次**，音频流线程 `0x004095b0` 调度 **396 次（161,717 次 guest 调用、2,452 次 IAT 调用）**；DirectSound **Play=64 / Stop=67 / Lock=107**，单位语音（`buf=3`）按 11,264 字节（45,056 / 4）分片播完后立即调用 `Stop`（`status 0x5 -> 0x0`）不再循环，背景流（`buf=4`）按 11,264 字节稳定续填。
+>   - **ARM64 `aarch64`（`/workspace/ra2-build/bin/aarch64/ra2_aot_runner`，`qemu-aarch64`，45s）**：呈递 **224 帧**，DirectDraw 锁 **19,980 次**，Win32 IAT 覆盖 **134 个 API**，IBlowfish 18 把密钥 / 3,173 解密块；协作式线程切换 **981 次**，音频流线程 `0x004095b0` 调度 **291 次（158,342 次 guest 调用、1,724 次 IAT 调用）**；DirectSound **Play=91 / Stop=91 / Lock=122**，零循环残留。
+> - **Release 日志开关实测**：未设置 `RA2_LOG` 时默认静默（无 `[THREAD]`/`[DS]`/`[FILE]`/`[VIDEO]`/`[WSOCK]`/IAT 统计输出，8s 运行仅输出 2 行 `[LOADER]` 启动横幅与超时信号摘要）；设置 `RA2_LOG=thread,com,stats,file` 后按类别精准开启。
+> - **默认命令行与模块名证据审计**：检索 `HTEsport.dll`（ASCII 与 UTF-16LE）仅含 `0x7a758: spawn.ini`，无任何 `"gamemd"` 或 `"HTEspr"` 字符串；`gamemd-spawn.exe` 仅含 UI 键 `0x435708: STT:MainButtonExitGamemd`。运行期开启 `RA2_LOG=file` 实测：`GetCommandLineA` 仅被 `gamemd-spawn.exe` 自身调用 2 次（`0x007cd89b` CRT、`0x00b7d705` spawner 解析 `-SPAWN`），`GetModuleFileNameA` 仅被 `gamemd-spawn.exe` 调用 4 次（`0x007d5ba2`、`0x006bbfe1`、`0x006bb3b4`、`0x00b7c2a1`），`HTEsport.dll`（`0x10000000` 段）全程 **0 次**调用。结论：`gamemd-spawn.exe -SPAWN` 可安全作为默认命令行。
