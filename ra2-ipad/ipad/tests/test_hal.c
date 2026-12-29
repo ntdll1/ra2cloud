@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int g_tests_passed = 0;
 
@@ -546,10 +547,119 @@ static void test_monotonic_clock(void) {
     ra2_hal_shutdown();
 }
 
+/* Reference: the original scalar ra2_video_convert_rect (pre-SIMD), byte-for-byte. */
+static void ref_convert_rect(const uint8_t *src, uint32_t src_pitch, ra2_pixel_format_t fmt,
+                             const uint32_t *pal, uint8_t *dst, uint32_t dst_pitch, ra2_rect_t rc) {
+    for (int32_t row = 0; row < rc.h; ++row) {
+        int32_t y = rc.y + row;
+        uint8_t *dr = dst + (size_t)y * dst_pitch + (size_t)rc.x * 4u;
+        for (int32_t x = 0; x < rc.w; ++x) {
+            uint8_t *d = dr + (size_t)x * 4u;
+            if (fmt == RA2_PIXFMT_BGRA8888) {
+                memcpy(d, src + (size_t)y * src_pitch + (size_t)(rc.x + x) * 4u, 4);
+            } else if (fmt == RA2_PIXFMT_INDEX8) {
+                uint32_t c = pal[src[(size_t)y * src_pitch + (size_t)(rc.x + x)]];
+                d[0] = (uint8_t)c; d[1] = (uint8_t)(c >> 8); d[2] = (uint8_t)(c >> 16); d[3] = (uint8_t)(c >> 24);
+            } else {
+                uint16_t px;
+                memcpy(&px, src + (size_t)y * src_pitch + (size_t)(rc.x + x) * 2u, 2);
+                uint8_t r5, g, b5 = (uint8_t)(px & 0x1Fu);
+                if (fmt == RA2_PIXFMT_RGB565) {
+                    r5 = (uint8_t)((px >> 11) & 0x1Fu); g = (uint8_t)((px >> 5) & 0x3Fu);
+                    d[1] = (uint8_t)((g << 2) | (g >> 4));
+                } else {
+                    r5 = (uint8_t)((px >> 10) & 0x1Fu); g = (uint8_t)((px >> 5) & 0x1Fu);
+                    d[1] = (uint8_t)((g << 3) | (g >> 2));
+                }
+                d[0] = (uint8_t)((b5 << 3) | (b5 >> 2));
+                d[2] = (uint8_t)((r5 << 3) | (r5 >> 2));
+                d[3] = 0xFFu;
+            }
+        }
+    }
+}
+
+static uint32_t xorshift32(uint32_t *st) {
+    uint32_t x = *st; x ^= x << 13; x ^= x >> 17; x ^= x << 5; return *st = x;
+}
+
+static void test_video_convert_simd_matches_scalar(void) {
+    /* 1) Exhaustive: every 16-bit value for both 16-bit formats, one 65536x1 row. */
+    {
+        uint16_t *src = malloc(65536u * 2u);
+        uint8_t *a = malloc(65536u * 4u), *b = malloc(65536u * 4u);
+        assert(src && a && b);
+        for (uint32_t i = 0; i < 65536u; ++i) src[i] = (uint16_t)i;
+        ra2_pixel_format_t fmts[2] = { RA2_PIXFMT_RGB565, RA2_PIXFMT_XRGB1555 };
+        for (int f = 0; f < 2; ++f) {
+            memset(a, 0xA5, 65536u * 4u); memset(b, 0xA5, 65536u * 4u);
+            ra2_rect_t rc = { 0, 0, 65536, 1 };
+            ra2_video_convert_rect((const uint8_t *)src, 65536u * 2u, fmts[f], NULL, a, 65536u * 4u, rc);
+            ref_convert_rect((const uint8_t *)src, 65536u * 2u, fmts[f], NULL, b, 65536u * 4u, rc);
+            assert(memcmp(a, b, 65536u * 4u) == 0);
+        }
+        free(src); free(a); free(b);
+    }
+    /* 2) Random surfaces and sub-rects: odd x offsets, widths 1..40 and full rows, odd pitches,
+     *    untouched pixels outside the rect must keep their canary value. */
+    {
+        enum { W = 1031, H = 37 };
+        const uint32_t sp16 = W * 2u + 6u, sp8 = W + 3u, sp32 = W * 4u + 12u, dp = W * 4u + 20u;
+        uint8_t *src = malloc((size_t)sp32 * H);
+        uint8_t *a = malloc((size_t)dp * H), *b = malloc((size_t)dp * H);
+        uint32_t pal[256];
+        assert(src && a && b);
+        uint32_t st = 0x12345678u;
+        for (size_t i = 0; i < (size_t)sp32 * H; ++i) src[i] = (uint8_t)xorshift32(&st);
+        for (int i = 0; i < 256; ++i) pal[i] = xorshift32(&st);
+        ra2_pixel_format_t fmts[4] = { RA2_PIXFMT_RGB565, RA2_PIXFMT_XRGB1555, RA2_PIXFMT_INDEX8, RA2_PIXFMT_BGRA8888 };
+        uint32_t sps[4] = { sp16, sp16, sp8, sp32 };
+        for (int f = 0; f < 4; ++f) {
+            for (int iter = 0; iter < 400; ++iter) {
+                ra2_rect_t rc;
+                if (iter == 0) { rc = (ra2_rect_t){ 0, 0, W, H }; }
+                else {
+                    int32_t w = (iter % 3 == 0) ? (int32_t)(xorshift32(&st) % W) + 1 : (int32_t)(xorshift32(&st) % 40u) + 1;
+                    int32_t x = (int32_t)(xorshift32(&st) % (uint32_t)(W - w + 1));
+                    int32_t h = (int32_t)(xorshift32(&st) % H) + 1;
+                    int32_t y = (int32_t)(xorshift32(&st) % (uint32_t)(H - h + 1));
+                    rc = (ra2_rect_t){ x, y, w, h };
+                }
+                memset(a, 0x5A, (size_t)dp * H); memset(b, 0x5A, (size_t)dp * H);
+                ra2_video_convert_rect(src, sps[f], fmts[f], pal, a, dp, rc);
+                ref_convert_rect(src, sps[f], fmts[f], pal, b, dp, rc);
+                assert(memcmp(a, b, (size_t)dp * H) == 0);
+            }
+        }
+        free(src); free(a); free(b);
+    }
+    /* 3) Informational micro-benchmark: full 1024x768 RGB565 frame. */
+    {
+        enum { W = 1024, H = 768, N = 200 };
+        uint8_t *src = malloc((size_t)W * H * 2u), *dst = malloc((size_t)W * H * 4u);
+        assert(src && dst);
+        uint32_t st = 0xC0FFEEu;
+        for (size_t i = 0; i < (size_t)W * H * 2u; ++i) src[i] = (uint8_t)xorshift32(&st);
+        ra2_rect_t rc = { 0, 0, W, H };
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < N; ++i) ra2_video_convert_rect(src, W * 2u, RA2_PIXFMT_RGB565, NULL, dst, W * 4u, rc);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double us_simd = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3) / N;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < N; ++i) ref_convert_rect(src, W * 2u, RA2_PIXFMT_RGB565, NULL, dst, W * 4u, rc);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double us_ref = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3) / N;
+        printf("       convert_rect 1024x768 RGB565: %.1f us/frame (reference scalar %.1f us)\n", us_simd, us_ref);
+        free(src); free(dst);
+    }
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
     RUN_TEST(test_video_coordinate_mapping);
+    RUN_TEST(test_video_convert_simd_matches_scalar);
     RUN_TEST(test_audio_mixing_resampling_and_clamping);
     RUN_TEST(test_audio_one_shot_and_transport);
     RUN_TEST(test_input_touch_keyboard_and_peek);

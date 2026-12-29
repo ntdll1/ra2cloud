@@ -342,6 +342,105 @@ void ra2_video_unlock(const ra2_rect_t *dirty_rect) {
     pthread_mutex_unlock(&g_vid.lock);
 }
 
+/*
+ * Pixel conversion. SIMD paths (SSE2 on x86_64, NEON on aarch64) handle 8 pixels
+ * per step for the 16-bit formats; the scalar loops below are the reference and
+ * the tail/fallback. Define RA2_VIDEO_NO_SIMD to force the scalar path.
+ * Output is byte-identical to the scalar path (tests/test_hal.c checks this).
+ */
+#if !defined(RA2_VIDEO_NO_SIMD) && (defined(__SSE2__) || defined(_M_X64))
+#  include <emmintrin.h>
+#  define RA2_VIDEO_SSE2 1
+#elif !defined(RA2_VIDEO_NO_SIMD) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+#  include <arm_neon.h>
+#  define RA2_VIDEO_NEON 1
+#endif
+
+static inline void conv565_scalar(const uint16_t *s, uint8_t *d, int32_t n) {
+    for (int32_t x = 0; x < n; ++x) {
+        uint16_t px = s[x];
+        uint8_t r5 = (uint8_t)((px >> 11) & 0x1Fu);
+        uint8_t g6 = (uint8_t)((px >>  5) & 0x3Fu);
+        uint8_t b5 = (uint8_t)( px        & 0x1Fu);
+        d[0] = (uint8_t)((b5 << 3) | (b5 >> 2)); /* B */
+        d[1] = (uint8_t)((g6 << 2) | (g6 >> 4)); /* G */
+        d[2] = (uint8_t)((r5 << 3) | (r5 >> 2)); /* R */
+        d[3] = 0xFFu;                            /* A */
+        d += 4;
+    }
+}
+
+static inline void conv1555_scalar(const uint16_t *s, uint8_t *d, int32_t n) {
+    for (int32_t x = 0; x < n; ++x) {
+        uint16_t px = s[x];
+        uint8_t r5 = (uint8_t)((px >> 10) & 0x1Fu);
+        uint8_t g5 = (uint8_t)((px >>  5) & 0x1Fu);
+        uint8_t b5 = (uint8_t)( px        & 0x1Fu);
+        d[0] = (uint8_t)((b5 << 3) | (b5 >> 2)); /* B */
+        d[1] = (uint8_t)((g5 << 3) | (g5 >> 2)); /* G */
+        d[2] = (uint8_t)((r5 << 3) | (r5 >> 2)); /* R */
+        d[3] = 0xFFu;                            /* A */
+        d += 4;
+    }
+}
+
+/* g_bits = 6 for RGB565 (shift 11), 5 for XRGB1555 (shift 10). Returns pixels done. */
+static inline int32_t conv16_simd(const uint16_t *s, uint8_t *d, int32_t n, int is565) {
+    int32_t x = 0;
+#if defined(RA2_VIDEO_SSE2)
+    const __m128i m5 = _mm_set1_epi16(0x1F);
+    const __m128i m6 = _mm_set1_epi16(0x3F);
+    const __m128i a  = _mm_set1_epi16((short)0xFF00);
+    for (; x + 8 <= n; x += 8) {
+        __m128i px = _mm_loadu_si128((const __m128i *)(const void *)(s + x));
+        __m128i b = _mm_and_si128(px, m5);
+        __m128i g, r;
+        if (is565) {
+            g = _mm_and_si128(_mm_srli_epi16(px, 5), m6);
+            g = _mm_or_si128(_mm_slli_epi16(g, 2), _mm_srli_epi16(g, 4));
+            r = _mm_srli_epi16(px, 11);
+        } else {
+            g = _mm_and_si128(_mm_srli_epi16(px, 5), m5);
+            g = _mm_or_si128(_mm_slli_epi16(g, 3), _mm_srli_epi16(g, 2));
+            r = _mm_and_si128(_mm_srli_epi16(px, 10), m5);
+        }
+        b = _mm_or_si128(_mm_slli_epi16(b, 3), _mm_srli_epi16(b, 2));
+        r = _mm_or_si128(_mm_slli_epi16(r, 3), _mm_srli_epi16(r, 2));
+        __m128i bg = _mm_or_si128(b, _mm_slli_epi16(g, 8));
+        __m128i ra = _mm_or_si128(r, a);
+        _mm_storeu_si128((__m128i *)(void *)(d + (size_t)x * 4u),      _mm_unpacklo_epi16(bg, ra));
+        _mm_storeu_si128((__m128i *)(void *)(d + (size_t)x * 4u + 16), _mm_unpackhi_epi16(bg, ra));
+    }
+#elif defined(RA2_VIDEO_NEON)
+    const uint16x8_t m5 = vdupq_n_u16(0x1F);
+    const uint16x8_t m6 = vdupq_n_u16(0x3F);
+    const uint16x8_t a  = vdupq_n_u16(0xFF00);
+    for (; x + 8 <= n; x += 8) {
+        uint16x8_t px = vld1q_u16(s + x);
+        uint16x8_t b = vandq_u16(px, m5);
+        uint16x8_t g, r;
+        if (is565) {
+            g = vandq_u16(vshrq_n_u16(px, 5), m6);
+            g = vorrq_u16(vshlq_n_u16(g, 2), vshrq_n_u16(g, 4));
+            r = vshrq_n_u16(px, 11);
+        } else {
+            g = vandq_u16(vshrq_n_u16(px, 5), m5);
+            g = vorrq_u16(vshlq_n_u16(g, 3), vshrq_n_u16(g, 2));
+            r = vandq_u16(vshrq_n_u16(px, 10), m5);
+        }
+        b = vorrq_u16(vshlq_n_u16(b, 3), vshrq_n_u16(b, 2));
+        r = vorrq_u16(vshlq_n_u16(r, 3), vshrq_n_u16(r, 2));
+        uint16x8x2_t out;
+        out.val[0] = vorrq_u16(b, vshlq_n_u16(g, 8)); /* B | G<<8 */
+        out.val[1] = vorrq_u16(r, a);                 /* R | A<<8 */
+        vst2q_u16((uint16_t *)(void *)(d + (size_t)x * 4u), out);
+    }
+#else
+    (void)s; (void)d; (void)n; (void)is565;
+#endif
+    return x;
+}
+
 void ra2_video_convert_rect(
     const uint8_t     *src,
     uint32_t           src_pitch,
@@ -362,34 +461,21 @@ void ra2_video_convert_rect(
         if (src_fmt == RA2_PIXFMT_BGRA8888) {
             const uint8_t *src_row = src + (size_t)y * src_pitch + (size_t)rect.x * 4u;
             memcpy(dst_row, src_row, (size_t)rect.w * 4u);
-        } else if (src_fmt == RA2_PIXFMT_RGB565) {
+        } else if (src_fmt == RA2_PIXFMT_RGB565 || src_fmt == RA2_PIXFMT_XRGB1555) {
             const uint16_t *src_row = (const uint16_t *)(const void *)(src + (size_t)y * src_pitch) + rect.x;
-            for (int32_t x = 0; x < rect.w; ++x) {
-                uint16_t px = src_row[x];
-                uint8_t r5 = (uint8_t)((px >> 11) & 0x1Fu);
-                uint8_t g6 = (uint8_t)((px >>  5) & 0x3Fu);
-                uint8_t b5 = (uint8_t)( px        & 0x1Fu);
-                uint8_t *d = dst_row + (size_t)x * 4u;
-                d[0] = (uint8_t)((b5 << 3) | (b5 >> 2)); /* B */
-                d[1] = (uint8_t)((g6 << 2) | (g6 >> 4)); /* G */
-                d[2] = (uint8_t)((r5 << 3) | (r5 >> 2)); /* R */
-                d[3] = 0xFFu;                            /* A */
-            }
-        } else if (src_fmt == RA2_PIXFMT_XRGB1555) {
-            const uint16_t *src_row = (const uint16_t *)(const void *)(src + (size_t)y * src_pitch) + rect.x;
-            for (int32_t x = 0; x < rect.w; ++x) {
-                uint16_t px = src_row[x];
-                uint8_t r5 = (uint8_t)((px >> 10) & 0x1Fu);
-                uint8_t g5 = (uint8_t)((px >>  5) & 0x1Fu);
-                uint8_t b5 = (uint8_t)( px        & 0x1Fu);
-                uint8_t *d = dst_row + (size_t)x * 4u;
-                d[0] = (uint8_t)((b5 << 3) | (b5 >> 2)); /* B */
-                d[1] = (uint8_t)((g5 << 3) | (g5 >> 2)); /* G */
-                d[2] = (uint8_t)((r5 << 3) | (r5 >> 2)); /* R */
-                d[3] = 0xFFu;                            /* A */
-            }
+            int is565 = (src_fmt == RA2_PIXFMT_RGB565);
+            int32_t done = conv16_simd(src_row, dst_row, rect.w, is565);
+            if (is565) conv565_scalar(src_row + done, dst_row + (size_t)done * 4u, rect.w - done);
+            else       conv1555_scalar(src_row + done, dst_row + (size_t)done * 4u, rect.w - done);
         } else if (src_fmt == RA2_PIXFMT_INDEX8 && palette_bgra) {
             const uint8_t *src_row = src + (size_t)y * src_pitch + (size_t)rect.x;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+            /* palette entry 0xAARRGGBB stored little-endian is exactly B,G,R,A */
+            for (int32_t x = 0; x < rect.w; ++x) {
+                uint32_t c = palette_bgra[src_row[x]];
+                memcpy(dst_row + (size_t)x * 4u, &c, 4);
+            }
+#else
             for (int32_t x = 0; x < rect.w; ++x) {
                 uint32_t c = palette_bgra[src_row[x]];
                 uint8_t *d = dst_row + (size_t)x * 4u;
@@ -398,6 +484,7 @@ void ra2_video_convert_rect(
                 d[2] = (uint8_t)((c >> 16) & 0xFFu); /* R */
                 d[3] = (uint8_t)((c >> 24) & 0xFFu); /* A */
             }
+#endif
         }
     }
 }
