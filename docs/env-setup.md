@@ -22,7 +22,7 @@ sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aar
 | qemu-aarch64 / qemu-aarch64-static | 10.0.13 |
 | SDL2 x86_64 / arm64 | 2.32.4（multiarch 共存，无冲突；arm64 用 `aarch64-linux-gnu-pkg-config`） |
 | Python3 | 3.13.5；capstone 5.0.7（`python3-capstone`） |
-| SoftFloat 3e | `ra2-ipad/tools/setup_softfloat.sh` → `ra2-ipad/third_party/softfloat-3e/build/{Linux-x86_64-GCC,Linux-AArch64-GCC}/softfloat.a`（已 gitignore） |
+| SoftFloat 3e | 共享副本 `/workspace/ra2-build/softfloat-3e`（源码 + `build/{Linux-x86_64-GCC,Linux-AArch64-GCC}/softfloat.a`）；各 worktree 的 `ra2-ipad/third_party/softfloat-3e` 是指向它的符号链接（已 gitignore）。新 worktree：`ln -s /workspace/ra2-build/softfloat-3e ra2-ipad/third_party/softfloat-3e`；Mac 打包用 `RA2_SOFTFLOAT_SRC=/workspace/ra2-build/softfloat-3e`。重建：`ra2-ipad/tools/setup_softfloat.sh` |
 | Wine | 10.0，从 `ghcr.io/ntdll1/ra2cloud-wine:10.0` 提取到 `/opt/wine-10.0` |
 | innoextract | 1.10-dev，同一镜像 `/usr/local/bin/innoextract`（Debian 自带 1.9 解不开 HTEsport 安装包） |
 | 7-Zip | 25.01 |
