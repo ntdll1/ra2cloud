@@ -4,20 +4,24 @@ import GameController
 /// Transparent overlay view that routes iPad multi-touch, trackpad/mouse hover,
 /// and UIKey presses directly into ra2_hal_input.
 ///
-/// Keyboard and pointer input come from UIKit only (pressesBegan/pressesEnded,
-/// indirect-pointer touches, hover and scroll gestures). GCKeyboard / GCMouse
-/// are deliberately not used: they report the same hardware events a second
-/// time.
+/// Keyboard input comes from UIKit (pressesBegan/pressesEnded). Pointer input
+/// comes from UIKit (indirect-pointer touches, hover and scroll gestures) while
+/// the pointer is unlocked, and from GCMouse while it is locked. The two are
+/// never used at the same time: they report the same hardware events.
 final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     private var hoverPoint: CGPoint = .zero
     /// Pointer diagnostics for ra2_host.log: first 40 events of each kind, then every 200th.
     private var diagCounts: [String: Int] = [:]
-    /// Pointer lock (root VC prefersPointerLocked): UIKit stops hover/indirect-pointer
-    /// delivery, so movement and buttons come from GCMouse as raw deltas applied to a
-    /// virtual cursor in view coordinates. GCMouse is ignored while unlocked, so the
-    /// same hardware event is never delivered twice.
+    /// Pointer lock (root VC prefersPointerLocked): while locked, movement, buttons
+    /// and wheel come only from GCMouse. Relative deltas are accumulated by the HAL
+    /// (ra2_input_mouse_move_relative), whose cursor is the single pointer state, so
+    /// SetCursorPos and finger touches stay consistent with it. UIKit may still
+    /// deliver hover / indirect-pointer events while locked; those absolute
+    /// positions are dropped here, and the HAL ignores them as well.
+    /// GCMouse is ignored while unlocked, so the same event is never delivered twice.
     private var pointerLocked = false
-    private var virtualCursor: CGPoint = .zero
+    /// Buttons currently held through GCMouse while locked: bit 0 left, 1 right, 2 middle.
+    private var gcButtonsDown: Int = 0
     private var mouseObservers: [NSObjectProtocol] = []
     /// Buttons currently held on the indirect pointer: bit 0 = left, bit 1 = right.
     /// UIKit clears event.buttonMask when a button is released, so the release
@@ -61,51 +65,102 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         ) { [weak self] note in
             if let mouse = note.object as? GCMouse { self?.attachMouse(mouse) }
         })
+        mouseObservers.append(NotificationCenter.default.addObserver(
+            forName: .GCMouseDidDisconnect, object: nil, queue: .main
+        ) { [weak self] note in
+            let mouse = note.object as? GCMouse
+            RA2HostLog.log("[ptr] GCMouse disconnected: \(mouse?.vendorName ?? "?") mice=\(GCMouse.mice().count)")
+            // A button held on the removed mouse will never report its release.
+            self?.releaseGCButtons(reason: "disconnect")
+        })
+    }
+
+    /// Runs GCMouse callbacks on the main thread, where UIKit delivers the other
+    /// pointer events and where pointerLocked is written.
+    private func onMain(_ body: @escaping (RA2TouchInputView) -> Void) {
+        if Thread.isMainThread {
+            body(self)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                if let self { body(self) }
+            }
+        }
+    }
+
+    private func cursorText() -> String {
+        var cx: Int32 = 0
+        var cy: Int32 = 0
+        ra2_input_get_cursor_pos(&cx, &cy)
+        return "cur=(\(cx),\(cy)) locked=\(pointerLocked)"
     }
 
     // MARK: - Pointer lock + GCMouse
 
     func pointerLockChanged(locked: Bool) {
-        if locked && !pointerLocked {
-            releasePointerButtons(stillDown: 0, at: hoverPoint)
-            virtualCursor = hoverPoint == .zero ? CGPoint(x: bounds.midX, y: bounds.midY) : hoverPoint
+        guard locked != pointerLocked else {
+            // Keep the HAL in sync in case it was re-initialised.
+            ra2_input_set_pointer_locked(locked)
+            diag("lock.same", "locked=\(locked) \(cursorText())")
+            return
+        }
+        if locked {
+            // UIKit buttons held before the lock would never see their release.
+            releasePointerButtons(stillDown: 0, at: hoverPoint, source: "lock")
+        } else {
+            // GCMouse releases are ignored once unlocked.
+            releaseGCButtons(reason: "unlock")
         }
         pointerLocked = locked
+        ra2_input_set_pointer_locked(locked)
+        RA2HostLog.log("[ptr] input source -> \(locked ? "gcmouse" : "uikit") locked=\(locked) \(cursorText()) bounds=\(Int(bounds.width))x\(Int(bounds.height))")
     }
 
     private func attachMouse(_ mouse: GCMouse) {
         RA2HostLog.log("[ptr] GCMouse connected: \(mouse.vendorName ?? "?")")
         guard let input = mouse.mouseInput else { return }
         input.mouseMovedHandler = { [weak self] _, dx, dy in
-            guard let self, self.pointerLocked else { return }
-            // GCMouse deltaY is positive upwards; view coordinates grow downwards.
-            let x = min(max(self.virtualCursor.x + CGFloat(dx), 0), max(self.bounds.width - 1, 0))
-            let y = min(max(self.virtualCursor.y - CGFloat(dy), 0), max(self.bounds.height - 1, 0))
-            self.virtualCursor = CGPoint(x: x, y: y)
-            self.hoverPoint = self.virtualCursor
-            self.diag("gcmouse.move", "d=(\(Int(dx)),\(Int(dy))) cur=(\(Int(x)),\(Int(y)))")
-            ra2_input_mouse_move(Float(x), Float(y))
+            self?.onMain { view in
+                guard view.pointerLocked else { return }
+                // GCMouse deltaY is positive upwards; view coordinates grow downwards.
+                ra2_input_mouse_move_relative(Float(dx), Float(-dy))
+                view.diag("gcmouse.move", "src=gcmouse d=(\(dx),\(dy)) \(view.cursorText())")
+            }
         }
         input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
-            self?.lockedButton(0, pressed)
+            self?.onMain { $0.lockedButton(0, pressed) }
         }
         input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            self?.lockedButton(1, pressed)
+            self?.onMain { $0.lockedButton(1, pressed) }
         }
         input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            self?.lockedButton(2, pressed)
+            self?.onMain { $0.lockedButton(2, pressed) }
         }
         input.scroll.yAxis.valueChangedHandler = { [weak self] _, value in
-            guard let self, self.pointerLocked, abs(value) >= 1 else { return }
-            let delta: Int32 = value > 0 ? 120 : -120
-            ra2_input_mouse_wheel(delta, Float(self.virtualCursor.x), Float(self.virtualCursor.y))
+            self?.onMain { view in
+                guard view.pointerLocked, abs(value) >= 1 else { return }
+                let delta: Int32 = value > 0 ? 120 : -120
+                view.diag("gcmouse.scroll", "src=gcmouse delta=\(delta) \(view.cursorText())")
+                // While locked the HAL places the wheel event at its own cursor.
+                ra2_input_mouse_wheel(delta, 0, 0)
+            }
         }
     }
 
     private func lockedButton(_ button: UInt8, _ pressed: Bool) {
         guard pointerLocked else { return }
-        diag("gcmouse.button\(button)", "pressed=\(pressed) cur=(\(Int(virtualCursor.x)),\(Int(virtualCursor.y)))")
-        ra2_input_mouse_button(button, pressed, Float(virtualCursor.x), Float(virtualCursor.y))
+        let bit = 1 << Int(button)
+        if pressed { gcButtonsDown |= bit } else { gcButtonsDown &= ~bit }
+        diag("gcmouse.button\(button)", "src=gcmouse pressed=\(pressed) \(cursorText())")
+        ra2_input_mouse_button_at_cursor(button, pressed)
+    }
+
+    private func releaseGCButtons(reason: String) {
+        guard gcButtonsDown != 0 else { return }
+        for button in 0..<3 where gcButtonsDown & (1 << button) != 0 {
+            ra2_input_mouse_button_at_cursor(UInt8(button), false)
+        }
+        RA2HostLog.log("[ptr] gcmouse release held=\(gcButtonsDown) reason=\(reason) \(cursorText())")
+        gcButtonsDown = 0
     }
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
@@ -135,7 +190,7 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         let pt = t.location(in: self)
         let mask = event?.buttonMask.rawValue ?? -1
         diag("touch." + Self.touchTypeName(t.type) + "." + phase,
-             "n=\(touches.count) pt=(\(Int(pt.x)),\(Int(pt.y))) buttonMask=\(mask)")
+             "n=\(touches.count) pt=(\(Int(pt.x)),\(Int(pt.y))) buttonMask=\(mask) locked=\(pointerLocked)")
     }
 
     // MARK: - Direct Multi-Touch -> ra2_input_touch_event
@@ -160,7 +215,10 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         diagTouches("began", touches, event)
         // If indirect pointer (external mouse/trackpad click), route directly as mouse button
         if let first = touches.first, first.type == .indirectPointer {
-            if pointerLocked { return }
+            if pointerLocked {
+                diag("indirectPointer.began.ignored", "src=indirectPointer locked=true \(cursorText())")
+                return
+            }
             let pt = first.location(in: self)
             hoverPoint = pt
             var mask = Self.pointerMask(event)
@@ -178,6 +236,11 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         diagTouches("moved", touches, event)
         if let first = touches.first, first.type == .indirectPointer {
             let pt = first.location(in: self)
+            if pointerLocked {
+                diag("indirectPointer.moved.ignored", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=true \(cursorText())")
+                return
+            }
+            diag("indirectPointer.moved", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=false")
             ra2_input_mouse_move(Float(pt.x), Float(pt.y))
             return
         }
@@ -188,8 +251,13 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         diagTouches("ended", touches, event)
         if let first = touches.first, first.type == .indirectPointer {
             let pt = first.location(in: self)
+            if pointerLocked {
+                // Do not adopt the UIKit pointer position or release GCMouse buttons.
+                diag("indirectPointer.ended.ignored", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=true \(cursorText())")
+                return
+            }
             hoverPoint = pt
-            releasePointerButtons(stillDown: Self.pointerMask(event), at: pt)
+            releasePointerButtons(stillDown: Self.pointerMask(event), at: pt, source: "indirectPointer.ended")
             return
         }
         dispatchTouches(touches, phase: RA2_TOUCH_ENDED)
@@ -198,7 +266,12 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         diagTouches("cancelled", touches, event)
         if let first = touches.first, first.type == .indirectPointer {
-            releasePointerButtons(stillDown: 0, at: first.location(in: self))
+            if pointerLocked {
+                let pt = first.location(in: self)
+                diag("indirectPointer.cancelled.ignored", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=true \(cursorText())")
+                return
+            }
+            releasePointerButtons(stillDown: 0, at: first.location(in: self), source: "indirectPointer.cancelled")
             return
         }
         dispatchTouches(touches, phase: RA2_TOUCH_CANCELLED)
@@ -218,12 +291,19 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     /// buttons (the usual case on release), every remembered button is released.
     /// Releases any held indirect pointer buttons (e.g. when resigning active).
     func releaseAllInputs() {
-        releasePointerButtons(stillDown: 0, at: hoverPoint)
+        if pointerLocked {
+            releaseGCButtons(reason: "releaseAll")
+        } else {
+            releasePointerButtons(stillDown: 0, at: hoverPoint, source: "releaseAll")
+        }
     }
 
-    private func releasePointerButtons(stillDown: Int, at pt: CGPoint) {
+    private func releasePointerButtons(stillDown: Int, at pt: CGPoint, source: String) {
         let released = pointerButtonsDown & ~stillDown
         pointerButtonsDown &= stillDown
+        if released != 0 {
+            diag("uikit.release", "src=\(source) released=\(released) pt=(\(Int(pt.x)),\(Int(pt.y))) locked=\(pointerLocked)")
+        }
         if released & 1 != 0 { ra2_input_mouse_button(0, false, Float(pt.x), Float(pt.y)) }
         if released & 2 != 0 { ra2_input_mouse_button(1, false, Float(pt.x), Float(pt.y)) }
     }
@@ -232,7 +312,7 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
 
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         let pt = recognizer.location(in: self)
-        diag("hover.state\(recognizer.state.rawValue)", "pt=(\(Int(pt.x)),\(Int(pt.y)))")
+        diag("hover.state\(recognizer.state.rawValue)", "src=hover pt=(\(Int(pt.x)),\(Int(pt.y))) locked=\(pointerLocked)")
         if pointerLocked { return }
         hoverPoint = pt
         ra2_input_mouse_move(Float(pt.x), Float(pt.y))
@@ -240,7 +320,9 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
 
     @objc private func handleIndirectScroll(_ recognizer: UIPanGestureRecognizer) {
         let dy = recognizer.translation(in: self).y
-        diag("scroll.state\(recognizer.state.rawValue)", "dy=\(Int(dy))")
+        diag("scroll.state\(recognizer.state.rawValue)", "src=scroll dy=\(Int(dy)) locked=\(pointerLocked)")
+        // While locked the wheel comes from GCMouse only.
+        if pointerLocked { return }
         if abs(dy) >= 4.0 {
             let delta: Int32 = dy > 0 ? 120 : -120
             ra2_input_mouse_wheel(delta, Float(hoverPoint.x), Float(hoverPoint.y))

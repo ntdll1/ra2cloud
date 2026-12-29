@@ -3,6 +3,7 @@
 #include "ra2_hal_video.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -40,6 +41,19 @@ typedef struct {
     /* false until the first pointer/touch/SetCursorPos: report the screen
      * centre instead of (0,0), which sits on the edge-scroll zone. */
     bool                  cursor_known;
+
+    /* Pointer lock: relative deltas accumulate in screen points so fractional
+     * deltas are not lost. The anchor is dropped whenever something else moves
+     * the game cursor (SetCursorPos, touch, absolute mouse), so the next delta
+     * starts from the HAL cursor. */
+    bool                  pointer_locked;
+    bool                  rel_anchor_valid;
+    float                 rel_sx;
+    float                 rel_sy;
+    int32_t               rel_gx;
+    int32_t               rel_gy;
+    uint32_t              set_cursor_calls;
+    uint32_t              locked_ignored_abs;
 
     /* Touch state machine */
     float                 drag_deadzone_pt;
@@ -206,6 +220,8 @@ int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
     g_in.cursor_x          = 0;
     g_in.cursor_y          = 0;
     g_in.cursor_known      = false;
+    g_in.pointer_locked    = false;
+    g_in.rel_anchor_valid  = false;
     g_in.drag_deadzone_pt  = drag_deadzone_pt > 0.0f ? drag_deadzone_pt : 10.0f;
     g_in.long_press_ms     = long_press_ms ? long_press_ms : 450u;
     g_in.mode              = RA2_INPUT_MODE_NORMAL;
@@ -358,6 +374,117 @@ void ra2_input_get_cursor_pos(int32_t *out_x, int32_t *out_y) {
     pthread_mutex_unlock(&g_in.lock);
 }
 
+
+/* ---- Pointer lock ------------------------------------------------------- */
+
+static void screen_size(float *sw, float *sh) {
+    ra2_viewport_t vp;
+    ra2_video_get_viewport(&vp);
+    uint32_t gw = 0, gh = 0;
+    ra2_pixel_format_t fmt;
+    ra2_video_get_size(&gw, &gh, &fmt);
+    *sw = vp.screen_width  > 0.0f ? vp.screen_width  : (float)gw;
+    *sh = vp.screen_height > 0.0f ? vp.screen_height : (float)gh;
+}
+
+/* Inverse of ra2_video_screen_to_game (pixel centre). */
+static void game_to_screen(int32_t gx, int32_t gy, float *sx, float *sy) {
+    ra2_viewport_t vp;
+    ra2_video_get_viewport(&vp);
+    uint32_t gw = 0, gh = 0;
+    ra2_pixel_format_t fmt;
+    ra2_video_get_size(&gw, &gh, &fmt);
+    float sw, sh;
+    screen_size(&sw, &sh);
+    float nfx = 0.0f, nfy = 0.0f, nfw = 1.0f, nfh = 1.0f;
+    ra2_video_get_aspect_fit_norm(&nfx, &nfy, &nfw, &nfh);
+    float zoom = vp.zoom >= 1.0f ? vp.zoom : 1.0f;
+    float u = ((float)gx + 0.5f) / (float)(gw ? gw : 1u);
+    float v = ((float)gy + 0.5f) / (float)(gh ? gh : 1u);
+    float nx = (u - 0.5f - vp.pan_x) * zoom + 0.5f;
+    float ny = (v - 0.5f - vp.pan_y) * zoom + 0.5f;
+    *sx = (nfx + nx * nfw) * sw;
+    *sy = (nfy + ny * nfh) * sh;
+}
+
+static float clampf(float v, float lo, float hi) {
+    if (hi < lo) hi = lo;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+void ra2_input_set_pointer_locked(bool locked) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.pointer_locked != locked) {
+        g_in.pointer_locked = locked;
+        g_in.rel_anchor_valid = false;
+        int32_t cx, cy;
+        cursor_locked(&cx, &cy);
+        fprintf(stderr, "[input] pointer lock -> %s cursor=(%d,%d)\n", locked ? "locked" : "unlocked", (int)cx, (int)cy);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+bool ra2_input_get_pointer_locked(void) {
+    if (!g_in.mutex_ready) {
+        return false;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    bool locked = g_in.pointer_locked;
+    pthread_mutex_unlock(&g_in.lock);
+    return locked;
+}
+
+void ra2_input_mouse_move_relative(float dx, float dy) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized && g_in.pointer_locked) {
+        int32_t cx, cy;
+        cursor_locked(&cx, &cy);
+        if (!g_in.rel_anchor_valid || g_in.rel_gx != cx || g_in.rel_gy != cy) {
+            game_to_screen(cx, cy, &g_in.rel_sx, &g_in.rel_sy);
+        }
+        float sw, sh;
+        screen_size(&sw, &sh);
+        float nx = g_in.rel_sx + dx;
+        float ny = g_in.rel_sy + dy;
+        bool clamped = nx < 0.0f || ny < 0.0f || nx > sw - 1.0f || ny > sh - 1.0f;
+        g_in.rel_sx = clampf(nx, 0.0f, sw - 1.0f);
+        g_in.rel_sy = clampf(ny, 0.0f, sh - 1.0f);
+        int32_t gx = 0, gy = 0;
+        ra2_video_screen_to_game(g_in.rel_sx, g_in.rel_sy, &gx, &gy);
+        emit_mouse_move_game_locked(gx, gy, 0u);
+        if (clamped) {
+            /* Re-anchor on the pixel centre so the clamped edge position does
+             * not shift later deltas by the sub-pixel offset. */
+            game_to_screen(gx, gy, &g_in.rel_sx, &g_in.rel_sy);
+        }
+        g_in.rel_gx = gx;
+        g_in.rel_gy = gy;
+        g_in.rel_anchor_valid = true;
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_mouse_button_at_cursor(uint8_t button, bool down) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        int32_t cx, cy;
+        cursor_locked(&cx, &cy);
+        emit_mouse_btn_game_locked(button, down, cx, cy, 0u);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
 void ra2_input_set_cursor_pos(int32_t x, int32_t y) {
     if (!g_in.mutex_ready) {
         return;
@@ -366,6 +493,12 @@ void ra2_input_set_cursor_pos(int32_t x, int32_t y) {
     g_in.cursor_x = x;
     g_in.cursor_y = y;
     g_in.cursor_known = true;
+    g_in.rel_anchor_valid = false;
+    uint32_t n = ++g_in.set_cursor_calls;
+    if (n <= 40u || n % 200u == 0u) {
+        fprintf(stderr, "[input] SetCursorPos #%u src=SetCursorPos (%d,%d) locked=%d\n",
+                (unsigned)n, (int)x, (int)y, g_in.pointer_locked ? 1 : 0);
+    }
     pthread_mutex_unlock(&g_in.lock);
 }
 
@@ -670,7 +803,16 @@ void ra2_input_mouse_move(float screen_x, float screen_y) {
     int32_t gx = 0, gy = 0;
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
-    if (g_in.initialized) {
+    if (g_in.initialized && g_in.pointer_locked) {
+        /* Absolute UIKit pointer position while locked: ignore (see header). */
+        uint32_t n = ++g_in.locked_ignored_abs;
+        if (n <= 40u || n % 200u == 0u) {
+            int32_t cx, cy;
+            cursor_locked(&cx, &cy);
+            fprintf(stderr, "[input] mouse_move ignored #%u src=absolute locked=1 screen=(%d,%d) cursor=(%d,%d)\n",
+                    (unsigned)n, (int)screen_x, (int)screen_y, (int)cx, (int)cy);
+        }
+    } else if (g_in.initialized) {
         emit_mouse_move_game_locked(gx, gy, 0u);
     }
     pthread_mutex_unlock(&g_in.lock);
@@ -684,6 +826,10 @@ void ra2_input_mouse_button(uint8_t button, bool down, float screen_x, float scr
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (g_in.pointer_locked) {
+            /* Keep the HAL cursor; the passed UIKit position may be stale. */
+            cursor_locked(&gx, &gy);
+        }
         emit_mouse_btn_game_locked(button, down, gx, gy, 0u);
     }
     pthread_mutex_unlock(&g_in.lock);
@@ -697,6 +843,9 @@ void ra2_input_mouse_wheel(int32_t delta, float screen_x, float screen_y) {
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (g_in.pointer_locked) {
+            cursor_locked(&gx, &gy);
+        }
         uint32_t wp = (((uint32_t)(uint16_t)(int16_t)delta) << 16) | current_mouse_wparam_locked();
         enqueue_msg_locked(RA2_WM_MOUSEWHEEL, wp, ra2_make_lparam(gx, gy), 0u, gx, gy);
     }

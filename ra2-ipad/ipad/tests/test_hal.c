@@ -683,6 +683,144 @@ static void test_video_convert_simd_matches_scalar(void) {
     }
 }
 
+
+static void drain_input_queue(void) {
+    ra2_win32_msg_t m;
+    while (ra2_input_pop_message(&m)) {
+    }
+}
+
+/* Pointer lock: the HAL cursor is the only pointer state. Absolute UIKit
+ * positions must not move it while locked, relative deltas continue from
+ * SetCursorPos, and unlocking restores the absolute paths. */
+static void test_input_pointer_lock_single_source(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    assert(!ra2_input_get_pointer_locked());
+
+    int32_t cx = -1, cy = -1;
+    ra2_win32_msg_t m;
+
+    /* Unlocked: absolute moves still work, relative moves are ignored. */
+    ra2_input_mouse_move(100.0f, 100.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 100 && cy == 100);
+    ra2_input_mouse_move_relative(50.0f, 50.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 100 && cy == 100);
+    drain_input_queue();
+
+    ra2_input_set_pointer_locked(true);
+    assert(ra2_input_get_pointer_locked());
+
+    /* Relative deltas accumulate from the current cursor (+y is down). */
+    ra2_input_mouse_move_relative(20.0f, -10.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 120 && cy == 90);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 120 && m.pt_y == 90);
+
+    /* Fractional deltas are not lost. */
+    for (int i = 0; i < 4; ++i) ra2_input_mouse_move_relative(0.5f, 0.25f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 122 && cy == 91);
+    drain_input_queue();
+
+    /* Competing absolute sources while locked (the old flicker): an
+     * indirect-pointer move, a button release and a wheel event carrying a
+     * stale UIKit position at the right/bottom edge must leave the cursor. */
+    ra2_input_mouse_move(799.0f, 120.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 122 && cy == 91);
+    assert(ra2_input_queue_count() == 0);
+
+    ra2_input_mouse_button(0, true, 760.0f, 599.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 122 && cy == 91);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && m.pt_x == 122 && m.pt_y == 91);
+    ra2_input_mouse_button(0, false, 799.0f, 599.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 122 && cy == 91);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP && m.pt_x == 122 && m.pt_y == 91);
+
+    ra2_input_mouse_wheel(120, 799.0f, 599.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEWHEEL && m.pt_x == 122 && m.pt_y == 91);
+    drain_input_queue();
+
+    /* Button at cursor never changes the position. */
+    ra2_input_mouse_button_at_cursor(1, true);
+    ra2_input_mouse_button_at_cursor(1, false);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 122 && cy == 91);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONDOWN && m.pt_x == 122 && m.pt_y == 91);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP && m.pt_x == 122 && m.pt_y == 91);
+
+    /* SetCursorPos moves the same cursor; the next delta continues from it. */
+    ra2_input_set_cursor_pos(300, 200);
+    ra2_input_mouse_move_relative(5.0f, 5.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 305 && cy == 205);
+    drain_input_queue();
+
+    /* Finger touch still moves the cursor while locked; deltas follow it. */
+    ra2_touch_event_t tb = { 7, RA2_TOUCH_BEGAN, 400.0f, 300.0f, 10 };
+    ra2_touch_event_t te = { 7, RA2_TOUCH_ENDED, 400.0f, 300.0f, 60 };
+    ra2_input_touch_event(&tb);
+    ra2_input_touch_event(&te);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 400 && cy == 300);
+    ra2_input_mouse_move_relative(-3.0f, 2.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 397 && cy == 302);
+    drain_input_queue();
+
+    /* Clamped to the screen. */
+    ra2_input_mouse_move_relative(5000.0f, 5000.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 799 && cy == 599);
+    ra2_input_mouse_move_relative(-5000.0f, -5000.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 0 && cy == 0);
+    ra2_input_mouse_move_relative(10.0f, 10.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 10 && cy == 10);
+    drain_input_queue();
+
+    /* Unlock: absolute positions apply again, relative deltas do not. */
+    ra2_input_set_pointer_locked(false);
+    ra2_input_mouse_move_relative(30.0f, 30.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 10 && cy == 10);
+    ra2_input_mouse_move(640.0f, 480.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 640 && cy == 480);
+    ra2_input_mouse_button(0, true, 650.0f, 470.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 650 && cy == 470);
+    ra2_input_mouse_button(0, false, 650.0f, 470.0f);
+    drain_input_queue();
+
+    /* Letterboxed viewport with zoom: relative deltas are in screen points. */
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp2 = { 1000.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp2);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_input_set_pointer_locked(true);
+    ra2_input_set_cursor_pos(400, 300);
+    ra2_input_mouse_move_relative(0.0f, 0.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 400 && cy == 300);
+    /* 1000x600 screen, 800x600 game -> scale 1, 100 pt bars left/right. */
+    ra2_input_mouse_move_relative(40.0f, -20.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 440 && cy == 280);
+    ra2_input_set_pointer_locked(false);
+
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -691,6 +829,7 @@ int main(void) {
     RUN_TEST(test_audio_mixing_resampling_and_clamping);
     RUN_TEST(test_audio_one_shot_and_transport);
     RUN_TEST(test_input_touch_keyboard_and_peek);
+    RUN_TEST(test_input_pointer_lock_single_source);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;

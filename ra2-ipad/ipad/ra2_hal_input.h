@@ -128,6 +128,20 @@ void ra2_input_mouse_button(uint8_t button, bool down, float screen_x, float scr
 void ra2_input_mouse_wheel(int32_t delta, float screen_x, float screen_y);
 void ra2_input_set_app_active(bool active);
 
+/* Pointer lock (iPadOS prefersPointerLocked). While locked the HAL cursor is the
+ * only pointer state: GCMouse relative deltas are accumulated here, and absolute
+ * mouse positions coming from UIKit (hover, indirect-pointer touches, their
+ * button and wheel events) are ignored so they cannot fight the relative cursor.
+ * Finger touches still move the cursor. Buttons and wheel while locked act at
+ * the current HAL cursor. SetCursorPos updates the same cursor, so the next
+ * relative delta continues from the position the game set. */
+void ra2_input_set_pointer_locked(bool locked);
+bool ra2_input_get_pointer_locked(void);
+/* dx/dy in screen points, +x right, +y down. Ignored while unlocked. */
+void ra2_input_mouse_move_relative(float dx, float dy);
+/* Button event at the current HAL cursor (no coordinate change). */
+void ra2_input_mouse_button_at_cursor(uint8_t button, bool down);
+
 #ifdef __cplusplus
 }
 #endif
