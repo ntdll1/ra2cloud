@@ -77,6 +77,8 @@ int  ra2_video_present(void);
 
 /* Register optional push callback fired on every ra2_video_present(). */
 void ra2_video_set_present_callback(ra2_video_present_cb cb, void *user_data);
+/* Read back the currently registered present callback (NULL if none). */
+void ra2_video_get_present_callback(ra2_video_present_cb *out_cb, void **out_user_data);
 
 /* Pull API for Metal MTKView draw(in:): pair every acquire with release.
  * Frames presented while a frame is held are coalesced; the latest one is

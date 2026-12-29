@@ -3,14 +3,15 @@
 #include "win32_shim.h"
 #include "com_hle.h"
 #include "iat_table.h"
+#include "ra2_aot_internal.h"
 #include <stdio.h>
-#include <stdlib.h>
 
 typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;
 extern const ra2_fn_entry_t ra2_fn_table[];
 extern const size_t ra2_fn_table_count;
 
 jmp_buf ra2_halt_jmp;
+static void ra2_halt_common(CPU *c);
 int ra2_halt_jmp_valid = 0;
 
 /* Open-addressed hash table: 65536 slots for ~25k functions (O(1) lookup) */
@@ -58,20 +59,53 @@ static inline lifted_fn_t lookup_fn(uint32_t va) {
     return NULL;
 }
 
+static CPU *g_run_cpu = NULL;
+void ra2_halt_set_cpu(CPU *c) { g_run_cpu = c; }
+
 void ra2_halt(CPU *c, uint32_t code, const char *reason) {
-    c->halted = 1;
-    c->exit_code = code;
+    if (!c) c = g_run_cpu;
+    if (c) { c->halted = 1; c->exit_code = code; }
     if (reason) {
         fprintf(stderr, "[HALT] %s (code=0x%08x, calls=%llu, iat=%llu)\n",
                 reason, code,
-                (unsigned long long)c->call_count,
-                (unsigned long long)c->iat_count);
+                c ? (unsigned long long)c->call_count : 0ULL,
+                c ? (unsigned long long)c->iat_count : 0ULL);
+    }
+    ra2_halt_is_fatal = 0;
+    ra2_halt_common(c);
+}
+
+int ra2_halt_is_fatal = 0;
+
+/* Fatal guest error (unmapped target, cold opcode, unimplemented import...).
+ * Ends ra2_aot_run() with RA2_AOT_ERR_GUEST_FATAL instead of exiting. */
+void ra2_halt_fatal_error(CPU *c, uint32_t code, const char *reason) {
+    if (!c) c = g_run_cpu;
+    if (c) { c->halted = 1; c->exit_code = code; }
+    if (reason) {
+        fprintf(stderr, "[HALT] %s (code=0x%08x, calls=%llu, iat=%llu)\n",
+                reason, code,
+                c ? (unsigned long long)c->call_count : 0ULL,
+                c ? (unsigned long long)c->iat_count : 0ULL);
+    }
+    ra2_halt_is_fatal = 1;
+    ra2_halt_common(c);
+}
+
+/* Return to ra2_aot_run(). If the halt happened on a guest coroutine stack or
+ * the scheduler stack, first switch back to the host stack, then longjmp. */
+static void ra2_halt_common(CPU *c) {
+    (void)c;
+    if (ra2_threads_off_host_stack()) {
+        ra2_threads_switch_to_host();
+        /* not reached */
     }
     if (ra2_halt_jmp_valid) {
         longjmp(ra2_halt_jmp, 1);
     }
-    exit((int)code);
+    /* No run in progress: nothing to return to; leave the halt flag set. */
 }
+
 
 static void dump_bytes(const CPU *c, uint32_t va) {
     fprintf(stderr, "  bytes @ 0x%08x:", va);
@@ -111,7 +145,7 @@ void ra2_dispatch_call(CPU *c, uint32_t target_va) {
         uint32_t ret_va = mem_r32(c, c->esp);
         fprintf(stderr, "[UNMAPPED CALL] target=0x%08x caller_ret=0x%08x\n", target_va, ret_va);
         dump_bytes(c, target_va);
-        ra2_halt(c, 0xDEAD0002u, "unmapped call target");
+        ra2_halt_fatal_error(c, 0xDEAD0002u, "unmapped call target");
         return;
     }
     c->eip = target_va;
@@ -142,7 +176,7 @@ void ra2_dispatch_jmp(CPU *c, uint32_t target_va) {
         uint32_t ret_va = mem_r32(c, c->esp);
         fprintf(stderr, "[UNMAPPED JMP] target=0x%08x top_of_stack=0x%08x\n", target_va, ret_va);
         dump_bytes(c, target_va);
-        ra2_halt(c, 0xDEAD0003u, "unmapped jmp target");
+        ra2_halt_fatal_error(c, 0xDEAD0003u, "unmapped jmp target");
         return;
     }
     c->eip = target_va;
@@ -178,5 +212,5 @@ void ra2_exec_cold(CPU *c, uint32_t insn_va) {
     }
     fprintf(stderr, "[COLD OPCODE] unlifted insn @ 0x%08x\n", insn_va);
     dump_bytes(c, insn_va);
-    ra2_halt(c, 0xDEAD0001u, "unlifted cold opcode");
+    ra2_halt_fatal_error(c, 0xDEAD0001u, "unlifted cold opcode");
 }

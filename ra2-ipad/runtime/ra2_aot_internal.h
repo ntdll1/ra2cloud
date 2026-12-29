@@ -1,0 +1,30 @@
+#ifndef RA2_AOT_INTERNAL_H
+#define RA2_AOT_INTERNAL_H
+#include <stdint.h>
+#include "cpu_state.h"
+
+/* Stop request shared by ra2_aot_run, the scheduler and the HLE yield points. */
+int  ra2_aot_stop_requested(void);
+int32_t ra2_aot_stop_code(void);
+
+/* Check the stop flag at a cooperative yield point; if set, end the run with
+ * the requested exit code (normal guest exit, not fatal). */
+void ra2_aot_check_stop(void);
+
+/* End the run from the scheduler (main thread finished / deadlock). */
+void ra2_aot_scheduler_exit(uint32_t code, int fatal, const char *reason);
+
+/* Non-zero while a guest coroutine or the scheduler stack is executing. */
+int  ra2_threads_off_host_stack(void);
+/* Switch from a coroutine/scheduler stack back to the host (run) stack.
+ * Only valid when ra2_threads_off_host_stack(). */
+void ra2_threads_switch_to_host(void);
+/* Release coroutine stacks (called by ra2_aot_run before returning). */
+void ra2_threads_shutdown(void);
+
+/* Close guest file/find handles left open at the end of a run. */
+void win32_close_all_handles(void);
+
+void ra2_halt_set_cpu(CPU *c);
+
+#endif

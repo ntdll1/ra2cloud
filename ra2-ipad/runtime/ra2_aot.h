@@ -2,7 +2,7 @@
 #define RA2_AOT_H
 
 /*
- * RA2 AOT 库入口 —— 接口草案，待 ra2-aot 确认。
+ * RA2 AOT 库入口（ra2-aot 实现）。
  *
  * 调用约定：
  *  - 宿主先调用 ra2_hal_init()，再在一条专用线程（栈 >= 8 MB）上阻塞调用

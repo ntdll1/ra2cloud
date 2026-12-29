@@ -501,6 +501,19 @@ int ra2_video_present(void) {
     return 0;
 }
 
+void ra2_video_get_present_callback(ra2_video_present_cb *out_cb, void **out_user_data) {
+    ra2_video_present_cb cb = NULL;
+    void *ud = NULL;
+    if (g_vid.mutex_ready) {
+        pthread_mutex_lock(&g_vid.lock);
+        cb = g_vid.present_cb;
+        ud = g_vid.present_user_data;
+        pthread_mutex_unlock(&g_vid.lock);
+    }
+    if (out_cb) *out_cb = cb;
+    if (out_user_data) *out_user_data = ud;
+}
+
 void ra2_video_set_present_callback(ra2_video_present_cb cb, void *user_data) {
     if (!g_vid.mutex_ready) {
         return;
