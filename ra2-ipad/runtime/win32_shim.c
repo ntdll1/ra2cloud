@@ -1452,7 +1452,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 1, 1u);
             return;
         }
-        if (strcmp(sym, "FlsGetValue") == 0) {
+        if (strcmp(sym, "FlsGetValue") == 0 || strcmp(sym, "FlsGetValue2") == 0) {
             uint32_t idx = arg(c, 1);
             stdcall_ret(c, 1, (idx < MAX_TLS) ? (*ra2_thread_tls(idx)) : 0u);
             return;
@@ -2437,6 +2437,13 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "OleInitialize") == 0 || strcmp(sym, "CoInitialize") == 0) { stdcall_ret(c, 1, 0u); return; }
         if (strcmp(sym, "OleUninitialize") == 0 || strcmp(sym, "CoUninitialize") == 0) { stdcall_ret(c, 0, 0u); return; }
         if (strcmp(sym, "OleRun") == 0) { stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "CoDisconnectObject") == 0) { stdcall_ret(c, 2, 0u); return; }
+        if (strcmp(sym, "CoRevokeClassObject") == 0) {
+            uint32_t cookie = arg(c, 1);
+            if (cookie >= 1u && cookie <= g_com_reg_count) g_com_classes[cookie - 1u].used = 0;
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
         if (strcmp(sym, "CoCreateInstance") == 0) {
             uint32_t clsid_va = arg(c, 1), outer_va = arg(c, 2), riid_va = arg(c, 4), ppv = arg(c, 5);
             static const uint8_t clsid_bf[16] = {
@@ -2520,6 +2527,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             return;
         }
         if (strcmp(sym, "ord#33") == 0 || strcmp(sym, "RegisterTypeLib") == 0) { stdcall_ret(c, 3, 0u); return; }
+        if (strcmp(sym, "ord#34") == 0 || strcmp(sym, "RevokeActiveObject") == 0) { stdcall_ret(c, 2, 0u); return; }
         if (strcmp(sym, "ord#6") == 0 || strcmp(sym, "SysFreeString") == 0) { stdcall_ret(c, 1, 0u); return; }
     }
     if (strcasecmp(dll, "EDRAW.dll") == 0 || strcasecmp(dll, "DDRAW.dll") == 0) {
