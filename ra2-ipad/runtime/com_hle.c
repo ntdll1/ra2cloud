@@ -863,7 +863,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
     }
 
     fprintf(stderr, "[UNHANDLED COM] thunk=0x%08x mid=%u self=0x%08x\n", thunk_va, mid, self);
-    ra2_halt(c, 0xDEAD0008u, "unhandled COM method");
+    ra2_halt_fatal_error(c, 0xDEAD0008u, "unhandled COM method");
 }
 
 void com_hle_print_stats(void) {

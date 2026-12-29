@@ -4,6 +4,7 @@
 #include "ra2_log.h"
 #include "mem.h"
 #include "win32_shim.h"
+#include "ra2_aot_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,6 +97,8 @@ static uint32_t  g_next_tid = 0x1008u;
 static uint32_t  g_stack_alloc = 0x70000000u;
 static int       g_rr = 0;
 uint64_t ra2_thread_switch_count = 0;
+static int g_in_scheduler = 0;     /* executing on the scheduler stack */
+static int g_host_jump_pending = 0; /* halt requested from a non-host stack */
 
 int ra2_threads_log_enabled(void) {
     return (ra2_log_mask & RA2_LOG_THREAD) != 0;
@@ -281,7 +284,11 @@ static int pick_next(void) {
 
 static void scheduler_loop(void *arg) {
     (void)arg;
+    g_in_scheduler = 1;
     for (;;) {
+        if (ra2_aot_stop_requested()) {
+            ra2_aot_scheduler_exit((uint32_t)ra2_aot_stop_code(), 0, "stop requested");
+        }
         uint64_t now = now_ns();
         wake_due(now);
         int next = pick_next();
@@ -302,10 +309,15 @@ static void scheduler_loop(void *arg) {
             }
             if (main_done) {
                 fprintf(stderr, "[THREAD] main thread finished\n");
-                exit(0);
+                ra2_aot_scheduler_exit(0u, 0, "main thread finished");
             }
             if (any_deadline) {
-                if (earliest > now) host_sleep_ns(earliest - now);
+                if (earliest > now) {
+                    uint64_t d = earliest - now;
+                    /* Wake periodically so a stop request from another thread is seen. */
+                    if (d > 10000000ull) d = 10000000ull;
+                    host_sleep_ns(d);
+                }
                 continue;
             }
             fprintf(stderr, "[THREAD] deadlock: no runnable guest thread (waiting=%d)\n", any_wait_forever);
@@ -315,20 +327,66 @@ static void scheduler_loop(void *arg) {
                             i, g_th[i].tid, g_th[i].state, g_th[i].entry, g_th[i].cpu.eip,
                             g_th[i].wait_count, g_th[i].cs_wait);
             }
-            exit(3);
+            ra2_aot_scheduler_exit(3u, 1, "deadlock: no runnable guest thread");
         }
         g_rr = next;
         g_cur = next;
         ra2_thread_switch_count++;
+        g_in_scheduler = 0;
         ra2_ctx_switch(&g_sched_ctx, &g_th[next].ctx);
+        g_in_scheduler = 1;
     }
 }
 
 /* Leave the current thread (its state already updated) and let the scheduler run. */
+static void host_resume_check(void) {
+    /* Back on the host stack (main guest thread context). If a halt was raised
+     * on another stack, finish it here with longjmp back into ra2_aot_run(). */
+    if (g_host_jump_pending) {
+        g_host_jump_pending = 0;
+        if (ra2_halt_jmp_valid) longjmp(ra2_halt_jmp, 1);
+    }
+}
+
 static void switch_to_scheduler(void) {
     gthread_t *self = &g_th[g_cur];
     self->switches++;
     ra2_ctx_switch(&self->ctx, &g_sched_ctx);
+    if (g_cur == 0) host_resume_check();
+}
+
+int ra2_threads_off_host_stack(void) {
+    if (!g_sched_ready) return 0;
+    return g_in_scheduler || g_cur != 0;
+}
+
+void ra2_threads_switch_to_host(void) {
+    g_host_jump_pending = 1;
+    if (g_in_scheduler) {
+        g_in_scheduler = 0;
+        g_cur = 0;
+        ra2_ctx_switch(&g_sched_ctx, &g_th[0].ctx);
+    } else {
+        gthread_t *self = &g_th[g_cur];
+        g_cur = 0;
+        ra2_ctx_switch(&self->ctx, &g_th[0].ctx);
+    }
+    /* not reached */
+    for (;;) {}
+}
+
+void ra2_threads_shutdown(void) {
+    for (int i = 0; i < MAX_GTHREADS; i++) {
+        free(g_th[i].host_stack);
+        g_th[i].host_stack = NULL;
+        g_th[i].state = TH_FREE;
+    }
+    free(g_sched_stack);
+    g_sched_stack = NULL;
+    g_sched_ready = 0;
+    g_in_scheduler = 0;
+    g_host_jump_pending = 0;
+    g_cur = 0;
 }
 
 static int any_other_runnable(void) {
@@ -370,6 +428,8 @@ void ra2_threads_init(CPU *main_cpu) {
     if (!g_sched_stack) g_sched_stack = malloc(HOST_STACK_BYTES);
     ra2_ctx_init(&g_sched_ctx, g_sched_stack, HOST_STACK_BYTES, scheduler_loop, NULL);
     g_sched_ready = 1;
+    g_in_scheduler = 0;
+    g_host_jump_pending = 0;
 }
 
 CPU *ra2_threads_main_cpu(void) {
@@ -401,6 +461,7 @@ uint32_t ra2_thread_current_handle(void) { return 0xFFFFFFFEu; }
 /* ---------------- public scheduling points ---------------- */
 
 void ra2_thread_yield(void) {
+    ra2_aot_check_stop();
     if (!g_sched_ready) return;
     wake_due(now_ns());
     if (!any_other_runnable()) return;
@@ -409,6 +470,7 @@ void ra2_thread_yield(void) {
 }
 
 void ra2_thread_sleep(uint32_t ms) {
+    ra2_aot_check_stop();
     if (!g_sched_ready) return;
     gthread_t *self = &g_th[g_cur];
     if (ms == 0) {
@@ -616,6 +678,7 @@ int ra2_kobj_release_semaphore(uint32_t h, int count, int32_t *prev) {
 }
 
 uint32_t ra2_kobj_wait(uint32_t count, const uint32_t *handles, int wait_all, uint32_t timeout_ms) {
+    ra2_aot_check_stop();
     gthread_t *self = &g_th[g_cur];
     if (count == 0 || count > MAX_WAIT_HANDLES) return WAIT_FAILED_;
     /* Unknown handles (legacy fake handles, process handles) keep the old

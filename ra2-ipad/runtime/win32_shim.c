@@ -5,6 +5,8 @@
 #include "iat_table.h"
 #include "com_hle.h"
 #include "guest_threads.h"
+#include "ra2_fs.h"
+#include "ra2_aot_internal.h"
 #include "../ipad/ra2_hal.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -235,7 +237,7 @@ static uint32_t g_cmdline_a_va = 0;
 static uint32_t g_cmdline_w_va = 0;
 static uint32_t g_env_a_va = 0;
 static uint32_t g_env_w_va = 0;
-static char g_exe_path[260] = "C:\\HTRA2Game\\gamemd-baked.exe";
+static char g_exe_path[260] = "C:\\HTRA2Game\\gamemd-spawn.exe";
 #define g_last_error (*ra2_thread_last_error())
 static uint32_t g_wndproc_va = 0;
 
@@ -272,9 +274,36 @@ static guest_file_t g_files[MAX_FILES];
 typedef struct {
     int used;
     DIR *dir;
+    DIR *dir2;          /* overlay: game_dir listing after user_dir listing */
     char dir_path[512];
+    char dir2_path[512];
     char pattern[256];
 } guest_find_t;
+
+static int find_next_match(guest_find_t *gf, char *out_name, size_t out_sz);
+static int find_next_match_dir2(guest_find_t *gf, char *out_name, size_t out_sz);
+
+/* Next match across the primary dir and, for the overlay, the game_dir listing
+ * (entries already present in the primary dir are skipped there). */
+static int find_next_any(guest_find_t *gf, char *out_name, size_t out_sz) {
+    if (gf->dir && find_next_match(gf, out_name, out_sz)) return 1;
+    if (!gf->dir2) return 0;
+    while (find_next_match_dir2(gf, out_name, out_sz)) {
+        char probe[1200];
+        struct stat st;
+        snprintf(probe, sizeof(probe), "%s/%s", gf->dir_path, out_name);
+        if (stat(probe, &st) == 0) continue; /* shadowed by user_dir */
+        return 1;
+    }
+    return 0;
+}
+
+static void find_close_dirs(guest_find_t *gf) {
+    if (gf->dir) closedir(gf->dir);
+    if (gf->dir2) closedir(gf->dir2);
+    gf->dir = NULL;
+    gf->dir2 = NULL;
+}
 static guest_find_t g_finds[MAX_FINDS];
 
 /* Dynamic GetProcAddress stubs */
@@ -396,69 +425,29 @@ static uint32_t guest_heap_realloc(CPU *c, uint32_t ptr, uint32_t new_size, int 
     return nptr;
 }
 
-/* Windows path -> Linux relative/case-insensitive path resolver */
+/* Windows path -> host path resolver (read overlay: user_dir first, then game_dir). */
 static void normalize_win_path(const char *win_path, char *out, size_t out_sz) {
-    const char *p = win_path;
-    /* Strip drive letter like C:HTRA2Game or C: */
-    if (isalpha((unsigned char)p[0]) && p[1] == ':') {
-        p += 2;
-        while (*p == '\\' || *p == '/') p++;
-        if (strncasecmp(p, "HTRA2Game", 9) == 0 && (p[9] == '\\' || p[9] == '/' || p[9] == '\0')) {
-            p += 9;
-            while (*p == '\\' || *p == '/') p++;
-        }
-    }
-    while (p[0] == '.' && (p[1] == '\\' || p[1] == '/')) p += 2;
+    ra2_fs_resolve_read(win_path, out, out_sz);
+}
 
-    char tmp[512];
-    size_t j = 0;
-    for (; *p && j + 1 < sizeof(tmp); p++) {
-        tmp[j++] = (*p == '\\') ? '/' : *p;
-    }
-    tmp[j] = '\0';
-    if (tmp[0] == '\0') {
-        strncpy(out, ".", out_sz - 1);
-        out[out_sz - 1] = '\0';
-        return;
-    }
-
-    /* If exact path exists, use it */
-    struct stat st;
-    if (stat(tmp, &st) == 0) {
-        strncpy(out, tmp, out_sz - 1);
-        out[out_sz - 1] = '\0';
-        return;
-    }
-
-    /* Case-insensitive single-directory lookup */
-    char dir_part[512] = ".";
-    const char *base_part = tmp;
-    char *slash = strrchr(tmp, '/');
+/* Split a guest wildcard path into directory + pattern, resolve the directory
+ * through the overlay (primary = user_dir copy if present, alt = game_dir copy). */
+static void resolve_find_dir(const char *wpat, char *dir_primary, size_t psz,
+                             char *dir_alt, size_t asz, char *base_pat, size_t bsz) {
+    char rel[1024];
+    ra2_fs_guest_rel(wpat, rel, sizeof(rel));
+    char dir_rel[1024] = ".";
+    const char *base = rel;
+    char *slash = strrchr(rel, '/');
     if (slash) {
-        size_t dlen = (size_t)(slash - tmp);
-        if (dlen < sizeof(dir_part)) {
-            memcpy(dir_part, tmp, dlen);
-            dir_part[dlen] = '\0';
-        }
-        base_part = slash + 1;
+        size_t dlen = (size_t)(slash - rel);
+        if (dlen == 0) dlen = 1; /* root */
+        memcpy(dir_rel, rel, dlen);
+        dir_rel[dlen] = 0;
+        base = slash + 1;
     }
-    DIR *d = opendir(dir_part);
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (strcasecmp(ent->d_name, base_part) == 0) {
-                if (strcmp(dir_part, ".") == 0)
-                    snprintf(out, out_sz, "%s", ent->d_name);
-                else
-                    snprintf(out, out_sz, "%s/%s", dir_part, ent->d_name);
-                closedir(d);
-                return;
-            }
-        }
-        closedir(d);
-    }
-    strncpy(out, tmp, out_sz - 1);
-    out[out_sz - 1] = '\0';
+    snprintf(base_pat, bsz, "%s", base);
+    ra2_fs_resolve_dir(dir_rel, dir_primary, psz, dir_alt, asz);
 }
 
 /* stdcall return helpers */
@@ -498,6 +487,19 @@ static void fill_find_data(CPU *c, uint32_t out_va, const char *dir_path, const 
 static int find_next_match(guest_find_t *gf, char *out_name, size_t out_sz) {
     struct dirent *ent;
     while ((ent = readdir(gf->dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (fnmatch(gf->pattern, ent->d_name, FNM_CASEFOLD) == 0) {
+            strncpy(out_name, ent->d_name, out_sz - 1);
+            out_name[out_sz - 1] = '\0';
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int find_next_match_dir2(guest_find_t *gf, char *out_name, size_t out_sz) {
+    struct dirent *ent;
+    while ((ent = readdir(gf->dir2)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         if (fnmatch(gf->pattern, ent->d_name, FNM_CASEFOLD) == 0) {
             strncpy(out_name, ent->d_name, out_sz - 1);
@@ -960,39 +962,43 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             return;
         }
         if (strcmp(sym, "FindFirstFileExW") == 0) {
-            char path[1024], norm[512], dir_part[512] = ".";
+            char path[1024], dir_part[1024], dir_alt[1024], base_buf[512];
             uint32_t out = arg(c, 3), res = 0xFFFFFFFFu;
             guest_wide_to_narrow(c, arg(c, 1), path, sizeof(path));
-            normalize_win_path(path, norm, sizeof(norm));
-            const char *base_pat = norm;
-            char *slash = strrchr(norm, '/');
-            if (slash) {
-                size_t dlen = (size_t)(slash - norm);
-                memcpy(dir_part, norm, dlen);
-                dir_part[dlen] = 0;
-                base_pat = slash + 1;
-            }
+            resolve_find_dir(path, dir_part, sizeof(dir_part), dir_alt, sizeof(dir_alt), base_buf, sizeof(base_buf));
+            const char *base_pat = base_buf;
             DIR *d = out ? opendir(dir_part) : NULL;
+            DIR *d2 = NULL;
+            if (out && dir_alt[0]) {
+                d2 = opendir(dir_alt);
+                if (!d && d2) { d = d2; d2 = NULL; snprintf(dir_part, sizeof(dir_part), "%s", dir_alt); dir_alt[0] = 0; }
+            }
             g_last_error = 2u;
             if (d) {
                 for (uint32_t i = 0; i < MAX_FINDS; i++) {
                     if (!g_finds[i].used) {
                         g_finds[i].used = 1;
                         g_finds[i].dir = d;
+                        g_finds[i].dir2 = d2;
+                        d2 = NULL;
                         snprintf(g_finds[i].dir_path, sizeof(g_finds[i].dir_path), "%s", dir_part);
+                        snprintf(g_finds[i].dir2_path, sizeof(g_finds[i].dir2_path), "%s", dir_alt);
                         snprintf(g_finds[i].pattern, sizeof(g_finds[i].pattern), "%s", strcmp(base_pat, "*.*") == 0 ? "*" : base_pat);
                         char matched[260];
-                        if (find_next_match(&g_finds[i], matched, sizeof(matched))) {
+                        if (find_next_any(&g_finds[i], matched, sizeof(matched))) {
                             fill_find_data_w(c, out, dir_part, matched);
                             res = 0x00020000u + i;
                             g_last_error = 0;
                         } else {
+                            find_close_dirs(&g_finds[i]);
                             g_finds[i].used = 0;
                         }
                         break;
                     }
                 }
-                if (res == 0xFFFFFFFFu) closedir(d);
+                if (res == 0xFFFFFFFFu) { closedir(d); if (d2) closedir(d2); }
+            } else if (d2) {
+                closedir(d2);
             }
             stdcall_ret(c, 6, res);
             return;
@@ -1001,7 +1007,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t h = arg(c, 1), out = arg(c, 2), ok = 0;
             char matched[260];
             if (out && h >= 0x00020000u && h < 0x00020000u + MAX_FINDS && g_finds[h - 0x00020000u].used &&
-                find_next_match(&g_finds[h - 0x00020000u], matched, sizeof(matched))) {
+                find_next_any(&g_finds[h - 0x00020000u], matched, sizeof(matched))) {
                 fill_find_data_w(c, out, g_finds[h - 0x00020000u].dir_path, matched);
                 ok = 1;
             } else {
@@ -1790,12 +1796,20 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t access = arg(c, 2);
             uint32_t disp = arg(c, 5);
             const char *wpath = (const char *)(c->mem + path_va);
-            char lpath[512];
-            normalize_win_path(wpath, lpath, sizeof(lpath));
+            char lpath[1024];
 
             int oflags = 0;
             int want_r = (access & 0x80000000u) != 0;
             int want_w = (access & 0x40000000u) != 0;
+            int creates = (disp == 1 || disp == 2 || disp == 4);
+            /* Writes (write access, CREATE_NEW/CREATE_ALWAYS/OPEN_ALWAYS,
+             * TRUNCATE_EXISTING) always land in user_dir. */
+            if (want_w || creates || disp == 5) {
+                int copy_up = (disp == 3 || disp == 4 || disp == 5);
+                ra2_fs_resolve_write(wpath, copy_up, lpath, sizeof(lpath));
+            } else {
+                normalize_win_path(wpath, lpath, sizeof(lpath));
+            }
             if (want_r && want_w) oflags = O_RDWR;
             else if (want_w) oflags = O_WRONLY;
             else oflags = O_RDONLY;
@@ -1916,31 +1930,29 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "FindFirstFileA") == 0) {
             uint32_t pat_va = arg(c, 1), out_va = arg(c, 2);
             const char *wpat = (const char *)(c->mem + pat_va);
-            char norm[512];
-            normalize_win_path(wpat, norm, sizeof(norm));
-            char dir_part[512] = ".";
-            const char *base_pat = norm;
-            char *slash = strrchr(norm, '/');
-            if (slash) {
-                size_t dlen = (size_t)(slash - norm);
-                if (dlen < sizeof(dir_part)) { memcpy(dir_part, norm, dlen); dir_part[dlen] = 0; }
-                base_pat = slash + 1;
-            }
+            char dir_part[1024], dir_alt[1024], base_buf[512];
+            resolve_find_dir(wpat, dir_part, sizeof(dir_part), dir_alt, sizeof(dir_alt), base_buf, sizeof(base_buf));
+            const char *base_pat = base_buf;
             DIR *d = opendir(dir_part);
+            DIR *d2 = dir_alt[0] ? opendir(dir_alt) : NULL;
+            if (!d && d2) { d = d2; d2 = NULL; snprintf(dir_part, sizeof(dir_part), "%s", dir_alt); }
             if (!d) { g_last_error = 2u; stdcall_ret(c, 2, 0xFFFFFFFFu); return; }
             for (uint32_t i = 0; i < MAX_FINDS; i++) {
                 if (!g_finds[i].used) {
                     g_finds[i].used = 1;
                     g_finds[i].dir = d;
+                    g_finds[i].dir2 = d2;
+                    d2 = NULL;
                     snprintf(g_finds[i].dir_path, sizeof(g_finds[i].dir_path), "%s", dir_part);
+                    snprintf(g_finds[i].dir2_path, sizeof(g_finds[i].dir2_path), "%s", dir_alt);
                     snprintf(g_finds[i].pattern, sizeof(g_finds[i].pattern), "%s", base_pat);
                     char matched[260];
-                    if (find_next_match(&g_finds[i], matched, sizeof(matched))) {
+                    if (find_next_any(&g_finds[i], matched, sizeof(matched))) {
                         fill_find_data(c, out_va, dir_part, matched);
                         stdcall_ret(c, 2, 0x00020000u + i);
                         return;
                     }
-                    closedir(d);
+                    find_close_dirs(&g_finds[i]);
                     g_finds[i].used = 0;
                     g_last_error = 2u;
                     stdcall_ret(c, 2, 0xFFFFFFFFu);
@@ -1948,6 +1960,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                 }
             }
             closedir(d);
+            if (d2) closedir(d2);
             stdcall_ret(c, 2, 0xFFFFFFFFu);
             return;
         }
@@ -1956,7 +1969,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             if (h >= 0x00020000u && h < 0x00020000u + MAX_FINDS && g_finds[h - 0x00020000u].used) {
                 guest_find_t *gf = &g_finds[h - 0x00020000u];
                 char matched[260];
-                if (find_next_match(gf, matched, sizeof(matched))) {
+                if (find_next_any(gf, matched, sizeof(matched))) {
                     fill_find_data(c, out_va, gf->dir_path, matched);
                     stdcall_ret(c, 2, 1u);
                     return;
@@ -1969,7 +1982,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "FindClose") == 0) {
             uint32_t h = arg(c, 1);
             if (h >= 0x00020000u && h < 0x00020000u + MAX_FINDS && g_finds[h - 0x00020000u].used) {
-                closedir(g_finds[h - 0x00020000u].dir);
+                find_close_dirs(&g_finds[h - 0x00020000u]);
                 g_finds[h - 0x00020000u].used = 0;
             }
             stdcall_ret(c, 1, 1u);
@@ -2017,8 +2030,33 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 4, len);
             return;
         }
-        if (strcmp(sym, "DeleteFileA") == 0) { stdcall_ret(c, 1, 1u); return; }
-        if (strcmp(sym, "CreateDirectoryA") == 0) { stdcall_ret(c, 2, 1u); return; }
+        if (strcmp(sym, "DeleteFileA") == 0) {
+            /* Deletes only affect user_dir; game_dir stays read-only. */
+            char lpath[1024];
+            ra2_fs_resolve_write((const char *)(c->mem + arg(c, 1)), 0, lpath, sizeof(lpath));
+            if (unlink(lpath) == 0) { stdcall_ret(c, 1, 1u); return; }
+            if (!ra2_fs_overlay_active() || (errno != ENOENT && errno != ENOTDIR)) {
+                g_last_error = 2u;
+                stdcall_ret(c, 1, 0u);
+                return;
+            }
+            /* Not present in user_dir: a game_dir file cannot be deleted. */
+            char rpath[1024];
+            normalize_win_path((const char *)(c->mem + arg(c, 1)), rpath, sizeof(rpath));
+            struct stat st;
+            if (stat(rpath, &st) == 0) g_last_error = 5u; /* ERROR_ACCESS_DENIED */
+            else g_last_error = 2u;
+            stdcall_ret(c, 1, 0u);
+            return;
+        }
+        if (strcmp(sym, "CreateDirectoryA") == 0) {
+            char lpath[1024];
+            ra2_fs_resolve_write((const char *)(c->mem + arg(c, 1)), 0, lpath, sizeof(lpath));
+            if (mkdir(lpath, 0755) == 0) { stdcall_ret(c, 2, 1u); return; }
+            g_last_error = (errno == EEXIST) ? 183u : 3u;
+            stdcall_ret(c, 2, 0u);
+            return;
+        }
         if (strcmp(sym, "OutputDebugStringA") == 0) {
             uint32_t p = arg(c, 1);
             if (p) fprintf(stderr, "[DebugString] %s", (const char *)(c->mem + p));
@@ -2834,12 +2872,12 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
     /* Unimplemented IAT symbol: halt cleanly with diagnostics */
     fprintf(stderr, "[UNIMPLEMENTED IAT] %s!%s (ret=0x%08x, a1=0x%08x, a2=0x%08x, a3=0x%08x, a4=0x%08x)\n",
             dll, sym, mem_r32(c, c->esp), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
-    ra2_halt(c, 0xDEAD0004u, "unimplemented Win32 IAT");
+    ra2_halt_fatal_error(c, 0xDEAD0004u, "unimplemented Win32 IAT");
 }
 
 void win32_call_iat_index(CPU *c, uint32_t idx) {
     if (idx >= ra2_iat_table_count) {
-        ra2_halt(c, 0xDEAD0005u, "IAT index out of range");
+        ra2_halt_fatal_error(c, 0xDEAD0005u, "IAT index out of range");
         return;
     }
     win32_dispatch_named(c, ra2_iat_table[idx].dll, ra2_iat_table[idx].symbol);
@@ -2858,14 +2896,30 @@ void win32_call_iat_slot(CPU *c, uint32_t iat_slot_va) {
         else hi = mid;
     }
     fprintf(stderr, "[UNKNOWN IAT SLOT] 0x%08x\n", iat_slot_va);
-    ra2_halt(c, 0xDEAD0006u, "unknown IAT slot");
+    ra2_halt_fatal_error(c, 0xDEAD0006u, "unknown IAT slot");
 }
 
 void win32_call_proc_stub(CPU *c, uint32_t stub_va) {
     uint32_t idx = (stub_va - 0x7E000000u) >> 2;
     if (idx >= g_proc_count) {
-        ra2_halt(c, 0xDEAD0007u, "proc stub out of range");
+        ra2_halt_fatal_error(c, 0xDEAD0007u, "proc stub out of range");
         return;
     }
     win32_dispatch_named(c, g_procs[idx].dll, g_procs[idx].sym);
+}
+
+
+void win32_close_all_handles(void) {
+    for (uint32_t i = 0; i < MAX_FILES; i++) {
+        if (g_files[i].used) {
+            close(g_files[i].fd);
+            g_files[i].used = 0;
+        }
+    }
+    for (uint32_t i = 0; i < MAX_FINDS; i++) {
+        if (g_finds[i].used) {
+            find_close_dirs(&g_finds[i]);
+            g_finds[i].used = 0;
+        }
+    }
 }

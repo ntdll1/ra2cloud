@@ -10,6 +10,8 @@ extern int ra2_halt_jmp_valid;
 extern int ra2_trace_iat;
 
 void ra2_halt(CPU *c, uint32_t code, const char *reason);
+void ra2_halt_fatal_error(CPU *c, uint32_t code, const char *reason);
+extern int ra2_halt_is_fatal;
 
 /* Dispatch init & hooks */
 void ra2_dispatch_init(void);
