@@ -11,13 +11,23 @@ on:
         options:
           - stub
           - full
+      runner:
+        description: "GitHub macOS runner label"
+        required: true
+        default: "macos-14"
+        type: choice
+        options:
+          - macos-14
+          - macos-15-intel
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: read
 
 jobs:
   build-ios:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-14' }}
     timeout-minutes: 90
     steps:
       - name: Checkout repository
@@ -25,6 +35,7 @@ jobs:
 
       - name: Show Xcode and macOS environment
         run: |
+          uname -m
           sw_vers
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
@@ -74,7 +85,16 @@ jobs:
             fi
           fi
 
-          for url in             http://update.htplat.com/30/PickBox50.7z             http://update.htplat.com/30/pnew39.7z             http://update.htplat.com/33/ares221.7z             http://update.htplat.com/36/cncddraw92.7z             http://update.htplat.com/37/pother58.7z             http://update.htplat.com/42/p4030.7z             http://update.htplat.com/46/InstallMN62.7z             http://update.htplat.com/50/HTEsport.Client17.7z             http://update.htplat.com/50/InstallMN271.7z
+          for url in \
+            http://update.htplat.com/30/PickBox50.7z \
+            http://update.htplat.com/30/pnew39.7z \
+            http://update.htplat.com/33/ares221.7z \
+            http://update.htplat.com/36/cncddraw92.7z \
+            http://update.htplat.com/37/pother58.7z \
+            http://update.htplat.com/42/p4030.7z \
+            http://update.htplat.com/46/InstallMN62.7z \
+            http://update.htplat.com/50/HTEsport.Client17.7z \
+            http://update.htplat.com/50/InstallMN271.7z
           do
             fname="$(basename "$url")"
             download "$url" "$DL_DIR/updates/$fname"
@@ -117,14 +137,40 @@ jobs:
         run: |
           xcodegen generate
 
-      - name: Build for iOS Simulator (unsigned)
+      - name: Build for iOS Simulator (unsigned, arm64 slice)
         run: |
-          xcodebuild             -project ra2-ipad/ipad/app/RA2iPad.xcodeproj             -scheme RA2iPad             -configuration Release             -sdk iphonesimulator             -destination 'generic/platform=iOS Simulator'             -derivedDataPath "$RUNNER_TEMP/dd-sim"             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             CODE_SIGN_IDENTITY=""             CODE_SIGN_ENTITLEMENTS=""             build
+          xcodebuild \
+            -project ra2-ipad/ipad/app/RA2iPad.xcodeproj \
+            -scheme RA2iPad \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd-sim" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
 
       - name: Build for iPadOS device (unsigned) and package IPA
         run: |
           set -euo pipefail
-          xcodebuild             -project ra2-ipad/ipad/app/RA2iPad.xcodeproj             -scheme RA2iPad             -configuration Release             -sdk iphoneos             -destination 'generic/platform=iOS'             -derivedDataPath "$RUNNER_TEMP/dd-ios"             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             CODE_SIGN_IDENTITY=""             CODE_SIGN_ENTITLEMENTS=""             build
+          xcodebuild \
+            -project ra2-ipad/ipad/app/RA2iPad.xcodeproj \
+            -scheme RA2iPad \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd-ios" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
 
           APP_PATH="$RUNNER_TEMP/dd-ios/Build/Products/Release-iphoneos/RA2iPad.app"
           test -d "$APP_PATH"
