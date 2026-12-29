@@ -2,7 +2,7 @@
 # Build RA2AOT.xcframework for ios-arm64 and ios-arm64-simulator.
 # Must run on macOS with Xcode. Does not generate lifted sources.
 #
-#   RA2_LIFTED_DIR      root directory; only aarch64/ shard_*.c and dispatch_table.c are used
+#   RA2_LIFTED_DIR      root directory; aarch64/ C sources if present, otherwise shared root C sources
 #   RA2_BAKED_DIR       baked images; validated only, never embedded in the app
 #   RA2_SOFTFLOAT_SRC   SoftFloat 3e source root
 #   RA2_XCFRAMEWORK_OUT output directory
@@ -21,8 +21,19 @@ IPAD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd "${IPAD_DIR}/.." && pwd)"
 
 LIFTED_ROOT="${RA2_LIFTED_DIR:-/workspace/ra2-build/lifted}"
-# The root contains x86_64 output. iOS uses only the aarch64 subdirectory.
+# Prefer architecture-specific aarch64 C sources when present.
+# ra2-aot normally generates one shared set of C sources in the root and stores
+# only compiled aarch64 objects and libraries in aarch64/.
 LIFTED_SRC="${LIFTED_ROOT%/}/aarch64"
+shopt -s nullglob
+LIFTED_ARM_C=("${LIFTED_SRC}"/shard_*.c)
+shopt -u nullglob
+if [ "${#LIFTED_ARM_C[@]}" -eq 0 ] && [ ! -e "${LIFTED_SRC}/dispatch_table.c" ]; then
+    LIFTED_SRC="${LIFTED_ROOT%/}"
+    echo "Using shared lifted C sources from ${LIFTED_SRC} (no C sources in aarch64/)" >&2
+else
+    echo "Using aarch64 lifted C sources from ${LIFTED_SRC}" >&2
+fi
 BAKED_SRC="${RA2_BAKED_DIR:-/workspace/ra2-build/baked}"
 OUT_DIR="${RA2_XCFRAMEWORK_OUT:-${IPAD_DIR}/app/build-apple}"
 DEPLOYMENT_TARGET="${RA2_IOS_DEPLOYMENT_TARGET:-16.0}"

@@ -68,7 +68,7 @@ cd /workspace/ra2-build/mac-bundle
 sha256sum -c ra2-mac-bundle.tar.sha256
 ```
 
-- `RA2_LIFTED_DIR` 默认 `/workspace/ra2-build/lifted`。该目录顶层是 x86_64 产物，只打包并编译其 `aarch64/` 子目录中的 C 源码和头文件。`RA2_LIFTED_DIR/aarch64` 不存在、为空或缺少 `dispatch_table.c` 时脚本报错，不会回退到 x86_64。
+- `RA2_LIFTED_DIR` 默认 `/workspace/ra2-build/lifted`。打包和构建脚本优先使用 `aarch64/` 中的 C 源码。ra2-aot 当前的布局是两个架构共用顶层的同一套 C 源码，`aarch64/` 只放编译产物（`obj/`、`libra2_lifted.a`）；此时脚本改用顶层的共享 C 源码，并在 tar 中放入 `lifted/aarch64/`。只打包 C 源码和头文件，不打包 `.o` 或 `.a`。所选目录为空或缺少 `dispatch_table.c` 时脚本报错。
 - `RA2_BAKED_DIR` 默认 `/workspace/ra2-build/baked`，打包 `gamemd_baked.bin`、`htesport_baked.bin` 和 `manifest.json`，并按 manifest 校验大小和 SHA-256。
 - `RA2_SOFTFLOAT_SRC` 默认 `ra2-ipad/third_party/softfloat-3e`。只打包源码和构建模板。
 - `RA2_MAC_BUNDLE_DIR` 默认 `/workspace/ra2-build/mac-bundle`。输出 `ra2-mac-bundle.tar` 和 `ra2-mac-bundle.tar.sha256`；tar 内的 `SHA256SUMS` 列出每个文件的校验值。

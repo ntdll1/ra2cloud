@@ -3,7 +3,7 @@
 # The archive contains game-derived data: keep it outside every Git repository.
 #
 # Environment:
-#   RA2_LIFTED_DIR      root directory; only its aarch64/ subdirectory is packed
+#   RA2_LIFTED_DIR      root directory; aarch64/ C sources if present, otherwise shared root C sources
 #   RA2_BAKED_DIR       default /workspace/ra2-build/baked
 #   RA2_SOFTFLOAT_SRC   default ra2-ipad/third_party/softfloat-3e
 #   RA2_MAC_BUNDLE_DIR  default /workspace/ra2-build/mac-bundle
@@ -26,8 +26,19 @@ REPO_DIR="$(cd "${ROOT_DIR}/.." && pwd)"
 command -v python3 >/dev/null 2>&1 || die "python3 is required to resolve paths and validate the baked manifest"
 
 LIFTED_ROOT="${RA2_LIFTED_DIR:-/workspace/ra2-build/lifted}"
-# The root contains x86_64 output. iOS uses only the aarch64 subdirectory.
+# Prefer architecture-specific aarch64 C sources when present.
+# ra2-aot normally generates one shared set of C sources in the root and stores
+# only compiled aarch64 objects and libraries in aarch64/.
 LIFTED_SRC="${LIFTED_ROOT%/}/aarch64"
+shopt -s nullglob
+LIFTED_ARM_C=("${LIFTED_SRC}"/shard_*.c)
+shopt -u nullglob
+if [ "${#LIFTED_ARM_C[@]}" -eq 0 ] && [ ! -e "${LIFTED_SRC}/dispatch_table.c" ]; then
+    LIFTED_SRC="${LIFTED_ROOT%/}"
+    echo "Using shared lifted C sources from ${LIFTED_SRC} (no C sources in aarch64/)" >&2
+else
+    echo "Using aarch64 lifted C sources from ${LIFTED_SRC}" >&2
+fi
 BAKED_SRC="${RA2_BAKED_DIR:-/workspace/ra2-build/baked}"
 SF_SRC="${RA2_SOFTFLOAT_SRC:-${ROOT_DIR}/third_party/softfloat-3e}"
 OUT_DIR="${RA2_MAC_BUNDLE_DIR:-/workspace/ra2-build/mac-bundle}"
