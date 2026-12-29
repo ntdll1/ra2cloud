@@ -1,6 +1,6 @@
 # RA2 项目进度文档（负责人：@ra2）
 
-最后更新：2026-12-29 07:42 (UTC+8)
+最后更新：2026-12-29 10:27 (UTC+8)
 
 ## 1. 分工与职责
 1. **大厅/游戏解耦与单端口桥接协议**：将 RA2OL 大厅端与 RA2 对战端（`gamemd-spawn.exe`）彻底解耦，提供跨平台单端口 HTTP 桥接（共享 `6080` 端口）及本地 `[Tunnel]` UDP 转发协议规范。
@@ -88,3 +88,16 @@
   - 两端 stats 大小相同但不逐字节相同（差异在玩家各自的统计字段），这不作为失败条件。
   - 修复前的一次基线（`/tmp/ra2net-w2w-b`）Tunnel 转发为 0，p2 在 7 秒后结束，不能算有效对局。
 - **仍未验证**：Wine 对 AOT（x86_64 / aarch64 qemu）的跨实现、跨架构对局；当前 runner 可能是 stub 构建，需等 ra2-aot 的新 runner。投降按钮坐标仍未定位。Darwin 的 `SO_NOSIGPIPE` 分支未编译。SIGTERM 清理逻辑未单独复测。
+
+### 投降钩子稳定化与 SIGTERM 清理复测（ra2-lobby，2026-12-29 10:27 UTC+8）
+- **`run_match.py` 投降钩子与轻量 WM**：
+  - 新增 `--wm {auto,openbox,xfwm4,none}`（默认 `auto`）：自建 Xvfb 且启用 `--surrender-after` 时自动启动 `openbox`（备选 `xfwm4 --compositor=off`），保证 `xdotool windowactivate --sync` 能真正置顶并激活目标窗口；退出时随子进程一起清理。
+  - `prepare_game_dir()` 在副本 `ddraw.ini` 中同时设置 `windowed=true`、`border=false`、`devmode=true`，避免 WM 标题栏挤出 1024x768 视野或 cnc-ddraw 锁鼠标。
+  - `--surrender-window` 默认值从 `Alert` 改为 `Yuris Revenge`；多窗口时按 `xdotool getwindowpid` 沿 `/proc` 进程树匹配对应 side 的 PID。
+  - 默认投降序列改为全局 XTest `Escape`（避免 `--window` 的 `XSendEvent` 被 Wine/DirectInput 忽略）打开局内菜单，再以窗口根坐标依次点击侧栏上方空白旗子区 `(918, 30)` 唤醒 Wine 鼠标输入、`放棄任務` `(938, 264)`、`退出` `(938, 239)`（按实际窗口宽高缩放）。
+  - 实测验证（Wine 对 Wine，官方地图，`--surrender-after 25`）：
+    - `--surrender-side p2`：39.6s 结算，退出码 0，`ok=true`，两端 `stats.dmp` 1716 字节，`FINI=1`、`DURA=27/26`、`OOSY=0`，`/api/done` 均 200。
+    - `--surrender-side p1`：39.6s 结算，退出码 0，`ok=true`，两端 `stats.dmp` 1716 字节，`FINI=1`、`DURA=27/27`、`OOSY=0`，`/api/done` 均 200。
+    - 结束后无残留 `openbox` / Wine / Xvfb / harness 进程。
+- **SIGTERM 清理复测通过**：运行 Wine 对 Wine 期间向 `run_match.py` 发送 `SIGTERM`，15 秒内 `run_match.py`、Xvfb、mock harness 及两端 Wine / wineserver / winedevice / explorer 进程全部退出，摘要记录 `KeyboardInterrupt: signal 15`。
+- **仍未验证**：Wine 对 AOT（x86_64 / aarch64 qemu）跨实现、跨架构结算验收（等 ra2-aot 新 runner 通知）；Darwin `SO_NOSIGPIPE` 分支（本机无 Apple/Darwin 工具链）。
