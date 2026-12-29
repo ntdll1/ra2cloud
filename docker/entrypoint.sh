@@ -110,8 +110,8 @@ if [ "$TRANSPORT" = "http" ]; then
     --port "$BRIDGE_PORT" \
     --redis-host 127.0.0.1 \
     --redis-port 6379 \
-    --queue "$RA2OL_REDIS_QUEUE" \
-    --token "$RA2OL_API_TOKEN" >"$LOG_DIR/http_bridge.log" 2>&1 &
+    --queue "$RA2OL_REDIS_QUEUE" >"$LOG_DIR/http_bridge.log" 2>&1 &
+  # The bridge reads RA2OL_API_TOKEN from its environment (not visible in ps).
   PIDS+=($!)
   sleep 0.5
 else
@@ -120,6 +120,10 @@ fi
 
 # 6. Configure and start nginx on single HTTP port ($HTTP_PORT)
 cat > /etc/nginx/sites-available/default <<EOF
+# API access logs omit query strings, which must never be used to carry credentials.
+log_format ra2ol_api '\$remote_addr [\$time_local] "\$request_method \$uri \$server_protocol" '
+                    '\$status \$body_bytes_sent';
+
 server {
     listen ${HTTP_PORT} default_server;
     listen [::]:${HTTP_PORT} default_server;
@@ -133,8 +137,14 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header Authorization \$http_authorization;
+        proxy_set_header X-Token \$http_x_token;
+        proxy_connect_timeout 10s;
         proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
         proxy_buffering off;
+        access_log /var/log/nginx/access.log ra2ol_api;
+        error_log /var/log/nginx/error.log crit;
     }
 
     # noVNC WebSocket endpoint
@@ -171,10 +181,9 @@ if [ -n "$PROXY" ]; then
   if ! grep -qE '^127\.0\.0\.2[[:space:]]+svr\.htplat\.com' /etc/hosts; then
     echo '127.0.0.2 svr.htplat.com' >> /etc/hosts
   fi
-  python3 /opt/ra2ol/fwd_proxy.py \
+  RA2OL_FWD_PROXY="$PROXY" python3 /opt/ra2ol/fwd_proxy.py \
     --listen 127.0.0.2:17411 \
     --target svr.htplat.com:17411 \
-    --proxy "$PROXY" \
     --log "$LOG_DIR/fwd_proxy.log" &
   PIDS+=($!)
   sleep 1

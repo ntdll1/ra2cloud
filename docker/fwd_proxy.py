@@ -11,6 +11,7 @@ Usage:
 """
 import argparse
 import asyncio
+import os
 import base64
 import ssl
 import struct
@@ -34,7 +35,7 @@ def parse_proxy_url(raw: str):
     host = u.hostname
     port = u.port or (1080 if scheme.startswith("socks5") else 8080)
     if not host:
-        raise ValueError(f"Invalid proxy URL: {raw}")
+        raise ValueError("Invalid proxy URL: missing host")
     user = unquote(u.username) if u.username is not None else None
     password = unquote(u.password) if u.password is not None else None
     display = f"{scheme}://{host}:{port}"
@@ -221,7 +222,8 @@ async def main():
     ap = argparse.ArgumentParser(description="TCP forwarder via HTTP CONNECT or SOCKS5 proxy")
     ap.add_argument("--listen", default="127.0.0.2:17411")
     ap.add_argument("--target", default="svr.htplat.com:17411")
-    ap.add_argument("--proxy", default="", help="Proxy URL: http://[u:p@]h:p or socks5://[u:p@]h:p")
+    ap.add_argument("--proxy", default=os.environ.get("RA2OL_FWD_PROXY", ""),
+                    help="Proxy URL: http://[u:p@]h:p or socks5://[u:p@]h:p (default: RA2OL_FWD_PROXY)")
     ap.add_argument("--proxies", default="", help="File with one proxy URL per line")
     ap.add_argument("--timeout", type=float, default=12.0)
     ap.add_argument("--log", default="")

@@ -419,6 +419,56 @@ static int write_file_bytes(const char *dir, const char *name, const uint8_t *da
     return (w == len) ? 0 : -1;
 }
 
+/* The lobby shim (lobby/wine_shims/htesport_shim.c) and http_bridge.py send cmd
+ * as standard RFC 4648 Base64 with padding. Older mock lobbies sent the plain
+ * command line; keep accepting plain values that are not valid Base64. */
+static int cmd_from_wire(const char *s, size_t len, char *out, size_t cap) {
+    if (len == 0) return 0;
+    int strict = (len % 4 == 0);
+    size_t pad = 0;
+    for (size_t i = 0; strict && i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '=') {
+            pad++;
+            if (pad > 2 || i < len - 2) strict = 0;
+        } else if (pad || b64_val(c) < 0) {
+            strict = 0;
+        }
+    }
+    if (strict) {
+        /* Verify canonical padding bits so that ambiguous values are not misread. */
+        size_t dlen = 0;
+        uint8_t *dec = b64_decode(s, len, &dlen);
+        if (!dec) return -1;
+        size_t elen = 0;
+        char *enc = b64_encode(dec, dlen, &elen);
+        if (!enc) {
+            free(dec);
+            return -1;
+        }
+        int canonical = elen == len && memcmp(enc, s, len) == 0 && dlen > 0;
+        free(enc);
+        if (canonical) {
+            if (dlen >= cap || memchr(dec, 0, dlen) != NULL) {
+                free(dec);
+                return -1;
+            }
+            memcpy(out, dec, dlen);
+            out[dlen] = 0;
+            free(dec);
+            return 0;
+        }
+        free(dec);
+    }
+    /* Legacy plain-text command line. Oversized legacy values were previously
+     * ignored (runtime then uses its default command line); keep that behavior. */
+    if (len < cap) {
+        memcpy(out, s, len);
+        out[len] = '\0';
+    }
+    return 0;
+}
+
 int ra2_bridge_poll_launch(
     const ra2_bridge_cfg_t *cfg,
     int timeout_sec,
@@ -457,9 +507,11 @@ int ra2_bridge_poll_launch(
     memcpy(out_job->job_id, s, slen);
     out_job->job_id[slen] = '\0';
 
-    if (json_extract_string(body, "cmd", &s, &slen) == 0 && slen < sizeof(out_job->cmd)) {
-        memcpy(out_job->cmd, s, slen);
-        out_job->cmd[slen] = '\0';
+    if (json_extract_string(body, "cmd", &s, &slen) == 0) {
+        if (cmd_from_wire(s, slen, out_job->cmd, sizeof(out_job->cmd)) != 0) {
+            free(body);
+            return -1;
+        }
     }
 
     const char *known_files[] = {"spawn.ini", "mp.dat", "spawner.xdp"};
