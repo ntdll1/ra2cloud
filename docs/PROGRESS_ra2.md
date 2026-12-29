@@ -135,7 +135,7 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 | aot-x86_64 对 aot-aarch64 | 260.0 s 自然打完结算，OOSY=0，584 包 0 丢包 |
 | 同一大厅连续 2 局（aot-x86_64 对 aot-x86_64） | 68.0 s / 64.0 s，OOSY=0，0 丢包 |
 
-新机器（`9e0dd38`）：Wine 对 Wine 39.6 s 结算，OOSY=0，0 丢包；回归第一次的 Wine 对 aot-x86_64 43.6 s，OOSY=0，0 丢包。完整回归结果见 [HANDOFF.md](HANDOFF.md#当前状态)。
+新机器（`9e0dd38`）：Wine 对 Wine 39.6 s 结算，OOSY=0，0 丢包。修复后版本的回归结果见 [HANDOFF.md](HANDOFF.md#当前状态)。
 
 ## 单人对 AI 的结论
 

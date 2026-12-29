@@ -1,23 +1,23 @@
 # RA2Cloud 交接入口
 
-候选版本：`wip/integration` `9e0dd38`（main + wip/net + wip/ios + aot 交接文档，不含 step2）。尚未合入 main。
-以下实测均针对 `9e0dd38`，2026-12-29 在新机器上完成。
+稳定版本：`a6d4fd1`（wip/net + wip/ios + aot 交接文档 + 结算卡死修复，不含 step2）加上本次文档整理，已合入 main。
+实测于 2026-12-29 至 30 日在新机器上完成。标注 `9e0dd38` 的项目没有在 `a6d4fd1` 上重跑：两者只差 `runtime/dispatch.c`、`runtime/Makefile` 和一个新测试，不涉及这些项目的代码。
 
 ## 当前状态
 
-| 项目 | 结果 |
-| --- | --- |
-| HAL `make -C ra2-ipad/ipad test` / `cross-test` | 各 8 项全过 |
-| `lib-test`、`ctx-test`（双架构） | 通过 |
-| 双架构 `--smoke` | 通过（不进入对局） |
-| `sh ra2-ipad/tools/test_bridge_all.sh` | 通过 |
-| Wine 对 Wine 基线 | 通过：39.6 s 结算，OOSY=0，0 丢包 |
-| 0-OOS 回归第一次 | Wine 对 aot-x86_64 通过：43.6 s，OOSY=0，0 丢包；第二局中途被终止 |
-| 0-OOS 回归第二次 | **未通过**：Wine 对 aot-x86_64 通过（43.6 s，OOSY=0）；aot-x86_64 对 aot-aarch64 中 aarch64 端结算时卡死，见 [ra2-aot.md](ra2-aot.md#已知问题与坑) |
-| 0-OOS 回归（修复后） | <!-- PM:REGRESS --> |
-| iOS CI [52551160748](https://github.com/ntdll1/ra2cloud/actions/runs/52551160748)（`mode=full`，`macos-15-intel`） | 成功，约 18 分钟。IPA sha256 `b6b228e5…43e2`，entitlements 含 `extended-virtual-addressing` |
+| 项目 | 提交 | 结果 |
+| --- | --- | --- |
+| HAL `make -C ra2-ipad/ipad test` / `cross-test` | `9e0dd38` | 各 8 项全过 |
+| `sh ra2-ipad/tools/test_bridge_all.sh` | `9e0dd38` | 通过 |
+| Wine 对 Wine 基线 | `9e0dd38` | 通过：39.6 s 结算，OOSY=0，0 丢包 |
+| `lib-test`、`ctx-test`、`--smoke`（双架构） | `a6d4fd1` | 通过（smoke 不进入对局） |
+| `cpu-speed-test`（双架构） | `a6d4fd1` | 修复前必现除零，修复后通过 |
+| 0-OOS 回归 | `a6d4fd1` | <!-- PM:REGRESS --> |
+| iOS CI [52558502744](https://github.com/ntdll1/ra2cloud/actions/runs/52558502744)（`mode=full`，`macos-15-intel`） | `a6d4fd1` | 成功，约 22 分钟。IPA sha256 `c633653db4f82f83703d2a5eeb230e8c09d59b15c6ee172b62caa1c79090c505`，entitlements 含 `extended-virtual-addressing` |
 
-日志：`/workspace/ios-check/hal-9e0dd38/`、`/workspace/ra2-build/test-logs-9e0dd38/`、`/workspace/ra2-build/logs/`（`bridge-9e0dd38.log`、`wine_vs_wine/`、`regress-9e0dd38/`、`regress-9e0dd38-run2/`）、`/workspace/ios-check/52551160748/verify.log`。
+日志：`/workspace/ios-check/hal-9e0dd38/`、`/workspace/ra2-build/logs/{bridge-9e0dd38.log,wine_vs_wine.log}`、`/workspace/ra2-build/test-logs-cpuspeed/`、`/workspace/ra2-build/logs/regress4-a6d4fd1/`、`/workspace/ios-check/52558502744/verify.log`。
+
+`a6d4fd1` 的 runner 在 `/workspace/ra2-build/bin-cpuspeed/{x86_64,aarch64}/`。**`/workspace/ra2-build/bin` 里仍是修复前的 runner**，跑回归时要显式传新路径。
 
 新 IPA 未上真机。指针锁定、GCMouse、右上角 Options 触摸、双指按住拖动滚屏（`fd63704`）都未验证。
 
@@ -39,18 +39,15 @@
 
 ## 待办（按优先级）
 
-1. 完成候选版本的合并：合并条件全部通过后更新本文，合入 main 并推送。
-2. 真机验证新 IPA（见上）。
-3. 灰熊坦克不开炮（真机敌我双方都不开炮，Wine 下正常）。见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮未解决)。
-4. 网络握手等待期间不响应停止请求。
-5. GameSpeed 2/3/4 标定和默认档（另保留一份 GameSpeed=0 的 `_fast` 变体）；难度编号 2/1/0 实测。
-6. step2 无收益原因；性能热点。
-7. Tailscale 接入（要用户批准）。
-8. 重写单人测试脚本。
-9. 整数除零时打日志并报错退出，不再静默卡死。
-10. 交接完成后在 GitHub 撤销或轮换开发用的临时 PAT。
-
-3–9 在合并后再讨论。
+1. 真机验证新 IPA（见上）。
+2. 灰熊坦克不开炮（真机敌我双方都不开炮，Wine 下正常）。见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮未解决)。
+3. 网络握手等待期间不响应停止请求。
+4. GameSpeed 2/3/4 标定和默认档（另保留一份 GameSpeed=0 的 `_fast` 变体）；难度编号 2/1/0 实测。
+5. step2 无收益原因；性能热点。
+6. Tailscale 接入（要用户批准）。
+7. 重写单人测试脚本。
+8. 整数除零时打日志并报错退出，不再静默卡死。
+9. 交接完成后在 GitHub 撤销或轮换开发用的临时 PAT。
 
 ## 关键约定
 

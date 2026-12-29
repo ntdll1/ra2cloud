@@ -105,7 +105,7 @@ job 超时 180 分钟。
 
 出包核对：exe md5、baked sha256、entitlements 含 `com.apple.developer.kernel.extended-virtual-addressing`、IPA sha256 与包内 `RA2iPad-unsigned.ipa.sha256` 一致、包内没有游戏资产或 baked。
 
-`9e0dd38` 的 full 构建 [52551160748](https://github.com/ntdll1/ra2cloud/actions/runs/52551160748) 成功，IPA sha256 `b6b228e55e8ab3424e757d4068e3866663122d4c7b0ff2f1ae39d732cf5b43e2`。
+`a6d4fd1` 的 full 构建 [52558502744](https://github.com/ntdll1/ra2cloud/actions/runs/52558502744) 成功，IPA sha256 `c633653db4f82f83703d2a5eeb230e8c09d59b15c6ee172b62caa1c79090c505`。命中 lifted/baked 缓存时 CI 不下载 exe，用 baked sha256 间接核对。
 
 ## 真机侧载
 
