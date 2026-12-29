@@ -3,6 +3,7 @@ import UIKit
 /// Small form for the lobby bridge host, port and token.
 final class RA2BridgeSettingsViewController: UIViewController {
     private let hostField = UITextField()
+    private let hostHintLabel = UILabel()
     private let portField = UITextField()
     private let tokenField = UITextField()
     private let errorLabel = UILabel()
@@ -20,10 +21,16 @@ final class RA2BridgeSettingsViewController: UIViewController {
             barButtonSystemItem: .save, target: self, action: #selector(saveTapped))
 
         let current = RA2BridgeSettings.load()
-        configure(hostField, placeholder: "Host, e.g. 192.168.1.10", text: current.host)
+        configure(hostField, placeholder: "e.g. 192.168.1.10 or bridge.local", text: current.host)
         hostField.keyboardType = .URL
         hostField.autocapitalizationType = .none
         hostField.autocorrectionType = .no
+
+        hostHintLabel.text = "Plain HTTP only (LAN or tunnel). Enter only the host or IP, without http:// or a path."
+        hostHintLabel.textColor = .secondaryLabel
+        hostHintLabel.font = .systemFont(ofSize: 12)
+        hostHintLabel.numberOfLines = 0
+
         configure(portField, placeholder: "Port", text: String(current.port))
         portField.keyboardType = .numberPad
         configure(tokenField, placeholder: "Token (stored in Keychain)", text: current.token)
@@ -36,7 +43,7 @@ final class RA2BridgeSettingsViewController: UIViewController {
         errorLabel.numberOfLines = 0
 
         let stack = UIStackView(arrangedSubviews: [
-            label("Host"), hostField,
+            label("Host"), hostField, hostHintLabel,
             label("Port"), portField,
             label("Token"), tokenField,
             errorLabel
@@ -70,16 +77,19 @@ final class RA2BridgeSettingsViewController: UIViewController {
     }
 
     @objc private func saveTapped() {
-        let host = (hostField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let portText = (portField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty else {
-            errorLabel.text = "Host must not be empty."
+        let hostResult = RA2BridgeSettings.validateHost(hostField.text ?? "")
+        guard let host = hostResult.host else {
+            errorLabel.text = hostResult.error
             return
         }
+        hostField.text = host
+
+        let portText = (portField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard let port = Int32(portText), port > 0, port <= 65535 else {
             errorLabel.text = "Port must be between 1 and 65535."
             return
         }
+        errorLabel.text = nil
         let values = RA2BridgeSettings.Values(
             host: host,
             port: port,

@@ -140,6 +140,8 @@ final class RA2EngineController {
         stateLock.lock()
         if engineRunning || stopRequested {
             stateLock.unlock()
+            // Always report rejected jobs so the cloud lobby does not wait forever on job_id.
+            bridge.reportDone(jobId: job.jobId, exitCode: -1) { _ in }
             return
         }
         engineRunning = true
@@ -161,9 +163,14 @@ final class RA2EngineController {
             self.stateLock.lock()
             let stopping = self.stopRequested
             self.stateLock.unlock()
-            if !stopping {
-                self.bridge.reportDone(jobId: job.jobId, exitCode: exitCode) { [weak self] _ in
-                    self?.bridge.startPolling()
+            let reportedExitCode: Int32 = stopping ? (exitCode != 0 ? exitCode : -1) : exitCode
+            self.bridge.reportDone(jobId: job.jobId, exitCode: reportedExitCode) { [weak self] _ in
+                guard let self = self else { return }
+                self.stateLock.lock()
+                let stillStopping = self.stopRequested
+                self.stateLock.unlock()
+                if !stillStopping && !self.assetsBlocked {
+                    self.bridge.startPolling()
                 }
             }
             self.stateLock.lock()

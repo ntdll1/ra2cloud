@@ -59,20 +59,72 @@ final class RA2BridgeSession {
         }
     }
 
+    private static let reportDoneRetryBackoff: [TimeInterval] = [1.0, 2.0, 4.0]
+
     func reportDone(jobId: String, exitCode: Int32, completion: ((Bool) -> Void)? = nil) {
         queue.async {
             self.notify(.reporting, "Posting stats for job \(jobId)")
-            var cCfg = self.makeCConfig()
-            let rc = jobId.withCString { jid in
-                self.config.userDir.withCString { gdir in
-                    ra2_bridge_post_done(&cCfg, jid, exitCode, gdir)
-                }
+            self.postDoneAttempt(
+                jobId: jobId,
+                exitCode: exitCode,
+                attempt: 0,
+                backoffSeconds: Self.reportDoneRetryBackoff,
+                completion: completion
+            )
+        }
+    }
+
+    private func postDoneAttempt(
+        jobId: String,
+        exitCode: Int32,
+        attempt: Int,
+        backoffSeconds: [TimeInterval],
+        completion: ((Bool) -> Void)?
+    ) {
+        var cCfg = makeCConfig()
+        let rc = jobId.withCString { jid in
+            config.userDir.withCString { gdir in
+                ra2_bridge_post_done(&cCfg, jid, exitCode, gdir)
             }
-            let ok = (rc == 0)
-            self.notify(ok ? .idle : .error, ok ? "Match reported" : "POST /api/done failed")
+        }
+
+        if rc == RA2_BRIDGE_OK {
+            notify(.idle, "Match reported (with stats.dmp)")
             DispatchQueue.main.async {
-                completion?(ok)
+                completion?(true)
             }
+            return
+        }
+
+        if rc == RA2_BRIDGE_NO_STATS {
+            notify(.idle, "Match reported (no stats.dmp)")
+            DispatchQueue.main.async {
+                completion?(true)
+            }
+            return
+        }
+
+        if attempt < backoffSeconds.count {
+            let delay = backoffSeconds[attempt]
+            notify(
+                .reporting,
+                "POST /api/done failed (rc=\(rc)); retrying in \(Int(delay))s (\(attempt + 1)/\(backoffSeconds.count))"
+            )
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.postDoneAttempt(
+                    jobId: jobId,
+                    exitCode: exitCode,
+                    attempt: attempt + 1,
+                    backoffSeconds: backoffSeconds,
+                    completion: completion
+                )
+            }
+            return
+        }
+
+        notify(.error, "POST /api/done failed after \(backoffSeconds.count + 1) attempts")
+        DispatchQueue.main.async {
+            completion?(false)
         }
     }
 
