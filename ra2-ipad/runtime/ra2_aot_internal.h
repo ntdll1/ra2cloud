@@ -26,5 +26,6 @@ void ra2_threads_shutdown(void);
 void win32_close_all_handles(void);
 
 void ra2_halt_set_cpu(CPU *c);
+int  ra2_dispatch_has(uint32_t va);
 
 #endif

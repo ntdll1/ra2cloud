@@ -4,6 +4,7 @@
 #include "com_hle.h"
 #include "iat_table.h"
 #include "ra2_aot_internal.h"
+#include "guest_threads.h"
 #include <stdio.h>
 
 typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;
@@ -29,6 +30,49 @@ static inline uint32_t hash_va(uint32_t va) {
     return va & HT_MASK;
 }
 
+/* Cooperative-threading-safe replacement for gamemd fn_00409ff0 (audio worker
+ * shutdown). The original x86 spins tightly on while (!*(uint32_t*)0x87e858)
+ * without yielding, which deadlocks under cooperative guest coroutines because
+ * the audio worker thread (0x004095b0) never gets scheduled to set 0x87e858. */
+static void hle_audio_shutdown_00409ff0(CPU *c) {
+    c->eax = mem_r32(c, 0x0087e89cu);
+    if (c->eax != 0u) {
+        c->ecx = mem_r32(c, c->eax);
+        push32(c, c->eax);
+        uint32_t tgt = mem_r32(c, c->ecx + 0x8u);
+        push32(c, 0x00409fffu);
+        ra2_dispatch_call(c, tgt);
+        mem_w32(c, 0x0087e89cu, 0u);
+    }
+    c->eax = mem_r32(c, 0x0087e898u);
+    if (c->eax != 0u) {
+        int32_t ref = (int32_t)mem_r32(c, 0x0087e878u) - 1;
+        if (ref < 0) ref = 0;
+        mem_w32(c, 0x0087e878u, (uint32_t)ref);
+        if (ref == 0) {
+            mem_w32(c, 0x0087e850u, 1u);
+            for (int spins = 0; mem_r32(c, 0x0087e858u) == 0u && spins < 5000; spins++) {
+                ra2_aot_check_stop();
+                ra2_thread_sleep(1u);
+            }
+            c->eax = mem_r32(c, 0x0087e86cu);
+            push32(c, 0x1388u);
+            push32(c, c->eax);
+            push32(c, 0x0040a061u);
+            ra2_call_iat(c, 0x007e11dcu); /* KERNEL32.dll!WaitForSingleObject */
+            c->ecx = mem_r32(c, 0x0087e86cu);
+            push32(c, c->ecx);
+            push32(c, 0x0040a06eu);
+            ra2_call_iat(c, 0x007e11e0u); /* KERNEL32.dll!CloseHandle */
+            mem_w32(c, 0x0087e898u, 0u);
+        }
+    }
+    push32(c, 0x0087e880u);
+    push32(c, 0x0040a083u);
+    ra2_call_iat(c, 0x007e11e4u); /* KERNEL32.dll!DeleteCriticalSection */
+    c->eip = pop32(c);
+}
+
 void ra2_dispatch_init(void) {
     memset(ht_va, 0, sizeof(ht_va));
     memset(ht_fn, 0, sizeof(ht_fn));
@@ -39,7 +83,7 @@ void ra2_dispatch_init(void) {
             idx = (idx + 1u) & HT_MASK;
         }
         ht_va[idx] = va;
-        ht_fn[idx] = ra2_fn_table[i].fn;
+        ht_fn[idx] = (va == 0x00409ff0u) ? hle_audio_shutdown_00409ff0 : ra2_fn_table[i].fn;
     }
 }
 
@@ -57,6 +101,10 @@ static inline lifted_fn_t lookup_fn(uint32_t va) {
         idx = (idx + 1u) & HT_MASK;
     }
     return NULL;
+}
+
+int ra2_dispatch_has(uint32_t va) {
+    return lookup_fn(va) != NULL;
 }
 
 static CPU *g_run_cpu = NULL;

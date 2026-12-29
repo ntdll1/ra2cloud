@@ -244,6 +244,32 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
     ra2_halt_is_fatal = 0;
     ra2_halt_jmp_valid = 1;
     if (setjmp(ra2_halt_jmp) == 0) {
+        if (ra2_dispatch_has(0x1003499fu) && ra2_dispatch_has(0x100340fbu)) {
+            /* Initialize HTEsport.dll's MSVC/UCRT runtime and C++ static
+             * constructors (.CRT$XIA..XIZ, .CRT$XCA..XCZ — including the
+             * std::map sentinel at 0x10090670 used during match settlement)
+             * without invoking HTEsport's user DllMain (0x1001e0e0), whose
+             * .ttopoo hooks are already statically baked into gamemd_baked.bin. */
+            push32(&cpu, 0xDEADBEEFu);
+            ra2_dispatch_call(&cpu, 0x1003499fu); /* __security_init_cookie() */
+
+            push32(&cpu, 0u);                     /* lpvReserved = NULL */
+            push32(&cpu, 1u);                     /* fdwReason = DLL_PROCESS_ATTACH */
+            push32(&cpu, 0x10000000u);            /* hinstDLL = HTEsport.dll */
+            push32(&cpu, 0xDEADBEEFu);
+            ra2_dispatch_call(&cpu, 0x100340fbu); /* dllmain_crt_dispatch() */
+
+            RA2_LOG(RA2_LOG_STATS,
+                    "[LOADER] HTEsport.dll CRT init done: ok=%u map_head=0x%08x\n",
+                    cpu.eax, mem_r32(&cpu, 0x10090670u));
+            if (cpu.eax == 0u) {
+                fprintf(stderr, "[LOADER] FATAL: HTEsport.dll CRT init failed\n");
+                ra2_halt_is_fatal = 1;
+                longjmp(ra2_halt_jmp, 1);
+            }
+            cpu.eax = 0u;
+            cpu.eip = 0u;
+        }
         ra2_dispatch_call(&cpu, 0x007CD80Fu);
         RA2_LOG(RA2_LOG_STATS, "[LOADER] Entry returned normally: eax=0x%08x eip=0x%08x esp=0x%08x calls=%llu iat=%llu\n",
                 cpu.eax, cpu.eip, cpu.esp,
