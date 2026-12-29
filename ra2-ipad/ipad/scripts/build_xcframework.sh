@@ -7,6 +7,8 @@
 #   RA2_SOFTFLOAT_SRC   SoftFloat 3e source root
 #   RA2_XCFRAMEWORK_OUT output directory
 #   RA2_BUILD_JOBS      parallel jobs (default 2)
+#   RA2_USE_LIFTED_STUB set to 1 to compile runtime/lifted_stub.c instead of lifted shards
+#                       (skips RA2_LIFTED_DIR and RA2_BAKED_DIR requirements)
 set -euo pipefail
 
 if ! command -v xcrun >/dev/null 2>&1; then
@@ -20,21 +22,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IPAD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd "${IPAD_DIR}/.." && pwd)"
 
-LIFTED_ROOT="${RA2_LIFTED_DIR:-/workspace/ra2-build/lifted}"
-# Prefer architecture-specific aarch64 C sources when present.
-# ra2-aot normally generates one shared set of C sources in the root and stores
-# only compiled aarch64 objects and libraries in aarch64/.
-LIFTED_SRC="${LIFTED_ROOT%/}/aarch64"
-shopt -s nullglob
-LIFTED_ARM_C=("${LIFTED_SRC}"/shard_*.c)
-shopt -u nullglob
-if [ "${#LIFTED_ARM_C[@]}" -eq 0 ] && [ ! -e "${LIFTED_SRC}/dispatch_table.c" ]; then
-    LIFTED_SRC="${LIFTED_ROOT%/}"
-    echo "Using shared lifted C sources from ${LIFTED_SRC} (no C sources in aarch64/)" >&2
-else
-    echo "Using aarch64 lifted C sources from ${LIFTED_SRC}" >&2
-fi
-BAKED_SRC="${RA2_BAKED_DIR:-/workspace/ra2-build/baked}"
+USE_LIFTED_STUB="${RA2_USE_LIFTED_STUB:-0}"
 OUT_DIR="${RA2_XCFRAMEWORK_OUT:-${IPAD_DIR}/app/build-apple}"
 DEPLOYMENT_TARGET="${RA2_IOS_DEPLOYMENT_TARGET:-16.0}"
 JOBS="${RA2_BUILD_JOBS:-2}"
@@ -44,25 +32,47 @@ case "$JOBS" in
     ''|*[!0-9]*|0) die "RA2_BUILD_JOBS must be a positive integer: $JOBS" ;;
 esac
 
-[ -d "${LIFTED_SRC}" ] || die "lifted source directory not found: ${LIFTED_SRC}. Set RA2_LIFTED_DIR to the directory containing shard_*.c and dispatch_table.c."
-LIFTED_SRC="$(cd "${LIFTED_SRC}" && pwd)"
-
-shopt -s nullglob
-LIFTED_FILES=("${LIFTED_SRC}"/shard_*.c)
-shopt -u nullglob
-[ "${#LIFTED_FILES[@]}" -gt 0 ] || die "no shard_*.c in ${LIFTED_SRC}"
-[ -s "${LIFTED_SRC}/dispatch_table.c" ] || die "missing or empty dispatch_table.c in ${LIFTED_SRC}"
-LIFTED_FILES+=("${LIFTED_SRC}/dispatch_table.c")
-
-# Baked images are imported separately into the iPad's Documents/RA2.
-if [ -n "${RA2_BAKED_DIR:-}" ] || [ -d "${BAKED_SRC}" ]; then
-    for f in gamemd_baked.bin htesport_baked.bin manifest.json; do
-        [ -s "${BAKED_SRC}/$f" ] || die "missing or empty baked file: ${BAKED_SRC}/$f"
-    done
-    BAKED_SRC="$(cd "${BAKED_SRC}" && pwd)"
-    echo "Baked images: ${BAKED_SRC} (not embedded; import separately through Files)"
+if [ "${USE_LIFTED_STUB}" = "1" ]; then
+    [ -s "${ROOT_DIR}/runtime/lifted_stub.c" ] || die "missing runtime/lifted_stub.c"
+    LIFTED_FILES=("${ROOT_DIR}/runtime/lifted_stub.c")
+    echo "Using runtime/lifted_stub.c (RA2_USE_LIFTED_STUB=1; skipping lifted shards and baked validation)" >&2
 else
-    echo "warning: baked directory ${BAKED_SRC} not found; baked images must be imported separately" >&2
+    LIFTED_ROOT="${RA2_LIFTED_DIR:-/workspace/ra2-build/lifted}"
+    # Prefer architecture-specific aarch64 C sources when present.
+    # ra2-aot normally generates one shared set of C sources in the root and stores
+    # only compiled aarch64 objects and libraries in aarch64/.
+    LIFTED_SRC="${LIFTED_ROOT%/}/aarch64"
+    shopt -s nullglob
+    LIFTED_ARM_C=("${LIFTED_SRC}"/shard_*.c)
+    shopt -u nullglob
+    if [ "${#LIFTED_ARM_C[@]}" -eq 0 ] && [ ! -e "${LIFTED_SRC}/dispatch_table.c" ]; then
+        LIFTED_SRC="${LIFTED_ROOT%/}"
+        echo "Using shared lifted C sources from ${LIFTED_SRC} (no C sources in aarch64/)" >&2
+    else
+        echo "Using aarch64 lifted C sources from ${LIFTED_SRC}" >&2
+    fi
+    BAKED_SRC="${RA2_BAKED_DIR:-/workspace/ra2-build/baked}"
+
+    [ -d "${LIFTED_SRC}" ] || die "lifted source directory not found: ${LIFTED_SRC}. Set RA2_LIFTED_DIR to the directory containing shard_*.c and dispatch_table.c."
+    LIFTED_SRC="$(cd "${LIFTED_SRC}" && pwd)"
+
+    shopt -s nullglob
+    LIFTED_FILES=("${LIFTED_SRC}"/shard_*.c)
+    shopt -u nullglob
+    [ "${#LIFTED_FILES[@]}" -gt 0 ] || die "no shard_*.c in ${LIFTED_SRC}"
+    [ -s "${LIFTED_SRC}/dispatch_table.c" ] || die "missing or empty dispatch_table.c in ${LIFTED_SRC}"
+    LIFTED_FILES+=("${LIFTED_SRC}/dispatch_table.c")
+
+    # Baked images are imported separately into the iPad's Documents/RA2.
+    if [ -n "${RA2_BAKED_DIR:-}" ] || [ -d "${BAKED_SRC}" ]; then
+        for f in gamemd_baked.bin htesport_baked.bin manifest.json; do
+            [ -s "${BAKED_SRC}/$f" ] || die "missing or empty baked file: ${BAKED_SRC}/$f"
+        done
+        BAKED_SRC="$(cd "${BAKED_SRC}" && pwd)"
+        echo "Baked images: ${BAKED_SRC} (not embedded; import separately through Files)"
+    else
+        echo "warning: baked directory ${BAKED_SRC} not found; baked images must be imported separately" >&2
+    fi
 fi
 
 if [ ! -d "${SF_DIR}" ]; then
