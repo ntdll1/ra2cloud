@@ -96,13 +96,13 @@ static int frame_is_nonblack(const ra2_frame_view_t *fv, uint64_t *out_nonblack_
     return nb > 100;
 }
 
-/* Library present hook: yield point for cooperative guest threads, frame
- * accounting, then the host callback registered before ra2_aot_run(). */
+/* Library present hook: frame accounting, dumping, then the host callback
+ * registered before ra2_aot_run(). HAL holds the frame until this returns, so
+ * neither this hook nor the host callback may yield or longjmp. Yielding and
+ * stop checks happen in com_hle.c after ra2_video_present() returns. */
 static void on_video_present(const ra2_frame_view_t *fv, void *user_data) {
     (void)user_data;
     ra2_host_frames_presented++;
-    ra2_thread_yield();
-    ra2_aot_check_stop();
     uint64_t nb = 0;
     int nonblack = frame_is_nonblack(fv, &nb);
     if (nonblack) {
