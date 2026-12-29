@@ -81,6 +81,11 @@ final class RA2EngineController {
         }
     }
 
+    func resumeAudioIfNeeded() {
+        guard isHALReady else { return }
+        audioEngine.resumeIfNeeded()
+    }
+
     func startBridgePolling() {
         guard !assetsBlocked else { return }
         bridge.startPolling()

@@ -7,7 +7,12 @@ final class RA2AudioEngine {
     private var sourceNode: AVAudioSourceNode?
     /// Scratch buffer owned by the real-time render thread only.
     private var scratchInterleaved: [Int16] = Array(repeating: 0, count: 4096 * 2)
+    private var observers: [NSObjectProtocol] = []
     private(set) var isRunning = false
+
+    deinit {
+        removeObservers()
+    }
 
     func start() throws {
         guard !isRunning else { return }
@@ -80,9 +85,11 @@ final class RA2AudioEngine {
             throw error
         }
         isRunning = true
+        installObservers()
     }
 
     func stop() {
+        removeObservers()
         guard isRunning else { return }
         engine.stop()
         if let node = sourceNode {
@@ -90,6 +97,86 @@ final class RA2AudioEngine {
             sourceNode = nil
         }
         isRunning = false
+    }
+
+    /// Re-activates the audio session and restarts AVAudioEngine if iPadOS
+    /// stopped it during an interruption, route change, or backgrounding.
+    func resumeIfNeeded() {
+        guard isRunning, !engine.isRunning else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setActive(true)
+            try engine.start()
+        } catch {
+            // Audio stays muted until the next foreground/route recovery.
+        }
+    }
+
+    private func installObservers() {
+        removeObservers()
+        let nc = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] note in
+            self?.handleInterruption(note)
+        })
+
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            self?.resumeIfNeeded()
+        })
+
+        observers.append(nc.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            self?.resumeIfNeeded()
+        })
+
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.isRunning else { return }
+            self.stop()
+            try? self.start()
+        })
+    }
+
+    private func removeObservers() {
+        let nc = NotificationCenter.default
+        for obs in observers {
+            nc.removeObserver(obs)
+        }
+        observers.removeAll()
+    }
+
+    private func handleInterruption(_ note: Notification) {
+        guard isRunning,
+              let info = note.userInfo,
+              let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+            return
+        }
+        switch type {
+        case .began:
+            if engine.isRunning {
+                engine.pause()
+            }
+        case .ended:
+            resumeIfNeeded()
+        @unknown default:
+            break
+        }
     }
 
     private static func silence(_ abl: UnsafeMutableAudioBufferListPointer, frames: Int) {
