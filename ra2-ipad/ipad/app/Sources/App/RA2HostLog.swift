@@ -1,11 +1,11 @@
 import Foundation
 import UIKit
 
-/// Host diagnostics written to Documents/ra2_host.log (visible in the Files app).
-///
-/// - stderr and stdout are redirected into the log, so runtime RA2_LOG output lands there too.
+/// Host diagnostics, visible in the Files app next to the RA2 folder:
+/// - Documents/ra2_host.log: host stages, timestamps, ra2_aot_run return code, heartbeat.
+/// - Documents/ra2_runtime.log: stderr/stdout (runtime RA2_LOG output: [HALT], [VIDEO] ...).
 /// - RA2_LOG defaults to "stats,video,file,thread" unless already set.
-/// - The previous session is kept as ra2_host.prev.log.
+/// - The previous session is kept as *.prev.log.
 /// - A heartbeat logs frame counters, Metal draws, video size and memory every 2 s
 ///   for the first 2 minutes, then every 10 s.
 enum RA2HostLog {
@@ -25,17 +25,21 @@ enum RA2HostLog {
         let fm = FileManager.default
         let root = documentsRoot
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-        let log = root.appendingPathComponent("ra2_host.log")
-        let prev = root.appendingPathComponent("ra2_host.prev.log")
-        if fm.fileExists(atPath: log.path) {
-            try? fm.removeItem(at: prev)
-            try? fm.moveItem(at: log, to: prev)
+        for name in ["ra2_host", "ra2_runtime"] {
+            let cur = root.appendingPathComponent(name + ".log")
+            let prev = root.appendingPathComponent(name + ".prev.log")
+            if fm.fileExists(atPath: cur.path) {
+                try? fm.removeItem(at: prev)
+                try? fm.moveItem(at: cur, to: prev)
+            }
         }
         setenv("RA2_LOG", "stats,video,file,thread", 0)
-        if freopen(log.path, "a", stderr) != nil {
+        let runtimeLog = root.appendingPathComponent("ra2_runtime.log")
+        if freopen(runtimeLog.path, "a", stderr) != nil {
             setvbuf(stderr, nil, _IONBF, 0)
             dup2(fileno(stderr), fileno(stdout))
         }
+        _ = ra2_shell_host_log_open(root.appendingPathComponent("ra2_host.log").path)
         let info = Bundle.main.infoDictionary ?? [:]
         let ver = (info["CFBundleShortVersionString"] as? String ?? "?") + " (" + (info["CFBundleVersion"] as? String ?? "?") + ")"
         let dev = UIDevice.current
@@ -58,6 +62,26 @@ enum RA2HostLog {
     }
 
     /// Lists a directory (one level, plus one nested level) with sizes.
+    /// Marks a phase in both logs so the two files can be lined up.
+    static func mark(_ message: String) {
+        log(message)
+        let t = Date().timeIntervalSince(t0)
+        let line = String(format: "[HOST %8.3f] ", t) + message + "\n"
+        fputs(line, stderr)
+    }
+
+    static func aotResultName(_ rc: Int32) -> String {
+        switch rc {
+        case 0: return "OK"
+        case -1: return "BAD_CONFIG"
+        case -2: return "ALREADY_RUN"
+        case -3: return "ARENA (4 GB 映射失败)"
+        case -4: return "BAKED (baked 加载失败)"
+        case -5: return "GUEST_FATAL"
+        default: return "exit \(rc)"
+        }
+    }
+
     static func logDirectory(_ url: URL, label: String) {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey]) else {

@@ -54,8 +54,21 @@ void ra2_shell_diag_snapshot(ra2_shell_diag_t *out) {
     }
 }
 
+static FILE *g_host_log;
+
+int ra2_shell_host_log_open(const char *path) {
+    if (!path) return -1;
+    FILE *f = fopen(path, "a");
+    if (!f) return -1;
+    setvbuf(f, NULL, _IONBF, 0);
+    g_host_log = f;
+    return 0;
+}
+
+/* Host lines go to ra2_host.log; falls back to stderr (ra2_runtime.log). */
 void ra2_shell_log_line(const char *line) {
     if (!line) return;
-    fputs(line, stderr);
-    fflush(stderr);
+    FILE *f = g_host_log ? g_host_log : stderr;
+    fputs(line, f);
+    fflush(f);
 }

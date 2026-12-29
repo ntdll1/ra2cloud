@@ -36,6 +36,8 @@ final class RA2EngineController {
     var onStatusUpdate: ((String) -> Void)?
     var onAssetProblems: (([String]) -> Void)?
     private(set) var assetsBlocked = true
+    /// Last non-zero ra2_aot_run result, kept visible in the status badge. Main thread only.
+    private var lastEngineError: String?
 
     /// Called on the main thread. Bridge polling starts only after assets pass validation.
     func setAssetProblems(_ problems: [String]) {
@@ -51,7 +53,10 @@ final class RA2EngineController {
         self.bridge = RA2BridgeSession(config: bridgeConfig)
         self.bridge.onStateChange = { [weak self] state, detail in
             RA2HostLog.log("bridge \(state.rawValue): \(detail)")
-            self?.onStatusUpdate?("\(state.rawValue): \(detail)")
+            guard let self = self else { return }
+            var text = "\(state.rawValue): \(detail)"
+            if let err = self.lastEngineError { text += " | " + err }
+            self.onStatusUpdate?(text)
         }
         self.bridge.onLaunchJob = { [weak self] job in
             self?.launchMatch(job: job)
@@ -159,6 +164,7 @@ final class RA2EngineController {
         }
         engineRunning = true
         stateLock.unlock()
+        lastEngineError = nil
 
         let launch = AOTLaunch(
             gameDir: Self.defaultGameDirectory(),
@@ -171,11 +177,18 @@ final class RA2EngineController {
         let entry = aotEntryPoint ?? Self.defaultEntry
 
         let thread = Thread { [weak self] in
-            RA2HostLog.log("engine thread start: ra2_aot_run game=\(launch.gameDir) baked=\(launch.bakedDir) user=\(launch.userDir) cmd=\(launch.commandLine ?? "<default>")")
+            RA2HostLog.mark("engine thread start: ra2_aot_run game=\(launch.gameDir) baked=\(launch.bakedDir) user=\(launch.userDir) cmd=\(launch.commandLine ?? "<default>")")
             let started = Date()
             let exitCode = entry(launch)
-            RA2HostLog.log("ra2_aot_run returned \(exitCode) after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
+            RA2HostLog.mark("ra2_aot_run returned \(exitCode) [\(RA2HostLog.aotResultName(exitCode))] after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
             guard let self = self else { return }
+            if exitCode != 0 {
+                let msg = "引擎退出 rc=\(exitCode) \(RA2HostLog.aotResultName(exitCode))"
+                DispatchQueue.main.async {
+                    self.lastEngineError = msg
+                    self.onStatusUpdate?(msg)
+                }
+            }
             self.stateLock.lock()
             let stopping = self.stopRequested
             self.stateLock.unlock()
