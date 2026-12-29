@@ -353,6 +353,9 @@ static void switch_to_scheduler(void) {
     self->switches++;
     ra2_ctx_switch(&self->ctx, &g_sched_ctx);
     if (g_cur == 0) host_resume_check();
+    /* Resume point: a stop requested while this thread was suspended is
+     * observed here, even if the thread does not pass another yield point. */
+    ra2_aot_check_stop();
 }
 
 int ra2_threads_off_host_stack(void) {

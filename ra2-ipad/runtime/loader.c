@@ -6,6 +6,7 @@
 #include "x87_fpu.h"
 #include "win32_shim.h"
 #include "ra2_aot.h"
+#include "ra2_aot_internal.h"
 #include "com_hle.h"
 #include "../ipad/ra2_hal.h"
 #ifdef RA2_USE_SDL2
@@ -20,6 +21,9 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <execinfo.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #include "ra2_darwin_compat.h"
 
 
@@ -54,6 +58,45 @@ static void on_segv(int s, siginfo_t *si, void *uc) {
 static void on_alrm(int s) {
     (void)s;
     ra2_aot_request_stop(0);
+}
+
+/* Thin-shell fallback: if ra2_aot_run() has not returned 5 seconds after a
+ * stop request, print a short summary and leave with exit code 142.
+ * This stays in the Linux thin shell; the library itself never exits. */
+static atomic_int g_shell_run_returned = 0;
+
+static void *stop_fallback_watchdog(void *arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&g_shell_run_returned, memory_order_acquire)) {
+        if (ra2_aot_stop_requested()) {
+            struct timespec start, now;
+            clock_gettime(CLOCK_MONOTONIC, &start);
+            for (;;) {
+                if (atomic_load_explicit(&g_shell_run_returned, memory_order_acquire))
+                    return NULL;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                double elapsed = (double)(now.tv_sec - start.tv_sec) +
+                                 (double)(now.tv_nsec - start.tv_nsec) / 1e9;
+                if (elapsed >= 5.0) break;
+                usleep(100000);
+            }
+            if (!atomic_load_explicit(&g_shell_run_returned, memory_order_acquire)) {
+                fprintf(stderr,
+                        "\n[LOADER] stop requested but ra2_aot_run did not return within 5s; forcing exit 142\n");
+                fprintf(stderr, "[VIDEO] Summary: presented=%llu nonblack=%llu last_nonblack_seq=%llu\n",
+                        (unsigned long long)ra2_host_frames_presented,
+                        (unsigned long long)ra2_host_frames_nonblack,
+                        (unsigned long long)ra2_host_last_nonblack_seq);
+                win32_print_stats();
+                com_hle_print_stats();
+                ra2_threads_print_stats();
+                _exit(142);
+            }
+            return NULL;
+        }
+        usleep(100000);
+    }
+    return NULL;
 }
 
 static void on_sig(int s) {
@@ -344,7 +387,14 @@ int main(int argc, char **argv) {
     cfg.video_width = 0;
     cfg.video_height = 0;
     cfg.flags = 0;
+    pthread_t watchdog;
+    if (pthread_create(&watchdog, NULL, stop_fallback_watchdog, NULL) == 0) {
+        pthread_detach(watchdog);
+    } else {
+        fprintf(stderr, "[LOADER] Warning: stop fallback watchdog failed to start\n");
+    }
     int rc = ra2_aot_run(&cfg);
+    atomic_store_explicit(&g_shell_run_returned, 1, memory_order_release);
     alarm(0);
 
     ra2_host_dump_final_frame_if_needed();
