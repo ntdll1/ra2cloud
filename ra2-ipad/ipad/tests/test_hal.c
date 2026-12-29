@@ -308,6 +308,20 @@ static void test_input_touch_keyboard_and_peek(void) {
     ra2_video_set_viewport(&vp);
     assert(ra2_input_init(10.0f, 450u) == 0);
 
+    /* 0) Before any pointer input the cursor reports the screen centre, not
+     *    (0,0) on the edge-scroll zone; key messages carry the same point. */
+    {
+        int32_t cx = -1, cy = -1;
+        ra2_input_get_cursor_pos(&cx, &cy);
+        assert(cx == 400 && cy == 300);
+        ra2_win32_msg_t k;
+        ra2_input_key_event(RA2_VK_SHIFT, true, 0);
+        ra2_input_key_event(RA2_VK_SHIFT, false, 0);
+        assert(ra2_input_pop_message(&k) && k.msg == RA2_WM_KEYDOWN && k.pt_x == 400 && k.pt_y == 300);
+        assert(ra2_input_pop_message(&k) && k.msg == RA2_WM_KEYUP);
+        assert(ra2_input_queue_count() == 0);
+    }
+
     /* 1) Single-finger tap -> WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP */
     ra2_touch_event_t t1 = { 1, RA2_TOUCH_BEGAN, 100.0f, 200.0f, 10 };
     ra2_touch_event_t t2 = { 1, RA2_TOUCH_ENDED, 102.0f, 201.0f, 60 };

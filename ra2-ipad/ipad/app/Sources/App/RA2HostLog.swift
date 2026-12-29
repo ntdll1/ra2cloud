@@ -4,7 +4,7 @@ import UIKit
 /// Host diagnostics, visible in the Files app next to the RA2 folder:
 /// - Documents/ra2_host.log: host stages, timestamps, ra2_aot_run return code, heartbeat.
 /// - Documents/ra2_runtime.log: stderr/stdout (runtime RA2_LOG output: [HALT], [VIDEO] ...).
-/// - RA2_LOG defaults to "stats,video,file,thread" unless already set.
+/// - RA2_LOG defaults to "stats,video,file,thread,input" unless already set.
 /// - The previous session is kept as *.prev.log.
 /// - A heartbeat logs frame counters, Metal draws, video size and memory every 2 s
 ///   for the first 2 minutes, then every 10 s.
@@ -33,7 +33,7 @@ enum RA2HostLog {
                 try? fm.moveItem(at: cur, to: prev)
             }
         }
-        setenv("RA2_LOG", "stats,video,file,thread", 0)
+        setenv("RA2_LOG", "stats,video,file,thread,input", 0)
         let runtimeLog = root.appendingPathComponent("ra2_runtime.log")
         if freopen(runtimeLog.path, "a", stderr) != nil {
             setvbuf(stderr, nil, _IONBF, 0)
@@ -123,7 +123,12 @@ enum RA2HostLog {
             var w: UInt32 = 0, h: UInt32 = 0
             var fmt = RA2_PIXFMT_RGB565
             ra2_video_get_size(&w, &h, &fmt)
-            RA2HostLog.log("beat aot_presented=\(d.aot_presented) nonblack=\(d.aot_nonblack) metal_draws=\(d.metal_draws) uploads=\(d.metal_uploads) skips=\(d.metal_skips) video=\(w)x\(h) fmt=\(fmt.rawValue) footprint=\(d.phys_footprint / 1_048_576)MB resident=\(d.resident / 1_048_576)MB avail=\(d.avail_mem / 1_048_576)MB")
+            var ft = ra2_shell_frame_stats_t()
+            ra2_shell_frame_stats_window(&ft)
+            let ftText = ft.frames > 0
+                ? String(format: " ft[n=%llu avg=%.1f p50=%.1f p99=%.1f max=%.1f ms]", ft.frames, ft.avg_ms, ft.p50_ms, ft.p99_ms, ft.max_ms)
+                : " ft[n=0]"
+            RA2HostLog.log("beat" + ftText + " aot_presented=\(d.aot_presented) nonblack=\(d.aot_nonblack) metal_draws=\(d.metal_draws) uploads=\(d.metal_uploads) skips=\(d.metal_skips) video=\(w)x\(h) fmt=\(fmt.rawValue) footprint=\(d.phys_footprint / 1_048_576)MB resident=\(d.resident / 1_048_576)MB avail=\(d.avail_mem / 1_048_576)MB")
         }
         timer.resume()
         heartbeat = timer

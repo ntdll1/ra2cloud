@@ -12,7 +12,13 @@
 #include <stdio.h>
 #include <os/proc.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
 #include "ra2_aot.h"
+#include "ra2_hal.h"
+#include "ra2_hal_video.h"
+#include "RA2ShellDiag.h"
 
 /* Frame counters maintained by runtime/ra2_aot.c (plain globals). */
 extern uint64_t ra2_host_frames_presented;
@@ -71,4 +77,105 @@ void ra2_shell_log_line(const char *line) {
     FILE *f = g_host_log ? g_host_log : stderr;
     fputs(line, f);
     fflush(f);
+}
+
+/* ---- Frame timing (present-to-present interval) ---- */
+
+#define RA2_FT_WINDOW_CAP 8192u
+#define RA2_FT_HIST_BUCKETS 1001u /* 0..999 ms in 1 ms buckets, last = >=1000 ms */
+
+static pthread_mutex_t g_ft_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_ft_last_ns;
+static float    g_ft_window[RA2_FT_WINDOW_CAP];
+static uint32_t g_ft_window_n;
+static uint64_t g_ft_window_total;  /* intervals incl. ones beyond the cap */
+static double   g_ft_window_sum;
+static double   g_ft_window_max;
+static uint32_t g_ft_hist[RA2_FT_HIST_BUCKETS];
+static uint64_t g_ft_total_n;
+static double   g_ft_total_sum;
+static double   g_ft_total_max;
+
+static void ft_present_cb(const ra2_frame_view_t *frame, void *user_data) {
+    (void)frame; (void)user_data;
+    uint64_t now = ra2_hal_time_ns();
+    pthread_mutex_lock(&g_ft_lock);
+    if (g_ft_last_ns != 0 && now > g_ft_last_ns) {
+        double ms = (double)(now - g_ft_last_ns) / 1e6;
+        if (g_ft_window_n < RA2_FT_WINDOW_CAP) g_ft_window[g_ft_window_n++] = (float)ms;
+        g_ft_window_total++;
+        g_ft_window_sum += ms;
+        if (ms > g_ft_window_max) g_ft_window_max = ms;
+        uint32_t b = ms >= 1000.0 ? RA2_FT_HIST_BUCKETS - 1u : (uint32_t)ms;
+        g_ft_hist[b]++;
+        g_ft_total_n++;
+        g_ft_total_sum += ms;
+        if (ms > g_ft_total_max) g_ft_total_max = ms;
+    }
+    g_ft_last_ns = now;
+    pthread_mutex_unlock(&g_ft_lock);
+}
+
+void ra2_shell_frame_timing_install(void) {
+    ra2_video_set_present_callback(ft_present_cb, NULL);
+}
+
+static int cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+void ra2_shell_frame_stats_window(ra2_shell_frame_stats_t *out) {
+    static float tmp[RA2_FT_WINDOW_CAP];
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&g_ft_lock);
+    uint32_t n = g_ft_window_n;
+    memcpy(tmp, g_ft_window, n * sizeof(float));
+    out->frames = g_ft_window_total;
+    out->avg_ms = g_ft_window_total ? g_ft_window_sum / (double)g_ft_window_total : 0.0;
+    out->max_ms = g_ft_window_max;
+    g_ft_window_n = 0;
+    g_ft_window_total = 0;
+    g_ft_window_sum = 0.0;
+    g_ft_window_max = 0.0;
+    pthread_mutex_unlock(&g_ft_lock);
+    if (n) {
+        qsort(tmp, n, sizeof(float), cmp_float);
+        out->p50_ms = tmp[n / 2u];
+        out->p99_ms = tmp[(uint32_t)((double)n * 0.99)];
+    }
+}
+
+void ra2_shell_frame_stats_total(ra2_shell_frame_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&g_ft_lock);
+    out->frames = g_ft_total_n;
+    out->avg_ms = g_ft_total_n ? g_ft_total_sum / (double)g_ft_total_n : 0.0;
+    out->max_ms = g_ft_total_max;
+    if (g_ft_total_n) {
+        uint64_t want50 = g_ft_total_n / 2u, want99 = (uint64_t)((double)g_ft_total_n * 0.99), acc = 0;
+        int have50 = 0;
+        for (uint32_t b = 0; b < RA2_FT_HIST_BUCKETS; b++) {
+            acc += g_ft_hist[b];
+            if (!have50 && acc > want50) { out->p50_ms = (double)b + 0.5; have50 = 1; }
+            if (acc > want99) { out->p99_ms = (double)b + 0.5; break; }
+        }
+    }
+    pthread_mutex_unlock(&g_ft_lock);
+}
+
+void ra2_shell_frame_stats_reset_total(void) {
+    pthread_mutex_lock(&g_ft_lock);
+    memset(g_ft_hist, 0, sizeof(g_ft_hist));
+    g_ft_total_n = 0;
+    g_ft_total_sum = 0.0;
+    g_ft_total_max = 0.0;
+    g_ft_last_ns = 0;
+    g_ft_window_n = 0;
+    g_ft_window_total = 0;
+    g_ft_window_sum = 0.0;
+    g_ft_window_max = 0.0;
+    pthread_mutex_unlock(&g_ft_lock);
 }

@@ -244,7 +244,6 @@ final class RA2GameViewController: UIViewController {
             ("Waypt",  #selector(tapWaypoint)),
             ("Sell",   #selector(tapSell)),
             ("Repair", #selector(tapRepair)),
-            ("1:1",    #selector(tapResetZoom)),
             ("Bridge", #selector(tapBridgeSettings))
         ]
         for (title, action) in buttons {
@@ -276,7 +275,6 @@ final class RA2GameViewController: UIViewController {
     @objc private func tapForceMove()      { ra2_input_set_mode(RA2_INPUT_MODE_FORCE_MOVE, false) }
     @objc private func tapRightClickMode() { ra2_input_set_mode(RA2_INPUT_MODE_RIGHT_CLICK, false) }
     @objc private func tapWaypoint()       { ra2_input_set_mode(RA2_INPUT_MODE_WAYPOINT, false) }
-    @objc private func tapResetZoom()      { ra2_video_reset_viewport() }
 
     @objc private func tapSell() {
         ra2_input_key_event(UInt8(ascii: "X"), true, UInt32(UnicodeScalar("x").value))

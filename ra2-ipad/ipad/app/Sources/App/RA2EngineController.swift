@@ -77,6 +77,7 @@ final class RA2EngineController {
             return
         }
         isHALReady = true
+        ra2_shell_frame_timing_install()
         renderStandbyPattern()
 
         do {
@@ -179,7 +180,11 @@ final class RA2EngineController {
         let thread = Thread { [weak self] in
             RA2HostLog.mark("engine thread start: ra2_aot_run game=\(launch.gameDir) baked=\(launch.bakedDir) user=\(launch.userDir) cmd=\(launch.commandLine ?? "<default>")")
             let started = Date()
+            ra2_shell_frame_stats_reset_total()
             let exitCode = entry(launch)
+            var ft = ra2_shell_frame_stats_t()
+            ra2_shell_frame_stats_total(&ft)
+            RA2HostLog.mark(String(format: "match frame time: frames=%llu avg=%.1f ms p50=%.1f ms p99=%.1f ms max=%.1f ms fps=%.1f", ft.frames, ft.avg_ms, ft.p50_ms, ft.p99_ms, ft.max_ms, ft.avg_ms > 0 ? 1000.0 / ft.avg_ms : 0.0))
             RA2HostLog.mark("ra2_aot_run returned \(exitCode) [\(RA2HostLog.aotResultName(exitCode))] after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
             guard let self = self else { return }
             if exitCode != 0 {
