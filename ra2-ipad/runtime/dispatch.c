@@ -127,7 +127,17 @@ int ra2_dispatch_has(uint32_t va) {
 }
 
 static CPU *g_run_cpu = NULL;
-void ra2_halt_set_cpu(CPU *c) { g_run_cpu = c; }
+void ra2_halt_set_cpu(CPU *c) { __atomic_store_n(&g_run_cpu, c, __ATOMIC_RELEASE); }
+
+/* Read-only host diagnostic peek (ra2_aot.h). The 4 GB guest arena makes every
+ * 32-bit VA addressable; memcpy keeps the unaligned little-endian read portable. */
+uint32_t ra2_aot_peek_u32(uint32_t va) {
+    CPU *c = __atomic_load_n(&g_run_cpu, __ATOMIC_ACQUIRE);
+    uint32_t v = 0;
+    if (!c || !c->mem || va > 0xFFFFFFFCu) return 0;
+    memcpy(&v, c->mem + va, sizeof v);
+    return v;
+}
 
 void ra2_halt(CPU *c, uint32_t code, const char *reason) {
     if (!c) c = g_run_cpu;
