@@ -21,8 +21,13 @@ on:
           - macos-15-intel
           - macos-15
           - macos-latest
+      game_cache_url:
+        description: "Optional cache archive URL containing gamemd-spawn.exe + HTEsport.dll (defaults to vars.RA2_GAME_CACHE_URL; falls back to upstream on miss)"
+        required: false
+        default: ""
+        type: string
       proxy:
-        description: "Optional HTTP/SOCKS5 proxy URL(s) for downloading game files (leave empty to auto-discover free CN proxy)"
+        description: "Optional HTTP/SOCKS5 proxy URL(s) for upstream game download fallback"
         required: false
         default: ""
         type: string
@@ -63,25 +68,13 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          RA2_GAME_CACHE_URL: ${{ inputs.game_cache_url || vars.RA2_GAME_CACHE_URL || secrets.RA2_GAME_CACHE_URL }}
           INPUT_PROXY: ${{ inputs.proxy }}
           RA2OL_PROXY_SECRET: ${{ secrets.RA2OL_PROXY }}
         run: |
           set -euo pipefail
-          brew install p7zip innoextract || brew install p7zip
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet capstone
-
-          PROXY_LIST="${INPUT_PROXY:-${RA2OL_PROXY_SECRET:-}}"
-          if [ -z "$PROXY_LIST" ]; then
-            echo "Discovering free CN/Asia HTTP/SOCKS5 proxies via docker/find_free_cn_proxy.py..."
-            PROXY_LIST="$(python3 docker/find_free_cn_proxy.py --limit 6 || true)"
-          fi
-          PROXY_LIST="$(printf '%s' "$PROXY_LIST" | tr -d '\r\n ')"
-          if [ -n "$PROXY_LIST" ]; then
-            echo "Resolved download proxy list (count: $(printf '%s' "$PROXY_LIST" | awk -F',' '{print NF}'))"
-          else
-            echo "::warning::No proxy discovered; falling back to direct downloads"
-          fi
 
           GAME_DIR="$RUNNER_TEMP/HTRA2Game"
           DL_DIR="$RUNNER_TEMP/dl"
@@ -89,60 +82,100 @@ jobs:
           LIFTED_DIR="$RUNNER_TEMP/lifted"
           mkdir -p "$GAME_DIR" "$DL_DIR/updates" "$DL_DIR/x_all" "$BAKED_DIR" "$LIFTED_DIR"
 
-          download() {
-            local url="$1" out="$2"
-            local p
-            if [ -n "$PROXY_LIST" ]; then
-              local IFS=','
-              for p in $PROXY_LIST; do
-                [ -n "$p" ] || continue
-                if curl -fSL -x "$p" --retry 2 --connect-timeout 15 --max-time 300 "$url" -o "$out"; then
-                  return 0
-                fi
-                rm -f "$out"
-              done
-            fi
-            curl -fSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 "$url" -o "$out"
-          }
-
-          download "http://8.140.28.142:90/game.7z" "$DL_DIR/game.7z"
-          7z x -y -o"$GAME_DIR" "$DL_DIR/game.7z" >/dev/null
-          rm -f "$DL_DIR/game.7z"
-
-          if command -v innoextract >/dev/null 2>&1; then
-            download "https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe" "$DL_DIR/htesport.beta.1.0.1.1.exe"
-            mkdir -p "$DL_DIR/x_beta"
-            if (cd "$DL_DIR/x_beta" && innoextract -e "$DL_DIR/htesport.beta.1.0.1.1.exe" >/dev/null 2>&1); then
-              if [ -d "$DL_DIR/x_beta/app" ]; then
-                cp -R "$DL_DIR/x_beta/app/." "$DL_DIR/x_all/"
+          CACHE_HIT=0
+          if [ -n "${RA2_GAME_CACHE_URL:-}" ]; then
+            echo "Trying RA2_GAME_CACHE_URL cache..."
+            RESOLVED_URL="$RA2_GAME_CACHE_URL"
+            if printf '%s' "$RESOLVED_URL" | grep -qE '^https?://tmpfiles\.org/[^/]+/'; then
+              if ! printf '%s' "$RESOLVED_URL" | grep -qE '^https?://tmpfiles\.org/dl/'; then
+                RESOLVED_URL="$(curl -sSL "$RESOLVED_URL" | grep -oE 'https?://tmpfiles\.org/dl/[^"''' <>]+' | head -n 1 || true)"
               fi
-            else
-              echo "warning: innoextract failed on beta installer; relying on update packs" >&2
+            fi
+            if [ -n "$RESOLVED_URL" ] && curl -fSL --retry 3 --connect-timeout 15 --max-time 180 "$RESOLVED_URL" -o "$DL_DIR/game-cache.bin"; then
+              if tar -xzf "$DL_DIR/game-cache.bin" -C "$GAME_DIR" 2>/dev/null || unzip -qo "$DL_DIR/game-cache.bin" -d "$GAME_DIR" 2>/dev/null; then
+                if [ -s "$GAME_DIR/gamemd-spawn.exe" ] && [ -s "$GAME_DIR/HTEsport.dll" ]; then
+                  echo "Cache HIT: extracted gamemd-spawn.exe and HTEsport.dll from RA2_GAME_CACHE_URL"
+                  CACHE_HIT=1
+                fi
+              fi
+            fi
+            rm -f "$DL_DIR/game-cache.bin"
+            if [ "$CACHE_HIT" -ne 1 ]; then
+              echo "::warning::RA2_GAME_CACHE_URL missed or failed; falling back to upstream download"
+              rm -rf "$GAME_DIR" && mkdir -p "$GAME_DIR"
             fi
           fi
 
-          for url in \
-            http://update.htplat.com/30/PickBox50.7z \
-            http://update.htplat.com/30/pnew39.7z \
-            http://update.htplat.com/33/ares221.7z \
-            http://update.htplat.com/36/cncddraw92.7z \
-            http://update.htplat.com/37/pother58.7z \
-            http://update.htplat.com/42/p4030.7z \
-            http://update.htplat.com/46/InstallMN62.7z \
-            http://update.htplat.com/50/HTEsport.Client17.7z \
-            http://update.htplat.com/50/InstallMN271.7z
-          do
-            fname="$(basename "$url")"
-            download "$url" "$DL_DIR/updates/$fname"
-            7z x -y -o"$DL_DIR/x_all" "$DL_DIR/updates/$fname" >/dev/null
-          done
+          if [ "$CACHE_HIT" -ne 1 ]; then
+            brew install p7zip innoextract || brew install p7zip
 
-          RES="$DL_DIR/x_all/RA2/Res"
-          for pack in InstallN.dat InstallMN.dat InstallMN2.dat ares2.dat cncddraw.dat; do
-            if [ -f "$RES/$pack" ]; then
-              7z x -y -o"$GAME_DIR" "$RES/$pack" >/dev/null
+            PROXY_LIST="${INPUT_PROXY:-${RA2OL_PROXY_SECRET:-}}"
+            if [ -z "$PROXY_LIST" ]; then
+              echo "Discovering free CN/Asia HTTP/SOCKS5 proxies via docker/find_free_cn_proxy.py..."
+              PROXY_LIST="$(python3 docker/find_free_cn_proxy.py --limit 6 || true)"
             fi
-          done
+            PROXY_LIST="$(printf '%s' "$PROXY_LIST" | tr -d '\r\n ')"
+            if [ -n "$PROXY_LIST" ]; then
+              echo "Resolved download proxy list (count: $(printf '%s' "$PROXY_LIST" | awk -F',' '{print NF}'))"
+            else
+              echo "::warning::No proxy discovered; falling back to direct downloads"
+            fi
+
+            download() {
+              local url="$1" out="$2"
+              local p
+              if [ -n "$PROXY_LIST" ]; then
+                local IFS=','
+                for p in $PROXY_LIST; do
+                  [ -n "$p" ] || continue
+                  if curl -fSL -x "$p" --retry 2 --connect-timeout 15 --max-time 300 "$url" -o "$out"; then
+                    return 0
+                  fi
+                  rm -f "$out"
+                done
+              fi
+              curl -fSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 600 "$url" -o "$out"
+            }
+
+            download "http://8.140.28.142:90/game.7z" "$DL_DIR/game.7z"
+            7z x -y -o"$GAME_DIR" "$DL_DIR/game.7z" >/dev/null
+            rm -f "$DL_DIR/game.7z"
+
+            if command -v innoextract >/dev/null 2>&1; then
+              download "https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe" "$DL_DIR/htesport.beta.1.0.1.1.exe"
+              mkdir -p "$DL_DIR/x_beta"
+              if (cd "$DL_DIR/x_beta" && innoextract -e "$DL_DIR/htesport.beta.1.0.1.1.exe" >/dev/null 2>&1); then
+                if [ -d "$DL_DIR/x_beta/app" ]; then
+                  cp -R "$DL_DIR/x_beta/app/." "$DL_DIR/x_all/"
+                fi
+              else
+                echo "warning: innoextract failed on beta installer; relying on update packs" >&2
+              fi
+            fi
+
+            for url in \
+              http://update.htplat.com/30/PickBox50.7z \
+              http://update.htplat.com/30/pnew39.7z \
+              http://update.htplat.com/33/ares221.7z \
+              http://update.htplat.com/36/cncddraw92.7z \
+              http://update.htplat.com/37/pother58.7z \
+              http://update.htplat.com/42/p4030.7z \
+              http://update.htplat.com/46/InstallMN62.7z \
+              http://update.htplat.com/50/HTEsport.Client17.7z \
+              http://update.htplat.com/50/InstallMN271.7z
+            do
+              fname="$(basename "$url")"
+              download "$url" "$DL_DIR/updates/$fname"
+              7z x -y -o"$DL_DIR/x_all" "$DL_DIR/updates/$fname" >/dev/null
+            done
+
+            RES="$DL_DIR/x_all/RA2/Res"
+            for pack in InstallN.dat InstallMN.dat InstallMN2.dat ares2.dat cncddraw.dat; do
+              if [ -f "$RES/$pack" ]; then
+                7z x -y -o"$GAME_DIR" "$RES/$pack" >/dev/null
+              fi
+            done
+          fi
 
           test -s "$GAME_DIR/gamemd-spawn.exe"
           test -s "$GAME_DIR/HTEsport.dll"
