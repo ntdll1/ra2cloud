@@ -70,7 +70,7 @@ sha256sum -c ra2-mac-bundle.tar.sha256
 
 - `RA2_LIFTED_DIR` 默认 `/workspace/ra2-build/lifted`。打包和构建脚本优先使用 `aarch64/` 中的 C 源码。ra2-aot 当前的布局是两个架构共用顶层的同一套 C 源码，`aarch64/` 只放编译产物（`obj/`、`libra2_lifted.a`）；此时脚本改用顶层的共享 C 源码，并在 tar 中放入 `lifted/aarch64/`。只打包 C 源码和头文件，不打包 `.o` 或 `.a`。所选目录为空或缺少 `dispatch_table.c` 时脚本报错。
 - `RA2_BAKED_DIR` 默认 `/workspace/ra2-build/baked`，打包 `gamemd_baked.bin`、`htesport_baked.bin` 和 `manifest.json`，并按 manifest 校验大小和 SHA-256。
-- `RA2_SOFTFLOAT_SRC` 默认 `ra2-ipad/third_party/softfloat-3e`。只打包源码和构建模板。
+- `RA2_SOFTFLOAT_SRC` 默认使用共享 Linux 构建机（box）上的 `/workspace/ra2-build/softfloat-3e`；不存在时使用 `ra2-ipad/third_party/softfloat-3e`。只打包源码和构建模板。
 - `RA2_MAC_BUNDLE_DIR` 默认 `/workspace/ra2-build/mac-bundle`。输出 `ra2-mac-bundle.tar` 和 `ra2-mac-bundle.tar.sha256`；tar 内的 `SHA256SUMS` 列出每个文件的校验值。
 - 传输包包含游戏派生数据，只能放在仓库外，不能提交到 Git。脚本会拒绝写入本仓库或其他 Git 工作区。
 
@@ -156,3 +156,88 @@ ra2-aot 确认的运行时语义：读文件时先找 `user_dir`，找不到再�
 - `ra2-hal`：iPadOS 宿主与 HAL。
 - `ra2-aot`：runtime 核心、lifted 产物与库入口。
 - `ra2-lobby`：大厅、桥接服务及共享机器环境（包含原有的大厅和共享环境职责）。
+
+## 7. 收工交接（2026-12-29，UTC+8）
+
+以下命令均在仓库根目录执行。标为 **共享 Linux 构建机（box）** 的路径只在那台共享机器上有效。本文不记录任何凭据。收工后继续工作只推送 `wip/ios`，不要直接推送 `main`；提交信息带 `[skip ci]`。共享 Linux 构建机（box）上编译使用 `-j2`。
+
+### 7.1 已完成并验证
+
+下面的回归测试验证的是 Linux 上的 HAL、前端和上下文切换；Swift 壳及 Apple 实际构建的未验证部分见 7.2。
+
+可复跑的验证命令（在仓库根目录执行；路径涉及 `/workspace` 的是共享 Linux 构建机（box））：
+
+```bash
+# HAL
+make -j2 -C ra2-ipad/ipad test
+make -j2 -C ra2-ipad/ipad cross-test
+# 两者均输出：ALL 7 HAL TESTS PASSED
+
+# Linux SDL2 前端
+make -j2 -C ra2-ipad/ipad/linux_frontend test
+make -j2 -C ra2-ipad/ipad/linux_frontend cross-test
+# 两者均输出：[PASS] test_sdl2_frontend
+
+# 上下文切换：x86_64 ucontext 与 aarch64 汇编
+make -j2 -C ra2-ipad/runtime ctx-test
+make -j2 -C ra2-ipad/runtime ctx-test-aarch64
+# 两者均输出：ALL CTX TESTS PASSED coroutines=3 rounds=6 checks=27
+
+# 打包与构建脚本
+bash -n ra2-ipad/ipad/scripts/pack_for_mac.sh
+bash -n ra2-ipad/ipad/scripts/build_xcframework.sh
+shellcheck ra2-ipad/ipad/scripts/pack_for_mac.sh ra2-ipad/ipad/scripts/build_xcframework.sh
+```
+
+| 提交 | 内容 | 验证 |
+|---|---|---|
+| `7c03079` | Swift 壳：音频会话、启动错误上报、音频回调分块、去除重复输入、右键松开、`stopAll()` 等待游戏线程、桥接设置、Keychain；新增 `ra2_aot.h` 草案。 | 用上面的 HAL `test` / `cross-test`、linux_frontend `test` / `cross-test` 做回归。Swift 本身未编译，见 7.2。 |
+| `2493f93` | 新增 `ra2_darwin_compat.h` 和 `ra2_ctx_aarch64.S`。 | 用上面的 HAL 与 linux_frontend 四条命令回归；汇编可用 `make -j2 -C ra2-ipad/runtime ctx-test-aarch64` 复测。 |
+| `b9f2701` | 新增同一份上下文切换测试及两个 make 目标。 | `make -j2 -C ra2-ipad/runtime ctx-test`；`make -j2 -C ra2-ipad/runtime ctx-test-aarch64`。 |
+| `7e517c3` | 新增 XCFramework 构建脚本，接入 `project.yml`，开启 iPad 文件共享。 | `bash -n ra2-ipad/ipad/scripts/build_xcframework.sh`；用 stub `xcrun` 模拟构建通过，见 7.2。 |
+| `0d4b2a7` | 更新本文，记录 Swift 壳、Darwin 上下文切换和 XCFramework。 | `git show --check 0d4b2a7`；`make -j2 -C ra2-ipad/runtime ctx-test` 和 `ctx-test-aarch64`。 |
+| `4fcba5f` | 新增 `pack_for_mac.sh`；XCFramework 脚本支持三个输入目录变量；SoftFloat 各切片独立构建；用 `lipo` / `vtool` 校验架构和平台。 | `shellcheck ra2-ipad/ipad/scripts/*.sh`；用 stub `xcrun` 跑 `build_xcframework.sh`；真实打包结果见下。 |
+| `c3edcfe` | 资产改为从 `Documents/RA2/` 导入，`user_dir` 改为 `Library/Application Support/RA2/` 并排除备份；新增资产校验界面和 `RA2_ASSETS_IN_BUNDLE` 开发配置。 | 解析 `ra2-ipad/ipad/app/project.yml`，核对 11 个必需文件与资产清单一致，并模拟运行开发配置的资源复制脚本；随后跑上面六条回归测试。Swift 未编译。 |
+| `62bb28a` | 文档记录 Mac 打包、资产放置，并更新负责人名称。 | `git show --check 62bb28a`；上面六条回归测试。 |
+| `e040df0` | 更新 `docs/PROGRESS_ra2.md` 中的负责人名称。 | `git show --check e040df0`；`git grep -n 'ra2-lobby' -- docs/PROGRESS_ra2.md`。 |
+| `2108a89` | 支持两个架构共用 `lifted/` 顶层 C 源码的实际布局。 | `shellcheck ra2-ipad/ipad/scripts/*.sh`；真实分片打包与语法抽查见下。 |
+| `dd542da`、`fb9b73d` | 他人后续提交：记录共享 Linux 构建机（box）上的 SoftFloat 副本，并把 `pack_for_mac.sh` 的默认 SoftFloat 路径改为该副本。 | 查看 `ra2-ipad/ipad/scripts/pack_for_mac.sh` 的默认值；下面的真实打包结果产生于这两个提交之前，当时显式设置了 `RA2_SOFTFLOAT_SRC`。 |
+
+真实分片打包（共享 Linux 构建机（box），提交 `2108a89` 对应的脚本）：
+
+```bash
+ra2-ipad/ipad/scripts/pack_for_mac.sh
+cd /workspace/ra2-build/mac-bundle   # 共享 Linux 构建机（box）
+sha256sum -c ra2-mac-bundle.tar.sha256
+mkdir -p /tmp/ra2-mac-check && tar -xf ra2-mac-bundle.tar -C /tmp/ra2-mac-check
+(cd /tmp/ra2-mac-check/ra2-mac-bundle && sha256sum -c SHA256SUMS)
+```
+
+- 产物为共享 Linux 构建机（box）上的 `/workspace/ra2-build/mac-bundle/ra2-mac-bundle.tar`，278,947,840 字节（约 266 MiB），567 个普通文件。
+- SHA-256：`f7e9ede4556b48fe76898fd88e2db9eae1848d0a28749b13ced3294b2d01dcdb`。重新打包后 tar 或时间戳可能变化，校验值以当时生成的 `.sha256` 为准。
+- 包含 81 个 lifted 文件：80 个 `shard_*.c` 和 `dispatch_table.c`。两个 iOS 切片的 stub 构建都处理了这 81 个文件。
+- 用 Apple 切片相同的宏和 include 路径，以 2 个并行任务执行 `aarch64-linux-gnu-gcc -std=c11 -O2 -DRA2_CTX_ASM -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN -I ra2-ipad/runtime -I ra2-ipad/ipad -I /tmp/ra2-mac-check/ra2-mac-bundle/softfloat-3e/source/include -Wno-unused-label -Wno-unused-variable -fsyntax-only <分片.c>`，抽查 27 个文件（含全部 8 个最大的 `shard_imm_*.c` 和 `dispatch_table.c`）全部通过。没有做全量编译。
+
+### 7.2 已完成但未验证
+
+- **Swift 壳的所有改动都从未在 Xcode 中编译过**，包括：音频会话、去重输入、`stopAll()` 等待游戏线程、Keychain、桥接使用 `user_dir` 的路径、资产校验界面，以及 `Debug-BundledAssets` / `RA2_ASSETS_IN_BUNDLE` 配置。
+- **`build_xcframework.sh` 只用 stub `xcrun` 模拟过**，没有在 Mac 上生成过真实的 XCFramework。
+- **`ra2_ctx_aarch64.S` 只在 Linux aarch64 + qemu-aarch64 上测试过**，没有在 Apple arm64 模拟器或真机上运行过。
+
+### 7.3 未完成（按优先级）
+
+1. **接入正式的 `ra2_aot_run`。** 等 `ra2-aot` 的正式版（`wip/aot` 上 `a03ccc8..58a0a2d` 一带）合入 `main` 后，拉取并比对 `ra2-ipad/runtime/ra2_aot.h`。把 `RA2EngineController.swift` 中的 `AOTEntryPoint` 接到真实入口，更新停止请求的调用，去掉 `RA2AOTShim.c`、桥接头文件中不再需要的弱符号占位，确认 `build_xcframework.sh` 编译了真实的入口源码。
+2. **在 Mac 上首次完整构建。** 按第 3 节校验并解包 `ra2-mac-bundle.tar`，设置 `RA2_LIFTED_DIR`、`RA2_BAKED_DIR`、`RA2_SOFTFLOAT_SRC`，运行 `ra2-ipad/ipad/scripts/build_xcframework.sh`。然后在 `ra2-ipad/ipad/app` 运行 `xcodegen generate`，用 Xcode 编译：**先 iOS 模拟器，再 iPad 真机**。修复 7.2 中可能暴露的 Swift 和链接问题。
+3. **teardown。** 由 `ra2-aot` 实现同一进程连续运行两局；合入后，在 iPad 上验收“回大厅再开一局”：第二局能进入战场，内存不持续增长。这是真机联调前的必做项。
+4. **真机联调。** 依次检查触控映射、Metal 呈现、音频延迟，以及桥接连接真实大厅（与 `ra2-lobby` 配合），确认 `spawn.ini` 写入和 `stats.dmp` 读取都使用 `user_dir`。
+5. **4 GB guest arena（待验证）。** 在 iPad 真机上验证能否用 `mmap` 保留 4 GB guest arena；可能需要 `com.apple.developer.kernel.extended-virtual-addressing` 权限。尚未验证是否必须添加该权限，也未验证映射是否成功。
+
+### 7.4 已知问题和坑
+
+- `ra2_aot_run` 运行期间，宿主不能调用 `ra2_video_set_present_callback`；`ra2_aot_run` 返回时会把回调恢复成旧值。iPad 壳用 `ra2_video_acquire_frame` 拉取帧，因此不受影响。
+- v1 每个进程只能成功 `run` 一次；再次调用返回 **-2**。teardown 完成后才能去掉这一限制。
+- 共享 Linux 构建机（box）上，`/workspace/ra2-build/lifted/aarch64/` 只有 `.o` / `.a`；C 源码在 `/workspace/ra2-build/lifted/` 顶层，由两个架构共享。`pack_for_mac.sh` 和 `build_xcframework.sh` 已经处理了这个布局。
+- SoftFloat 共享路径是共享 Linux 构建机（box）上的 `/workspace/ra2-build/softfloat-3e`。Mac 上要把 `RA2_SOFTFLOAT_SRC` 设为解包后的 `ra2-mac-bundle/softfloat-3e`，**路径不能带空格**。
+- 共享 Linux 构建机（box）上没有 clang / Apple SDK；语法检查只能使用 `aarch64-linux-gnu-gcc -fsyntax-only`。
+- 共享 Linux 构建机（box）没有 aarch64 binfmt，运行 aarch64 程序必须用 `qemu-aarch64 -L /usr/aarch64-linux-gnu <程序>`。
+- 游戏派生数据（baked、lifted、mac-bundle 传输包）以及游戏资产都不能入库，只能放在仓库外。
