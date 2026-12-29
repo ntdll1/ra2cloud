@@ -180,6 +180,11 @@ jobs:
           rm -rf "$ART_DIR" "$PKG_DIR"
           mkdir -p "$ART_DIR" "$PKG_DIR/Payload"
           cp -R "$APP_PATH" "$PKG_DIR/Payload/RA2iPad.app"
+          # Ad-hoc sign with RA2iPad.entitlements so TrollStore preserves extended-virtual-addressing
+          codesign --force --sign - \
+            --entitlements ra2-ipad/ipad/app/RA2iPad.entitlements \
+            "$PKG_DIR/Payload/RA2iPad.app"
+          codesign -d --entitlements :- "$PKG_DIR/Payload/RA2iPad.app"
           (cd "$PKG_DIR" && zip -qry "$ART_DIR/RA2iPad-unsigned.ipa" Payload)
           cp ra2-ipad/ipad/app/RA2iPad.entitlements "$ART_DIR/RA2iPad.entitlements"
           (cd "$ART_DIR" && shasum -a 256 RA2iPad-unsigned.ipa > RA2iPad-unsigned.ipa.sha256)
