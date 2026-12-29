@@ -19,6 +19,10 @@ final class RA2GameViewController: UIViewController {
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
+    // Landscape only (matches Info.plist; UIRequiresFullScreen keeps it enforced on iPad).
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+    override var shouldAutorotate: Bool { true }
 
     init(bridgeHost: String = "127.0.0.1", bridgePort: Int32 = 18080, token: String = "") {
         let cfg = RA2BridgeSession.Config(
