@@ -38,6 +38,11 @@ permissions:
 env:
   # Pinned game binary (all baked/lifted artifacts and iPad assets assume this exact build)
   RA2_GAMEMD_MD5: 4ba642ae693d31be6055ab599c9efd43
+  RA2_HTESPORT_MD5: 8bbe92017e41457dd6adf3d1de7a517b
+  # Disassembly (and therefore lifted C) depends on the capstone version
+  RA2_CAPSTONE_VERSION: 5.0.7
+  # Private draft-release asset holding a pre-lifted seed (ra2-lifted-<commit>.tar.zst); empty disables it
+  RA2_LIFTED_SEED_ASSET_ID: ${{ vars.RA2_LIFTED_SEED_ASSET_ID || '' }}
 
 jobs:
   build-ios:
@@ -80,6 +85,24 @@ jobs:
             echo "RA2_LIFTED_DIR=$RUNNER_TEMP/lifted"
           } >> "$GITHUB_ENV"
 
+      # Only files that change lift output go into the key (runtime headers such as cpu_state.h do not:
+      # generated C merely #includes them). The same git blob hashes are compared against a seed's SEED_KEY.txt.
+      - name: Compute lift key (full mode)
+        if: ${{ inputs.mode == 'full' }}
+        id: liftkey
+        run: |
+          set -euo pipefail
+          {
+            echo "gamemd_md5=$RA2_GAMEMD_MD5"
+            echo "htesport_md5=$RA2_HTESPORT_MD5"
+            echo "capstone=$RA2_CAPSTONE_VERSION"
+            for f in bake_image.py pe_utils.py discover_cfg.py lift_c.py lift_imm.py lift_missing.py; do
+              echo "$f=$(git hash-object "ra2-ipad/tools/$f")"
+            done
+          } > "$RUNNER_TEMP/lift_key.txt"
+          cat "$RUNNER_TEMP/lift_key.txt"
+          echo "key=ra2-lifted-v2-$(shasum -a 256 "$RUNNER_TEMP/lift_key.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
       # baked + lifted are pure functions of the pinned game binary and ra2-ipad/tools; cache them
       # in this repository's private Actions cache (never committed, never uploaded as an artifact).
       - name: Restore baked/lifted cache (full mode)
@@ -90,7 +113,7 @@ jobs:
           path: |
             ${{ runner.temp }}/baked
             ${{ runner.temp }}/lifted
-          key: ra2-lifted-v1-${{ env.RA2_GAMEMD_MD5 }}-${{ hashFiles('ra2-ipad/tools/*.py', 'ra2-ipad/tools/*.json') }}
+          key: ${{ steps.liftkey.outputs.key }}
 
       - name: Fetch game binaries (full mode)
         if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
@@ -105,13 +128,14 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet capstone
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "capstone==$RA2_CAPSTONE_VERSION"
 
           mkdir -p "$GAME_DIR" "$DL_DIR/updates" "$DL_DIR/x_all" "$RA2_BAKED_DIR" "$RA2_LIFTED_DIR"
 
           gamemd_md5_ok() {
             [ -s "$GAME_DIR/gamemd-spawn.exe" ] && [ -s "$GAME_DIR/HTEsport.dll" ] && \
-              [ "$(md5 -q "$GAME_DIR/gamemd-spawn.exe")" = "$RA2_GAMEMD_MD5" ]
+              [ "$(md5 -q "$GAME_DIR/gamemd-spawn.exe")" = "$RA2_GAMEMD_MD5" ] && \
+              [ "$(md5 -q "$GAME_DIR/HTEsport.dll")" = "$RA2_HTESPORT_MD5" ]
           }
 
           CACHE_HIT=0
@@ -237,6 +261,12 @@ jobs:
             exit 1
           fi
           echo "gamemd-spawn.exe md5 verified: $GOT_MD5"
+          GOT_DLL_MD5="$(md5 -q "$GAME_DIR/HTEsport.dll")"
+          if [ "$GOT_DLL_MD5" != "$RA2_HTESPORT_MD5" ]; then
+            echo "::error::HTEsport.dll md5 $GOT_DLL_MD5 != pinned $RA2_HTESPORT_MD5"
+            exit 1
+          fi
+          echo "HTEsport.dll md5 verified: $GOT_DLL_MD5"
 
       - name: Bake images (full mode)
         if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
@@ -244,23 +274,53 @@ jobs:
           mkdir -p "$RA2_BAKED_DIR" "$RA2_LIFTED_DIR"
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/bake_image.py --game-dir "$GAME_DIR" --out-dir "$RA2_BAKED_DIR"
 
+      # Seed: a pre-lifted tarball in a private draft release, used only if its SEED_KEY.txt equals lift_key.txt
+      # (plus base_commit, which is informational). Saves the ~25-45 min single-threaded lift_imm/lift_missing.
+      - name: Restore lifted seed (full mode)
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && env.RA2_LIFTED_SEED_ASSET_ID != '' }}
+        id: seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SEED_DIR="$RUNNER_TEMP/seed"; rm -rf "$SEED_DIR"; mkdir -p "$SEED_DIR"
+          command -v zstd >/dev/null 2>&1 || brew install zstd
+          if ! curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
+               -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+               -H "X-GitHub-Api-Version: 2022-11-28" \
+               "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${RA2_LIFTED_SEED_ASSET_ID}" \
+               -o "$RUNNER_TEMP/seed.tar.zst"; then
+            echo "::warning::lifted seed download failed; lifting from scratch"; exit 0
+          fi
+          zstd -dc "$RUNNER_TEMP/seed.tar.zst" | tar -xf - -C "$SEED_DIR"
+          rm -f "$RUNNER_TEMP/seed.tar.zst"
+          if diff <(grep -v '^base_commit=' "$SEED_DIR/SEED_KEY.txt" | sort) <(sort "$RUNNER_TEMP/lift_key.txt"); then
+            cp "$SEED_DIR"/baked/*.json "$RA2_BAKED_DIR/"
+            rm -rf "$RA2_LIFTED_DIR" && cp -R "$SEED_DIR/lifted" "$RA2_LIFTED_DIR"
+            echo "Seed HIT: $(grep '^base_commit=' "$SEED_DIR/SEED_KEY.txt" || true), $(ls "$RA2_LIFTED_DIR"/shard_*.c | wc -l | tr -d ' ') shards"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::lifted seed key differs from current tools/inputs; lifting from scratch"
+          fi
+          rm -rf "$SEED_DIR"
+
       - name: Discover CFG (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/discover_cfg.py
 
       - name: Lift to C - lift_c (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_c.py
 
       - name: Lift to C - lift_imm (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_imm.py
 
       - name: Lift to C - lift_missing (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_missing.py
 
