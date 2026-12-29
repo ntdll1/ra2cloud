@@ -36,6 +36,8 @@ final class RA2EngineController {
     var onStatusUpdate: ((String) -> Void)?
     var onAssetProblems: (([String]) -> Void)?
     private(set) var assetsBlocked = true
+    /// Last non-zero ra2_aot_run result, kept visible in the status badge. Main thread only.
+    private var lastEngineError: String?
 
     /// Called on the main thread. Bridge polling starts only after assets pass validation.
     func setAssetProblems(_ problems: [String]) {
@@ -50,7 +52,11 @@ final class RA2EngineController {
     init(bridgeConfig: RA2BridgeSession.Config) {
         self.bridge = RA2BridgeSession(config: bridgeConfig)
         self.bridge.onStateChange = { [weak self] state, detail in
-            self?.onStatusUpdate?("\(state.rawValue): \(detail)")
+            RA2HostLog.log("bridge \(state.rawValue): \(detail)")
+            guard let self = self else { return }
+            var text = "\(state.rawValue): \(detail)"
+            if let err = self.lastEngineError { text += " | " + err }
+            self.onStatusUpdate?(text)
         }
         self.bridge.onLaunchJob = { [weak self] job in
             self?.launchMatch(job: job)
@@ -65,11 +71,13 @@ final class RA2EngineController {
         cfg.video_height = height
         cfg.video_format = RA2_PIXFMT_RGB565
         let rc = ra2_hal_init(&cfg)
+        RA2HostLog.log("ra2_hal_init(\(width)x\(height) RGB565) rc=\(rc)")
         guard rc == 0 else {
             onStatusUpdate?("HAL init failed (\(rc))")
             return
         }
         isHALReady = true
+        ra2_shell_frame_timing_install()
         renderStandbyPattern()
 
         do {
@@ -133,8 +141,13 @@ final class RA2EngineController {
     }
 
     private func launchMatch(job: RA2BridgeSession.LaunchJob) {
+        RA2HostLog.log("launch job id=\(job.jobId) files=\(job.filesWritten) cmd='\(job.commandLine)'")
+        RA2HostLog.logDirectory(RA2Assets.userURL, label: "user dir")
+        RA2HostLog.logTextFile(RA2Assets.userURL.appendingPathComponent("spawn.ini"))
+        RA2HostLog.logDirectory(RA2Assets.assetsURL, label: "assets dir")
         let problems = RA2Assets.validate()
         if !problems.isEmpty {
+            RA2HostLog.log("asset validation failed at launch: \(problems)")
             assetsBlocked = true
             bridge.stopPolling()
             onAssetProblems?(problems)
@@ -145,12 +158,14 @@ final class RA2EngineController {
         stateLock.lock()
         if engineRunning || stopRequested {
             stateLock.unlock()
+            RA2HostLog.log("job \(job.jobId) rejected: engineRunning=\(engineRunning) stopRequested=\(stopRequested)")
             // Always report rejected jobs so the cloud lobby does not wait forever on job_id.
             bridge.reportDone(jobId: job.jobId, exitCode: -1) { _ in }
             return
         }
         engineRunning = true
         stateLock.unlock()
+        lastEngineError = nil
 
         let launch = AOTLaunch(
             gameDir: Self.defaultGameDirectory(),
@@ -163,8 +178,25 @@ final class RA2EngineController {
         let entry = aotEntryPoint ?? Self.defaultEntry
 
         let thread = Thread { [weak self] in
+            RA2HostLog.mark("engine thread start: ra2_aot_run game=\(launch.gameDir) baked=\(launch.bakedDir) user=\(launch.userDir) cmd=\(launch.commandLine ?? "<default>")")
+            let started = Date()
+            ra2_shell_frame_stats_reset_total()
+            RA2HostLog.matchLastGameFrame = 0
             let exitCode = entry(launch)
+            let secs = Date().timeIntervalSince(started)
+            RA2HostLog.mark(String(format: "match logic frames: last_game_frame=%u over %.1f s -> avg logic_fps=%.1f (heartbeat-sampled)", RA2HostLog.matchLastGameFrame, secs, secs > 0 ? Double(RA2HostLog.matchLastGameFrame) / secs : 0.0))
+            var ft = ra2_shell_frame_stats_t()
+            ra2_shell_frame_stats_total(&ft)
+            RA2HostLog.mark(String(format: "match frame time: frames=%llu avg=%.1f ms p50=%.1f ms p99=%.1f ms max=%.1f ms fps=%.1f", ft.frames, ft.avg_ms, ft.p50_ms, ft.p99_ms, ft.max_ms, ft.avg_ms > 0 ? 1000.0 / ft.avg_ms : 0.0))
+            RA2HostLog.mark("ra2_aot_run returned \(exitCode) [\(RA2HostLog.aotResultName(exitCode))] after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
             guard let self = self else { return }
+            if exitCode != 0 {
+                let msg = "引擎退出 rc=\(exitCode) \(RA2HostLog.aotResultName(exitCode))"
+                DispatchQueue.main.async {
+                    self.lastEngineError = msg
+                    self.onStatusUpdate?(msg)
+                }
+            }
             self.stateLock.lock()
             let stopping = self.stopRequested
             self.stateLock.unlock()

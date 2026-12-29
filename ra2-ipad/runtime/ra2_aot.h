@@ -53,6 +53,10 @@ int ra2_aot_run(const ra2_aot_config_t *cfg);
 /* 线程安全：可从任意线程调用，请求正在运行的 ra2_aot_run() 尽快返回。 */
 void ra2_aot_request_stop(int32_t exit_code);
 
+/* 线程安全、只读：读取运行中 guest 的 32 位小端值（如 0xA8ED84 = CurrentFrame）。
+ * 无运行中的 ra2_aot_run() 时返回 0。不加锁，读到的是某一瞬间的值，仅供诊断/心跳。 */
+uint32_t ra2_aot_peek_u32(uint32_t va);
+
 #ifdef __cplusplus
 }
 #endif

@@ -37,6 +37,9 @@ typedef struct {
     /* Game-space cursor */
     int32_t               cursor_x;
     int32_t               cursor_y;
+    /* false until the first pointer/touch/SetCursorPos: report the screen
+     * centre instead of (0,0), which sits on the edge-scroll zone. */
+    bool                  cursor_known;
 
     /* Touch state machine */
     float                 drag_deadzone_pt;
@@ -49,6 +52,7 @@ typedef struct {
     bool                  dragging;
     uint8_t               drag_modifier_vk;
     bool                  long_press_fired;
+    bool                  tf_rdrag;      /* two-finger hold-drag is holding the right button */
 
     bool                  two_finger_active;
     bool                  two_finger_moved;
@@ -72,6 +76,19 @@ static uint32_t current_mouse_wparam_locked(void) {
     return wp;
 }
 
+static void cursor_locked(int32_t *x, int32_t *y) {
+    if (!g_in.cursor_known) {
+        uint32_t w = 0, h = 0;
+        ra2_pixel_format_t fmt;
+        ra2_video_get_size(&w, &h, &fmt);
+        *x = (int32_t)(w / 2u);
+        *y = (int32_t)(h / 2u);
+        return;
+    }
+    *x = g_in.cursor_x;
+    *y = g_in.cursor_y;
+}
+
 static void enqueue_msg_locked(uint32_t msg, uint32_t wparam, uint32_t lparam, uint32_t time_ms, int32_t x, int32_t y) {
     if (g_in.q_count >= RA2_INPUT_QUEUE_CAP) {
         /* Drop oldest message on overflow */
@@ -91,30 +108,34 @@ static void enqueue_msg_locked(uint32_t msg, uint32_t wparam, uint32_t lparam, u
 static void set_key_locked(uint8_t vk, bool down, uint32_t char_code, uint32_t time_ms) {
     bool was_down = g_in.key_down[vk] != 0u;
     g_in.key_down[vk] = down ? 1u : 0u;
+    int32_t cx, cy;
+    cursor_locked(&cx, &cy);
     if (down) {
         if (!was_down) {
             g_in.key_pressed[vk] = 1u;
             g_in.key_toggle[vk] ^= 1u;
         }
         uint32_t lp = was_down ? 0x40000001u : 0x00000001u;
-        enqueue_msg_locked(RA2_WM_KEYDOWN, (uint32_t)vk, lp, time_ms, g_in.cursor_x, g_in.cursor_y);
+        enqueue_msg_locked(RA2_WM_KEYDOWN, (uint32_t)vk, lp, time_ms, cx, cy);
         if (char_code != 0u) {
-            enqueue_msg_locked(RA2_WM_CHAR, char_code, 0x00000001u, time_ms, g_in.cursor_x, g_in.cursor_y);
+            enqueue_msg_locked(RA2_WM_CHAR, char_code, 0x00000001u, time_ms, cx, cy);
         }
     } else if (was_down) {
-        enqueue_msg_locked(RA2_WM_KEYUP, (uint32_t)vk, 0xC0000001u, time_ms, g_in.cursor_x, g_in.cursor_y);
+        enqueue_msg_locked(RA2_WM_KEYUP, (uint32_t)vk, 0xC0000001u, time_ms, cx, cy);
     }
 }
 
 static void emit_mouse_move_game_locked(int32_t gx, int32_t gy, uint32_t time_ms) {
     g_in.cursor_x = gx;
     g_in.cursor_y = gy;
+    g_in.cursor_known = true;
     enqueue_msg_locked(RA2_WM_MOUSEMOVE, current_mouse_wparam_locked(), ra2_make_lparam(gx, gy), time_ms, gx, gy);
 }
 
 static void emit_mouse_btn_game_locked(uint8_t button, bool down, int32_t gx, int32_t gy, uint32_t time_ms) {
     g_in.cursor_x = gx;
     g_in.cursor_y = gy;
+    g_in.cursor_known = true;
     uint8_t  vk  = RA2_VK_LBUTTON;
     uint32_t msg = down ? RA2_WM_LBUTTONDOWN : RA2_WM_LBUTTONUP;
     if (button == 1u) {
@@ -184,11 +205,12 @@ int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
     memset(g_in.touches,     0, sizeof(g_in.touches));
     g_in.cursor_x          = 0;
     g_in.cursor_y          = 0;
+    g_in.cursor_known      = false;
     g_in.drag_deadzone_pt  = drag_deadzone_pt > 0.0f ? drag_deadzone_pt : 10.0f;
     g_in.long_press_ms     = long_press_ms ? long_press_ms : 450u;
     g_in.mode              = RA2_INPUT_MODE_NORMAL;
     g_in.mode_sticky       = false;
-    g_in.two_finger_mode   = RA2_TWO_FINGER_VIEWPORT;
+    g_in.two_finger_mode   = RA2_TWO_FINGER_NONE;
     g_in.dragging          = false;
     g_in.drag_modifier_vk  = 0u;
     g_in.long_press_fired  = false;
@@ -329,8 +351,10 @@ void ra2_input_get_cursor_pos(int32_t *out_x, int32_t *out_y) {
         return;
     }
     pthread_mutex_lock(&g_in.lock);
-    if (out_x) *out_x = g_in.cursor_x;
-    if (out_y) *out_y = g_in.cursor_y;
+    int32_t cx, cy;
+    cursor_locked(&cx, &cy);
+    if (out_x) *out_x = cx;
+    if (out_y) *out_y = cy;
     pthread_mutex_unlock(&g_in.lock);
 }
 
@@ -341,6 +365,7 @@ void ra2_input_set_cursor_pos(int32_t x, int32_t y) {
     pthread_mutex_lock(&g_in.lock);
     g_in.cursor_x = x;
     g_in.cursor_y = y;
+    g_in.cursor_known = true;
     pthread_mutex_unlock(&g_in.lock);
 }
 
@@ -390,7 +415,7 @@ void ra2_input_set_two_finger_mode(ra2_two_finger_mode_t mode) {
 
 ra2_two_finger_mode_t ra2_input_get_two_finger_mode(void) {
     if (!g_in.mutex_ready) {
-        return RA2_TWO_FINGER_VIEWPORT;
+        return RA2_TWO_FINGER_NONE;
     }
     pthread_mutex_lock(&g_in.lock);
     ra2_two_finger_mode_t m = g_in.two_finger_mode;
@@ -435,10 +460,12 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
             g_in.long_press_fired  = false;
             g_in.two_finger_active = false;
             g_in.two_finger_moved  = false;
+            g_in.tf_rdrag          = false;
         } else if (n >= 2) {
             /* Cancel any in-progress single-finger box drag cleanly if 2nd finger joins */
             if (g_in.dragging) {
-                int32_t gx = g_in.cursor_x, gy = g_in.cursor_y;
+                int32_t gx, gy;
+                cursor_locked(&gx, &gy);
                 emit_mouse_btn_game_locked(0u, false, gx, gy, ev->timestamp_ms);
                 if (g_in.drag_modifier_vk) {
                     set_key_locked(g_in.drag_modifier_vk, false, 0u, ev->timestamp_ms);
@@ -510,7 +537,20 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
                 if (g_in.two_finger_moved) {
                     float dcx = cx - g_in.tf_prev_cx;
                     float dcy = cy - g_in.tf_prev_cy;
-                    if (g_in.two_finger_mode == RA2_TWO_FINGER_VIEWPORT) {
+                    if (g_in.two_finger_mode == RA2_TWO_FINGER_NONE) {
+                        /* Viewport stays fit to screen. Two-finger drag = right-button drag
+                         * (RA2 right-drag map scroll): press at the start centroid, follow
+                         * the centroid, release when the last finger lifts. */
+                        int32_t gx = 0, gy = 0;
+                        if (!g_in.tf_rdrag) {
+                            ra2_video_screen_to_game(g_in.tf_start_cx, g_in.tf_start_cy, &gx, &gy);
+                            emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                            emit_mouse_btn_game_locked(1u, true, gx, gy, ev->timestamp_ms);
+                            g_in.tf_rdrag = true;
+                        }
+                        ra2_video_screen_to_game(cx, cy, &gx, &gy);
+                        emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                    } else if (g_in.two_finger_mode == RA2_TWO_FINGER_VIEWPORT) {
                         ra2_viewport_t vp;
                         ra2_video_get_viewport(&vp);
                         float fit_x, fit_y, fit_w, fit_h;
@@ -552,7 +592,12 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
 
         if (g_in.two_finger_active) {
             if (remaining == 0) {
-                if (!cancelled && !g_in.two_finger_moved) {
+                if (g_in.tf_rdrag) {
+                    int32_t gx, gy;
+                    cursor_locked(&gx, &gy);
+                    emit_mouse_btn_game_locked(1u, false, gx, gy, ev->timestamp_ms);
+                    g_in.tf_rdrag = false;
+                } else if (!cancelled && !g_in.two_finger_moved) {
                     /* Clean two-finger tap -> Right Click (RA2 deselect / command) */
                     int32_t gx = 0, gy = 0;
                     ra2_video_screen_to_game(g_in.tf_start_cx, g_in.tf_start_cy, &gx, &gy);
@@ -664,7 +709,27 @@ void ra2_input_set_app_active(bool active) {
     }
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
-        enqueue_msg_locked(RA2_WM_ACTIVATEAPP, active ? 1u : 0u, 0u, 0u, g_in.cursor_x, g_in.cursor_y);
+        int32_t cx, cy;
+        cursor_locked(&cx, &cy);
+        if (!active) {
+            /* Nothing may stay held across a background/resign: release mouse
+             * buttons and gesture state (touches are cancelled by UIKit anyway). */
+            static const uint8_t btn_vk[3] = { RA2_VK_LBUTTON, RA2_VK_RBUTTON, RA2_VK_MBUTTON };
+            for (uint8_t b = 0; b < 3u; ++b) {
+                if (g_in.key_down[btn_vk[b]]) emit_mouse_btn_game_locked(b, false, cx, cy, 0u);
+            }
+            if (g_in.drag_modifier_vk) {
+                set_key_locked(g_in.drag_modifier_vk, false, 0u, 0u);
+                g_in.drag_modifier_vk = 0u;
+            }
+            for (int i = 0; i < RA2_MAX_TOUCHES; ++i) g_in.touches[i].active = false;
+            g_in.dragging          = false;
+            g_in.long_press_fired  = false;
+            g_in.two_finger_active = false;
+            g_in.two_finger_moved  = false;
+            g_in.tf_rdrag          = false;
+        }
+        enqueue_msg_locked(RA2_WM_ACTIVATEAPP, active ? 1u : 0u, 0u, 0u, cx, cy);
     }
     pthread_mutex_unlock(&g_in.lock);
 }

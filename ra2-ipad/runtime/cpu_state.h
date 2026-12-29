@@ -5,6 +5,14 @@
 #include <stddef.h>
 #include <string.h>
 
+/* Force-inline hot ALU/flag helpers: at -O1 GCC keeps them as out-of-line
+ * static copies in every lifted shard (~6% of runtime in perf-baseline.md). */
+#if defined(__GNUC__) || defined(__clang__)
+#define RA2_HOT_INLINE static inline __attribute__((always_inline))
+#else
+#define RA2_HOT_INLINE static inline
+#endif
+
 /* Matches Berkeley SoftFloat extFloat80_t layout (80-bit IEEE 754 extended) */
 typedef struct {
     uint64_t signif;
@@ -112,7 +120,7 @@ static inline void cpu_set_eflags(CPU *c, uint32_t f) {
 }
 
 /* Parity helper */
-static inline uint8_t calc_pf(uint8_t v) {
+RA2_HOT_INLINE uint8_t calc_pf(uint8_t v) {
     v ^= v >> 4;
     v ^= v >> 2;
     v ^= v >> 1;
@@ -120,19 +128,19 @@ static inline uint8_t calc_pf(uint8_t v) {
 }
 
 /* Logic flags */
-static inline void set_flags_logic32(CPU *c, uint32_t res) {
+RA2_HOT_INLINE void set_flags_logic32(CPU *c, uint32_t res) {
     c->cf = 0; c->of = 0; c->af = 0;
     c->zf = (res == 0);
     c->sf = (uint8_t)((res >> 31) & 1u);
     c->pf = calc_pf((uint8_t)res);
 }
-static inline void set_flags_logic16(CPU *c, uint16_t res) {
+RA2_HOT_INLINE void set_flags_logic16(CPU *c, uint16_t res) {
     c->cf = 0; c->of = 0; c->af = 0;
     c->zf = (res == 0);
     c->sf = (uint8_t)((res >> 15) & 1u);
     c->pf = calc_pf((uint8_t)res);
 }
-static inline void set_flags_logic8(CPU *c, uint8_t res) {
+RA2_HOT_INLINE void set_flags_logic8(CPU *c, uint8_t res) {
     c->cf = 0; c->of = 0; c->af = 0;
     c->zf = (res == 0);
     c->sf = (uint8_t)((res >> 7) & 1u);
@@ -140,7 +148,7 @@ static inline void set_flags_logic8(CPU *c, uint8_t res) {
 }
 
 /* ADD / ADC */
-static inline uint8_t alu_add8(CPU *c, uint8_t a, uint8_t b) {
+RA2_HOT_INLINE uint8_t alu_add8(CPU *c, uint8_t a, uint8_t b) {
     uint32_t r32 = (uint32_t)a + (uint32_t)b;
     uint8_t r = (uint8_t)r32;
     c->cf = (uint8_t)(r32 >> 8);
@@ -151,7 +159,7 @@ static inline uint8_t alu_add8(CPU *c, uint8_t a, uint8_t b) {
     c->pf = calc_pf(r);
     return r;
 }
-static inline uint16_t alu_add16(CPU *c, uint16_t a, uint16_t b) {
+RA2_HOT_INLINE uint16_t alu_add16(CPU *c, uint16_t a, uint16_t b) {
     uint32_t r32 = (uint32_t)a + (uint32_t)b;
     uint16_t r = (uint16_t)r32;
     c->cf = (uint8_t)(r32 >> 16);
@@ -162,7 +170,7 @@ static inline uint16_t alu_add16(CPU *c, uint16_t a, uint16_t b) {
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint32_t alu_add32(CPU *c, uint32_t a, uint32_t b) {
+RA2_HOT_INLINE uint32_t alu_add32(CPU *c, uint32_t a, uint32_t b) {
     uint64_t r64 = (uint64_t)a + (uint64_t)b;
     uint32_t r = (uint32_t)r64;
     c->cf = (uint8_t)(r64 >> 32);
@@ -174,7 +182,7 @@ static inline uint32_t alu_add32(CPU *c, uint32_t a, uint32_t b) {
     return r;
 }
 
-static inline uint8_t alu_adc8(CPU *c, uint8_t a, uint8_t b) {
+RA2_HOT_INLINE uint8_t alu_adc8(CPU *c, uint8_t a, uint8_t b) {
     uint32_t cf = c->cf & 1u;
     uint32_t r32 = (uint32_t)a + (uint32_t)b + cf;
     uint8_t r = (uint8_t)r32;
@@ -186,7 +194,7 @@ static inline uint8_t alu_adc8(CPU *c, uint8_t a, uint8_t b) {
     c->pf = calc_pf(r);
     return r;
 }
-static inline uint16_t alu_adc16(CPU *c, uint16_t a, uint16_t b) {
+RA2_HOT_INLINE uint16_t alu_adc16(CPU *c, uint16_t a, uint16_t b) {
     uint32_t cf = c->cf & 1u;
     uint32_t r32 = (uint32_t)a + (uint32_t)b + cf;
     uint16_t r = (uint16_t)r32;
@@ -198,7 +206,7 @@ static inline uint16_t alu_adc16(CPU *c, uint16_t a, uint16_t b) {
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint32_t alu_adc32(CPU *c, uint32_t a, uint32_t b) {
+RA2_HOT_INLINE uint32_t alu_adc32(CPU *c, uint32_t a, uint32_t b) {
     uint64_t cf = c->cf & 1u;
     uint64_t r64 = (uint64_t)a + (uint64_t)b + cf;
     uint32_t r = (uint32_t)r64;
@@ -212,7 +220,7 @@ static inline uint32_t alu_adc32(CPU *c, uint32_t a, uint32_t b) {
 }
 
 /* SUB / SBB */
-static inline uint8_t alu_sub8(CPU *c, uint8_t a, uint8_t b) {
+RA2_HOT_INLINE uint8_t alu_sub8(CPU *c, uint8_t a, uint8_t b) {
     uint8_t r = (uint8_t)(a - b);
     c->cf = (a < b);
     c->of = (uint8_t)(((a ^ b) & (a ^ r)) >> 7) & 1u;
@@ -222,7 +230,7 @@ static inline uint8_t alu_sub8(CPU *c, uint8_t a, uint8_t b) {
     c->pf = calc_pf(r);
     return r;
 }
-static inline uint16_t alu_sub16(CPU *c, uint16_t a, uint16_t b) {
+RA2_HOT_INLINE uint16_t alu_sub16(CPU *c, uint16_t a, uint16_t b) {
     uint16_t r = (uint16_t)(a - b);
     c->cf = (a < b);
     c->of = (uint8_t)(((a ^ b) & (a ^ r)) >> 15) & 1u;
@@ -232,7 +240,7 @@ static inline uint16_t alu_sub16(CPU *c, uint16_t a, uint16_t b) {
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint32_t alu_sub32(CPU *c, uint32_t a, uint32_t b) {
+RA2_HOT_INLINE uint32_t alu_sub32(CPU *c, uint32_t a, uint32_t b) {
     uint32_t r = a - b;
     c->cf = (a < b);
     c->of = (uint8_t)(((a ^ b) & (a ^ r)) >> 31);
@@ -243,7 +251,7 @@ static inline uint32_t alu_sub32(CPU *c, uint32_t a, uint32_t b) {
     return r;
 }
 
-static inline uint8_t alu_sbb8(CPU *c, uint8_t a, uint8_t b) {
+RA2_HOT_INLINE uint8_t alu_sbb8(CPU *c, uint8_t a, uint8_t b) {
     uint32_t cf = c->cf & 1u;
     uint32_t r32 = (uint32_t)a - (uint32_t)b - cf;
     uint8_t r = (uint8_t)r32;
@@ -255,7 +263,7 @@ static inline uint8_t alu_sbb8(CPU *c, uint8_t a, uint8_t b) {
     c->pf = calc_pf(r);
     return r;
 }
-static inline uint16_t alu_sbb16(CPU *c, uint16_t a, uint16_t b) {
+RA2_HOT_INLINE uint16_t alu_sbb16(CPU *c, uint16_t a, uint16_t b) {
     uint32_t cf = c->cf & 1u;
     uint32_t r32 = (uint32_t)a - (uint32_t)b - cf;
     uint16_t r = (uint16_t)r32;
@@ -267,7 +275,7 @@ static inline uint16_t alu_sbb16(CPU *c, uint16_t a, uint16_t b) {
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint32_t alu_sbb32(CPU *c, uint32_t a, uint32_t b) {
+RA2_HOT_INLINE uint32_t alu_sbb32(CPU *c, uint32_t a, uint32_t b) {
     uint64_t cf = c->cf & 1u;
     uint64_t r64 = (uint64_t)a - (uint64_t)b - cf;
     uint32_t r = (uint32_t)r64;
@@ -282,19 +290,19 @@ static inline uint32_t alu_sbb32(CPU *c, uint32_t a, uint32_t b) {
 
 /* INC / DEC (preserve CF) */
 static inline uint8_t  alu_inc8(CPU *c, uint8_t a)   { uint8_t cf = c->cf; uint8_t r = alu_add8(c, a, 1u); c->cf = cf; return r; }
-static inline uint16_t alu_inc16(CPU *c, uint16_t a) { uint8_t cf = c->cf; uint16_t r = alu_add16(c, a, 1u); c->cf = cf; return r; }
-static inline uint32_t alu_inc32(CPU *c, uint32_t a) { uint8_t cf = c->cf; uint32_t r = alu_add32(c, a, 1u); c->cf = cf; return r; }
+RA2_HOT_INLINE uint16_t alu_inc16(CPU *c, uint16_t a) { uint8_t cf = c->cf; uint16_t r = alu_add16(c, a, 1u); c->cf = cf; return r; }
+RA2_HOT_INLINE uint32_t alu_inc32(CPU *c, uint32_t a) { uint8_t cf = c->cf; uint32_t r = alu_add32(c, a, 1u); c->cf = cf; return r; }
 static inline uint8_t  alu_dec8(CPU *c, uint8_t a)   { uint8_t cf = c->cf; uint8_t r = alu_sub8(c, a, 1u); c->cf = cf; return r; }
-static inline uint16_t alu_dec16(CPU *c, uint16_t a) { uint8_t cf = c->cf; uint16_t r = alu_sub16(c, a, 1u); c->cf = cf; return r; }
-static inline uint32_t alu_dec32(CPU *c, uint32_t a) { uint8_t cf = c->cf; uint32_t r = alu_sub32(c, a, 1u); c->cf = cf; return r; }
+RA2_HOT_INLINE uint16_t alu_dec16(CPU *c, uint16_t a) { uint8_t cf = c->cf; uint16_t r = alu_sub16(c, a, 1u); c->cf = cf; return r; }
+RA2_HOT_INLINE uint32_t alu_dec32(CPU *c, uint32_t a) { uint8_t cf = c->cf; uint32_t r = alu_sub32(c, a, 1u); c->cf = cf; return r; }
 
 /* NEG */
 static inline uint8_t  alu_neg8(CPU *c, uint8_t a)   { return alu_sub8(c, 0u, a); }
-static inline uint16_t alu_neg16(CPU *c, uint16_t a) { return alu_sub16(c, 0u, a); }
-static inline uint32_t alu_neg32(CPU *c, uint32_t a) { return alu_sub32(c, 0u, a); }
+RA2_HOT_INLINE uint16_t alu_neg16(CPU *c, uint16_t a) { return alu_sub16(c, 0u, a); }
+RA2_HOT_INLINE uint32_t alu_neg32(CPU *c, uint32_t a) { return alu_sub32(c, 0u, a); }
 
 /* Shifts */
-static inline uint8_t alu_shl8(CPU *c, uint8_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint8_t alu_shl8(CPU *c, uint8_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint8_t r = (cnt >= 8) ? 0u : (uint8_t)(a << cnt);
@@ -305,7 +313,7 @@ static inline uint8_t alu_shl8(CPU *c, uint8_t a, uint32_t cnt) {
     c->pf = calc_pf(r);
     return r;
 }
-static inline uint16_t alu_shl16(CPU *c, uint16_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint16_t alu_shl16(CPU *c, uint16_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint16_t r = (cnt >= 16) ? 0u : (uint16_t)(a << cnt);
@@ -316,7 +324,7 @@ static inline uint16_t alu_shl16(CPU *c, uint16_t a, uint32_t cnt) {
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint32_t alu_shl32(CPU *c, uint32_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_shl32(CPU *c, uint32_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t r = a << cnt;
@@ -328,7 +336,7 @@ static inline uint32_t alu_shl32(CPU *c, uint32_t a, uint32_t cnt) {
     return r;
 }
 
-static inline uint8_t alu_shr8(CPU *c, uint8_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint8_t alu_shr8(CPU *c, uint8_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint8_t r = (cnt >= 8) ? 0u : (uint8_t)(a >> cnt);
@@ -339,7 +347,7 @@ static inline uint8_t alu_shr8(CPU *c, uint8_t a, uint32_t cnt) {
     c->pf = calc_pf(r);
     return r;
 }
-static inline uint16_t alu_shr16(CPU *c, uint16_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint16_t alu_shr16(CPU *c, uint16_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint16_t r = (cnt >= 16) ? 0u : (uint16_t)(a >> cnt);
@@ -350,7 +358,7 @@ static inline uint16_t alu_shr16(CPU *c, uint16_t a, uint32_t cnt) {
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint32_t alu_shr32(CPU *c, uint32_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_shr32(CPU *c, uint32_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t r = a >> cnt;
@@ -362,7 +370,7 @@ static inline uint32_t alu_shr32(CPU *c, uint32_t a, uint32_t cnt) {
     return r;
 }
 
-static inline uint8_t alu_sar8(CPU *c, uint8_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint8_t alu_sar8(CPU *c, uint8_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     int8_t sa = (int8_t)a;
@@ -374,7 +382,7 @@ static inline uint8_t alu_sar8(CPU *c, uint8_t a, uint32_t cnt) {
     c->pf = calc_pf(r);
     return r;
 }
-static inline uint16_t alu_sar16(CPU *c, uint16_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint16_t alu_sar16(CPU *c, uint16_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     int16_t sa = (int16_t)a;
@@ -386,7 +394,7 @@ static inline uint16_t alu_sar16(CPU *c, uint16_t a, uint32_t cnt) {
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint32_t alu_sar32(CPU *c, uint32_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_sar32(CPU *c, uint32_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     int32_t sa = (int32_t)a;
@@ -400,7 +408,7 @@ static inline uint32_t alu_sar32(CPU *c, uint32_t a, uint32_t cnt) {
 }
 
 /* Rotates */
-static inline uint8_t alu_rol8(CPU *c, uint8_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint8_t alu_rol8(CPU *c, uint8_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t s = cnt & 7u;
@@ -409,7 +417,7 @@ static inline uint8_t alu_rol8(CPU *c, uint8_t a, uint32_t cnt) {
     c->of = (uint8_t)(((r >> 7) & 1u) ^ c->cf);
     return r;
 }
-static inline uint16_t alu_rol16(CPU *c, uint16_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint16_t alu_rol16(CPU *c, uint16_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t s = cnt & 15u;
@@ -418,7 +426,7 @@ static inline uint16_t alu_rol16(CPU *c, uint16_t a, uint32_t cnt) {
     c->of = (uint8_t)(((r >> 15) & 1u) ^ c->cf);
     return r;
 }
-static inline uint32_t alu_rol32(CPU *c, uint32_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_rol32(CPU *c, uint32_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t r = (a << cnt) | (a >> (32 - cnt));
@@ -427,7 +435,7 @@ static inline uint32_t alu_rol32(CPU *c, uint32_t a, uint32_t cnt) {
     return r;
 }
 
-static inline uint8_t alu_ror8(CPU *c, uint8_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint8_t alu_ror8(CPU *c, uint8_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t s = cnt & 7u;
@@ -436,7 +444,7 @@ static inline uint8_t alu_ror8(CPU *c, uint8_t a, uint32_t cnt) {
     c->of = (uint8_t)(c->cf ^ ((r >> 6) & 1u));
     return r;
 }
-static inline uint16_t alu_ror16(CPU *c, uint16_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint16_t alu_ror16(CPU *c, uint16_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t s = cnt & 15u;
@@ -445,7 +453,7 @@ static inline uint16_t alu_ror16(CPU *c, uint16_t a, uint32_t cnt) {
     c->of = (uint8_t)(c->cf ^ ((r >> 14) & 1u));
     return r;
 }
-static inline uint32_t alu_ror32(CPU *c, uint32_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_ror32(CPU *c, uint32_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t r = (a >> cnt) | (a << (32 - cnt));
@@ -454,7 +462,7 @@ static inline uint32_t alu_ror32(CPU *c, uint32_t a, uint32_t cnt) {
     return r;
 }
 
-static inline uint32_t alu_rcl32(CPU *c, uint32_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_rcl32(CPU *c, uint32_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t r = a;
@@ -468,7 +476,7 @@ static inline uint32_t alu_rcl32(CPU *c, uint32_t a, uint32_t cnt) {
     c->of = (uint8_t)(((r >> 31) & 1u) ^ cf);
     return r;
 }
-static inline uint32_t alu_rcr32(CPU *c, uint32_t a, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_rcr32(CPU *c, uint32_t a, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return a;
     uint32_t r = a;
@@ -484,7 +492,7 @@ static inline uint32_t alu_rcr32(CPU *c, uint32_t a, uint32_t cnt) {
 }
 
 /* SHLD / SHRD */
-static inline uint32_t alu_shld32(CPU *c, uint32_t dst, uint32_t src, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_shld32(CPU *c, uint32_t dst, uint32_t src, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return dst;
     uint32_t r = (dst << cnt) | (src >> (32 - cnt));
@@ -495,7 +503,7 @@ static inline uint32_t alu_shld32(CPU *c, uint32_t dst, uint32_t src, uint32_t c
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint32_t alu_shrd32(CPU *c, uint32_t dst, uint32_t src, uint32_t cnt) {
+RA2_HOT_INLINE uint32_t alu_shrd32(CPU *c, uint32_t dst, uint32_t src, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return dst;
     uint32_t r = (dst >> cnt) | (src << (32 - cnt));
@@ -506,7 +514,7 @@ static inline uint32_t alu_shrd32(CPU *c, uint32_t dst, uint32_t src, uint32_t c
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint16_t alu_shld16(CPU *c, uint16_t dst, uint16_t src, uint32_t cnt) {
+RA2_HOT_INLINE uint16_t alu_shld16(CPU *c, uint16_t dst, uint16_t src, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return dst;
     uint32_t combined = ((uint32_t)dst << 16) | (uint32_t)src;
@@ -517,7 +525,7 @@ static inline uint16_t alu_shld16(CPU *c, uint16_t dst, uint16_t src, uint32_t c
     c->pf = calc_pf((uint8_t)r);
     return r;
 }
-static inline uint16_t alu_shrd16(CPU *c, uint16_t dst, uint16_t src, uint32_t cnt) {
+RA2_HOT_INLINE uint16_t alu_shrd16(CPU *c, uint16_t dst, uint16_t src, uint32_t cnt) {
     cnt &= 31u;
     if (cnt == 0) return dst;
     uint32_t combined = ((uint32_t)src << 16) | (uint32_t)dst;
@@ -530,54 +538,54 @@ static inline uint16_t alu_shrd16(CPU *c, uint16_t dst, uint16_t src, uint32_t c
 }
 
 /* MUL / IMUL / DIV / IDIV */
-static inline uint16_t alu_imul16(CPU *c, uint16_t a, uint16_t b) {
+RA2_HOT_INLINE uint16_t alu_imul16(CPU *c, uint16_t a, uint16_t b) {
     int32_t r = (int32_t)(int16_t)a * (int32_t)(int16_t)b;
     uint16_t lo = (uint16_t)r;
     uint8_t ov = ((int32_t)(int16_t)lo != r);
     c->cf = ov; c->of = ov;
     return lo;
 }
-static inline uint32_t alu_imul32(CPU *c, uint32_t a, uint32_t b) {
+RA2_HOT_INLINE uint32_t alu_imul32(CPU *c, uint32_t a, uint32_t b) {
     int64_t r = (int64_t)(int32_t)a * (int64_t)(int32_t)b;
     uint32_t lo = (uint32_t)r;
     uint8_t ov = ((int64_t)(int32_t)lo != r);
     c->cf = ov; c->of = ov;
     return lo;
 }
-static inline void alu_mul8(CPU *c, uint8_t b) {
+RA2_HOT_INLINE void alu_mul8(CPU *c, uint8_t b) {
     uint16_t r = (uint16_t)reg_al(c) * (uint16_t)b;
     set_ax(c, r);
     uint8_t ov = ((r >> 8) != 0);
     c->cf = ov; c->of = ov;
 }
-static inline void alu_mul16(CPU *c, uint16_t b) {
+RA2_HOT_INLINE void alu_mul16(CPU *c, uint16_t b) {
     uint32_t r = (uint32_t)reg_ax(c) * (uint32_t)b;
     set_ax(c, (uint16_t)r);
     set_dx(c, (uint16_t)(r >> 16));
     uint8_t ov = ((r >> 16) != 0);
     c->cf = ov; c->of = ov;
 }
-static inline void alu_mul32(CPU *c, uint32_t b) {
+RA2_HOT_INLINE void alu_mul32(CPU *c, uint32_t b) {
     uint64_t r = (uint64_t)c->eax * (uint64_t)b;
     c->eax = (uint32_t)r;
     c->edx = (uint32_t)(r >> 32);
     uint8_t ov = (c->edx != 0);
     c->cf = ov; c->of = ov;
 }
-static inline void alu_imul1_8(CPU *c, uint8_t b) {
+RA2_HOT_INLINE void alu_imul1_8(CPU *c, uint8_t b) {
     int16_t r = (int16_t)(int8_t)reg_al(c) * (int16_t)(int8_t)b;
     set_ax(c, (uint16_t)r);
     uint8_t ov = ((int16_t)(int8_t)r != r);
     c->cf = ov; c->of = ov;
 }
-static inline void alu_imul1_16(CPU *c, uint16_t b) {
+RA2_HOT_INLINE void alu_imul1_16(CPU *c, uint16_t b) {
     int32_t r = (int32_t)(int16_t)reg_ax(c) * (int32_t)(int16_t)b;
     set_ax(c, (uint16_t)r);
     set_dx(c, (uint16_t)((uint32_t)r >> 16));
     uint8_t ov = ((int32_t)(int16_t)r != r);
     c->cf = ov; c->of = ov;
 }
-static inline void alu_imul1_32(CPU *c, uint32_t b) {
+RA2_HOT_INLINE void alu_imul1_32(CPU *c, uint32_t b) {
     int64_t r = (int64_t)(int32_t)c->eax * (int64_t)(int32_t)b;
     c->eax = (uint32_t)r;
     c->edx = (uint32_t)((uint64_t)r >> 32);
@@ -585,39 +593,39 @@ static inline void alu_imul1_32(CPU *c, uint32_t b) {
     c->cf = ov; c->of = ov;
 }
 
-static inline void alu_div8(CPU *c, uint8_t d) {
+RA2_HOT_INLINE void alu_div8(CPU *c, uint8_t d) {
     if (d == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
     uint16_t num = reg_ax(c);
     set_al(c, (uint8_t)(num / d));
     set_ah(c, (uint8_t)(num % d));
 }
-static inline void alu_div16(CPU *c, uint16_t d) {
+RA2_HOT_INLINE void alu_div16(CPU *c, uint16_t d) {
     if (d == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
     uint32_t num = ((uint32_t)reg_dx(c) << 16) | reg_ax(c);
     set_ax(c, (uint16_t)(num / d));
     set_dx(c, (uint16_t)(num % d));
 }
-static inline void alu_div32(CPU *c, uint32_t d) {
+RA2_HOT_INLINE void alu_div32(CPU *c, uint32_t d) {
     if (d == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
     uint64_t num = ((uint64_t)c->edx << 32) | c->eax;
     c->eax = (uint32_t)(num / d);
     c->edx = (uint32_t)(num % d);
 }
-static inline void alu_idiv8(CPU *c, uint8_t d) {
+RA2_HOT_INLINE void alu_idiv8(CPU *c, uint8_t d) {
     int8_t sd = (int8_t)d;
     if (sd == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
     int16_t num = (int16_t)reg_ax(c);
     set_al(c, (uint8_t)(num / sd));
     set_ah(c, (uint8_t)(num % sd));
 }
-static inline void alu_idiv16(CPU *c, uint16_t d) {
+RA2_HOT_INLINE void alu_idiv16(CPU *c, uint16_t d) {
     int16_t sd = (int16_t)d;
     if (sd == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
     int32_t num = (int32_t)(((uint32_t)reg_dx(c) << 16) | reg_ax(c));
     set_ax(c, (uint16_t)(num / sd));
     set_dx(c, (uint16_t)(num % sd));
 }
-static inline void alu_idiv32(CPU *c, uint32_t d) {
+RA2_HOT_INLINE void alu_idiv32(CPU *c, uint32_t d) {
     int32_t sd = (int32_t)d;
     if (sd == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
     int64_t num = (int64_t)(((uint64_t)c->edx << 32) | c->eax);
@@ -626,17 +634,17 @@ static inline void alu_idiv32(CPU *c, uint32_t d) {
 }
 
 /* Bit ops */
-static inline uint32_t alu_bsf32(CPU *c, uint32_t old_dst, uint32_t src) {
+RA2_HOT_INLINE uint32_t alu_bsf32(CPU *c, uint32_t old_dst, uint32_t src) {
     if (src == 0) { c->zf = 1; return old_dst; }
     c->zf = 0;
     return (uint32_t)__builtin_ctz(src);
 }
-static inline uint32_t alu_bsr32(CPU *c, uint32_t old_dst, uint32_t src) {
+RA2_HOT_INLINE uint32_t alu_bsr32(CPU *c, uint32_t old_dst, uint32_t src) {
     if (src == 0) { c->zf = 1; return old_dst; }
     c->zf = 0;
     return (uint32_t)(31 - __builtin_clz(src));
 }
-static inline uint32_t alu_bswap32(uint32_t v) {
+RA2_HOT_INLINE uint32_t alu_bswap32(uint32_t v) {
     return __builtin_bswap32(v);
 }
 

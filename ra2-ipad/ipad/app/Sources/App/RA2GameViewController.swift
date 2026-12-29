@@ -19,6 +19,17 @@ final class RA2GameViewController: UIViewController {
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
+    // Landscape only (matches Info.plist; UIRequiresFullScreen keeps it enforced on iPad).
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
+    override var shouldAutorotate: Bool { true }
+    // Top/bottom edges are RA2 edge-scroll zones: make Notification/Control Centre
+    // and the Home indicator need a second swipe.
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+    // Lock the iPadOS pointer while the game is shown; RA2TouchInputView then reads
+    // raw GCMouse deltas and buttons (no system cursor, no edge gestures, no rotation).
+    override var prefersPointerLocked: Bool { true }
+    private var pointerLockObserver: NSObjectProtocol?
 
     init(bridgeHost: String = "127.0.0.1", bridgePort: Int32 = 18080, token: String = "") {
         let cfg = RA2BridgeSession.Config(
@@ -192,6 +203,22 @@ final class RA2GameViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        setNeedsUpdateOfPrefersPointerLocked()
+        if pointerLockObserver == nil {
+            pointerLockObserver = NotificationCenter.default.addObserver(
+                forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                let locked = self.view.window?.windowScene?.pointerLockState?.isLocked ?? false
+                RA2HostLog.log("[ptr] pointer lock changed: locked=\(locked)")
+                self.touchView.pointerLockChanged(locked: locked)
+            }
+        }
+        let locked = view.window?.windowScene?.pointerLockState?.isLocked ?? false
+        RA2HostLog.log("[ptr] viewDidAppear pointer locked=\(locked)")
+        touchView.pointerLockChanged(locked: locked)
         touchView.becomeFirstResponder()
         ra2_input_set_app_active(true)
     }
@@ -244,7 +271,6 @@ final class RA2GameViewController: UIViewController {
             ("Waypt",  #selector(tapWaypoint)),
             ("Sell",   #selector(tapSell)),
             ("Repair", #selector(tapRepair)),
-            ("1:1",    #selector(tapResetZoom)),
             ("Bridge", #selector(tapBridgeSettings))
         ]
         for (title, action) in buttons {
@@ -276,7 +302,6 @@ final class RA2GameViewController: UIViewController {
     @objc private func tapForceMove()      { ra2_input_set_mode(RA2_INPUT_MODE_FORCE_MOVE, false) }
     @objc private func tapRightClickMode() { ra2_input_set_mode(RA2_INPUT_MODE_RIGHT_CLICK, false) }
     @objc private func tapWaypoint()       { ra2_input_set_mode(RA2_INPUT_MODE_WAYPOINT, false) }
-    @objc private func tapResetZoom()      { ra2_video_reset_viewport() }
 
     @objc private func tapSell() {
         ra2_input_key_event(UInt8(ascii: "X"), true, UInt32(UnicodeScalar("x").value))

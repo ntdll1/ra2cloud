@@ -19,7 +19,7 @@ void ra2_log_init(void) {
     const char *e = getenv("RA2_LOG");
     unsigned m = 0;
     if (e && *e) {
-        if (has_token(e, "all")) m = 0x7Fu;
+        if (has_token(e, "all")) m = 0xFFu;
         if (has_token(e, "file")) m |= RA2_LOG_FILE;
         if (has_token(e, "video")) m |= RA2_LOG_VIDEO;
         if (has_token(e, "iat")) m |= RA2_LOG_IAT;
@@ -27,6 +27,7 @@ void ra2_log_init(void) {
         if (has_token(e, "com")) m |= RA2_LOG_COM;
         if (has_token(e, "thread") || has_token(e, "threads")) m |= RA2_LOG_THREAD;
         if (has_token(e, "stats")) m |= RA2_LOG_STATS;
+        if (has_token(e, "input")) m |= RA2_LOG_INPUT;
     }
     ra2_log_mask = m;
 }

@@ -30,6 +30,16 @@
 #include <sys/time.h>
 #include <time.h>
 
+/* RA2_LOG=input: mouse (0x0200..0x020E) and keyboard (0x0100..0x0109) messages only. */
+static inline int input_msg_is_traced(uint32_t msg) {
+    return (msg >= 0x0200u && msg <= 0x020Eu) || (msg >= 0x0100u && msg <= 0x0109u);
+}
+#define INPUT_TRACE(api, m_, wp_, lp_, x_, y_) do { \
+    if ((ra2_log_mask & RA2_LOG_INPUT) && input_msg_is_traced(m_)) \
+        fprintf(stderr, "[input] %s msg=0x%04x wp=0x%08x lp=0x%08x pt=(%d,%d)\n", \
+                (api), (unsigned)(m_), (unsigned)(wp_), (unsigned)(lp_), (int)(x_), (int)(y_)); \
+} while (0)
+
 int ra2_trace_iat = 0;
 static ra2_ui_poll_fn g_ui_poll_cb = NULL;
 
@@ -2192,6 +2202,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             }
             ra2_win32_msg_t m;
             if (ra2_input_peek_message(&m, fmin, fmax, rm)) {
+                INPUT_TRACE("PeekMessageA", m.msg, m.wparam, m.lparam, m.pt_x, m.pt_y);
                 if (msg_va) {
                     mem_w32(c, msg_va + 0u, 0x00060001u); /* hwnd */
                     mem_w32(c, msg_va + 4u, m.msg);
@@ -2232,6 +2243,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             }
             ra2_win32_msg_t m;
             if (ra2_input_pop_message(&m)) {
+                INPUT_TRACE("GetMessageA", m.msg, m.wparam, m.lparam, m.pt_x, m.pt_y);
                 if (msg_va) {
                     mem_w32(c, msg_va + 0u, 0x00060001u);
                     mem_w32(c, msg_va + 4u, m.msg);
@@ -2268,6 +2280,11 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t pt_va = arg(c, 1);
             int32_t x = 0, y = 0;
             ra2_input_get_cursor_pos(&x, &y);
+            if (ra2_log_mask & RA2_LOG_INPUT) {
+                static uint32_t cursor_calls;
+                if ((cursor_calls++ % 120u) == 0u)
+                    fprintf(stderr, "[input] GetCursorPos #%u -> (%d,%d)\n", (unsigned)cursor_calls, (int)x, (int)y);
+            }
             if (pt_va) { mem_w32(c, pt_va, (uint32_t)x); mem_w32(c, pt_va + 4u, (uint32_t)y); }
             stdcall_ret(c, 1, 1u);
             return;
@@ -2285,6 +2302,9 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t wp   = msg_va ? mem_r32(c, msg_va + 8u) : 0u;
             uint32_t lp   = msg_va ? mem_r32(c, msg_va + 12u) : 0u;
             stdcall_ret(c, 1, 0u);
+            if ((ra2_log_mask & RA2_LOG_INPUT) && input_msg_is_traced(msg))
+                fprintf(stderr, "[input] DispatchMessageA msg=0x%04x wp=0x%08x lp=0x%08x wndproc=0x%08x\n",
+                        (unsigned)msg, (unsigned)wp, (unsigned)lp, (unsigned)g_wndproc_va);
             if (g_wndproc_va && msg) {
                 c->eax = call_guest_wndproc(c, hwnd, msg, wp, lp);
             }

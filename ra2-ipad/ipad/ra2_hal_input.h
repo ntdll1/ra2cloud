@@ -78,7 +78,8 @@ typedef enum {
 
 typedef enum {
     RA2_TWO_FINGER_VIEWPORT      = 0, /* 2-finger pan/pinch zooms & pans the Metal viewport */
-    RA2_TWO_FINGER_CAMERA_SCROLL = 1  /* 2-finger pan emits arrow keys to scroll RA2 camera */
+    RA2_TWO_FINGER_CAMERA_SCROLL = 1, /* 2-finger pan emits arrow keys to scroll RA2 camera */
+    RA2_TWO_FINGER_NONE          = 2  /* 2-finger pan/pinch ignored (default); 2-finger tap is still right click */
 } ra2_two_finger_mode_t;
 
 typedef enum {
