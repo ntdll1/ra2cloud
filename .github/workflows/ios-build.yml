@@ -35,10 +35,17 @@ on:
 permissions:
   contents: read
 
+env:
+  # Pinned game binary (all baked/lifted artifacts and iPad assets assume this exact build)
+  RA2_GAMEMD_MD5: 4ba642ae693d31be6055ab599c9efd43
+
 jobs:
   build-ios:
     runs-on: ${{ inputs.runner || 'macos-14' }}
     timeout-minutes: 180
+    permissions:
+      # write is required only so GITHUB_TOKEN can read the private draft release holding the game cache
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -71,6 +78,8 @@ jobs:
           RA2_GAME_CACHE_URL: ${{ inputs.game_cache_url || vars.RA2_GAME_CACHE_URL || secrets.RA2_GAME_CACHE_URL }}
           INPUT_PROXY: ${{ inputs.proxy }}
           RA2OL_PROXY_SECRET: ${{ secrets.RA2OL_PROXY }}
+          GH_TOKEN: ${{ github.token }}
+          RA2_GAME_CACHE_ASSET_ID: ${{ vars.RA2_GAME_CACHE_ASSET_ID || '964874391' }}
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -81,6 +90,11 @@ jobs:
           BAKED_DIR="$RUNNER_TEMP/baked"
           LIFTED_DIR="$RUNNER_TEMP/lifted"
           mkdir -p "$GAME_DIR" "$DL_DIR/updates" "$DL_DIR/x_all" "$BAKED_DIR" "$LIFTED_DIR"
+
+          gamemd_md5_ok() {
+            [ -s "$GAME_DIR/gamemd-spawn.exe" ] && [ -s "$GAME_DIR/HTEsport.dll" ] && \
+              [ "$(md5 -q "$GAME_DIR/gamemd-spawn.exe")" = "$RA2_GAMEMD_MD5" ]
+          }
 
           CACHE_HIT=0
           if [ -n "${RA2_GAME_CACHE_URL:-}" ]; then
@@ -93,15 +107,35 @@ jobs:
             fi
             if [ -n "$RESOLVED_URL" ] && curl -fSL --retry 3 --connect-timeout 15 --max-time 180 "$RESOLVED_URL" -o "$DL_DIR/game-cache.bin"; then
               if tar -xzf "$DL_DIR/game-cache.bin" -C "$GAME_DIR" 2>/dev/null || unzip -qo "$DL_DIR/game-cache.bin" -d "$GAME_DIR" 2>/dev/null; then
-                if [ -s "$GAME_DIR/gamemd-spawn.exe" ] && [ -s "$GAME_DIR/HTEsport.dll" ]; then
-                  echo "Cache HIT: extracted gamemd-spawn.exe and HTEsport.dll from RA2_GAME_CACHE_URL"
+                if gamemd_md5_ok; then
+                  echo "Cache HIT: extracted gamemd-spawn.exe and HTEsport.dll from RA2_GAME_CACHE_URL (md5 verified)"
                   CACHE_HIT=1
                 fi
               fi
             fi
             rm -f "$DL_DIR/game-cache.bin"
             if [ "$CACHE_HIT" -ne 1 ]; then
-              echo "::warning::RA2_GAME_CACHE_URL missed or failed; falling back to upstream download"
+              echo "::warning::RA2_GAME_CACHE_URL missed, failed or md5 mismatch; trying repository draft release cache"
+              rm -rf "$GAME_DIR" && mkdir -p "$GAME_DIR"
+            fi
+          fi
+
+          if [ "$CACHE_HIT" -ne 1 ] && [ -n "${RA2_GAME_CACHE_ASSET_ID:-}" ]; then
+            echo "Trying repository release asset cache (asset id $RA2_GAME_CACHE_ASSET_ID)..."
+            if curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+                 -H "Authorization: Bearer $GH_TOKEN" \
+                 -H "Accept: application/octet-stream" \
+                 -H "X-GitHub-Api-Version: 2022-11-28" \
+                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${RA2_GAME_CACHE_ASSET_ID}" \
+                 -o "$DL_DIR/game-cache.bin"; then
+              if tar -xzf "$DL_DIR/game-cache.bin" -C "$GAME_DIR" 2>/dev/null && gamemd_md5_ok; then
+                echo "Cache HIT: extracted gamemd-spawn.exe and HTEsport.dll from release asset (md5 verified)"
+                CACHE_HIT=1
+              fi
+            fi
+            rm -f "$DL_DIR/game-cache.bin"
+            if [ "$CACHE_HIT" -ne 1 ]; then
+              echo "::warning::Release asset cache missed, failed or md5 mismatch; falling back to upstream download"
               rm -rf "$GAME_DIR" && mkdir -p "$GAME_DIR"
             fi
           fi
@@ -179,6 +213,12 @@ jobs:
 
           test -s "$GAME_DIR/gamemd-spawn.exe"
           test -s "$GAME_DIR/HTEsport.dll"
+          GOT_MD5="$(md5 -q "$GAME_DIR/gamemd-spawn.exe")"
+          if [ "$GOT_MD5" != "$RA2_GAMEMD_MD5" ]; then
+            echo "::error::gamemd-spawn.exe md5 $GOT_MD5 != pinned $RA2_GAMEMD_MD5; baked/lifted output would not match iPad assets"
+            exit 1
+          fi
+          echo "gamemd-spawn.exe md5 verified: $GOT_MD5"
 
           export RA2_BAKED_DIR="$BAKED_DIR"
           export RA2_LIFTED_DIR="$LIFTED_DIR"
@@ -191,7 +231,6 @@ jobs:
           echo "Baked artifacts SHA-256 (compare with local bake):"
           (cd "$BAKED_DIR" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json)
           shasum -a 256 "$GAME_DIR/gamemd-spawn.exe" "$GAME_DIR/HTEsport.dll"
-          md5 -q "$GAME_DIR/gamemd-spawn.exe"
 
       - name: Build RA2AOT.xcframework
         run: |
