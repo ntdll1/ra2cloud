@@ -30,7 +30,8 @@
 ### 1.3 HAL、iPadOS 宿主与云端 macOS CI（`ra2-ipad/ipad/`、`.github/workflows/ios-build.yml`）
 - **云端无 Mac 编译打通**：`.github/workflows/ios-build.yml` 支持 `mode=stub` / `mode=full` 与可选 runner（`macos-15-intel`、`macos-14`、`macos-15`、`macos-latest`），强制 `ARCHS=arm64 ONLY_ACTIVE_ARCH=NO`，`build_xcframework.sh` 改用 `otool -l` 兼容 Xcode 16+。
   - 首次全绿构建：[Run #52440112541](https://github.com/ntdll1/ra2cloud/actions/runs/52440112541)（`macos-15-intel`，Xcode 16.4 / iPhoneOS 18.5 SDK，`mode=stub`），成功产出 `RA2iPad-unsigned-stub`（`RA2AOT.xcframework` + iOS Simulator arm64 + iPadOS Device arm64 `.ipa`）。
-  - `mode=full` 完整版 `.ipa`（基于去重后 `main`）在 `macos-15-intel` 上触发构建，产出的 `RA2iPad-unsigned-full` 可直接重签侧载。
+  - **TrollStore 4 GB 权限内嵌（`7fcd8f1`）**：打包 `.ipa` 前执行无证书 `codesign --force --sign - --entitlements ra2-ipad/ipad/app/RA2iPad.entitlements`（并用 `codesign -d --entitlements :-` 校验），确保 TrollStore 安装时自动继承 `com.apple.developer.kernel.extended-virtual-addressing`，同时不影响 Sideloadly / AltStore / Xcode 重签。
+  - **游戏二进制缓存与代理回退（`25adcb9`、`874c46c`）**：`ios-build.yml` 支持环境变量 `RA2_GAME_CACHE_URL`（按 `inputs.game_cache_url` → `vars.RA2_GAME_CACHE_URL` → `secrets.RA2_GAME_CACHE_URL` 依次读取，缓存仅含 `gamemd-spawn.exe` + `HTEsport.dll` 的 2.9 MB 压缩包，支持直链及 `tmpfiles.org`）；命中缓存秒进云端 `bake + lift`，未命中自动回退原始下载（并接入 `docker/find_free_cn_proxy.py` 自动代理发现），job 超时调至 `180` 分钟。建议在仓库 **Settings → Secrets and variables → Actions → Variables** 配置长期 `RA2_GAME_CACHE_URL` 直链。
 - **Swift 宿主与真机生命周期加固**：
   - 补齐 `RA2iPad.entitlements`（`com.apple.developer.kernel.extended-virtual-addressing`）与 `Info.plist` 权限键。
   - 修复 `RA2BridgeSession.reportDone` 对 `-2`（无 `stats.dmp` 但已 HTTP 200 上报）的处理与 `-1` 瞬断 3 次退避重试；修复 `launchMatch` 拒单与 `stopAll()` 期间对局遗漏 `/api/done`。
