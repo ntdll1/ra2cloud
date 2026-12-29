@@ -177,9 +177,10 @@ build_slice() {
     # loader.c owns main() and is intentionally excluded.
     # lifted_stub.c is only for builds without lifted shards.
     # ra2_ctx_ucontext.c is the Linux backend; Apple uses the assembly backend.
-    if [ -f "${ROOT_DIR}/runtime/ra2_aot.c" ]; then
-        rt_srcs+=(ra2_aot.c)
-    fi
+    # Formal library entry and the user_dir/game_dir overlay it depends on.
+    [ -f "${ROOT_DIR}/runtime/ra2_aot.c" ] || die "missing runtime/ra2_aot.c"
+    [ -f "${ROOT_DIR}/runtime/ra2_fs.c" ] || die "missing runtime/ra2_fs.c"
+    rt_srcs+=(ra2_aot.c ra2_fs.c)
     for src in "${rt_srcs[@]}"; do
         base="${src%.c}"
         "${cc}" "${common[@]}" -c "${ROOT_DIR}/runtime/${src}" -o "${slice_dir}/obj/rt_${base}.o"
