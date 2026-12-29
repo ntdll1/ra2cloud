@@ -14,7 +14,7 @@ on:
       runner:
         description: "GitHub macOS runner label"
         required: true
-        default: "macos-14"
+        default: "macos-15-intel"
         type: choice
         options:
           - macos-14
@@ -46,7 +46,7 @@ env:
 
 jobs:
   build-ios:
-    runs-on: ${{ inputs.runner || 'macos-14' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 180
     permissions:
       # write is required only so GITHUB_TOKEN can read the private draft release holding the game cache
