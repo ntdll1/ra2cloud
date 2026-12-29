@@ -20,8 +20,18 @@ int ra2_halt_jmp_valid = 0;
 #define HT_SIZE (1u << HT_BITS)
 #define HT_MASK (HT_SIZE - 1u)
 
-static uint32_t    ht_va[HT_SIZE];
-static lifted_fn_t ht_fn[HT_SIZE];
+/* va and fn share one slot so a probe touches a single cache line (was two
+ * parallel arrays). 16-byte slots on LP64, 8-byte on ILP32. */
+typedef struct { uint32_t va; lifted_fn_t fn; } ht_slot_t;
+static ht_slot_t ht[HT_SIZE];
+
+/* Small direct-mapped front cache for hot dispatch targets (perf P2 step 2).
+ * Pure host-side memoisation of lookup_fn(); guest-visible behaviour is
+ * unchanged. Rebuilt from scratch by ra2_dispatch_init(). */
+#define DC_BITS 12
+#define DC_SIZE (1u << DC_BITS)
+#define DC_MASK (DC_SIZE - 1u)
+static ht_slot_t dc[DC_SIZE];
 
 static inline uint32_t hash_va(uint32_t va) {
     va ^= va >> 16;
@@ -74,16 +84,16 @@ static void hle_audio_shutdown_00409ff0(CPU *c) {
 }
 
 void ra2_dispatch_init(void) {
-    memset(ht_va, 0, sizeof(ht_va));
-    memset(ht_fn, 0, sizeof(ht_fn));
+    memset(ht, 0, sizeof(ht));
+    memset(dc, 0, sizeof(dc));
     for (size_t i = 0; i < ra2_fn_table_count; i++) {
         uint32_t va = ra2_fn_table[i].va;
         uint32_t idx = hash_va(va);
-        while (ht_va[idx] != 0 && ht_va[idx] != va) {
+        while (ht[idx].va != 0 && ht[idx].va != va) {
             idx = (idx + 1u) & HT_MASK;
         }
-        ht_va[idx] = va;
-        ht_fn[idx] = (va == 0x00409ff0u) ? hle_audio_shutdown_00409ff0 : ra2_fn_table[i].fn;
+        ht[idx].va = va;
+        ht[idx].fn = (va == 0x00409ff0u) ? hle_audio_shutdown_00409ff0 : ra2_fn_table[i].fn;
     }
 }
 
@@ -94,13 +104,22 @@ void ra2_iat_populate_memory(CPU *c) {
     }
 }
 
-static inline lifted_fn_t lookup_fn(uint32_t va) {
+static inline lifted_fn_t lookup_fn_slow(uint32_t va) {
     uint32_t idx = hash_va(va);
-    while (ht_va[idx] != 0) {
-        if (ht_va[idx] == va) return ht_fn[idx];
+    while (ht[idx].va != 0) {
+        if (ht[idx].va == va) return ht[idx].fn;
         idx = (idx + 1u) & HT_MASK;
     }
     return NULL;
+}
+
+static inline lifted_fn_t lookup_fn(uint32_t va) {
+    /* Fold the high bits in so targets 4 KiB apart do not share a slot. */
+    ht_slot_t *e = &dc[(va ^ (va >> DC_BITS)) & DC_MASK];
+    if (e->va == va && va != 0) return e->fn;
+    lifted_fn_t fn = lookup_fn_slow(va);
+    if (fn) { e->va = va; e->fn = fn; }   /* misses are never cached */
+    return fn;
 }
 
 int ra2_dispatch_has(uint32_t va) {
@@ -172,6 +191,9 @@ static void ra2_dispatch_loop(CPU *c, uint32_t target_va, int is_jmp) {
         if (c->halted) return;
         c->call_count++;
 
+        /* All synthetic stub ranges live at >= 0x7E000000; skip the three range
+         * checks for ordinary guest code. */
+        if (__builtin_expect(target_va >= 0x7E000000u, 0)) {
         /* Synthetic IAT stub (from indirect call/jmp via cached [iat_slot]) */
         if (target_va >= 0x7F000000u && target_va < 0x7F010000u) {
             uint32_t idx = (target_va - 0x7F000000u) >> 2;
@@ -187,6 +209,7 @@ static void ra2_dispatch_loop(CPU *c, uint32_t target_va, int is_jmp) {
         if (target_va >= 0x7E000000u && target_va < 0x7E010000u) {
             win32_call_proc_stub(c, target_va);
             return;
+        }
         }
 
         lifted_fn_t fn = lookup_fn(target_va);
