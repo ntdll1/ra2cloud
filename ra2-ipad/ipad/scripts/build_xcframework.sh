@@ -119,18 +119,32 @@ verify_archive() {
         *) die "$archive: expected only arm64; lipo reported: $lipo_out" ;;
     esac
 
-    build_out="$(xcrun vtool -show-build "$archive")" || die "vtool failed: $archive"
+    # Xcode 16+ vtool rejects .a archives; otool -l inspects every Mach-O member directly.
+    # Mach-O PLATFORM_IOS = 2, PLATFORM_IOSSIMULATOR = 7 (otool prints either number or name).
+    local want_num=""
+    case "$platform" in
+        IOS)          want_num="2" ;;
+        IOSSIMULATOR) want_num="7" ;;
+        *)            die "unsupported platform: $platform" ;;
+    esac
+
+    build_out="$(xcrun otool -l "$archive")" || die "otool failed: $archive"
     members="$(xcrun ar -t "$archive")" || die "ar failed: $archive"
     expected="$(printf '%s\n' "$members" | awk 'NF && $1 !~ /^__\.SYMDEF/ { n++ } END { print n+0 }')"
 
-    printf '%s\n' "$build_out" | awk -v want="$platform" -v archive="$archive" -v expected="$expected" '
-        $1 == "cmd" { if ($2 ~ /^LC_VERSION_MIN_/) legacy++ }
-        $1 == "platform" {
+    printf '%s\n' "$build_out" | awk -v want="$platform" -v want_num="$want_num" -v archive="$archive" -v expected="$expected" '
+        $1 == "cmd" {
+            in_bv = ($2 == "LC_BUILD_VERSION")
+            if ($2 ~ /^LC_VERSION_MIN_/) legacy++
+        }
+        in_bv && $1 == "platform" {
             count++
-            if (toupper($2) != want) {
-                printf "error: %s: expected platform %s, found %s\n", archive, want, $2 > "/dev/stderr"
+            got = toupper($2)
+            if (got != want && got != want_num) {
+                printf "error: %s: expected platform %s (%s), found %s\n", archive, want, want_num, $2 > "/dev/stderr"
                 bad = 1
             }
+            in_bv = 0
         }
         END {
             if (expected == 0 || count != expected || legacy > 0) {
