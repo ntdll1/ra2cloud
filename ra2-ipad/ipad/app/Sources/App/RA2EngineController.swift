@@ -50,6 +50,7 @@ final class RA2EngineController {
     init(bridgeConfig: RA2BridgeSession.Config) {
         self.bridge = RA2BridgeSession(config: bridgeConfig)
         self.bridge.onStateChange = { [weak self] state, detail in
+            RA2HostLog.log("bridge \(state.rawValue): \(detail)")
             self?.onStatusUpdate?("\(state.rawValue): \(detail)")
         }
         self.bridge.onLaunchJob = { [weak self] job in
@@ -65,6 +66,7 @@ final class RA2EngineController {
         cfg.video_height = height
         cfg.video_format = RA2_PIXFMT_RGB565
         let rc = ra2_hal_init(&cfg)
+        RA2HostLog.log("ra2_hal_init(\(width)x\(height) RGB565) rc=\(rc)")
         guard rc == 0 else {
             onStatusUpdate?("HAL init failed (\(rc))")
             return
@@ -133,8 +135,13 @@ final class RA2EngineController {
     }
 
     private func launchMatch(job: RA2BridgeSession.LaunchJob) {
+        RA2HostLog.log("launch job id=\(job.jobId) files=\(job.filesWritten) cmd='\(job.commandLine)'")
+        RA2HostLog.logDirectory(RA2Assets.userURL, label: "user dir")
+        RA2HostLog.logTextFile(RA2Assets.userURL.appendingPathComponent("spawn.ini"))
+        RA2HostLog.logDirectory(RA2Assets.assetsURL, label: "assets dir")
         let problems = RA2Assets.validate()
         if !problems.isEmpty {
+            RA2HostLog.log("asset validation failed at launch: \(problems)")
             assetsBlocked = true
             bridge.stopPolling()
             onAssetProblems?(problems)
@@ -145,6 +152,7 @@ final class RA2EngineController {
         stateLock.lock()
         if engineRunning || stopRequested {
             stateLock.unlock()
+            RA2HostLog.log("job \(job.jobId) rejected: engineRunning=\(engineRunning) stopRequested=\(stopRequested)")
             // Always report rejected jobs so the cloud lobby does not wait forever on job_id.
             bridge.reportDone(jobId: job.jobId, exitCode: -1) { _ in }
             return
@@ -163,7 +171,10 @@ final class RA2EngineController {
         let entry = aotEntryPoint ?? Self.defaultEntry
 
         let thread = Thread { [weak self] in
+            RA2HostLog.log("engine thread start: ra2_aot_run game=\(launch.gameDir) baked=\(launch.bakedDir) user=\(launch.userDir) cmd=\(launch.commandLine ?? "<default>")")
+            let started = Date()
             let exitCode = entry(launch)
+            RA2HostLog.log("ra2_aot_run returned \(exitCode) after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
             guard let self = self else { return }
             self.stateLock.lock()
             let stopping = self.stopRequested

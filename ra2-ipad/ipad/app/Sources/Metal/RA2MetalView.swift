@@ -13,6 +13,7 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
     private var pipelineState: MTLRenderPipelineState?
     private var gameTexture: MTLTexture?
     private var lastFrameSeq: UInt64 = 0
+    private var uploadCount = 0
 
     override init(frame frameRect: CGRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device ?? MTLCreateSystemDefaultDevice())
@@ -33,14 +34,21 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
         enableSetNeedsDisplay = false
         delegate = self
 
-        guard let dev = device else { return }
+        guard let dev = device else {
+            RA2HostLog.log("Metal: no MTLDevice")
+            return
+        }
         commandQueue = dev.makeCommandQueue()
         buildPipeline(device: dev)
+        RA2HostLog.log("Metal: device=\(dev.name) queue=\(commandQueue != nil) pipeline=\(pipelineState != nil)")
     }
 
     private func buildPipeline(device: MTLDevice) {
-        guard let library = device.makeDefaultLibrary(),
-              let vfn = library.makeFunction(name: "ra2FullscreenVertex"),
+        guard let library = device.makeDefaultLibrary() else {
+            RA2HostLog.log("Metal: makeDefaultLibrary() returned nil")
+            return
+        }
+        guard let vfn = library.makeFunction(name: "ra2FullscreenVertex"),
               let ffn = library.makeFunction(name: "ra2FramebufferFragment") else {
             return
         }
@@ -48,7 +56,11 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
         desc.vertexFunction = vfn
         desc.fragmentFunction = ffn
         desc.colorAttachments[0].pixelFormat = colorPixelFormat
-        pipelineState = try? device.makeRenderPipelineState(descriptor: desc)
+        do {
+            pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            RA2HostLog.log("Metal: pipeline creation failed: \(error)")
+        }
     }
 
     override func layoutSubviews() {
@@ -76,8 +88,10 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
               let pipeline = pipelineState,
               let passDesc = currentRenderPassDescriptor,
               let drawable = currentDrawable else {
+            ra2_shell_diag_note_draw(0, 0)
             return
         }
+        var uploaded: Int32 = 0
 
         var frame = ra2_frame_view_t()
         if ra2_video_acquire_frame(&frame) {
@@ -95,11 +109,17 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
                     td.usage = [.shaderRead]
                     gameTexture = dev.makeTexture(descriptor: td)
                     lastFrameSeq = 0
+                    RA2HostLog.log("Metal: texture \(w)x\(h) created=\(gameTexture != nil)")
                 }
                 if frame.frame_seq != lastFrameSeq, let tex = gameTexture {
                     let region = MTLRegionMake2D(0, 0, w, h)
                     tex.replace(region: region, mipmapLevel: 0, withBytes: pixels, bytesPerRow: Int(frame.pitch))
                     lastFrameSeq = frame.frame_seq
+                    uploaded = 1
+                    uploadCount += 1
+                    if uploadCount <= 3 {
+                        RA2HostLog.log("Metal: upload #\(uploadCount) \(w)x\(h) pitch=\(frame.pitch) seq=\(frame.frame_seq)")
+                    }
                 }
             }
         }
@@ -107,6 +127,7 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
         guard let tex = gameTexture,
               let cmdBuf = queue.makeCommandBuffer(),
               let enc = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
+            ra2_shell_diag_note_draw(0, uploaded)
             return
         }
 
@@ -127,5 +148,6 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
 
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        ra2_shell_diag_note_draw(1, uploaded)
     }
 }

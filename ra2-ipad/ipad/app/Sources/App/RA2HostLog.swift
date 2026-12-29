@@ -1,0 +1,107 @@
+import Foundation
+import UIKit
+
+/// Host diagnostics written to Documents/ra2_host.log (visible in the Files app).
+///
+/// - stderr and stdout are redirected into the log, so runtime RA2_LOG output lands there too.
+/// - RA2_LOG defaults to "stats,video,file,thread" unless already set.
+/// - The previous session is kept as ra2_host.prev.log.
+/// - A heartbeat logs frame counters, Metal draws, video size and memory every 2 s
+///   for the first 2 minutes, then every 10 s.
+enum RA2HostLog {
+    private static var started = false
+    private static let t0 = Date()
+    private static var heartbeat: DispatchSourceTimer?
+    private static var beats = 0
+
+    static var documentsRoot: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents", isDirectory: true)
+    }
+
+    static func start() {
+        guard !started else { return }
+        started = true
+        let fm = FileManager.default
+        let root = documentsRoot
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let log = root.appendingPathComponent("ra2_host.log")
+        let prev = root.appendingPathComponent("ra2_host.prev.log")
+        if fm.fileExists(atPath: log.path) {
+            try? fm.removeItem(at: prev)
+            try? fm.moveItem(at: log, to: prev)
+        }
+        setenv("RA2_LOG", "stats,video,file,thread", 0)
+        if freopen(log.path, "a", stderr) != nil {
+            setvbuf(stderr, nil, _IONBF, 0)
+            dup2(fileno(stderr), fileno(stdout))
+        }
+        let info = Bundle.main.infoDictionary ?? [:]
+        let ver = (info["CFBundleShortVersionString"] as? String ?? "?") + " (" + (info["CFBundleVersion"] as? String ?? "?") + ")"
+        let dev = UIDevice.current
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let machine = withUnsafeBytes(of: &sysinfo.machine) { raw in
+            String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
+        }
+        let iso = ISO8601DateFormatter().string(from: Date())
+        RA2HostLog.log("==== RA2iPad session start \(iso) app=\(ver) device=\(machine) \(dev.systemName) \(dev.systemVersion) RA2_LOG=\(getenv("RA2_LOG").map { String(cString: $0) } ?? "")")
+        RA2HostLog.log("physical memory=\(ProcessInfo.processInfo.physicalMemory / 1_048_576) MB")
+        startHeartbeat()
+    }
+
+    static func log(_ message: String) {
+        let t = Date().timeIntervalSince(t0)
+        let thread = Thread.isMainThread ? "main" : (Thread.current.name?.isEmpty == false ? Thread.current.name! : "bg")
+        let line = String(format: "[HOST %8.3f %@] ", t, thread) + message + "\n"
+        line.withCString { ra2_shell_log_line($0) }
+    }
+
+    /// Lists a directory (one level, plus one nested level) with sizes.
+    static func logDirectory(_ url: URL, label: String) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey]) else {
+            RA2HostLog.log("\(label): cannot list \(url.path)")
+            return
+        }
+        RA2HostLog.log("\(label): \(url.path) (\(items.count) entries)")
+        for item in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let vals = try? item.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+            if vals?.isDirectory == true {
+                let n = (try? fm.contentsOfDirectory(atPath: item.path).count) ?? -1
+                RA2HostLog.log("  \(item.lastPathComponent)/ (\(n) entries)")
+            } else {
+                RA2HostLog.log("  \(item.lastPathComponent) \(vals?.fileSize ?? -1) B")
+            }
+        }
+    }
+
+    /// Dumps a small text file (up to maxBytes) into the log.
+    static func logTextFile(_ url: URL, maxBytes: Int = 8192) {
+        guard let data = try? Data(contentsOf: url) else {
+            RA2HostLog.log("cannot read \(url.path)")
+            return
+        }
+        let slice = data.prefix(maxBytes)
+        let text = String(decoding: slice, as: UTF8.self)
+        RA2HostLog.log("---- \(url.lastPathComponent) (\(data.count) B) ----\n" + text + "\n---- end \(url.lastPathComponent) ----")
+    }
+
+    private static func startHeartbeat() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.ra2ipad.heartbeat", qos: .utility))
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler {
+            beats += 1
+            // 2 s for the first 2 minutes, then every 10 s.
+            if beats > 60 && beats % 5 != 0 { return }
+            var d = ra2_shell_diag_t()
+            ra2_shell_diag_snapshot(&d)
+            var w: UInt32 = 0, h: UInt32 = 0
+            var fmt = RA2_PIXFMT_RGB565
+            ra2_video_get_size(&w, &h, &fmt)
+            RA2HostLog.log("beat aot_presented=\(d.aot_presented) nonblack=\(d.aot_nonblack) metal_draws=\(d.metal_draws) uploads=\(d.metal_uploads) skips=\(d.metal_skips) video=\(w)x\(h) fmt=\(fmt.rawValue) footprint=\(d.phys_footprint / 1_048_576)MB resident=\(d.resident / 1_048_576)MB avail=\(d.avail_mem / 1_048_576)MB")
+        }
+        timer.resume()
+        heartbeat = timer
+    }
+}
