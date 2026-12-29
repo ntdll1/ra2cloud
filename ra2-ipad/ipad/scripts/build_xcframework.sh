@@ -254,7 +254,7 @@ build_slice() {
         out="$2"
         shift 2
         "$@" -c "$f" -o "${out}/${b}.o"
-    ' _ {} "${slice_dir}/lifted" "${cc}" "${common[@]}" -Wno-unused-label -Wno-unused-variable
+    ' _ {} "${slice_dir}/lifted" "${cc}" "${common[@]}" -Wno-unused-label -Wno-unused-variable -Wno-parentheses-equality
     "${ar}" rcs "${slice_dir}/libra2_lifted.a" "${slice_dir}"/lifted/*.o
 
     echo "==> ${slice}: verify component archives"
