@@ -82,3 +82,14 @@ docker compose exec lobby tail -n 50 /var/log/ra2ol/shim_wrapper.log
 | 轮询报错 | 查看容器内 `http_bridge.log`；iPad 轮询出错后每 3 秒重试 |
 
 桥接会关闭 30 秒没有读写的客户端连接；这不影响最长 55 秒的 `/api/launch` 长轮询。Redis 连接超时为 5 秒，单次读写超时为 65 秒。`/api/launch` 取走任务后不会重发：领取任务时若网络断开，需要重新发起对局。
+
+## 5. 单人对 AI 测试（mock 大厅）
+
+- 遭遇战 fixture：`ra2-ipad/fixtures/skirmish/`，地图和 spawner 放法见该目录 README。启动命令：
+  `python3 ra2-ipad/tools/mock_lobby_harness.py --host 0.0.0.0 --http-port <port> --udp-host 0.0.0.0 --udp-port 50000 --token "$RA2OL_API_TOKEN" --fixture-dir ra2-ipad/fixtures/skirmish --game-dir ra2-ipad/fixtures/skirmish`
+- 投递任务：`curl -X POST -H "Authorization: Bearer $RA2OL_API_TOKEN" --data-binary @ra2-ipad/fixtures/skirmish/spawn_1p_skirmish_normal.ini http://127.0.0.1:<port>/api/enqueue`
+  - 必须用 POST，路径错了会返回 not_found。
+  - 换成 `_easy.ini` 或 `_hard.ini` 就是换难度。
+- 也可以用 `--spawn-ini <path> --auto-enqueue`，启动时直接把这个 ini 放进队列。
+- **注意 GameSpeed**：单人局 GameSpeed=0 不限帧，游戏会快好几倍。正常节奏用 1 或更高。
+- 不要用 `spawn_2p_sample.ini` 跑单人：它的 Tunnel 是 127.0.0.1，真机上会一直黑屏等对手。

@@ -261,3 +261,44 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2net-reuse -- \
 - **连接**：客户端 socket 原来没有超时，现在为 30 秒。未读完请求体的错误请求会关闭连接，避免剩余内容被当成下一个请求。截断的请求体、非 ASCII 或含换行的 `stats_dmp`、不支持的 `Transfer-Encoding` 返回 400。Redis 增加连接超时 5 秒、读写超时 65 秒、keepalive 和健康检查。退出时等待进行中的请求最多 2 秒，再关闭客户端连接和 Redis 连接池。
 - **日志**：桥接原来会记录完整查询参数和错误请求行；现在不记录查询参数，并隐去已知令牌和密码。entrypoint 改为通过已导出的环境变量传递 API 令牌和代理地址，不再放进进程参数。nginx 的 `/api/` 访问日志不记录查询参数。`fwd_proxy.py` 的无效代理地址错误不再回显原 URL。
 - **文档与测试**：新增 [IPAD_LAN_CHECKLIST.md](IPAD_LAN_CHECKLIST.md)。新增 `ra2-ipad/tools/test_bridge_deploy.py`（11 项），已接入 `test_bridge_all.sh`。`sh ra2-ipad/tools/test_bridge_all.sh`：`bridge regression: PASS`。本轮未在真机 iPad 或 Docker 容器中复测。
+
+### 收工交接：0-OOS 一键回归、单人 fixture、GameSpeed 结论、P3 方案（ra2-lobby，2026-12-29 23:10 UTC+8）
+
+基于 main `08caebf`，wip/net 新增 3 个提交：`a85cf7b`（regress_0oos.sh）、`4df7c79`（harness `--spawn-ini`）、`31b86c0`（skirmish fixture）。只改工具与 fixture，不动 docker/、Dockerfile、workflow、桥接接口。
+
+**新机器环境回归（08caebf 烘焙，baked `29c0e339…`）**
+
+| 对局 | 结果 | stats | 包（发/收/丢） |
+|---|---|---|---|
+| Wine 对 Wine | OOSY 0 | 两端 1716 B | 589/587/0 |
+| Wine 对 aot-x86_64 | 75.6 s，OOSY 0，done 200 | 两端 1716 B | 585/584/0 |
+| aot-x86_64 对 aot-aarch64 | 304 s 结算，OOSY 0 | 两端 1716 B | 587/581/0 |
+
+- `stats_identical=false` 属正常：两端各记自己视角，run_match 只做逐字节比较。
+- aarch64（qemu）和另一局并行时会饿死不发包；跨架构局请独占 CPU。
+- aot 的 step2 第二轮也用本脚本 PASS（`/workspace/ra2-build/perf/regress_step2_r2.log`）；第一轮 wine_vs_x86 的 `udp_dropped=157` 判为偶发。
+
+**`ra2-ipad/tools/regress_0oos.sh [x86_runner] [aarch64_runner]`**：自动选空闲端口，顺序跑 Wine 对 x86_64、x86_64 对 aarch64（跨架构超时 1200 s），逐局打印 PASS/FAIL 和关键数字，全部 PASS 时退出码 0。
+
+**harness `--spawn-ini <path>`**：`--auto-enqueue` 和不带 spawn_ini 的 `/api/enqueue` 都用这个文件；文件不存在时 argparse 直接报错；启动时打印默认 spawn.ini 路径。桥接测试全过。
+
+**单人 1P 对 AI 的关键结论（GameSpeed）**
+- 单人局 `GameSpeed=0` **不限帧**：Wine 下 stats 的 AFPS 为 424 到 777，DURA 的单位是分钟，所以墙钟 30 秒已经过了 20 多分钟游戏时间。之前以为的"约 30 秒倒计时自动结算"其实是 AI 把我方推平（遊戲結束）或我方获胜，跟地图无关。
+- `GameSpeed=1`：Wine 下 AFPS 47（SPED=1），对局节奏正常，90 秒内 AI 还没打过来。
+- 2、3、4 档对应的 AFPS 没测完（收工中断）。按 YR 惯例应约为 30、20、15 fps，**未实测**。PC 遭遇战的默认档请下一位用 `solo-tools/run_sk.sh` 标定（单核约 1 分钟一档，结束对局可按 ESC，再点"放棄任務"，位置约 938,339）。
+- Wine 下灰熊**会开炮**：GameSpeed=1，框选后按住 Ctrl 点地面强制开火，能看到炮口闪光和 105mm 弹坑，还把自己的 MCV 打爆了（脚本 `solo-tools/ff2.sh`）。所以真机上"敌我灰熊都不开炮"是我们这边的问题，由 aot 跟进。
+
+**skirmish fixture（`ra2-ipad/fixtures/skirmish/`）**：easy、normal、hard 三档（HouseHandicaps 分别为 2、1、0，按 CnCNet 约定，未实测验证），Bases=Yes，10000 资金，UnitCount=10，1 个 AI，GameSpeed=1。地图用官方 8 人图 Yuri Submarine Pen（mp.dat sha256 `dece423f5ae0ed2df0e1e4702c3750bb5f37f970e89e3083ee3ad9d3c038fa4a`），只有风声触发器。mp.dat 和 spawner.xdp 属于游戏资产，不进仓库，见该目录的 README。
+
+**P3 加密接入方案（草案，未部署）**：`/workspace/ra2docs/P3_TUNNEL_PLAN.md`。
+- Mac、iPad、box 三端都装 Tailscale，box 打上 `tag:ra2-box`。
+- HTTP 18080/6080 和 UDP 50000 只绑定 box 的 100.x 地址，`[Tunnel] Ip` 也填 box 的 100.x。
+- 不用 Funnel/Serve，因为 iPad 客户端只支持 HTTP。
+- Donald 要做 5 步：注册 Tailscale、Mac 安装、iPad 安装并允许 VPN、在 admin 里粘贴 ACL、生成一次性 1 天有效的 tag auth key。auth key 只能通过 Vault 的环境密钥交给我们，不能出现在聊天或文件里。
+- 部署要等批准后再做。
+
+**遗留**
+1. GameSpeed 2、3、4 的标定，以及确定默认档；保留一份 GameSpeed=0 的 `_fast` 变体。
+2. 难度编号 2、1、0 还没实测验证。
+3. 真机上灰熊不开炮（aot）。
+4. P3 Tailscale 部署（要 Donald 批准并交付 auth key）。
