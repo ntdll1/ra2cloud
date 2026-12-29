@@ -98,9 +98,9 @@ int main(void) {
     rc = ra2_aot_run(&cfg);
     CHECK(rc == RA2_AOT_ERR_BAKED, "missing baked dir -> %d", rc);
 
-    /* bad config after a consumed run still reports -1 first? Not required. */
+    /* error path releases active-run guard so a retry returns -4, not -2 */
     rc = ra2_aot_run(&cfg);
-    CHECK(rc == RA2_AOT_ERR_ALREADY_RUN, "second call -> %d", rc);
+    CHECK(rc == RA2_AOT_ERR_BAKED, "second missing baked dir -> %d", rc);
 
     printf(fails ? "UNIT FAILED (%d)\n" : "UNIT PASSED\n", fails);
     return fails ? 1 : 0;

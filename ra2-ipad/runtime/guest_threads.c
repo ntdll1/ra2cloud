@@ -386,10 +386,17 @@ void ra2_threads_shutdown(void) {
     }
     free(g_sched_stack);
     g_sched_stack = NULL;
+    memset(g_th, 0, sizeof(g_th));
+    memset(g_ko, 0, sizeof(g_ko));
+    memset(g_cs, 0, sizeof(g_cs));
     g_sched_ready = 0;
     g_in_scheduler = 0;
     g_host_jump_pending = 0;
     g_cur = 0;
+    g_nth = 0;
+    g_rr = 0;
+    g_next_tid = 0x1008u;
+    g_stack_alloc = 0x70000000u;
 }
 
 static int any_other_runnable(void) {

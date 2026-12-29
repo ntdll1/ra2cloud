@@ -374,13 +374,35 @@ static uint32_t alloc_static_w(CPU *c, const char *s, size_t extra_nuls) {
 }
 
 void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
+    g_heap_ptr = 0x20001000u;
+    g_valloc_ptr = 0x50000000u;
+    g_static_ptr = 0x7D000000u;
+    g_wsock_scratch_va = 0x7D018000u;
+    g_cmdline_a_va = 0;
+    g_cmdline_w_va = 0;
+    g_env_a_va = 0;
+    g_env_w_va = 0;
+    g_wndproc_va = 0;
+
+    memset(g_com_classes, 0, sizeof(g_com_classes));
+    g_com_reg_count = 0;
+    memset(g_wsocks, 0, sizeof(g_wsocks));
+    g_wsa_last_error = 0;
+    g_wsock_sendto_cnt = 0;
+    g_wsock_recvfrom_cnt = 0;
+    memset(g_posted, 0, sizeof(g_posted));
+    g_posted_head = 0;
+    g_posted_count = 0;
     memset(g_tls_used, 0, sizeof(g_tls_used));
     memset(g_files, 0, sizeof(g_files));
     memset(g_finds, 0, sizeof(g_finds));
+    memset(g_procs, 0, sizeof(g_procs));
     g_proc_count = 0;
+    memset(g_api_stats, 0, sizeof(g_api_stats));
     g_api_stat_count = 0;
 
     strncpy(g_exe_path, exe_path, sizeof(g_exe_path) - 1);
+    g_exe_path[sizeof(g_exe_path) - 1] = '\0';
     g_cmdline_a_va = alloc_static_a(c, cmdline, 1);
     g_cmdline_w_va = alloc_static_w(c, cmdline, 1);
     g_env_a_va = alloc_static_a(c, "PATH=C:\\HTRA2Game", 2);
@@ -2922,4 +2944,19 @@ void win32_close_all_handles(void) {
             g_finds[i].used = 0;
         }
     }
+    for (uint32_t i = 0; i < MAX_WSOCKS; i++) {
+        if (g_wsocks[i].used) {
+            if (g_wsocks[i].fd >= 0) close(g_wsocks[i].fd);
+            g_wsocks[i].used = 0;
+            g_wsocks[i].fd = -1;
+        }
+    }
+    memset(g_posted, 0, sizeof(g_posted));
+    g_posted_head = 0;
+    g_posted_count = 0;
+    memset(g_com_classes, 0, sizeof(g_com_classes));
+    g_com_reg_count = 0;
+    memset(g_procs, 0, sizeof(g_procs));
+    g_proc_count = 0;
+    g_wndproc_va = 0;
 }

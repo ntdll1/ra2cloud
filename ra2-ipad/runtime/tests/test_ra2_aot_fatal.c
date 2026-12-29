@@ -18,6 +18,6 @@ int main(void) {
     int rc = ra2_aot_run(&cfg);
     printf("fatal run -> %d (process still alive)\n", rc);
     int rc2 = ra2_aot_run(&cfg);
-    printf("second run -> %d\n", rc2);
-    return (rc == RA2_AOT_ERR_GUEST_FATAL && rc2 == RA2_AOT_ERR_ALREADY_RUN) ? 0 : 1;
+    printf("second fatal run -> %d (teardown allowed re-entry)\n", rc2);
+    return (rc == RA2_AOT_ERR_GUEST_FATAL && rc2 == RA2_AOT_ERR_GUEST_FATAL) ? 0 : 1;
 }

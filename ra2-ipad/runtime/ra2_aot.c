@@ -32,7 +32,7 @@ uint64_t ra2_host_last_nonblack_seq = 0;
 
 static atomic_int g_stop_requested = 0;
 static atomic_int g_stop_code = 0;
-static int g_has_run = 0;
+static atomic_int g_in_use = 0;
 static int g_running = 0;
 
 static ra2_video_present_cb g_host_present_cb = NULL;
@@ -155,12 +155,20 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
         !cfg->game_dir || !cfg->game_dir[0] || !cfg->baked_dir || !cfg->baked_dir[0]) {
         return RA2_AOT_ERR_BAD_CONFIG;
     }
-    if (g_has_run) return RA2_AOT_ERR_ALREADY_RUN;
-    g_has_run = 1;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_in_use, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        return RA2_AOT_ERR_ALREADY_RUN;
+    }
 
     ra2_log_init();
     if (ra2_log_mask & RA2_LOG_IAT) ra2_trace_iat = 1;
-    atomic_store(&g_stop_requested, 0);
+    atomic_store_explicit(&g_stop_requested, 0, memory_order_release);
+    atomic_store_explicit(&g_stop_code, 0, memory_order_release);
+    {
+        ra2_win32_msg_t stale_msg;
+        while (ra2_input_pop_message(&stale_msg)) {}
+    }
     ra2_host_frames_presented = ra2_host_frames_nonblack = ra2_host_last_nonblack_seq = 0;
 
     const char *cmdline = (cfg->command_line && cfg->command_line[0]) ? cfg->command_line : RA2_AOT_DEFAULT_CMDLINE;
@@ -171,7 +179,11 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
                           PROT_READ | PROT_WRITE,
                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
                           -1, 0);
-    if (arena == MAP_FAILED) { perror("mmap 4GB arena"); return RA2_AOT_ERR_ARENA; }
+    if (arena == MAP_FAILED) {
+        perror("mmap 4GB arena");
+        atomic_store_explicit(&g_in_use, 0, memory_order_release);
+        return RA2_AOT_ERR_ARENA;
+    }
 
     CPU cpu;
     memset(&cpu, 0, sizeof(cpu));
@@ -202,6 +214,7 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
         if (load_bin(arena, path_exe, 0x00400000u) != 0 ||
             load_bin(arena, path_dll, 0x10000000u) != 0) {
             munmap(arena, (size_t)1ULL << 32);
+            atomic_store_explicit(&g_in_use, 0, memory_order_release);
             return RA2_AOT_ERR_BAKED;
         }
     }
@@ -255,12 +268,21 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
     com_hle_print_stats();
     ra2_threads_print_stats();
 
-    /* Restore the host present callback, release guest resources. */
+    /* Restore the host present callback and release all guest/HAL resources
+     * so subsequent sequential ra2_aot_run() calls start from a clean slate. */
+    ra2_halt_set_cpu(NULL);
     ra2_video_set_present_callback(g_host_present_cb, g_host_present_ud);
     g_host_present_cb = NULL;
     g_host_present_ud = NULL;
+    com_hle_shutdown();
     win32_close_all_handles();
     ra2_threads_shutdown();
+    {
+        ra2_win32_msg_t stale_msg;
+        while (ra2_input_pop_message(&stale_msg)) {}
+    }
     munmap(arena, (size_t)1ULL << 32);
+    atomic_store_explicit(&g_stop_requested, 0, memory_order_release);
+    atomic_store_explicit(&g_in_use, 0, memory_order_release);
     return rc;
 }
