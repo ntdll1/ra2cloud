@@ -123,7 +123,7 @@ SDL_AUDIODRIVER=dummy DISPLAY=:7 qemu-aarch64 -L /usr/aarch64-linux-gnu \
 
 测试进程退出码为 0。三局均正常停止并呈递非黑屏帧；另一次带呈递回调的复测中，三局分别有 1286、1414、1318 帧在地图区域显示内容，截图可见战场地形和侧边栏。FD 数始终为 3，没有句柄泄漏。结束后 user_dir 仍只有 spawn.ini，内容未变；HTRA2Game 前后均为 114 个条目，没有新增、删除或变更。
 
-**内存验收未通过**：VmRSS 从第 1 局到第 3 局持续增长，依次增加 3088 kB 和 7672 kB。另一次诊断测试连续运行 5 局，VmRSS 依次为 78104、78180、85852、88924、91996 kB；其中第 3、4、5 局结束后的宿主堆在用量（mallinfo2）每局都增加 3,145,744 字节，相当于一个 1024×768×4 字节的 BGRA 帧缓冲加 16 字节。结合代码，较可能的原因是 on_video_present() 在呈递回调中因停止而跳出，HAL 的 callback_held 未清除；下一局切换显示模式时，ipad/ra2_hal_video.c 的 retire_buffer_locked() 会保留该旧缓冲。此原因尚未通过修复验证，真机连续开局前需要排查并修复。
+**内存验收未通过**：VmRSS 从第 1 局到第 3 局持续增长，依次增加 3088 kB 和 7672 kB。另一次诊断测试连续运行 5 局，VmRSS 依次为 78104、78180、85852、88924、91996 kB；其中第 3、4、5 局结束后的宿主堆在用量（mallinfo2）每局都增加 3,145,744 字节，相当于一个 1024×768×4 字节的 BGRA 帧缓冲加 16 字节。结合代码，较可能的原因是 on_video_present() 在呈递回调中因停止而跳出，HAL 的 callback_held 未清除；下一局切换显示模式时，ipad/ra2_hal_video.c 的 retire_buffer_locked() 会保留该旧缓冲。此原因尚未通过当时的测试验证。后续已确认该原因并修复，见 4.1.4。
 
 #### 4.1.2 基于 0bd1b50 重建的 release runner
 
@@ -145,6 +145,44 @@ SDL_AUDIODRIVER=dummy DISPLAY=:7 qemu-aarch64 -L /usr/aarch64-linux-gnu \
 
 nm 检查两种架构的 release 目标文件，仅 Linux 薄壳的 rt_loader.o 引用 _exit，库对象没有 exit、abort 或 _exit。原有 /workspace/ra2-build/bin/{x86_64,aarch64}/ra2_aot_runner 未覆盖，ra2-lobby 仍可继续用于联机验收。
 
+#### 4.1.3 结算与退出卡死修复（04413f1）
+
+- Wine 对 aot-x86_64 联机时，对局结束后 AOT 在 fn_00b7eed0 -> fn_006c7989 -> fn_1000c4f0 -> fn_1000d4a0 -> fn_10002170 中占满 CPU，没有写出 stats.dmp。原因是启动前没有执行 HTEsport.dll 的 MSVC/UCRT 初始化和 C++ 静态构造器，结算时使用的 std::map 哨兵节点 0x10090670 未初始化。
+- 现在 ra2_aot_run() 在启动游戏入口前调用 0x1003499f（__security_init_cookie）和 0x100340fb（dllmain_crt_dispatch，DLL_PROCESS_ATTACH）。不调用 HTEsport.dll 的用户 DllMain（0x1001e0e0），因为其 .ttopoo hook 已经烘焙进镜像。CRT 初始化失败时以致命错误结束。
+- 音频线程退出时，原 fn_00409ff0 忙等 0x87e858 而不让出，协作式调度下音频线程无法运行来设置该标志。现在分发器把 0x00409ff0 替换为协作式 HLE 实现。
+- 补齐 FlsGetValue2、CoDisconnectObject、CoRevokeClassObject 和 OLEAUT32.dll!ord#34（RevokeActiveObject）。
+- 修复后的一次 Wine（p1）对 aot-x86_64（p2）对局正常结算：两端退出码均为 0，AOT 以 ExitProcess(0) 结束，stats.dmp（1716 字节）写入 user_dir；两端 OOSY=0，UDP 转发 0 丢包，两端 /api/done 均返回 200。aarch64 的完整联机结算验收留给 @ra2-lobby。
+
+#### 4.1.4 视频帧缓冲泄漏修复与连续五局验收
+
+**原因**：ra2_video_present() 在调用呈递回调前置 callback_held=true，回调正常返回后才清除。原先 on_video_present() 在回调内部调用 ra2_thread_yield() 和 ra2_aot_check_stop()；若此时请求停止，longjmp 会直接跳出回调，导致 callback_held 残留。下一局 ra2_video_set_mode() 分配新缓冲时，retire_buffer_locked() 会保留这块已无人释放的旧缓冲，每局泄漏一个 1024×768×4 字节的 BGRA 缓冲加 16 字节，即 3,145,744 字节。
+
+**修复**：on_video_present() 现在只做帧统计、帧转储并调用宿主回调。游戏内唯一调用 ra2_video_present() 的是 com_hle.c 的 present_dds_to_hal()；它在 ra2_video_present() 成功返回、HAL 已释放 callback_held 之后，再调用 ra2_thread_yield() 和 ra2_aot_check_stop()。其他直接呈递入口只有 Linux 薄壳的 smoke 测试、iPad 待机画面和 HAL 测试。串接的宿主回调也必须正常返回，不得在回调内让出 guest 线程或跳出。
+
+**验收**：lib-test、lib-test-aarch64、ctx-test、ctx-test-aarch64 全部通过。x86_64 和 aarch64 的 release 目标文件经 nm 检查，库对象均无 exit、abort 或 _exit（只有 Linux 薄壳 rt_loader.o 引用 _exit）。
+
+共享机器（box）上的 /tmp/ra2-teardown-test 重新链接真实的 /workspace/ra2-build/lifted/libra2_lifted.a，使用与 4.1.1 相同的单机配置，在同一进程连续运行 5 局。每局运行 10 秒后，宿主回调在下一次呈递时调用 ra2_aot_request_stop(0)，确保每局都在呈递回调期间触发停止。
+
+| 阶段 | rc | presented | nonblack | VmRSS (kB) | 打开的 FD | 堆在用量 uordblks + hblkhd (字节) |
+|---|---:|---:|---:|---:|---:|---:|
+| 运行前 | — | — | — | 3496 | 3 | — |
+| 第 1 局 | 0 | 2849 | 2844 | 78312 | 3 | 7,883,632 |
+| 第 2 局 | 0 | 2885 | 2880 | 78324 | 3 | 7,871,392 |
+| 第 3 局 | 0 | 2879 | 2874 | 85996 | 3 | 7,871,392 |
+| 第 4 局 | 0 | 2903 | 2898 | 78444 | 3 | 7,871,392 |
+| 第 5 局 | 0 | 2843 | 2838 | 85996 | 3 | 7,871,392 |
+
+测试进程退出码为 0。五局都进入了战场并显示侧边栏，地图区域有内容的帧数依次为 1286、1222、822、1030、1174。每局结束后 HAL 的 callback_held 和 callback_detached 均为 0，FD 始终为 3。第 2 至第 5 局的堆在用量完全相同，每局 3 MB 的泄漏已经消除。VmRSS 没有持续增长，但在约 78 MB 和 86 MB 之间波动：这 7672 kB 来自 glibc 已释放但仍保留的分配器内存，heap arena 的差值 7,864,320 字节正好等于一个 1024×768 RGB565 源缓冲加两个 BGRA 缓冲。
+
+本次同时重新构建了双架构非 stub release runner，使用 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy 运行 --smoke：
+
+| 共享机器（box）上的文件 | 大小 | --smoke 结果 |
+|---|---:|---|
+| /workspace/ra2-build/bin/x86_64/ra2_aot_runner.new | 108,906,568 字节 | 退出码 0，ALL CHECKS PASSED |
+| /workspace/ra2-build/bin/aarch64/ra2_aot_runner.new | 115,972,344 字节 | qemu-aarch64 下退出码 0，ALL CHECKS PASSED |
+
+两个目录中正在用于联机验收的 ra2_aot_runner 未覆盖。
+
 ### 4.2 做了但没验证
 
 - **stats.dmp 写入位置**：user_dir 叠加层的写入语义只有单元测试覆盖。真实单机定时停止的测试中，游戏没有写出 stats.dmp 或 INI；game_dir 没有新增文件，user_dir 仍只有 spawn.ini。等 @ra2-lobby 打完整局，确认 stats.dmp 写进 user_dir 且 game_dir 未改变。
@@ -152,12 +190,12 @@ nm 检查两种架构的 release 目标文件，仅 Linux 薄壳的 rt_loader.o 
   - 失败的一次：x86_64，RA2_LOG=file，在 strace 下运行 --max-seconds 360，外层 timeout 400。没有自行退出，400 秒时被外层 SIGTERM 结束，外层返回 124。游戏打开 gamemd-spawn.exe 读取后，SIGALRM 出现在跟踪记录中；SIGTERM 时的栈位于 HTEsport.dll 的 fn_10002170（树查找循环）及 fn_006c7989 等游戏函数，不是调度器空转。
   - 同一版本 58a0a2d 用 RA2_LOG=thread,stats 和 strace -f -tt 重跑 --max-seconds 360：SIGALRM 在 360 秒准时到达（08:32:03 UTC+8），约 13 毫秒后 runner 返回，退出码 0，呈递 123923 帧，协作切换 81256 次，无崩溃记录。这次停止前运行在正常战场循环中，没有再次打开 gamemd-spawn.exe。
   - 因此问题没有稳定复现，根因未最终确认。较可信的推测是信号到达时游戏正处于长时间不经过让出点的计算或文件读取阶段；第一次失败记录没有时间戳，无法确定信号是否被延迟递送。
-- **present_cb 串接约定**（a03ccc8）：ra2_aot_run() 开始时保存宿主现有的 present 回调和 user_data，安装库内回调；库内回调执行 ra2_thread_yield()、检查停止标志后再调用宿主回调；返回前恢复宿主回调。**约定：ra2_aot_run() 运行期间，宿主不能调用 ra2_video_set_present_callback。** 如果宿主在运行期间替换回调，会去掉库内的让出和停止检查，而且 run 返回时会用开始时保存的旧回调覆盖宿主的新设置。宿主应在调用 ra2_aot_run() 之前通过 ra2_hal_config_t.present_cb 或 ra2_video_set_present_callback 设置回调。该新增接口待 @ra2-hal 审核；Linux 薄壳通过这条串接轮询 SDL2，iPad Metal 宿主上的串接尚未实测。
+- **present_cb 串接约定**（a03ccc8）：ra2_aot_run() 开始时保存宿主现有的 present 回调和 user_data，安装库内回调；库内回调统计并转储帧后调用宿主回调；ra2_video_present() 返回后，com_hle.c 再执行 ra2_thread_yield() 并检查停止标志。返回前恢复宿主回调。**约定：ra2_aot_run() 运行期间，宿主不能调用 ra2_video_set_present_callback。** 如果宿主在运行期间替换回调，会去掉库内的帧统计和宿主回调串接，而且 run 返回时会用开始时保存的旧回调覆盖宿主的新设置。宿主应在调用 ra2_aot_run() 之前通过 ra2_hal_config_t.present_cb 或 ra2_video_set_present_callback 设置回调。该新增接口待 @ra2-hal 审核；Linux 薄壳通过这条串接轮询 SDL2，iPad Metal 宿主上的串接尚未实测。
 
 ### 4.3 未完成（按优先级）
 
 1. **超时停止（已完成）**：c55d00c 在 guest_threads.c 的 switch_to_scheduler() 恢复点补充停止检查，并仅在 Linux 薄壳 loader.c 中加入 5 秒后 _exit(142) 的兜底。验证见 4.1；历史长跑记录见 4.2。
-2. **完整 teardown（已完成）**：a3f1638（合入 main 0bd1b50）去掉了 g_has_run 限制，支持同一进程顺序运行多局，并加入 test_ra2_aot_multirun。同一进程连续三局真实战场均正常进入战场并以 rc=0 返回，FD 无泄漏；但 VmRSS 持续增长，内存泄漏问题仍待修复（见 4.1.1），建议在 iPad 真机联调前解决。
+2. **完整 teardown（已完成）**：a3f1638（合入 main 0bd1b50）去掉了 g_has_run 限制，支持同一进程顺序运行多局，并加入 test_ra2_aot_multirun。同一进程连续三局真实战场均正常进入战场并以 rc=0 返回，FD 无泄漏；当时发现的视频帧缓冲泄漏（见 4.1.1）已修复，连续五局真实验收见 4.1.4。
 3. **lifted 代码去重（下一步）**：lift_c 产出 28,549 个函数，lift_imm 加 lift_missing 之后变成 36,709 个；共享机器（box）上的 /workspace/ra2-build/lifted/libra2_lifted.a 为 118 MB，/workspace/ra2-build/lifted/aarch64/libra2_lifted.a 为 125 MB。怀疑从函数中间入口重新翻译，导致同一段 guest 代码存在多份（未证实）。下一步先扫描生成的 shard_*.c 中的 L_<地址> 标签，统计每个 guest 地址被翻译了几次；再把中间入口改为跳进已有函数的标签，或拆成共享块；用逐帧状态哈希和双架构战场回归验证确定性。
 4. **热路径性能优化**：交接时参考数据为 qemu-aarch64 首轮 224 帧/45 秒。放到零 OOS 联机验收通过之后。下一步：直接调用去查表、寄存器局部化消别名、按需计算标志位；每步用逐帧状态哈希校验。
 5. **用户的 Mac 上做 Xcode 实机编译**（配合 @ra2-hal、@ra2-ios）：把 arm64 的 libra2_lifted.a、softfloat.a 和 runtime/（RA2_CTX_ASM + ra2_ctx_aarch64.S）接入 iPadOS Metal/Audio/Touch 宿主，在用户的 Mac 上用 Xcode 编译并上真机。
@@ -199,7 +237,7 @@ nm 检查两种架构的 release 目标文件，仅 Linux 薄壳的 rt_loader.o 
 > - ra2_aot_request_stop(exit_code) is callable from any thread, sets an atomic flag and calls ra2_input_post_quit. Checked at PeekMessage/GetMessage, Sleep/Wait, Flip/Present and the scheduler loop.
 > - Fatal errors use ra2_halt_fatal_error. If the fatal happens on a guest coroutine stack or the scheduler stack, the runtime switches back to the host stack before longjmp into ra2_aot_run, which returns -5 without exiting the process.
 > - Library objects no longer call exit/abort/_exit. Signal handlers stay in the Linux thin shell loader.c. SIGALRM for --max-seconds calls ra2_aot_request_stop(0).
-> - Present: the library installs an internal callback that calls ra2_thread_yield() and checks the stop flag, then calls the host callback registered earlier. HAL gained read-only ra2_video_get_present_callback(). Before return, the host callback is restored, file handles are closed, coroutine stacks are freed and the guest arena is unmapped. Full multi-run teardown remains the next mandatory item.
+> - Present: the library installs an internal callback that records and dumps frames, then calls the host callback registered earlier; com_hle.c calls ra2_thread_yield() and checks the stop flag after ra2_video_present() returns. HAL gained read-only ra2_video_get_present_callback(). Before return, the host callback is restored, file handles are closed, coroutine stacks are freed and the guest arena is unmapped. Full multi-run teardown remains the next mandatory item.
 > - Overlay runtime/ra2_fs.[ch]: reads look in user_dir then game_dir. Writes (write access, CREATE_NEW/CREATE_ALWAYS/OPEN_ALWAYS/TRUNCATE_EXISTING), deletes and directory creation go to user_dir. Opening an existing game_dir file for write copies it up first. user_dir NULL means game_dir. baked_dir is read-only. Thin shell adds --game-dir/--user-dir and RA2_GAME_DIR/RA2_USER_DIR.
 > - Default command line when command_line is NULL: gamemd-spawn.exe -SPAWN. g_exe_path is C:\HTRA2Game\gamemd-spawn.exe.
 > - Unit tests: make -C ra2-ipad/runtime lib-test and lib-test-aarch64, no game files. Bad cfg -> -1; missing baked dir -> -4; second call -> -2; zero baked unmapped entry -> -5 and process stays alive; fatal on a coroutine stack switches back to the host stack. Overlay read/write, case-insensitive lookup, copy-up and NULL user_dir fallback passed.

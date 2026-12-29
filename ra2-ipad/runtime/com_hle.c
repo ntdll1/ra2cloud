@@ -3,6 +3,8 @@
 #include "mem.h"
 #include "blowfish.h"
 #include "win32_shim.h"
+#include "guest_threads.h"
+#include "ra2_aot_internal.h"
 #include "../ipad/ra2_hal.h"
 #include <stdio.h>
 #include <string.h>
@@ -367,8 +369,13 @@ static void present_dds_to_hal(CPU *c, const dds_obj_t *s) {
                    c->mem + s->shadow_va + y * s->pitch, row_bytes);
         }
         ra2_video_unlock(NULL);
-        ra2_video_present();
+        int present_rc = ra2_video_present();
         g_dds_presents++;
+        /* HAL has released callback_held, so the guest may now yield or halt. */
+        if (present_rc == 0) {
+            ra2_thread_yield();
+            ra2_aot_check_stop();
+        }
     }
 }
 
