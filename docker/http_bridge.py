@@ -182,7 +182,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
             except Exception:
                 self._send_json(400, {"error": "invalid JSON"})
                 return
-            rc = int(data.get("rc", 0))
+            if not isinstance(data, dict):
+                self._send_json(400, {"error": "JSON body must be an object"})
+                return
+            try:
+                rc_raw = data.get("rc", 0)
+                if isinstance(rc_raw, bool) or not isinstance(rc_raw, (int, str)):
+                    raise ValueError("rc must be an integer")
+                rc = int(rc_raw)
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "invalid rc"})
+                return
             # Canonical field is "stats_dmp". Older clients (early ra2_bridge_client.c
             # builds) sent "stats.dmp"; accept it so their match results are not lost.
             if data.get("stats_dmp"):

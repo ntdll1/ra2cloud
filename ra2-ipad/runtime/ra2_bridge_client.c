@@ -6,13 +6,17 @@
 #include "ra2_bridge_client.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -84,6 +88,11 @@ static uint8_t *b64_decode(const char *in, size_t in_len, size_t *out_len) {
 
 /* ---- Minimal HTTP/1.1 client over POSIX TCP ---- */
 
+#define RA2_CONNECT_TIMEOUT_MS 10000
+#define RA2_IO_GRACE_SEC       15   /* added to the long-poll timeout for the socket timeout */
+#define RA2_DONE_TIMEOUT_SEC   30
+#define RA2_MAX_RESPONSE       (64u * 1024u * 1024u)
+
 static int tcp_connect(const char *host, int port) {
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
@@ -91,6 +100,14 @@ static int tcp_connect(const char *host, int port) {
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
+    /* Accept "[::1]" as well as "::1" for IPv6 literals. */
+    char hostbuf[256];
+    size_t hl = strlen(host);
+    if (hl >= 2 && host[0] == '[' && host[hl - 1] == ']' && hl - 2 < sizeof(hostbuf)) {
+        memcpy(hostbuf, host + 1, hl - 2);
+        hostbuf[hl - 2] = '\0';
+        host = hostbuf;
+    }
     if (getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
 
     int fd = -1;
@@ -104,12 +121,37 @@ static int tcp_connect(const char *host, int port) {
             (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         }
 #endif
-        if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+        /* Non-blocking connect with a bounded timeout, so an unreachable LAN
+         * host fails in seconds instead of the kernel's SYN retry period. */
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int rc = connect(fd, p->ai_addr, p->ai_addrlen);
+        if (rc != 0 && errno == EINPROGRESS) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr;
+            do {
+                pr = poll(&pfd, 1, RA2_CONNECT_TIMEOUT_MS);
+            } while (pr < 0 && errno == EINTR);
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            if (pr > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0)
+                rc = 0;
+        }
+        if (flags >= 0) (void)fcntl(fd, F_SETFL, flags);
+        if (rc == 0) break;
         close(fd);
         fd = -1;
     }
     freeaddrinfo(res);
     return fd;
+}
+
+static void set_socket_timeouts(int fd, int seconds) {
+    struct timeval tv;
+    tv.tv_sec = seconds > 0 ? seconds : 30;
+    tv.tv_usec = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 /* A peer that closes early must not kill the process with SIGPIPE. */
@@ -133,18 +175,85 @@ static int send_all(int fd, const void *buf, size_t len) {
     return 0;
 }
 
+static int header_has(const char *headers, size_t hlen, const char *name, const char *value) {
+    /* Case-insensitive search for "\n<name>:" followed by a value containing <value>. */
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i + nlen + 1 < hlen; i++) {
+        if (headers[i] != '\n') continue;
+        size_t j = 0;
+        while (j < nlen && tolower((unsigned char)headers[i + 1 + j]) == tolower((unsigned char)name[j])) j++;
+        if (j != nlen || headers[i + 1 + nlen] != ':') continue;
+        const char *v = headers + i + 2 + nlen;
+        const char *eol = memchr(v, '\n', hlen - (size_t)(v - headers));
+        size_t vlen = eol ? (size_t)(eol - v) : hlen - (size_t)(v - headers);
+        size_t want = strlen(value);
+        for (size_t k = 0; k + want <= vlen; k++) {
+            size_t m = 0;
+            while (m < want && tolower((unsigned char)v[k + m]) == tolower((unsigned char)value[m])) m++;
+            if (m == want) return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static long header_content_length(const char *headers, size_t hlen) {
+    const char *name = "content-length";
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i + nlen + 1 < hlen; i++) {
+        if (headers[i] != '\n') continue;
+        size_t j = 0;
+        while (j < nlen && tolower((unsigned char)headers[i + 1 + j]) == name[j]) j++;
+        if (j != nlen || headers[i + 1 + nlen] != ':') continue;
+        return strtol(headers + i + 2 + nlen, NULL, 10);
+    }
+    return -1;
+}
+
+/* Decode Transfer-Encoding: chunked body in place. Returns decoded length or -1 if malformed/truncated. */
+static long dechunk(char *body, size_t len) {
+    size_t r = 0, w = 0;
+    for (;;) {
+        char *eol = NULL;
+        for (size_t i = r; i + 1 < len; i++) {
+            if (body[i] == '\r' && body[i + 1] == '\n') { eol = body + i; break; }
+        }
+        if (!eol) return -1;
+        char *endp = NULL;
+        unsigned long sz = strtoul(body + r, &endp, 16);
+        if (endp == body + r) return -1;
+        r = (size_t)(eol - body) + 2;
+        if (sz == 0) return (long)w;
+        if (sz > len - r || r + sz + 2 > len) return -1;
+        memmove(body + w, body + r, sz);
+        w += sz;
+        r += sz;
+        if (body[r] != '\r' || body[r + 1] != '\n') return -1;
+        r += 2;
+    }
+}
+
 static int http_request(
     const ra2_bridge_cfg_t *cfg,
     const char *method,
     const char *path,
     const char *body,
     size_t body_len,
+    int io_timeout_sec,
     int *out_status,
     char **out_body,
     size_t *out_body_len) {
 
     int fd = tcp_connect(cfg->host, cfg->port);
     if (fd < 0) return -1;
+    set_socket_timeouts(fd, io_timeout_sec);
+
+    /* IPv6 literal hosts must be bracketed in the Host header. */
+    char hosthdr[300];
+    if (strchr(cfg->host, ':') && cfg->host[0] != '[')
+        snprintf(hosthdr, sizeof(hosthdr), "[%s]", cfg->host);
+    else
+        snprintf(hosthdr, sizeof(hosthdr), "%s", cfg->host);
 
     char hdr[1024];
     int hlen;
@@ -157,7 +266,7 @@ static int http_request(
             "Content-Type: application/json\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n\r\n",
-            method, path, cfg->host, cfg->port, cfg->token, body_len);
+            method, path, hosthdr, cfg->port, cfg->token, body_len);
     } else {
         hlen = snprintf(hdr, sizeof(hdr),
             "%s %s HTTP/1.1\r\n"
@@ -166,7 +275,7 @@ static int http_request(
             "Content-Type: application/json\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n\r\n",
-            method, path, cfg->host, cfg->port, body_len);
+            method, path, hosthdr, cfg->port, body_len);
     }
     if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
         close(fd);
@@ -189,6 +298,11 @@ static int http_request(
     }
     for (;;) {
         if (len + 16384 > cap) {
+            if (cap >= RA2_MAX_RESPONSE) {
+                free(resp);
+                close(fd);
+                return -1;
+            }
             cap *= 2;
             char *tmp = (char *)realloc(resp, cap);
             if (!tmp) {
@@ -201,6 +315,7 @@ static int http_request(
         ssize_t n = recv(fd, resp + len, cap - len - 1, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            /* Includes socket timeout (EAGAIN/EWOULDBLOCK) and connection reset. */
             free(resp);
             close(fd);
             return -1;
@@ -221,8 +336,31 @@ static int http_request(
         free(resp);
         return -1;
     }
+    size_t hsize = (size_t)(sep - resp) + 2; /* include the CRLF ending the last header line */
     char *bstart = sep + 4;
     size_t blen = len - (size_t)(bstart - resp);
+
+    if (header_has(resp, hsize, "Transfer-Encoding", "chunked")) {
+        long d = dechunk(bstart, blen);
+        if (d < 0) {
+            free(resp);
+            return -1;
+        }
+        blen = (size_t)d;
+    } else {
+        long cl = header_content_length(resp, hsize);
+        if (cl >= 0 && (size_t)cl != blen) {
+            /* Premature EOF / truncated response: never act on a partial job. */
+            free(resp);
+            return -1;
+        }
+    }
+    if (header_has(resp, hsize, "Content-Encoding", "gzip")) {
+        /* The client asks for identity; a gzip body cannot be parsed here. */
+        free(resp);
+        return -1;
+    }
+
     char *bcopy = (char *)malloc(blen + 1);
     if (!bcopy) {
         free(resp);
@@ -291,12 +429,14 @@ int ra2_bridge_poll_launch(
     memset(out_job, 0, sizeof(*out_job));
 
     char path[128];
-    snprintf(path, sizeof(path), "/api/launch?timeout=%d", timeout_sec > 0 ? timeout_sec : 25);
 
     int status = 0;
     char *body = NULL;
     size_t body_len = 0;
-    if (http_request(cfg, "GET", path, NULL, 0, &status, &body, &body_len) != 0) {
+    int poll_timeout = timeout_sec > 0 ? timeout_sec : 25;
+    if (poll_timeout > 55) poll_timeout = 55; /* server clamps to 55 s */
+    snprintf(path, sizeof(path), "/api/launch?timeout=%d", poll_timeout);
+    if (http_request(cfg, "GET", path, NULL, 0, poll_timeout + RA2_IO_GRACE_SEC, &status, &body, &body_len) != 0) {
         return -1;
     }
     if (status == 204) {
@@ -343,7 +483,9 @@ int ra2_bridge_poll_launch(
     }
     free(body);
     out_job->files_written = written;
-    return (written > 0) ? 1 : -1;
+    /* A launch job must deliver spawn.ini, mp.dat and spawner.xdp; a partial job
+     * would otherwise start a match with stale files from the previous one. */
+    return (written == 3) ? 1 : -1;
 }
 
 int ra2_bridge_post_done(
@@ -353,6 +495,12 @@ int ra2_bridge_post_done(
     const char *game_dir) {
 
     if (!cfg || !job_id || !job_id[0] || !game_dir) return -1;
+    /* job_id is restricted to [A-Za-z0-9_.-]{1,128} by the bridge contract; reject
+     * anything else instead of injecting it into the request line. */
+    if (strlen(job_id) > 128) return -1;
+    for (const char *c = job_id; *c; c++) {
+        if (!(isalnum((unsigned char)*c) || *c == '_' || *c == '.' || *c == '-')) return -1;
+    }
 
     char *stats_b64 = NULL;
     size_t stats_b64_len = 0;
@@ -396,7 +544,7 @@ int ra2_bridge_post_done(
     int status = 0;
     char *resp = NULL;
     size_t resp_len = 0;
-    int rc = http_request(cfg, "POST", path, json_body, (size_t)jlen, &status, &resp, &resp_len);
+    int rc = http_request(cfg, "POST", path, json_body, (size_t)jlen, RA2_DONE_TIMEOUT_SEC, &status, &resp, &resp_len);
     free(json_body);
     free(resp);
     if (rc != 0 || status != 200) return RA2_BRIDGE_ERR;
