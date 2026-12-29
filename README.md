@@ -8,6 +8,8 @@ RA2Cloud 把鸿图对战平台（RA2OL / HTEsport 1.1.1.0）拆成可独立部�
 
 更完整的协议、Wine 补丁和跨平台移植说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+iPadOS 原生 AOT 移植的当前里程碑、CI 构建与团队交接入口见 [docs/HANDOFF.md](docs/HANDOFF.md)。
+
 ---
 
 ## 仓库目录
