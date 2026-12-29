@@ -23,6 +23,13 @@ final class RA2GameViewController: UIViewController {
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
     override var shouldAutorotate: Bool { true }
+    // Top/bottom edges are RA2 edge-scroll zones: make Notification/Control Centre
+    // and the Home indicator need a second swipe.
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+    // Lock the iPadOS pointer while the game is shown; RA2TouchInputView then reads
+    // raw GCMouse deltas and buttons (no system cursor, no edge gestures, no rotation).
+    override var prefersPointerLocked: Bool { true }
+    private var pointerLockObserver: NSObjectProtocol?
 
     init(bridgeHost: String = "127.0.0.1", bridgePort: Int32 = 18080, token: String = "") {
         let cfg = RA2BridgeSession.Config(
@@ -196,6 +203,22 @@ final class RA2GameViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        setNeedsUpdateOfPrefersPointerLocked()
+        if pointerLockObserver == nil {
+            pointerLockObserver = NotificationCenter.default.addObserver(
+                forName: UIPointerLockState.didChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                let locked = self.view.window?.windowScene?.pointerLockState?.isLocked ?? false
+                RA2HostLog.log("[ptr] pointer lock changed: locked=\(locked)")
+                self.touchView.pointerLockChanged(locked: locked)
+            }
+        }
+        let locked = view.window?.windowScene?.pointerLockState?.isLocked ?? false
+        RA2HostLog.log("[ptr] viewDidAppear pointer locked=\(locked)")
+        touchView.pointerLockChanged(locked: locked)
         touchView.becomeFirstResponder()
         ra2_input_set_app_active(true)
     }

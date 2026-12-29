@@ -1,4 +1,5 @@
 import UIKit
+import GameController
 
 /// Transparent overlay view that routes iPad multi-touch, trackpad/mouse hover,
 /// and UIKey presses directly into ra2_hal_input.
@@ -11,6 +12,13 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     private var hoverPoint: CGPoint = .zero
     /// Pointer diagnostics for ra2_host.log: first 40 events of each kind, then every 200th.
     private var diagCounts: [String: Int] = [:]
+    /// Pointer lock (root VC prefersPointerLocked): UIKit stops hover/indirect-pointer
+    /// delivery, so movement and buttons come from GCMouse as raw deltas applied to a
+    /// virtual cursor in view coordinates. GCMouse is ignored while unlocked, so the
+    /// same hardware event is never delivered twice.
+    private var pointerLocked = false
+    private var virtualCursor: CGPoint = .zero
+    private var mouseObservers: [NSObjectProtocol] = []
     /// Buttons currently held on the indirect pointer: bit 0 = left, bit 1 = right.
     /// UIKit clears event.buttonMask when a button is released, so the release
     /// must use the button remembered at press time.
@@ -46,6 +54,58 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
 
         // Hide the iPadOS pointer over the game; the game draws its own cursor.
         addInteraction(UIPointerInteraction(delegate: self))
+
+        for mouse in GCMouse.mice() { attachMouse(mouse) }
+        mouseObservers.append(NotificationCenter.default.addObserver(
+            forName: .GCMouseDidConnect, object: nil, queue: .main
+        ) { [weak self] note in
+            if let mouse = note.object as? GCMouse { self?.attachMouse(mouse) }
+        })
+    }
+
+    // MARK: - Pointer lock + GCMouse
+
+    func pointerLockChanged(locked: Bool) {
+        if locked && !pointerLocked {
+            releasePointerButtons(stillDown: 0, at: hoverPoint)
+            virtualCursor = hoverPoint == .zero ? CGPoint(x: bounds.midX, y: bounds.midY) : hoverPoint
+        }
+        pointerLocked = locked
+    }
+
+    private func attachMouse(_ mouse: GCMouse) {
+        RA2HostLog.log("[ptr] GCMouse connected: \(mouse.vendorName ?? "?")")
+        guard let input = mouse.mouseInput else { return }
+        input.mouseMovedHandler = { [weak self] _, dx, dy in
+            guard let self, self.pointerLocked else { return }
+            // GCMouse deltaY is positive upwards; view coordinates grow downwards.
+            let x = min(max(self.virtualCursor.x + CGFloat(dx), 0), max(self.bounds.width - 1, 0))
+            let y = min(max(self.virtualCursor.y - CGFloat(dy), 0), max(self.bounds.height - 1, 0))
+            self.virtualCursor = CGPoint(x: x, y: y)
+            self.hoverPoint = self.virtualCursor
+            self.diag("gcmouse.move", "d=(\(Int(dx)),\(Int(dy))) cur=(\(Int(x)),\(Int(y)))")
+            ra2_input_mouse_move(Float(x), Float(y))
+        }
+        input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
+            self?.lockedButton(0, pressed)
+        }
+        input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+            self?.lockedButton(1, pressed)
+        }
+        input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+            self?.lockedButton(2, pressed)
+        }
+        input.scroll.yAxis.valueChangedHandler = { [weak self] _, value in
+            guard let self, self.pointerLocked, abs(value) >= 1 else { return }
+            let delta: Int32 = value > 0 ? 120 : -120
+            ra2_input_mouse_wheel(delta, Float(self.virtualCursor.x), Float(self.virtualCursor.y))
+        }
+    }
+
+    private func lockedButton(_ button: UInt8, _ pressed: Bool) {
+        guard pointerLocked else { return }
+        diag("gcmouse.button\(button)", "pressed=\(pressed) cur=(\(Int(virtualCursor.x)),\(Int(virtualCursor.y)))")
+        ra2_input_mouse_button(button, pressed, Float(virtualCursor.x), Float(virtualCursor.y))
     }
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
@@ -100,6 +160,7 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         diagTouches("began", touches, event)
         // If indirect pointer (external mouse/trackpad click), route directly as mouse button
         if let first = touches.first, first.type == .indirectPointer {
+            if pointerLocked { return }
             let pt = first.location(in: self)
             hoverPoint = pt
             var mask = Self.pointerMask(event)
@@ -172,6 +233,7 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         let pt = recognizer.location(in: self)
         diag("hover.state\(recognizer.state.rawValue)", "pt=(\(Int(pt.x)),\(Int(pt.y)))")
+        if pointerLocked { return }
         hoverPoint = pt
         ra2_input_mouse_move(Float(pt.x), Float(pt.y))
     }
