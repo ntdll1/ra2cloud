@@ -12,7 +12,7 @@
 | Wine 对 Wine 基线 | `9e0dd38` | 通过：39.6 s 结算，OOSY=0，0 丢包 |
 | `lib-test`、`ctx-test`、`--smoke`（双架构） | `a6d4fd1` | 通过（smoke 不进入对局） |
 | `cpu-speed-test`（双架构） | `a6d4fd1` | 修复前必现除零，修复后通过 |
-| 0-OOS 回归 | `a6d4fd1` | <!-- PM:REGRESS --> |
+| 0-OOS 回归 | `a6d4fd1` | 4 局全过：Wine 对 x86_64 一局，x86_64 对 aarch64 三局，均正常结算，双方 OOSY=0，0 丢包 |
 | iOS CI [52558502744](https://github.com/ntdll1/ra2cloud/actions/runs/52558502744)（`mode=full`，`macos-15-intel`） | `a6d4fd1` | 成功，约 22 分钟。IPA sha256 `c633653db4f82f83703d2a5eeb230e8c09d59b15c6ee172b62caa1c79090c505`，entitlements 含 `extended-virtual-addressing` |
 
 日志：`/workspace/ios-check/hal-9e0dd38/`、`/workspace/ra2-build/logs/{bridge-9e0dd38.log,wine_vs_wine.log}`、`/workspace/ra2-build/test-logs-cpuspeed/`、`/workspace/ra2-build/logs/regress4-a6d4fd1/`、`/workspace/ios-check/52558502744/verify.log`。
