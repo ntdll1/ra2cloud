@@ -15,8 +15,8 @@ jmp_buf ra2_halt_jmp;
 static void ra2_halt_common(CPU *c);
 int ra2_halt_jmp_valid = 0;
 
-/* Open-addressed hash table: 65536 slots for ~25k functions (O(1) lookup) */
-#define HT_BITS 17
+/* Open-addressed hash table: 262144 slots for deduplicated entry points (O(1) lookup) */
+#define HT_BITS 18
 #define HT_SIZE (1u << HT_BITS)
 #define HT_MASK (HT_SIZE - 1u)
 
@@ -165,70 +165,62 @@ static void dump_bytes(const CPU *c, uint32_t va) {
             c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
 }
 
-void ra2_dispatch_call(CPU *c, uint32_t target_va) {
-    /* Bypass htesport.dll SSE2 cosmetic FPS counter (pusha; call 0x1001dbf0; popa) */
-    if (target_va == 0x1001dbf0u) { c->eip = pop32(c); return; }
-    if (c->halted) return;
-    c->call_count++;
+static void ra2_dispatch_loop(CPU *c, uint32_t target_va, int is_jmp) {
+    for (;;) {
+        /* Bypass htesport.dll SSE2 cosmetic FPS counter (pusha; call 0x1001dbf0; popa) */
+        if (target_va == 0x1001dbf0u) { c->eip = pop32(c); return; }
+        if (c->halted) return;
+        c->call_count++;
 
-    /* Synthetic IAT stub (from indirect call via cached [iat_slot]) */
-    if (target_va >= 0x7F000000u && target_va < 0x7F010000u) {
-        uint32_t idx = (target_va - 0x7F000000u) >> 2;
-        win32_call_iat_index(c, idx);
-        return;
-    }
+        /* Synthetic IAT stub (from indirect call/jmp via cached [iat_slot]) */
+        if (target_va >= 0x7F000000u && target_va < 0x7F010000u) {
+            uint32_t idx = (target_va - 0x7F000000u) >> 2;
+            win32_call_iat_index(c, idx);
+            return;
+        }
         /* Synthetic COM HLE method thunk */
-    if (target_va >= 0x7F100000u && target_va < 0x7F110000u) {
-        com_hle_call(c, target_va);
-        return;
-    }
-    /* Synthetic GetProcAddress stub */
-    if (target_va >= 0x7E000000u && target_va < 0x7E010000u) {
-        win32_call_proc_stub(c, target_va);
-        return;
-    }
+        if (target_va >= 0x7F100000u && target_va < 0x7F110000u) {
+            com_hle_call(c, target_va);
+            return;
+        }
+        /* Synthetic GetProcAddress stub */
+        if (target_va >= 0x7E000000u && target_va < 0x7E010000u) {
+            win32_call_proc_stub(c, target_va);
+            return;
+        }
 
-    lifted_fn_t fn = lookup_fn(target_va);
-    if (!fn) {
-        uint32_t ret_va = mem_r32(c, c->esp);
-        fprintf(stderr, "[UNMAPPED CALL] target=0x%08x caller_ret=0x%08x\n", target_va, ret_va);
-        dump_bytes(c, target_va);
-        ra2_halt_fatal_error(c, 0xDEAD0002u, "unmapped call target");
-        return;
+        lifted_fn_t fn = lookup_fn(target_va);
+        if (!fn) {
+            uint32_t ret_va = mem_r32(c, c->esp);
+            if (is_jmp) {
+                fprintf(stderr, "[UNMAPPED JMP] target=0x%08x top_of_stack=0x%08x\n", target_va, ret_va);
+                dump_bytes(c, target_va);
+                ra2_halt_fatal_error(c, 0xDEAD0003u, "unmapped jmp target");
+            } else {
+                fprintf(stderr, "[UNMAPPED CALL] target=0x%08x caller_ret=0x%08x\n", target_va, ret_va);
+                dump_bytes(c, target_va);
+                ra2_halt_fatal_error(c, 0xDEAD0002u, "unmapped call target");
+            }
+            return;
+        }
+        c->eip = target_va;
+        c->has_tail = 0u;
+        fn(c);
+        if (!c->has_tail || c->halted) {
+            return;
+        }
+        target_va = c->tail_va;
+        c->has_tail = 0u;
+        is_jmp = 1;
     }
-    c->eip = target_va;
-    fn(c);
+}
+
+void ra2_dispatch_call(CPU *c, uint32_t target_va) {
+    ra2_dispatch_loop(c, target_va, 0);
 }
 
 void ra2_dispatch_jmp(CPU *c, uint32_t target_va) {
-    if (c->halted) return;
-    c->call_count++;
-
-    if (target_va >= 0x7F000000u && target_va < 0x7F010000u) {
-        uint32_t idx = (target_va - 0x7F000000u) >> 2;
-        win32_call_iat_index(c, idx);
-        return;
-    }
-    /* Synthetic COM HLE method thunk */
-    if (target_va >= 0x7F100000u && target_va < 0x7F110000u) {
-        com_hle_call(c, target_va);
-        return;
-    }
-    if (target_va >= 0x7E000000u && target_va < 0x7E010000u) {
-        win32_call_proc_stub(c, target_va);
-        return;
-    }
-
-    lifted_fn_t fn = lookup_fn(target_va);
-    if (!fn) {
-        uint32_t ret_va = mem_r32(c, c->esp);
-        fprintf(stderr, "[UNMAPPED JMP] target=0x%08x top_of_stack=0x%08x\n", target_va, ret_va);
-        dump_bytes(c, target_va);
-        ra2_halt_fatal_error(c, 0xDEAD0003u, "unmapped jmp target");
-        return;
-    }
-    c->eip = target_va;
-    fn(c);
+    ra2_dispatch_loop(c, target_va, 1);
 }
 
 void ra2_call_iat(CPU *c, uint32_t iat_slot_va) {

@@ -183,6 +183,36 @@ nm 检查两种架构的 release 目标文件，仅 Linux 薄壳的 rt_loader.o 
 
 两个目录中正在用于联机验收的 ra2_aot_runner 未覆盖。
 
+#### 4.1.5 Lifted 代码全局去重（基本块单一归属 + 尾跳转分发循环）
+
+**背景**：去重前（80 个分片，264.5 MB C 源码），由于 `lift_c.py`、`lift_imm.py` 与 `lift_missing.py` 对每个函数/中间入口独立做递归反汇编与代码生成，646,484 个 `L_<addr>:` 标签中仅有 228,649 个唯一（重复率 64.63%），4,573,978 条指令中仅有 1,300,158 条唯一（重复率 71.57%，其中 `shard_imm_*` 重复率高达 97.17%）。
+
+**设计与实现**：
+- **全局基本块单一归属**（`ra2-ipad/tools/lift_c.py` 的 `Lifter.lift_deduplicated()`，并统一接入 `lift_imm.py` / `lift_missing.py`）：全局只对每个 guest 指令地址反汇编一次；所有函数入口、分支目标、条件分支顺序落入点以及入度 ≥ 2 的重同步落入点均作为全局基本块 leader，保证基本块严格两两不相交；每个基本块仅归属单一 owner C 函数（单函数上限 4,000 条指令，`0x00409ff0` / `0x1001dbf0` 固定为独立根以避免绕过分发器 HLE 钩子），按指令数贪心均衡切分至 64 个分片。
+- **多入口 owner 函数 + O(1) 栈深度尾跳转循环**（`ra2-ipad/runtime/cpu_state.h`、`ra2-ipad/runtime/dispatch.c`）：保持 `lifted_fn_t`（`void (*)(CPU *)`）ABI 不变；owner 内有多个外部入口时函数头部用 `switch (c->eip)` 跳至对应 `L_<addr>:` 标签，单入口 owner 无额外分支；同 owner 跳转仍为本地 `goto`；跨 owner 跳转/顺序落入/间接跳转改为 `ra2_tail_jmp(c, target_va); return;`，由 `dispatch.c` 的 `ra2_dispatch_loop()` 循环分发，跨 owner 循环不增长宿主栈；分发哈希表 `HT_BITS` 由 17 增至 18（262,144 槽）。
+
+**去重前后量化对比**（产物位于 `/workspace/ra2-build/lifted-dedup` 与 `/workspace/ra2-build/bin/{x86_64,aarch64}/ra2_aot_runner.new`，未覆盖基线 `/workspace/ra2-build/lifted` 与现役 `ra2_aot_runner`）：
+
+| 指标 | 去重前（`lifted/`） | 去重后（`lifted-dedup/`） | 变化 |
+|---|---:|---:|---:|
+| 分片文件数（`shard_*.c`） | 80 | 64 | -20.0% |
+| C 源码总大小（`shard_*.c`） | 264,536,085 B (252.3 MiB) | 80,332,908 B (76.6 MiB) | -69.6% |
+| 分发入口数（`dispatch_table.c`） | 36,624 | 41,442（含全部 36,624 基线入口，0 缺失） | +4,818 跨 owner 入口 |
+| Owner C 函数数 | 36,624 | 26,772 | -26.9% |
+| `L_<addr>:` 标签数（重复率） | 646,484（64.63% 重复） | 232,334（0.00% 重复） | -64.1% |
+| 转译指令数（重复率） | 4,573,978（71.57% 重复） | 1,301,387（0.00% 重复） | -71.6% |
+| x86_64 `libra2_lifted.a` | 123,659,458 B (117.9 MiB) | 39,088,618 B (37.3 MiB，62s 编译) | -68.4% |
+| aarch64 `libra2_lifted.a` | 130,685,842 B (124.6 MiB) | 41,918,874 B (40.0 MiB，81s 编译) | -67.9% |
+| x86_64 `ra2_aot_runner` | 108,906,448 B (103.9 MiB) | 34,435,616 B (32.8 MiB) | -68.4% |
+| aarch64 `ra2_aot_runner` | 115,972,248 B (110.6 MiB) | 37,226,440 B (35.5 MiB) | -67.9% |
+
+**验收结果**：
+- `make -C ra2-ipad/runtime lib-test lib-test-aarch64 ctx-test ctx-test-aarch64` 全部通过；双架构 `nm` 检查确认运行时/HAL/lifted 库对象均无 `exit`/`abort`/`_exit`。
+- 双架构 `.new` runner `--smoke` 通过（SoftFloat 3e 80-bit x87 逐位一致、SDL2 呈递与混音正常）。
+- 双架构单机战场遭遇战回归（`XDustbowl.MAP`，1P + 1 AI）：`x86_64` `--max-seconds 15` `rc=0`（`calls=71,798,717`，`presented=4095`，`nonblack=4088`）；`aarch64`（`qemu-aarch64`）`--max-seconds 40` `rc=0`（`calls=50,659,574`，`presented=1150`，`nonblack=1143`），零未映射跳转/调用、零崩溃。
+- **Wine vs `aot-x86_64`（`.new`）端到端锁步结算验收**（`run_match.py`）：`exit_code=0`，`outcome=settled`（49.6s），双方 `exit_code=0`、`oosy=0`、`fini=1`、`stats.dmp=1716 B`、`/api/done=200`、UDP 转发 402 包 / **0 丢包**、无 `SYNC`/`EXCEPT`。
+- **连续两局真实战场 teardown 验证**：同进程连续两局均 `rc=0`、`presented=2764`/`nonblack=2759`、`callback_held=0`、`arenas4g=0`、`fds=3`、`VmRSS` 44,880 → 44,892 kB（无泄漏回归）。
+
 ### 4.2 做了但没验证
 
 - **stats.dmp 写入位置**：user_dir 叠加层的写入语义只有单元测试覆盖。真实单机定时停止的测试中，游戏没有写出 stats.dmp 或 INI；game_dir 没有新增文件，user_dir 仍只有 spawn.ini。等 @ra2-lobby 打完整局，确认 stats.dmp 写进 user_dir 且 game_dir 未改变。
@@ -196,7 +226,7 @@ nm 检查两种架构的 release 目标文件，仅 Linux 薄壳的 rt_loader.o 
 
 1. **超时停止（已完成）**：c55d00c 在 guest_threads.c 的 switch_to_scheduler() 恢复点补充停止检查，并仅在 Linux 薄壳 loader.c 中加入 5 秒后 _exit(142) 的兜底。验证见 4.1；历史长跑记录见 4.2。
 2. **完整 teardown（已完成）**：a3f1638（合入 main 0bd1b50）去掉了 g_has_run 限制，支持同一进程顺序运行多局，并加入 test_ra2_aot_multirun。同一进程连续三局真实战场均正常进入战场并以 rc=0 返回，FD 无泄漏；当时发现的视频帧缓冲泄漏（见 4.1.1）已修复，连续五局真实验收见 4.1.4。
-3. **lifted 代码去重（下一步）**：lift_c 产出 28,549 个函数，lift_imm 加 lift_missing 之后变成 36,709 个；共享机器（box）上的 /workspace/ra2-build/lifted/libra2_lifted.a 为 118 MB，/workspace/ra2-build/lifted/aarch64/libra2_lifted.a 为 125 MB。怀疑从函数中间入口重新翻译，导致同一段 guest 代码存在多份（未证实）。下一步先扫描生成的 shard_*.c 中的 L_<地址> 标签，统计每个 guest 地址被翻译了几次；再把中间入口改为跳进已有函数的标签，或拆成共享块；用逐帧状态哈希和双架构战场回归验证确定性。
+3. **lifted 代码去重（已完成）**：已实现全局基本块单一归属 + 多入口 owner + O(1) 栈尾跳转分发循环，0% 指令/标签重复，x86_64/aarch64 `libra2_lifted.a` 分别由 118/125 MiB 降至 37.3/40.0 MiB（-68%），双架构战场与 Wine vs AOT 锁步结算验收通过（见 4.1.5）。原说明：lift_c 产出 28,549 个函数，lift_imm 加 lift_missing 之后变成 36,709 个；共享机器（box）上的 /workspace/ra2-build/lifted/libra2_lifted.a 为 118 MB，/workspace/ra2-build/lifted/aarch64/libra2_lifted.a 为 125 MB。怀疑从函数中间入口重新翻译，导致同一段 guest 代码存在多份（未证实）。下一步先扫描生成的 shard_*.c 中的 L_<地址> 标签，统计每个 guest 地址被翻译了几次；再把中间入口改为跳进已有函数的标签，或拆成共享块；用逐帧状态哈希和双架构战场回归验证确定性。
 4. **热路径性能优化**：交接时参考数据为 qemu-aarch64 首轮 224 帧/45 秒。放到零 OOS 联机验收通过之后。下一步：直接调用去查表、寄存器局部化消别名、按需计算标志位；每步用逐帧状态哈希校验。
 5. **用户的 Mac 上做 Xcode 实机编译**（配合 @ra2-hal、@ra2-ios）：把 arm64 的 libra2_lifted.a、softfloat.a 和 runtime/（RA2_CTX_ASM + ra2_ctx_aarch64.S）接入 iPadOS Metal/Audio/Touch 宿主，在用户的 Mac 上用 Xcode 编译并上真机。
 6. **跨架构联机零 OOS 验证**（交给 @ra2-lobby）：用共享机器（box）上的 /workspace/ra2-build/bin/x86_64/ra2_aot_runner 和 /workspace/ra2-build/bin/aarch64/ra2_aot_runner 对接 run_match.py / mock_lobby_harness.py，比较双方 stats.dmp。

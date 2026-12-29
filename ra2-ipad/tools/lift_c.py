@@ -1252,7 +1252,7 @@ class Lifter:
                 self.stats['lifted'] += 1
                 if tgt in local_labels:
                     return f'    goto L_{tgt:08x};'
-                return f'    ra2_dispatch_jmp(c, 0x{tgt:08x}u); return;'
+                return f'    ra2_tail_jmp(c, 0x{tgt:08x}u); return;'
             if op.type == X86_OP_MEM and op.mem.base == 0 and op.mem.index == 0 and op.mem.segment in FLAT_SEGS:
                 disp = op.mem.disp & 0xFFFFFFFF
                 if disp in self.iat_map:
@@ -1262,7 +1262,7 @@ class Lifter:
             src, sz = read_op(op)
             if src and sz == 4:
                 self.stats['lifted'] += 1
-                return f'    ra2_dispatch_jmp(c, {src}); return;'
+                return f'    ra2_tail_jmp(c, {src}); return;'
 
         # Jcc / JECXZ / LOOP
         if mn in JCC_COND and len(ops) == 1 and ops[0].type == X86_OP_IMM:
@@ -1271,7 +1271,7 @@ class Lifter:
             self.stats['lifted'] += 1
             if tgt in local_labels:
                 return f'    if ({cond}) goto L_{tgt:08x};'
-            return f'    if ({cond}) {{ ra2_dispatch_jmp(c, 0x{tgt:08x}u); return; }}'
+            return f'    if ({cond}) {{ ra2_tail_jmp(c, 0x{tgt:08x}u); return; }}'
 
         if mn in ('jecxz', 'jcxz') and len(ops) == 1 and ops[0].type == X86_OP_IMM:
             tgt = ops[0].imm & 0xFFFFFFFF
@@ -1279,7 +1279,7 @@ class Lifter:
             self.stats['lifted'] += 1
             if tgt in local_labels:
                 return f'    if {cond} goto L_{tgt:08x};'
-            return f'    if {cond} {{ ra2_dispatch_jmp(c, 0x{tgt:08x}u); return; }}'
+            return f'    if {cond} {{ ra2_tail_jmp(c, 0x{tgt:08x}u); return; }}'
 
         if mn in ('loop', 'loope', 'loopz', 'loopne', 'loopnz') and len(ops) == 1 and ops[0].type == X86_OP_IMM:
             tgt = ops[0].imm & 0xFFFFFFFF
@@ -1292,7 +1292,7 @@ class Lifter:
             self.stats['lifted'] += 1
             if tgt in local_labels:
                 return f'    if {cond} goto L_{tgt:08x};'
-            return f'    if {cond} {{ ra2_dispatch_jmp(c, 0x{tgt:08x}u); return; }}'
+            return f'    if {cond} {{ ra2_tail_jmp(c, 0x{tgt:08x}u); return; }}'
 
         # x87 FPU
         if mn.startswith('f') or mn == 'wait':
@@ -1322,14 +1322,326 @@ class Lifter:
             for insn in insns:
                 lines.append(self.lift_insn(insn, local_labels))
             last = insns[-1]
-            if last.mnemonic not in ('jmp', 'ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
+            lmn = last.mnemonic[8:] if last.mnemonic.startswith('notrack ') else last.mnemonic
+            if lmn not in ('jmp', 'ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
                 nxt = last.address + last.size
                 if nxt in local_labels:
                     lines.append(f'    goto L_{nxt:08x};')
                 else:
-                    lines.append(f'    ra2_dispatch_jmp(c, 0x{nxt:08x}u); return;')
+                    lines.append(f'    ra2_tail_jmp(c, 0x{nxt:08x}u); return;')
         lines.append('}\n')
         return '\n'.join(lines)
+
+    def lift_deduplicated(self, entry_vas, out_dir, nshards=64, max_insns=4000,
+                          pinned_roots=(0x00409ff0, 0x1001dbf0)):
+        """Global instruction/block ownership pass: every basic block is lifted once.
+
+        Multiple external entry points owned by the same C function share a single
+        multi-entry function dispatching via switch (c->eip); cross-owner branches
+        and fallthroughs transfer via ra2_tail_jmp() into dispatch.c's O(1)-stack
+        trampoline loop.
+        """
+        import glob as _glob
+        import heapq
+
+        pinned = {va for va in pinned_roots if self.in_exec(va)}
+        entries = sorted({va for va in entry_vas if self.in_exec(va)})
+
+        # Pass 1: Global instruction & leader discovery (Capstone runs once per VA)
+        global_insns = {}
+        global_leaders = set(entries) | pinned
+
+        def _strip_notrack(mn):
+            return mn[8:] if mn.startswith('notrack ') else mn
+
+        for entry_va in entries:
+            visited = set()
+            work = deque([entry_va])
+            while work and len(visited) < max_insns:
+                bva = work.popleft()
+                if bva in visited or not self.in_exec(bva):
+                    continue
+                cur = bva
+                while len(visited) < max_insns:
+                    if cur in visited:
+                        break
+                    if cur in global_insns:
+                        insn = global_insns[cur]
+                        visited.add(cur)
+                        cur = insn.address + insn.size
+                        mn = _strip_notrack(insn.mnemonic)
+                        if mn in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
+                            break
+                        if mn == 'jmp':
+                            op = insn.operands[0] if insn.operands else None
+                            if op and op.type == X86_OP_IMM:
+                                tgt = op.imm & 0xFFFFFFFF
+                                if self.in_exec(tgt) and abs(tgt - entry_va) < 0x10000:
+                                    global_leaders.add(tgt)
+                                    if tgt not in visited:
+                                        work.append(tgt)
+                            break
+                        if mn in JCC_COND or mn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz'):
+                            op = insn.operands[0] if insn.operands else None
+                            if op and op.type == X86_OP_IMM:
+                                tgt = op.imm & 0xFFFFFFFF
+                                if self.in_exec(tgt) and abs(tgt - entry_va) < 0x10000:
+                                    global_leaders.add(tgt)
+                                    if tgt not in visited:
+                                        work.append(tgt)
+                            nxt = insn.address + insn.size
+                            if self.in_exec(nxt):
+                                global_leaders.add(nxt)
+                                if nxt not in visited:
+                                    work.append(nxt)
+                            break
+                        continue
+
+                    buf = self.get_slice(cur, 512)
+                    if not buf:
+                        break
+                    progressed = False
+                    ended = False
+                    for insn in self.md.disasm(buf, cur):
+                        iva = insn.address
+                        if iva in visited:
+                            ended = True
+                            break
+                        if iva not in global_insns:
+                            global_insns[iva] = insn
+                        visited.add(iva)
+                        progressed = True
+                        cur = iva + insn.size
+                        mn = _strip_notrack(insn.mnemonic)
+                        if mn in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
+                            ended = True
+                            break
+                        if mn == 'jmp':
+                            op = insn.operands[0] if insn.operands else None
+                            if op and op.type == X86_OP_IMM:
+                                tgt = op.imm & 0xFFFFFFFF
+                                if self.in_exec(tgt) and abs(tgt - entry_va) < 0x10000:
+                                    global_leaders.add(tgt)
+                                    if tgt not in visited:
+                                        work.append(tgt)
+                            ended = True
+                            break
+                        if mn in JCC_COND or mn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz'):
+                            op = insn.operands[0] if insn.operands else None
+                            if op and op.type == X86_OP_IMM:
+                                tgt = op.imm & 0xFFFFFFFF
+                                if self.in_exec(tgt) and abs(tgt - entry_va) < 0x10000:
+                                    global_leaders.add(tgt)
+                                    if tgt not in visited:
+                                        work.append(tgt)
+                            nxt = iva + insn.size
+                            if self.in_exec(nxt):
+                                global_leaders.add(nxt)
+                                if nxt not in visited:
+                                    work.append(nxt)
+                            ended = True
+                            break
+                        if len(visited) >= max_insns:
+                            ended = True
+                            break
+                        if cur in global_insns:
+                            break
+                    if ended or not progressed:
+                        break
+
+        # Any instruction with >=2 fallthrough predecessors (e.g. overlapping x86
+        # instructions resynchronizing) must also be a block leader so blocks are
+        # strictly disjoint.
+        ft_preds = Counter()
+        for iva, insn in global_insns.items():
+            mn = _strip_notrack(insn.mnemonic)
+            if mn not in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt', 'jmp'):
+                nxt = iva + insn.size
+                if nxt in global_insns:
+                    ft_preds[nxt] += 1
+        for nxt, cnt in ft_preds.items():
+            if cnt >= 2:
+                global_leaders.add(nxt)
+
+        # Pass 2: Build disjoint global basic blocks
+        valid_leaders = sorted(l for l in global_leaders if l in global_insns)
+        valid_leader_set = set(valid_leaders)
+        blocks = {}
+        block_succs = {}
+        for lva in valid_leaders:
+            blk = []
+            cur = lva
+            while cur in global_insns:
+                if cur != lva and cur in valid_leader_set:
+                    break
+                insn = global_insns[cur]
+                blk.append(insn)
+                mn = _strip_notrack(insn.mnemonic)
+                if (mn in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt', 'jmp')
+                        or mn in JCC_COND
+                        or mn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz')):
+                    break
+                cur = insn.address + insn.size
+            if blk:
+                blocks[lva] = blk
+                last = blk[-1]
+                lmn = _strip_notrack(last.mnemonic)
+                ft_va = None if lmn in ('jmp', 'ret', 'retn', 'retf', 'int3', 'ud2', 'hlt') else (last.address + last.size)
+                br_va = None
+                if (lmn == 'jmp' or lmn in JCC_COND
+                        or lmn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz')):
+                    if last.operands and last.operands[0].type == X86_OP_IMM:
+                        br_va = last.operands[0].imm & 0xFFFFFFFF
+                block_succs[lva] = (ft_va, br_va)
+
+        # Pass 3: Assign every basic block to exactly one owner C function
+        block_owner = {}
+        owner_blocks = {}
+        owner_entries = {}
+
+        def claim_from(root_va, allow_pinned=False):
+            owner_blocks[root_va] = []
+            owner_entries[root_va] = {root_va}
+            q = deque([root_va])
+            insns_in_owner = 0
+            while q:
+                bva = q.popleft()
+                if bva in block_owner or bva not in blocks:
+                    continue
+                if not allow_pinned and bva != root_va and bva in pinned:
+                    continue
+                blen = len(blocks[bva])
+                if insns_in_owner > 0 and insns_in_owner + blen > max_insns:
+                    continue
+                block_owner[bva] = root_va
+                owner_blocks[root_va].append(bva)
+                insns_in_owner += blen
+                ft_va, br_va = block_succs[bva]
+                for succ in (ft_va, br_va):
+                    if succ is not None and succ in blocks and succ not in block_owner:
+                        if abs(succ - root_va) < 0x10000 and (allow_pinned or succ not in pinned):
+                            q.append(succ)
+
+        for pva in sorted(pinned):
+            if pva in blocks and pva not in block_owner:
+                claim_from(pva, allow_pinned=True)
+
+        for entry_va in entries:
+            if entry_va not in blocks:
+                continue
+            if entry_va in block_owner:
+                owner_entries[block_owner[entry_va]].add(entry_va)
+            else:
+                claim_from(entry_va)
+
+        for bva in valid_leaders:
+            if bva in blocks and bva not in block_owner:
+                claim_from(bva)
+
+        # Pass 4: Register all cross-owner jump/fallthrough targets as owner entries
+        for owner_va, bvas in owner_blocks.items():
+            local_set = set(bvas)
+            for bva in bvas:
+                ft_va, br_va = block_succs[bva]
+                for succ in (ft_va, br_va):
+                    if succ is not None and succ not in local_set and succ in block_owner:
+                        owner_entries[block_owner[succ]].add(succ)
+
+        # Pass 5: Emit balanced sharded C11 files + dispatch_table.c
+        os.makedirs(out_dir, exist_ok=True)
+        owners_sorted = sorted(owner_blocks.keys())
+        nshards = max(1, min(nshards, len(owners_sorted)))
+        header = '#include "../runtime/cpu_state.h"\n#include "../runtime/mem.h"\n#include "../runtime/x87_fpu.h"\n\n'
+        shard_bufs = [[header] for _ in range(nshards)]
+        shard_heap = [(0, i) for i in range(nshards)]
+        heapq.heapify(shard_heap)
+
+        self.stats = {'lifted': 0, 'cold': 0}
+        self.cold_mnemonics = Counter()
+
+        for owner_va in owners_sorted:
+            bvas = owner_blocks[owner_va]
+            local_labels = set(bvas)
+            ext_entries = sorted(owner_entries[owner_va])
+            fn_lines = [f'void fn_{owner_va:08x}(CPU *c) {{']
+            if len(ext_entries) > 1:
+                fn_lines.append('    switch (c->eip) {')
+                for eva in ext_entries:
+                    fn_lines.append(f'    case 0x{eva:08x}u: goto L_{eva:08x};')
+                fn_lines.append('    default: ra2_halt_fatal_error(c, 0xDEAD0009u, "invalid owner entry"); return;')
+                fn_lines.append('    }')
+                ordered = [owner_va] + sorted(b for b in bvas if b != owner_va)
+            else:
+                only_entry = ext_entries[0]
+                ordered = [only_entry] + sorted(b for b in bvas if b != only_entry)
+
+            fn_insns = 0
+            for bva in ordered:
+                fn_lines.append(f'L_{bva:08x}:')
+                insns = blocks[bva]
+                fn_insns += len(insns)
+                for insn in insns:
+                    fn_lines.append(self.lift_insn(insn, local_labels))
+                last = insns[-1]
+                lmn = _strip_notrack(last.mnemonic)
+                if lmn not in ('jmp', 'ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
+                    nxt = last.address + last.size
+                    if nxt in local_labels:
+                        fn_lines.append(f'    goto L_{nxt:08x};')
+                    else:
+                        fn_lines.append(f'    ra2_tail_jmp(c, 0x{nxt:08x}u); return;')
+            fn_lines.append('}\n')
+
+            load, sidx = heapq.heappop(shard_heap)
+            shard_bufs[sidx].append('\n'.join(fn_lines) + '\n')
+            heapq.heappush(shard_heap, (load + fn_insns, sidx))
+
+        # Remove stale extra/imm shards and excess numbered shards
+        for stale in (_glob.glob(os.path.join(out_dir, 'shard_imm_*.c'))
+                      + _glob.glob(os.path.join(out_dir, 'shard_extra*.c'))):
+            os.remove(stale)
+        for p in _glob.glob(os.path.join(out_dir, 'shard_[0-9][0-9].c')):
+            bn = os.path.basename(p)
+            idx = int(bn[6:8])
+            if idx >= nshards:
+                os.remove(p)
+
+        changed = []
+        for i in range(nshards):
+            p = os.path.join(out_dir, f'shard_{i:02d}.c')
+            content = ''.join(shard_bufs[i])
+            old = open(p).read() if os.path.exists(p) else None
+            if content != old:
+                open(p, 'w').write(content)
+                changed.append(f'shard_{i:02d}.c')
+
+        # Generate dispatch_table.c mapping every entry VA to its owner function
+        table_entries = []
+        for owner_va in owners_sorted:
+            for eva in owner_entries[owner_va]:
+                table_entries.append((eva, owner_va))
+        table_entries.sort()
+
+        dt_path = os.path.join(out_dir, 'dispatch_table.c')
+        with open(dt_path, 'w') as f:
+            f.write('#include "../runtime/cpu_state.h"\n\n')
+            f.write('typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;\n\n')
+            for owner_va in owners_sorted:
+                f.write(f'void fn_{owner_va:08x}(CPU *c);\n')
+            f.write('\nconst ra2_fn_entry_t ra2_fn_table[] = {\n')
+            for eva, owner_va in table_entries:
+                f.write(f'    {{ 0x{eva:08x}u, fn_{owner_va:08x} }},\n')
+            f.write('};\n')
+            f.write(f'const size_t ra2_fn_table_count = {len(table_entries)}u;\n')
+
+        return {
+            'owners': len(owners_sorted),
+            'dispatch_entries': len(table_entries),
+            'blocks': len(blocks),
+            'insns': len(global_insns),
+            'shards': nshards,
+            'changed': changed,
+        }
 
 
 def main():
@@ -1349,45 +1661,14 @@ def main():
     if args.limit > 0:
         funcs = [0x007CD80F] + [f for f in funcs[:args.limit] if f != 0x007CD80F]
 
-    os.makedirs(OUT_DIR, exist_ok=True)
-    nshards = max(1, min(args.shards, len(funcs)))
-    header = '#include "../runtime/cpu_state.h"\n#include "../runtime/mem.h"\n#include "../runtime/x87_fpu.h"\n\n'
-    shard_bufs = [[header] for _ in range(nshards)]
-
-    emitted_vas = []
-    for idx, va in enumerate(funcs):
-        code = lifter.lift_function(va)
-        if code:
-            shard_bufs[idx % nshards].append(code + '\n')
-            emitted_vas.append(va)
-
-    changed = []
-    for i in range(nshards):
-        p = os.path.join(OUT_DIR, f'shard_{i:02d}.c')
-        content = ''.join(shard_bufs[i])
-        old = open(p).read() if os.path.exists(p) else None
-        if content != old:
-            open(p, 'w').write(content)
-            changed.append(f'shard_{i:02d}.c')
+    res = lifter.lift_deduplicated(funcs, OUT_DIR, nshards=args.shards)
+    changed = res['changed']
     print(f"Changed shards ({len(changed)}): {' '.join(changed[:15])}{'...' if len(changed)>15 else ''}")
-
-    # Generate dispatch_table.c
-    dt_path = os.path.join(OUT_DIR, 'dispatch_table.c')
-    with open(dt_path, 'w') as f:
-        f.write('#include "../runtime/cpu_state.h"\n\n')
-        f.write('typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;\n\n')
-        for va in emitted_vas:
-            f.write(f'void fn_{va:08x}(CPU *c);\n')
-        f.write('\nconst ra2_fn_entry_t ra2_fn_table[] = {\n')
-        for va in emitted_vas:
-            f.write(f'    {{ 0x{va:08x}u, fn_{va:08x} }},\n')
-        f.write('};\n')
-        f.write(f'const size_t ra2_fn_table_count = {len(emitted_vas)}u;\n')
-
     tot = lifter.stats['lifted'] + lifter.stats['cold']
     pct = 100.0 * lifter.stats['lifted'] / tot if tot else 0.0
     elapsed = time.time() - t0
-    print(f"Lifted {len(emitted_vas)} functions into {nshards} shards in {elapsed:.1f}s")
+    print(f"Lifted {res['owners']} owner functions ({res['dispatch_entries']} dispatch entries, "
+          f"{res['blocks']} blocks) into {res['shards']} shards in {elapsed:.1f}s")
     print(f"Instructions: {tot} total, {lifter.stats['lifted']} lifted ({pct:.2f}%), {lifter.stats['cold']} cold fallback")
     print("Top 20 cold mnemonics:", lifter.cold_mnemonics.most_common(20))
 

@@ -43,6 +43,10 @@ struct CPU {
     int32_t  halted;
     uint32_t exit_code;
 
+    /* Trampoline state for cross-owner tail jumps (keeps host stack O(1)) */
+    uint32_t tail_va;
+    uint8_t  has_tail;
+
     /* Telemetry */
     uint64_t call_count;
     uint64_t iat_count;
@@ -641,5 +645,11 @@ void ra2_dispatch_call(CPU *c, uint32_t target_va);
 void ra2_dispatch_jmp(CPU *c, uint32_t target_va);
 void ra2_call_iat(CPU *c, uint32_t iat_slot_va);
 void ra2_exec_cold(CPU *c, uint32_t insn_va);
+void ra2_halt_fatal_error(CPU *c, uint32_t code, const char *reason);
+
+static inline void ra2_tail_jmp(CPU *c, uint32_t target_va) {
+    c->tail_va = target_va;
+    c->has_tail = 1u;
+}
 
 #endif /* RA2_CPU_STATE_H */
