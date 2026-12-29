@@ -12,9 +12,9 @@
  *    ra2_video_release_frame()、ra2_audio_render_frames()、ra2_input_*。
  *  - 游戏自行退出，或宿主从其他线程调用 ra2_aot_request_stop() 后，
  *    ra2_aot_run() 返回；返回前释放 guest arena。
- *  - v1 临时限制：每个进程只能成功 run 一次；第二次调用返回
- *    RA2_AOT_ERR_ALREADY_RUN。连续多局需要 ra2-aot 补 teardown（必做项，
- *    见 docs/ra2-hal.md）。
+ *  - 每次返回前会完整回收 guest arena、句柄、套接字、协程栈与 HAL 音频缓冲，
+ *    支持同一进程顺序连续多次调用 ra2_aot_run()；并发重入返回
+ *    RA2_AOT_ERR_ALREADY_RUN。
  *
  * 默认命令行（command_line == NULL 时）："gamemd-spawn.exe -SPAWN"
  * （已由 ra2-aot 确认）。
@@ -43,7 +43,7 @@ typedef struct ra2_aot_config {
 
 /* 返回值：>= 0 为 guest 退出码；负值为宿主侧错误。 */
 #define RA2_AOT_ERR_BAD_CONFIG   (-1)  /* cfg 为 NULL、struct_size 不符或必填字段缺失 */
-#define RA2_AOT_ERR_ALREADY_RUN  (-2)  /* 已运行过（v1 临时限制，teardown 完成后应可再次运行） */
+#define RA2_AOT_ERR_ALREADY_RUN  (-2)  /* 已有另一场 ra2_aot_run() 正在运行（并发重入） */
 #define RA2_AOT_ERR_ARENA        (-3)  /* 4 GB guest arena 映射失败 */
 #define RA2_AOT_ERR_BAKED        (-4)  /* baked 镜像加载失败 */
 #define RA2_AOT_ERR_GUEST_FATAL  (-5)  /* guest 致命错误 */

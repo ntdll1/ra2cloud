@@ -106,7 +106,8 @@ ctx-test-aarch64:
 
 # Library-entry unit tests (no game files). Built against lifted_stub.
 LIB_TEST_DIR ?= /tmp/ra2-lib-test
-LIB_TEST_RT = dispatch.c x87_fpu.c win32_shim.c com_hle.c blowfish.c guest_threads.c ra2_log.c ra2_aot.c ra2_fs.c lifted_stub.c ../ipad/ra2_hal.c ../ipad/ra2_hal_video.c ../ipad/ra2_hal_audio.c ../ipad/ra2_hal_input.c
+LIB_TEST_RT_NOSTUB = dispatch.c x87_fpu.c win32_shim.c com_hle.c blowfish.c guest_threads.c ra2_log.c ra2_aot.c ra2_fs.c ../ipad/ra2_hal.c ../ipad/ra2_hal_video.c ../ipad/ra2_hal_audio.c ../ipad/ra2_hal_input.c
+LIB_TEST_RT = $(LIB_TEST_RT_NOSTUB) lifted_stub.c
 LIB_TEST_CF = -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -I. -I../ipad -I../third_party/softfloat-3e/source/include -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN
 
 lib-test: softfloat
@@ -114,18 +115,22 @@ lib-test: softfloat
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_run.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_run
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_fatal
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_coro_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_coro_fatal
+	gcc $(LIB_TEST_CF) tests/test_ra2_aot_multirun.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_multirun
 	$(LIB_TEST_DIR)/test_ra2_aot_run
 	$(LIB_TEST_DIR)/test_ra2_aot_fatal
 	$(LIB_TEST_DIR)/test_ra2_aot_coro_fatal
+	$(LIB_TEST_DIR)/test_ra2_aot_multirun
 
 lib-test-aarch64:
 	$(MAKE) ARCH=aarch64 SF_LIB=../third_party/softfloat-3e/build/Linux-AArch64-GCC/softfloat.a lib-test-a64-build
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_run_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_fatal_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_coro_fatal_a64
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_multirun_a64
 
 lib-test-a64-build:
 	mkdir -p $(LIB_TEST_DIR)
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_run.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_run_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_fatal_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_coro_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_coro_fatal_a64
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_multirun.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_multirun_a64

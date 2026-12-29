@@ -229,12 +229,34 @@ static uint32_t make_com_obj(CPU *c, uint32_t vtbl_va, uint32_t type_id, uint32_
     return va;
 }
 
+void com_hle_shutdown(void) {
+    for (uint32_t i = 0; i < MAX_DSB_OBJS; i++) {
+        if (g_dsb_objs[i].used && g_dsb_objs[i].hal_handle >= 0) {
+            ra2_audio_stop(g_dsb_objs[i].hal_handle);
+            ra2_audio_destroy_buffer(g_dsb_objs[i].hal_handle);
+            g_dsb_objs[i].hal_handle = -1;
+        }
+    }
+    memset(g_bf_objs, 0, sizeof(g_bf_objs));
+    memset(g_dds_objs, 0, sizeof(g_dds_objs));
+    memset(g_dsb_objs, 0, sizeof(g_dsb_objs));
+    g_bf_count = 0;
+    g_vtbl_bf = g_vtbl_dd = g_vtbl_dds = g_vtbl_ddp = g_vtbl_ddc = g_vtbl_ds = g_vtbl_dsb = 0;
+    g_com_mem_ptr = 0x7D020000u;
+    dd_mode_w = 800; dd_mode_h = 600; dd_mode_bpp = 16;
+}
+
 void com_hle_init(CPU *c) {
     g_com_mem_ptr = 0x7D020000u;
     memset(g_bf_objs, 0, sizeof(g_bf_objs));
     memset(g_dds_objs, 0, sizeof(g_dds_objs));
     memset(g_dsb_objs, 0, sizeof(g_dsb_objs));
     g_bf_count = 0;
+    g_bf_keys = g_bf_dec_blocks = g_bf_enc_blocks = 0;
+    g_bf_log_next = 0;
+    g_dd_calls = g_dds_locks = g_dds_presents = 0;
+    g_ds_calls = g_dsb_locks = 0;
+    dd_mode_w = 800; dd_mode_h = 600; dd_mode_bpp = 16;
 
     static const uint32_t bf_m[] = {
         M_UNK_QI, M_UNK_ADDREF, M_UNK_RELEASE,

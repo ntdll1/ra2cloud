@@ -4,6 +4,7 @@
 #include "cpu_state.h"
 
 void com_hle_init(CPU *c);
+void com_hle_shutdown(void);
 void com_hle_call(CPU *c, uint32_t thunk_va);
 void com_hle_print_stats(void);
 
