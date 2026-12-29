@@ -138,6 +138,14 @@ def is_private(name):
     return low in PRIVATE_NAMES or any(p.match(name) for p in PRIVATE_PATTERNS)
 
 
+def write_side_file(directory, fname, data):
+    """Write a delivered file into a side dir without following a symlink into the game dir."""
+    dest = Path(directory, fname)
+    if dest.is_symlink():
+        dest.unlink()
+    dest.write_bytes(data)
+
+
 def prepare_game_dir(game_dir, dst):
     os.makedirs(dst, exist_ok=True)
     for name in os.listdir(game_dir):
@@ -649,10 +657,11 @@ class Runner:
                 for fname, b64 in job["files"].items():
                     if fname not in ("spawn.ini", "mp.dat", "spawner.xdp"):
                         continue
-                    Path(outs[side], fname).write_bytes(base64.b64decode(b64))
+                    data = base64.b64decode(b64)
+                    write_side_file(outs[side], fname, data)
                     if outs[side] != dirs[side] and fname != "spawn.ini":
                         # mp.dat / spawner.xdp are read from the game dir by current runners.
-                        Path(dirs[side], fname).write_bytes(base64.b64decode(b64))
+                        write_side_file(dirs[side], fname, data)
                 got = Path(outs[side], "spawn.ini").read_bytes().decode("latin-1")
                 if got != spawns[side]:
                     raise RuntimeError(f"delivered spawn.ini for {side} differs from generated one")

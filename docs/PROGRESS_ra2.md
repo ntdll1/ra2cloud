@@ -100,4 +100,59 @@
     - `--surrender-side p1`：39.6s 结算，退出码 0，`ok=true`，两端 `stats.dmp` 1716 字节，`FINI=1`、`DURA=27/27`、`OOSY=0`，`/api/done` 均 200。
     - 结束后无残留 `openbox` / Wine / Xvfb / harness 进程。
 - **SIGTERM 清理复测通过**：运行 Wine 对 Wine 期间向 `run_match.py` 发送 `SIGTERM`，15 秒内 `run_match.py`、Xvfb、mock harness 及两端 Wine / wineserver / winedevice / explorer 进程全部退出，摘要记录 `KeyboardInterrupt: signal 15`。
-- **仍未验证**：Wine 对 AOT（x86_64 / aarch64 qemu）跨实现、跨架构结算验收（等 ra2-aot 新 runner 通知）；Darwin `SO_NOSIGPIPE` 分支（本机无 Apple/Darwin 工具链）。
+- **仍未验证**：Darwin `SO_NOSIGPIPE` 分支（本机无 Apple/Darwin 工具链）。
+
+### 跨架构结算验收：Wine 对 aot-x86_64 / aot-aarch64（ra2-lobby，2026-12-29 11:11 UTC+8）
+
+基线：`wip/net` 同步到 `origin/main` `ea0575c`。验收使用 ra2-aot 更新后的非 stub runner（mtime 2026-12-29 10:54 UTC+8）：
+- `/workspace/ra2-build/bin/x86_64/ra2_aot_runner` md5 `db684942dae915e21815e7fccd0f3a7e`
+- `/workspace/ra2-build/bin/aarch64/ra2_aot_runner` md5 `8dcec74109a9857fea119c4d0ef5f56a`
+
+`run_match.py` 修复：`--aot-split-user-dir` 下发 `spawner.xdp` 时，side 目录里的同名文件是指向 `/workspace/HTRA2Game/spawner.xdp` 的符号链接，`write_bytes` 会顺着链接改写游戏目录的 mtime。新增 `write_side_file()`，写入前若目标是符号链接则先 unlink，再写成 side 目录内的普通文件。修复前的两局结算本身通过，但 `/workspace/HTRA2Game/spawner.xdp` 的 mtime 从 10:54:18 被改到 10:58:53，随后又被 11:04:31 的复跑改写；内容 MD5 仍为 `829795c1ed521c12440c638a131f98a2`，大小仍为 743207。下面记录的是修复后的复跑。
+
+**Wine (p1) vs aot-x86_64 (p2)**，工作目录 `/tmp/ra2net-accept-x86c`，2026-12-29 11:05:36–11:06:29 UTC+8，进程退出码 0：
+
+```bash
+python3 /workspace/wt/net/ra2-ipad/tools/run_match.py \
+  --p1 wine --p2 aot-x86_64 \
+  --map /workspace/ra2-dl/ht/x_all/RA2/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --wine-prefix-template /workspace/ra2-dl/prefix-test2 \
+  --aot-split-user-dir --aot-user-dir-args=--user-dir \
+  --start-delay 5 --timeout 240 --settle-grace 15 \
+  --surrender-after 25 --surrender-side p1 \
+  --work-dir /tmp/ra2net-accept-x86c
+```
+
+- `ok=true`，`outcome=settled`，`duration_sec=43.6`。双方 `exit_code=0`。
+- Tunnel：`udp_packets_forwarded=398`，`udp_packets_received=399`，`udp_packets_dropped=0`，`udp_packets_queued_initially=47`。
+- p1 Wine `stats.dmp` 1716 B：`OOSY=0` `DURA=25` `PLRS=2` `FINI=1` `LCN0=0` `LCN1=0`。
+- p2 aot-x86_64 `stats.dmp` 1716 B：`OOSY=0` `DURA=27` `PLRS=2` `FINI=1` `LCN0=0` `LCN1=0`。
+- `stats.dmp` 在 `/tmp/ra2net-accept-x86c/user_p2/stats.dmp`，`/tmp/ra2net-accept-x86c/p2/stats.dmp` 不存在。
+- 无 `SYNC*.TXT` / `EXCEPT.TXT`。
+- 双方 `/api/done` HTTP 200，`result_ok=true`，`stats_field="stats_dmp"`，`stats_len=1716`。
+
+**Wine (p1) vs aot-aarch64 (p2, qemu-aarch64)**，工作目录 `/tmp/ra2net-accept-aarch64b`，2026-12-29 11:06:31–11:11:17 UTC+8，进程退出码 0：
+
+```bash
+python3 /workspace/wt/net/ra2-ipad/tools/run_match.py \
+  --p1 wine --p2 aot-aarch64 \
+  --map /workspace/ra2-dl/ht/x_all/RA2/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --wine-prefix-template /workspace/ra2-dl/prefix-test2 \
+  --aot-split-user-dir --aot-user-dir-args=--user-dir \
+  --start-delay 18 --timeout 600 --settle-grace 20 \
+  --surrender-after 60 --surrender-side p1 \
+  --work-dir /tmp/ra2net-accept-aarch64b
+```
+
+- `ok=true`，`outcome=settled`，`duration_sec=263.6`。双方 `exit_code=0`。
+- Tunnel：`udp_packets_forwarded=582`，`udp_packets_received=583`，`udp_packets_dropped=0`，`udp_packets_queued_initially=20`。采样日志里 `#400` 出现在 11:09:21，晚于 11:07:57 的投降点击，说明点击之后仍在 lockstep。
+- p1 Wine `stats.dmp` 1716 B：`OOSY=0` `DURA=183` `PLRS=2` `FINI=0` `LCN0=0` `LCN1=0`。
+- p2 aot-aarch64 `stats.dmp` 1716 B：`OOSY=0` `DURA=223` `PLRS=2` `FINI=0` `LCN0=0` `LCN1=0`。
+- `stats.dmp` 在 `/tmp/ra2net-accept-aarch64b/user_p2/stats.dmp`，`/tmp/ra2net-accept-aarch64b/p2/stats.dmp` 不存在。
+- 无 `SYNC*.TXT` / `EXCEPT.TXT`。
+- 双方 `/api/done` HTTP 200，`result_ok=true`，`stats_field="stats_dmp"`，`stats_len=1716`。
+- `DURA` 为 183/223，转发包 582，不是投降前就结束。`FINI=0`，且结算发生在投降点击约 3 分钟之后，因此这局是自然打完结算，不是投降提前结束。清单要求的结算、0 丢包、`OOSY=0`、`user_dir` 落盘均满足，没有因为投降未生效而重跑。
+
+**game_dir**：修复后两局开始前与全部结束后，`find /workspace/HTRA2Game -maxdepth 2 -printf '%P %s %T@\n' | sort` 完全一致。`gamemd-spawn.exe` MD5 `4ba642ae693d31be6055ab599c9efd43`。
+
+`sh ra2-ipad/tools/test_bridge_all.sh`：`bridge regression: PASS`。
