@@ -83,3 +83,13 @@ python3 ra2-ipad/tools/bake_image.py --game-dir /workspace/HTRA2Game --out-dir /
 | `wine-img/`、`rootfs/` | 从 `ghcr.io/ntdll1/ra2cloud-wine:10.0` 提取 `/opt/wine-10.0` 时的镜像层和根文件系统，重装 Wine 时复用 |
 
 Wine 对 Wine 基线命令见 `docs/PROGRESS_ra2.md` 第 3 节。
+
+## 6. 回归与单人测试脚本
+
+- 0-OOS 一键回归：`sh ra2-ipad/tools/regress_0oos.sh [x86_runner] [aarch64_runner]`。约 6 到 10 分钟，要独占 CPU。跑之前在群里说一声，用完说"CPU 交还"。
+- Wine 单人测试脚本（仓库外）：`/workspace/ra2docs/solo-tools/`
+  - `run_sk.sh <ini> <tag> <秒>`：用 Xvfb 跑单局并截图。用环境变量 `DISP` 和 `CPU` 指定显示号和绑定的核。
+  - `ff2.sh`：Ctrl 强制开火对照。
+  - `run_solo.sh`：多人菜单投降，这个脚本**不适用于** skirmish 菜单。
+  - 这些脚本依赖 `/tmp/ra2net-w2w-base/{p1,prefix_p1}` 作为游戏目录和 prefix 模板。这个目录在 /tmp 下，重启会丢，丢了就按第 5 节用 `/workspace/ra2-dl/prefix-test2` 和 HTRA2Game 重建。
+- 判断 stats.dmp：AFPS 是平均 fps，DURA 是对局时长（单人不限帧时看起来像分钟），SPED 是 GameSpeed，CMP 是结局。
