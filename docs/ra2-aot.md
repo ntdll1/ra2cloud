@@ -248,6 +248,54 @@ nm 检查两种架构的 release 目标文件，仅 Linux 薄壳的 rt_loader.o 
 - 薄壳把库的负返回值映射为 128 + (-返回值)。
 - 路径说明：游戏资源在共享机器（box）上的 /workspace/HTRA2Game，构建产物在共享机器（box）上的 /workspace/ra2-build；不要把生成物提交进仓库。
 
+### 4.5 P2 性能优化与真机问题交接（2026-12-29 晚，UTC+8）
+
+wip/aot 相对 main（08caebf）新增 4 个提交：
+
+| 提交 | 内容 | 验证 | 建议 |
+|---|---|---|---|
+| `61d4e82` | step1：`cpu_state.h` 中 60 个 alu_*/set_flags_*/calc_pf 助手加 `RA2_HOT_INLINE`（always_inline） | step2 回归（含 step1）双架构 0-OOS PASS；x86_64 帧耗时 30.15 → 28.40 ms（−5.8%）；已进 iOS 包（wip/ios@a083a7e，CI 52546614129） | 合入 main |
+| `4708fae` | step2：dispatch.c 哈希表合并为 `ht_slot_t ht[]`（HT_BITS=18）+ 4096 项直接映射前置缓存 `dc[]`（不缓存未命中） | `regress_0oos.sh` 第二轮 PASS（第一轮 wine_vs_x86 UDP 丢 157 包判 FAIL，OOSY=0，判为环境偶发）；帧耗时 28.68 ms，相对 step1 在噪声内，无收益 | **暂不合入**，先查无收益原因 |
+| `d8907fc` | `RA2_LOG=input`：Peek/GetMessageA 与 DispatchMessageA 的鼠标（0x0200–0x020E）/键盘（0x0100–0x0109）消息逐条打印，GetCursorPos 每 120 次采样一条 | 仅 -fsyntax-only；真机 2248 日志已正常产出 `[input]` 行 | 合入 main |
+| `27d2db7` | `ra2_aot.h` 新增只读 `uint32_t ra2_aot_peek_u32(uint32_t va)`（无锁、原子读 g_run_cpu，未运行返回 0）；宿主用它读 CurrentFrame 0xA8ED84 算逻辑 fps | -fsyntax-only；已 cherry-pick 进 iOS 包 a083a7e | 合入 main |
+
+合入建议：按 `61d4e82`、`d8907fc`、`27d2db7` 顺序 cherry-pick 到 main（已验证可在 step1 之上干净应用、不带 step2），或在 PR 中 revert `4708fae`。
+
+#### 4.5.1 性能数据
+
+详见 `/workspace/ra2docs/perf-baseline.md` 第 7 节（box 独占、x86_64、30 s 跑取后 20 s、三轮交替）：base 30.15 ms / 33.2 fps，step1 28.40 ms / 35.2 fps，step2 28.68 ms / 34.9 fps。原始数据 `/workspace/ra2-build/perf/results.txt`，脚本 `perf/run_p2.sh`、`measure.sh`、`fstats.py`。aarch64 在 box 上靠 qemu 运行，uprobe 帧耗时无参考意义，未测。
+
+真机：GameSpeed=0 在单人局不限帧，Donald 反馈"比正常还快"，"慢一半"已不成立；逻辑帧计数（peek CurrentFrame）已在 a083a7e 包中，待下一份真机日志确认逻辑 fps。
+
+#### 4.5.2 灰熊坦克不开炮（未解决，最高优先级）
+
+现象（真机 aarch64，skirmish fixture，日志 `/workspace/ra2docs/device-logs/2248/`）：敌我双方灰熊都不开火，攻击光标正常，下攻击令无效；光棱坦克、美国大兵正常攻击。Wine 对照（ra2-lobby，GameSpeed=1，`/tmp/solo/ff2/`，脚本 `/tmp/solo/ff2.sh`：Xvfb + xdotool 框选后 Ctrl+点地面强制开火）灰熊能开炮，因此是我们这边的问题，不是 HT 规则。
+
+已排除：
+- 输入命令路径：触摸先发 MOUSEMOVE 再按键（ra2-hal 核对 big.log），攻击准星正确。
+- HT mod 规则：Wine 下正常。
+
+注意：现有双架构 0-OOS 回归地图大概率没有灰熊，因此没覆盖到这条路径。
+
+box 上 x86_64 AOT 复现进度（未下结论，aarch64 未跑）：
+- 脚本 `/workspace/aot-nofire/ff_aot.sh`（由 ff2.sh 改，Xvfb `:96` + `--sdl2` 800×600）：`DISP=96 PORT=28796 /workspace/aot-nofire/ff_aot.sh /workspace/ra2-build/bin/x86_64/ra2_aot_runner.new <tag>`；结果在 `/workspace/aot-nofire/ffaot/{x86b,x86c,obs,keytest}`。
+- 框选成功（出现血条），Ctrl+点地面后单位拉出绿线并移动，后续截图未见炮口闪光/弹坑。
+- **但测试本身可疑**：光标一直是绿色十字、未变攻击光标；`keytest.sh` 里按 Esc 也没弹菜单。独立 SDL 程序能收到 Ctrl（scancode 224）和 Esc，所以怀疑是 runner 侧键盘事件（`ra2_linux_sdl2.c` → `ra2_input_key_event`）或焦点问题，强制开火被当成了移动。
+
+下一步：
+1. gdb 断 `ra2_input_key_event`，确认 xdotool 的 Ctrl/Esc 是否进 HAL；用含 `d8907fc` 的 runner 开 `RA2_LOG=input`（`.new` 不含该日志）。
+2. 键盘不通则改用"选中灰熊后点敌方单位"直接攻击（不依赖 Ctrl），或等 AI 进攻看自动还击。
+3. x86_64 若能开火 → 用 qemu 跑 aarch64 对比，重点查 softfloat 三角/开方、`ra2_ctx_aarch64.S`、lifted C 中跨架构行为不同的 UB（移位、有符号溢出、浮点→整数转换越界：x86 cvttsd2si 返回 0x80000000，aarch64 饱和）；
+   x86_64 也不开火 → 查 105mm/Cannon 弹道函数的 lift。
+4. 也可用同 ini 无输入跑 x86_64 与 aarch64，按 CurrentFrame（0xA8ED84，`ra2_aot_peek_u32`）对比状态找首个分歧。
+
+#### 4.5.3 其他遗留
+
+- 网络握手等待路径不响应停止请求（`ra2_aot_run` 5 s 内不返回，薄壳 142 退出），需在 wsock recv/等待循环调用 `ra2_aot_check_stop()`。
+- step2 无收益原因待用 perf record 查（猜测原哈希本就近乎一次命中，`ra2_dispatch_loop` 7% 主要是循环与间接调用本身）。
+- 后续热点：x87/softfloat（9.7%）、未解析 libc（6.9%）、lifted 热点函数（fn_00491820 等，见 perf-baseline 第 3 节）。
+- lift_c.py 条件判断多余括号（如 `if ((c->sf == c->of))`）；lift_imm 并行化（目前单线程 15.5 min、3.7 GB RSS）。
+
 ---
 
 ## 5. 此前实测记录
