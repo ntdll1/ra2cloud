@@ -308,3 +308,56 @@ Documents/RA2/
 4. 对局结束（包括 `stopAll()` / App 终止或拒绝重入开局）时，客户端会自动调用 `POST /api/done/<job_id>` 上报 `rc` 与 `stats.dmp`：
    - 返回 `0`（含 `stats.dmp`）与 `-2`（无 `stats.dmp` 但服务端已 HTTP 200 收到）均视为上报成功。
    - 网络瞬断（`-1`）会自动按 `1s / 2s / 4s` 退避重试 3 次，避免云端大厅卡死等待 `job_id`。
+
+## 9. 真机验收交接（2026-12-29 23:xx，UTC+8）
+
+> 本节优先于第 7 节中已过时的状态描述。
+
+### 9.1 真机现状（iPad 9 / A13 / 3 GB，iPadOS 16.1.1，TrollStore）
+
+- 1P 测试图、skirmish（`ra2-ipad/fixtures/skirmish/`，见 lobby 的 `wip/net@31b86c0`）都能进局、渲染、结算；触摸能选中单位和下命令，攻击准星正常。
+- GameSpeed=0 在单人局里不限帧，真机上跑得比正常还快，所以"慢一半"已经不成立；默认速度的标定由 lobby 负责。
+- **灰熊坦克（105mm 炮弹类武器）敌我双方都不开炮**，光棱和大兵正常；Wine 下灰熊能开炮（lobby `/tmp/solo/ff2/`）。问题在 AOT 这一侧，由 aot 负责，进度见 `docs/ra2-aot.md`。
+- 鼠标：2248 这局日志里没有任何鼠标事件进到 HAL（没有右键，MOUSEMOVE 的数量也只跟触摸拖动相当）。Donald 看到的是固定的灰色大圆圈，辅助触控没开。CI 52546614129 加了指针锁定、GCMouse 和 `[ptr]` 诊断，**等真机验证**。
+- 触摸点右上角的 Options 没反应：整局日志里没有任何 y<110（游戏坐标）的输入，推测是被 iPadOS 顶边的系统手势吃掉了。52546614129 加了 `preferredScreenEdgesDeferringSystemGestures=.all`，**等真机验证**。
+
+### 9.2 日志字段（Files App → RA2iPad → `Documents/`）
+
+- `ra2_host.log`（宿主）和 `ra2_runtime.log`（stderr，即运行时 `RA2_LOG` 的输出），上一次会话分别保留为 `*.prev.log`。`RA2_LOG` 默认是 `stats,video,file,thread,input`。
+- 心跳：前 2 分钟每 2 s 一次，之后每 10 s 一次。示例：`beat game_frame=N logic_fps=X ft[n avg p50 p99 max ms] aot_presented nonblack metal_draws uploads skips video fmt footprint resident avail`。
+  - `ft[...]` 是 DDraw present 的**间隔**（Flip 或 Blt 到 primary），一个逻辑帧里会有好几次，**不是逻辑帧**。
+  - `game_frame` 是用 `ra2_aot_peek_u32(0xA8ED84)` 读到的 guest `Unsorted::CurrentFrame`（YR 1.001 布局，在 exe 里被引用 1018 次）；`logic_fps` 是两次心跳之间的帧数差除以时间差。
+- 对局结束时两份日志都会写：`match frame time: …`（present 间隔）、`match logic frames: last_game_frame=… avg logic_fps=…`（墙钟时间包含加载）、`ra2_aot_run returned rc [NAME] after … s`。
+- `[ptr]`（host log）：`touch.<direct|indirectPointer>.<phase>`、`hover.stateN`、`scroll.stateN`、`gcmouse.move` / `gcmouse.buttonN`、`pointer lock changed: locked=`、`viewDidAppear pointer locked=`。每类前 40 条全记，之后每 200 条记一条。
+- `[input]`（runtime log，aot 的 `d8907fc`）：PeekMessageA/GetMessageA 中的鼠标和键盘消息；DispatchMessageA 时打印 `wndproc=`，为 0 表示消息没送到 guest；GetCursorPos 每 120 次采样一次。
+- 2248 这局的 max 1907 ms 出现在对局结束之后（写 stats.dmp → 重新打开 RA2MD/RA2.MIX，解 mix 头），局中窗口的 max ≤ 20.5 ms。
+
+### 9.3 输入现状
+
+- 触摸：单指轻点是左键（点下时先发 MOUSEMOVE），单指拖动是框选，长按 450 ms；双指轻点是右键。双指缩放和平移默认关（`RA2_TWO_FINGER_NONE`），1:1 按钮已删。光标初始在屏幕中心，直到第一次输入或 SetCursorPos。
+- **fd63704（下一包，未出包）**：双指按住拖动 = 右键拖动（在起点中点按下，跟随两指中点移动，最后一根手指抬起时松开）；App 失去活动时松开所有按住的按键。单测 3b 只做了语法检查，**还没运行**（当时 CPU 被占用）。
+- 鼠标：根 VC 设了 `prefersPointerLocked`。锁定后从 GCMouse 读相对位移、左/右/中键和滚轮，叠加到限制在屏幕内的虚拟光标上；没锁定时走 UIKit 的悬停和 indirectPointer 路径，并用 `UIPointerInteraction` 隐藏系统指针。悬停和滚轮识别器都设了 `cancelsTouchesInView=false`。
+- 固定横屏：Info.plist 的 `UISupportedInterfaceOrientations` 和 `~ipad` 都只留 LandscapeLeft/Right，`UIRequiresFullScreen=YES`，根 VC 和 AppDelegate 都返回 `.landscape`。
+
+### 9.4 待真机验证
+
+1. `[ptr] … locked=true`，GCMouse 移动的方向正确，左右键能点进游戏，系统指针不再显示，鼠标移到屏幕上下边缘不会拉出系统面板。
+2. 触摸右上角 Options 时，`[ptr] touch.direct.began` 的坐标是否在右上角，游戏有没有响应。
+3. `logic_fps` 的数值（GameSpeed=1 对应 45？以 lobby 的标定为准）。
+4. 灰熊修复包出来以后，复测开炮（aot）。
+5. fd63704 的双指右键拖动滚屏（下一包）。
+
+### 9.5 CI（`.github/workflows/ios-build.yml`）
+
+- 触发：`gh workflow run ios-build.yml --ref wip/ios -f mode=full -f runner=macos-15-intel`。
+- runner 默认是 `macos-15-intel`，`macos-14` 这个标签会被拒（run 52528449421 直接被取消）。Intel runner 编 lifted shard 比较慢，缓存命中时整个 run 约 20–30 分钟。
+- 缓存：`actions/cache` 只存 `${runner.temp}/baked` 和 `${runner.temp}/lifted`（lifted 的 **C 源码**）。key 是 `ra2-lifted-v2-<16 hex>`，由 exe/dll 的 md5、capstone 版本和 6 个工具脚本的哈希算出来。`libra2_lifted` 每次都在 `build_xcframework.sh` 里用当前仓库的头文件（包括 `cpu_state.h`）重新编译，所以只改运行时头文件不需要让缓存失效。
+- 缓存没命中时用 draft release 里的 lifted 种子：asset 965069143，`ra2-lifted-08caebf.tar.zst`，sha256 `9bc2cafe…`。游戏缓存是 asset 964874391。
+- lifted shard 编译时加了 `-Wno-parentheses-equality`（`build_xcframework.sh`）。
+- **CI 前的本地检查**：box 上没有 Apple clang 和 swiftc。C 文件（Bridge shim、桥接头、HAL）用 `gcc -fsyntax-only -std=c11 -Wall -Wextra -Werror`，`os/proc.h` 和 `mach/mach.h` 用桩代替（见 `/tmp/applestub`，可以重建：`os_proc_available_memory`、`task_info`/`TASK_VM_INFO`/`task_vm_info_data_t`）。Swift 只能靠 CI 编译。
+- Bridge 共享类型放在 `ipad/app/Sources/Bridge/RA2ShellDiag.h`，shim 和桥接头都 include 它。**不要**把 C 文件要用的类型只定义在桥接头里（run 52532365985 就是这么失败的）。
+- 出包前的核对：exe md5 `4ba642ae693d31be6055ab599c9efd43`、baked sha256、entitlements、IPA sha256，然后把 IPA 放进 `donald-pack/ipa`，更新 sha256 文件。
+
+### 9.6 本轮提交（`wip/ios`，相对 main `08caebf`）
+
+`fd131cf` `a9b6fda` `f952638` `1a9d6ef`(SIMD) `560eea3`(CI 拆步与缓存) `0d15656`(lift key、capstone pin、种子) `19a8197` `ffa663b` `1084827`(macos-15-intel) `7e3c847` `887471f`(宿主日志) `eb9d2d4`(input 日志，即 aot 的 d8907fc) `28b4a6e`(诊断编译修复、帧时间、光标居中、双指缩放默认关) `06fe4e1`(固定横屏) `5c68115`(step1 内联，即 aot 的 61d4e82) `5ed7458`(peek，即 aot 的 27d2db7) `acd580c`(隐藏指针、[ptr]、logic_fps) `a083a7e`(边缘手势、指针锁定、GCMouse) `fd63704`(双指右键拖动，下一包)，再加本次文档提交。
