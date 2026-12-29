@@ -362,6 +362,20 @@ static void test_input_touch_keyboard_and_peek(void) {
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP   && m.pt_x == 320 && m.pt_y == 300);
     assert(ra2_input_queue_count() == 0);
 
+    /* 3b) Two-finger hold-drag -> RMB down at start centroid, MOUSEMOVE (MK_RBUTTON) follows, RMB up on lift */
+    ra2_input_touch_event(&(ra2_touch_event_t){ 12, RA2_TOUCH_BEGAN, 300.0f, 300.0f, 250 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 13, RA2_TOUCH_BEGAN, 340.0f, 300.0f, 252 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 12, RA2_TOUCH_MOVED, 360.0f, 300.0f, 260 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 13, RA2_TOUCH_MOVED, 400.0f, 300.0f, 262 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 12, RA2_TOUCH_ENDED, 360.0f, 300.0f, 270 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 13, RA2_TOUCH_ENDED, 400.0f, 300.0f, 272 });
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE   && m.pt_x == 320 && m.pt_y == 300);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONDOWN && m.pt_x == 320 && m.pt_y == 300);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE   && m.pt_x == 350 && (m.wparam & RA2_MK_RBUTTON));
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE   && m.pt_x == 380 && (m.wparam & RA2_MK_RBUTTON));
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP   && m.pt_x == 380 && m.pt_y == 300);
+    assert(ra2_input_queue_count() == 0);
+
     /* 4) Force-Attack mode (non-sticky) -> VK_CONTROL down + LMB down/up + VK_CONTROL up, reverts to NORMAL */
     ra2_input_set_mode(RA2_INPUT_MODE_FORCE_ATTACK, false);
     ra2_input_touch_event(&(ra2_touch_event_t){ 20, RA2_TOUCH_BEGAN, 400.0f, 250.0f, 300 });

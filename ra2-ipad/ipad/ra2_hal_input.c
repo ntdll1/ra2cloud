@@ -52,6 +52,7 @@ typedef struct {
     bool                  dragging;
     uint8_t               drag_modifier_vk;
     bool                  long_press_fired;
+    bool                  tf_rdrag;      /* two-finger hold-drag is holding the right button */
 
     bool                  two_finger_active;
     bool                  two_finger_moved;
@@ -459,6 +460,7 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
             g_in.long_press_fired  = false;
             g_in.two_finger_active = false;
             g_in.two_finger_moved  = false;
+            g_in.tf_rdrag          = false;
         } else if (n >= 2) {
             /* Cancel any in-progress single-finger box drag cleanly if 2nd finger joins */
             if (g_in.dragging) {
@@ -536,7 +538,18 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
                     float dcx = cx - g_in.tf_prev_cx;
                     float dcy = cy - g_in.tf_prev_cy;
                     if (g_in.two_finger_mode == RA2_TWO_FINGER_NONE) {
-                        /* Viewport stays fit to screen; gesture only suppresses the right-click tap. */
+                        /* Viewport stays fit to screen. Two-finger drag = right-button drag
+                         * (RA2 right-drag map scroll): press at the start centroid, follow
+                         * the centroid, release when the last finger lifts. */
+                        int32_t gx = 0, gy = 0;
+                        if (!g_in.tf_rdrag) {
+                            ra2_video_screen_to_game(g_in.tf_start_cx, g_in.tf_start_cy, &gx, &gy);
+                            emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                            emit_mouse_btn_game_locked(1u, true, gx, gy, ev->timestamp_ms);
+                            g_in.tf_rdrag = true;
+                        }
+                        ra2_video_screen_to_game(cx, cy, &gx, &gy);
+                        emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
                     } else if (g_in.two_finger_mode == RA2_TWO_FINGER_VIEWPORT) {
                         ra2_viewport_t vp;
                         ra2_video_get_viewport(&vp);
@@ -579,7 +592,12 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
 
         if (g_in.two_finger_active) {
             if (remaining == 0) {
-                if (!cancelled && !g_in.two_finger_moved) {
+                if (g_in.tf_rdrag) {
+                    int32_t gx, gy;
+                    cursor_locked(&gx, &gy);
+                    emit_mouse_btn_game_locked(1u, false, gx, gy, ev->timestamp_ms);
+                    g_in.tf_rdrag = false;
+                } else if (!cancelled && !g_in.two_finger_moved) {
                     /* Clean two-finger tap -> Right Click (RA2 deselect / command) */
                     int32_t gx = 0, gy = 0;
                     ra2_video_screen_to_game(g_in.tf_start_cx, g_in.tf_start_cy, &gx, &gy);
@@ -693,6 +711,24 @@ void ra2_input_set_app_active(bool active) {
     if (g_in.initialized) {
         int32_t cx, cy;
         cursor_locked(&cx, &cy);
+        if (!active) {
+            /* Nothing may stay held across a background/resign: release mouse
+             * buttons and gesture state (touches are cancelled by UIKit anyway). */
+            static const uint8_t btn_vk[3] = { RA2_VK_LBUTTON, RA2_VK_RBUTTON, RA2_VK_MBUTTON };
+            for (uint8_t b = 0; b < 3u; ++b) {
+                if (g_in.key_down[btn_vk[b]]) emit_mouse_btn_game_locked(b, false, cx, cy, 0u);
+            }
+            if (g_in.drag_modifier_vk) {
+                set_key_locked(g_in.drag_modifier_vk, false, 0u, 0u);
+                g_in.drag_modifier_vk = 0u;
+            }
+            for (int i = 0; i < RA2_MAX_TOUCHES; ++i) g_in.touches[i].active = false;
+            g_in.dragging          = false;
+            g_in.long_press_fired  = false;
+            g_in.two_finger_active = false;
+            g_in.two_finger_moved  = false;
+            g_in.tf_rdrag          = false;
+        }
         enqueue_msg_locked(RA2_WM_ACTIVATEAPP, active ? 1u : 0u, 0u, 0u, cx, cy);
     }
     pthread_mutex_unlock(&g_in.lock);
