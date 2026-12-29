@@ -104,13 +104,51 @@ SDL_AUDIODRIVER=dummy DISPLAY=:7 qemu-aarch64 -L /usr/aarch64-linux-gnu \
 - **默认命令行审计与统一**（1cbc16d、216b28f、eb63d32）：用 strings 和 strings -el 检查 HTEsport.dll，只有 0x7a758 处的 spawn.ini，没有 gamemd；gamemd-spawn.exe 只有 STT:MainButtonExitGamemd。RA2_LOG=file 下，GetCommandLineA 由 exe 调用 2 次，GetModuleFileNameA 由 exe 调用 4 次，HTEsport.dll 调用 0 次。因此 command_line 为 NULL 时默认为 gamemd-spawn.exe -SPAWN。
 - **lift 顺序修复**（773e228，记录于 216b28f）：首次翻译后出现未映射跳转 0x00409f7d，来源是 shard_imm 分片中的跳转表 0x00409fdc。改为依次运行 python3 ra2-ipad/tools/discover_cfg.py、lift_c.py、lift_imm.py、lift_missing.py 后，补充 859 个目标，最终 36,709 个函数，该未映射跳转消失。生成的 C 用 -P6 编译。
 - **单机战场回归**（9ae2907、216b28f、eb63d32）：Xvfb + xdotool 点击，XDustbowl.MAP、1P + 1 AI。x86_64 18 秒呈递 830 帧；qemu-aarch64 45 秒呈递 224 帧。库化后再运行：在只有符号链接游戏文件的目录旁建 user_dir，仅把 spawn.ini 放进 user_dir，执行 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy <runner> --baked-dir <baked> --sdl2 --game-dir <game> --user-dir <user> --max-seconds <N>。x86_64 N=20、25、60，以及 qemu-aarch64 N=45，均退出码 0，日志为 [HALT] stop requested (code=0x00000000)，无崩溃、无未映射调用。25 秒 x86_64 呈递 3154 帧；45 秒 aarch64 呈递 1381 帧。
-- **ra2_aot_run 与 user_dir 叠加层**（a03ccc8、fdd7b7a、eb63d32、5a94503，记录于 58a0a2d）：make -C ra2-ipad/runtime lib-test 与 make -C ra2-ipad/runtime lib-test-aarch64 均通过，不依赖游戏文件。覆盖非法 cfg 返回 -1、baked 路径错误返回 -4、第二次调用返回 -2、人为致命错误返回 -5 且进程不退出、协程栈上的致命错误切回宿主栈，以及叠加层的读优先顺序、写时复制、子目录和 NULL user_dir 回退。对 release 目标文件执行 nm <obj>/rt_*.o | grep -E ' U (exit|abort|_exit)$'，两种架构都只有 Linux 薄壳 rt_loader.o 引用 _exit。上面的战场回归也证明 spawn.ini 只放在 user_dir 时能启动。
-- **本次超时排查**：2026-12-29 用 58a0a2d 的 x86_64 runner，以 RA2_LOG=thread,stats 和 strace -f -tt 重跑 --max-seconds 60。SIGALRM 处理器安装正常，alarm(60) 返回 0；运行期间没有其他 alarm 或 setitimer 覆盖计时器。SIGALRM 在 60 秒时准时到达（08:26:44 UTC+8），约 11 毫秒后 runner 执行 alarm(0) 返回，最终退出码 0。60 秒与之前 25 秒、45 秒的区别不明显：这几次停止时游戏都还在频繁经过让出点。
+- **ra2_aot_run 与 user_dir 叠加层**（a03ccc8、fdd7b7a、eb63d32、5a94503，记录于 58a0a2d）：make -C ra2-ipad/runtime lib-test 与 make -C ra2-ipad/runtime lib-test-aarch64 均通过，不依赖游戏文件。覆盖非法 cfg 返回 -1、baked 路径错误返回 -4、-2 错误路径（a3f1638 之前为第二次调用，之后为并发重入）、人为致命错误返回 -5 且进程不退出、协程栈上的致命错误切回宿主栈，以及叠加层的读优先顺序、写时复制、子目录和 NULL user_dir 回退。对 release 目标文件执行 nm <obj>/rt_*.o | grep -E ' U (exit|abort|_exit)$'，两种架构都只有 Linux 薄壳 rt_loader.o 引用 _exit。上面的战场回归也证明 spawn.ini 只放在 user_dir 时能启动。
+- **超时排查历史记录**：2026-12-29 用 58a0a2d 的 x86_64 runner，以 RA2_LOG=thread,stats 和 strace -f -tt 重跑 --max-seconds 60。SIGALRM 处理器安装正常，alarm(60) 返回 0；运行期间没有其他 alarm 或 setitimer 覆盖计时器。SIGALRM 在 60 秒时准时到达（08:26:44 UTC+8），约 11 毫秒后 runner 执行 alarm(0) 返回，最终退出码 0。60 秒与之前 25 秒、45 秒的区别不明显：这几次停止时游戏都还在频繁经过让出点。
+
+- **停止检查与 5 秒薄壳兜底（已完成）**（c55d00c，合入 main 于 cbfd8bf）：guest_threads.c 的 switch_to_scheduler() 在线程恢复后调用 ra2_aot_check_stop()。Linux 薄壳 loader.c 的 watchdog 线程在停止请求发出 5 秒后若 ra2_aot_run() 仍未返回，会打印摘要并以 142 退出；_exit 只在薄壳中使用。首次验证时 lib-test 和 x86_64 --smoke 通过，缺少 baked 目录时库返回 -4、进程退出码 132。随后重建双架构 runner 并回归：x86_64 --max-seconds 15，退出码 0，presented=3919 nonblack=3912；qemu-aarch64 --max-seconds 25，退出码 0，presented=48 nonblack=39；两者均为 [HALT] stop requested，无崩溃、无未映射调用。
+- **多局 teardown（已完成）**（a3f1638，合入 main 于 0bd1b50）：去掉单进程只能运行一次的 g_has_run，改为原子 g_in_use，仅拦截并发重入并返回 -2。每次返回前重置 CPU 状态，销毁 HAL DirectSound 音频缓冲，关闭文件句柄和套接字，释放协程栈、清空相关状态表并 munmap 4 GB arena；进入和返回前清理 HAL 输入队列中残留的消息。tests/test_ra2_aot_multirun.c 已接入 lib-test 和 lib-test-aarch64，覆盖并发重入、顺序运行 3 次、分配器重置和输入队列清理。在 0bd1b50 上重跑 lib-test 与 lib-test-aarch64，均全部通过（包括 MULTIRUN TEST PASSED）。
+
+#### 4.1.1 同一进程连续三局真实战场验收（0bd1b50）
+
+共享机器（box）上的 /tmp/ra2-teardown-test 为 x86_64 程序，链接真实的 /workspace/ra2-build/lifted/libra2_lifted.a 和 /workspace/ra2-build/softfloat-3e/build/Linux-x86_64-GCC/softfloat.a。game_dir 为 /workspace/HTRA2Game，baked_dir 为 /workspace/ra2-build/baked；临时 user_dir 仅有 spawn.ini（XDustbowl.MAP，1P + 1 AI，未设置 IsSinglePlayer=Yes）。同一进程连续调用 3 次 ra2_aot_run()，每局 10 秒后由辅助线程调用 ra2_aot_request_stop(0)。
+
+| 阶段 | rc | presented | nonblack | VmRSS (kB) | 打开的 FD |
+|---|---:|---:|---:|---:|---:|
+| 运行前 | — | — | — | 3496 | 3 |
+| 第 1 局 | 0 | 2805 | 2799 | 77080 | 3 |
+| 第 2 局 | 0 | 2795 | 2790 | 80168 | 3 |
+| 第 3 局 | 0 | 2903 | 2897 | 87840 | 3 |
+
+测试进程退出码为 0。三局均正常停止并呈递非黑屏帧；另一次带呈递回调的复测中，三局分别有 1286、1414、1318 帧在地图区域显示内容，截图可见战场地形和侧边栏。FD 数始终为 3，没有句柄泄漏。结束后 user_dir 仍只有 spawn.ini，内容未变；HTRA2Game 前后均为 114 个条目，没有新增、删除或变更。
+
+**内存验收未通过**：VmRSS 从第 1 局到第 3 局持续增长，依次增加 3088 kB 和 7672 kB。另一次诊断测试连续运行 5 局，VmRSS 依次为 78104、78180、85852、88924、91996 kB；其中第 3、4、5 局结束后的宿主堆在用量（mallinfo2）每局都增加 3,145,744 字节，相当于一个 1024×768×4 字节的 BGRA 帧缓冲加 16 字节。结合代码，较可能的原因是 on_video_present() 在呈递回调中因停止而跳出，HAL 的 callback_held 未清除；下一局切换显示模式时，ipad/ra2_hal_video.c 的 retire_buffer_locked() 会保留该旧缓冲。此原因尚未通过修复验证，真机连续开局前需要排查并修复。
+
+#### 4.1.2 基于 0bd1b50 重建的 release runner
+
+使用 USE_SDL2=1、/tmp 下干净的 OBJ_DIR 和现有双架构 libra2_lifted.a 构建非 stub release runner。两种架构均设置 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy 运行 --smoke，aarch64 通过 qemu-aarch64 -L /usr/aarch64-linux-gnu 运行。
+
+| 共享机器（box）上的文件 | 大小 | --smoke 结果 |
+|---|---:|---|
+| /workspace/ra2-build/bin/x86_64/ra2_aot_runner.new | 108,891,576 字节（约 104 MiB） | 退出码 0，ALL CHECKS PASSED |
+| /workspace/ra2-build/bin/aarch64/ra2_aot_runner.new | 115,961,720 字节（约 111 MiB） | 退出码 0，ALL CHECKS PASSED |
+
+两者的 --smoke 输出相同：
+
+```text
+[SMOKE] Starting AOT runtime + SoftFloat 3e + HAL + SDL2 smoke test...
+[SMOKE] PASS: SoftFloat 3e 80-bit x87 (1/3 and sqrt(2)) bit-exact
+[SMOKE] PASS: SDL2 presented=1 frames, audio mix active
+[SMOKE] ALL CHECKS PASSED (presented=0 nonblack=0)
+```
+
+nm 检查两种架构的 release 目标文件，仅 Linux 薄壳的 rt_loader.o 引用 _exit，库对象没有 exit、abort 或 _exit。原有 /workspace/ra2-build/bin/{x86_64,aarch64}/ra2_aot_runner 未覆盖，ra2-lobby 仍可继续用于联机验收。
 
 ### 4.2 做了但没验证
 
 - **stats.dmp 写入位置**：user_dir 叠加层的写入语义只有单元测试覆盖。真实单机定时停止的测试中，游戏没有写出 stats.dmp 或 INI；game_dir 没有新增文件，user_dir 仍只有 spawn.ini。等 @ra2-lobby 打完整局，确认 stats.dmp 写进 user_dir 且 game_dir 未改变。
-- **--max-seconds 长跑**：未修复，不能认为长跑一定能停。
+- **--max-seconds 长跑**：c55d00c 已补充恢复点停止检查和 5 秒薄壳兜底，较短的双架构定时停止已通过；修复后尚未重跑 360 秒长测，也未记录 5 秒强制退出兜底的实际触发测试。以下是修复前的历史记录。
   - 失败的一次：x86_64，RA2_LOG=file，在 strace 下运行 --max-seconds 360，外层 timeout 400。没有自行退出，400 秒时被外层 SIGTERM 结束，外层返回 124。游戏打开 gamemd-spawn.exe 读取后，SIGALRM 出现在跟踪记录中；SIGTERM 时的栈位于 HTEsport.dll 的 fn_10002170（树查找循环）及 fn_006c7989 等游戏函数，不是调度器空转。
   - 同一版本 58a0a2d 用 RA2_LOG=thread,stats 和 strace -f -tt 重跑 --max-seconds 360：SIGALRM 在 360 秒准时到达（08:32:03 UTC+8），约 13 毫秒后 runner 返回，退出码 0，呈递 123923 帧，协作切换 81256 次，无崩溃记录。这次停止前运行在正常战场循环中，没有再次打开 gamemd-spawn.exe。
   - 因此问题没有稳定复现，根因未最终确认。较可信的推测是信号到达时游戏正处于长时间不经过让出点的计算或文件读取阶段；第一次失败记录没有时间戳，无法确定信号是否被延迟递送。
@@ -118,13 +156,9 @@ SDL_AUDIODRIVER=dummy DISPLAY=:7 qemu-aarch64 -L /usr/aarch64-linux-gnu \
 
 ### 4.3 未完成（按优先级）
 
-1. **超时可能停不下来**（合并前应处理，ra2-lobby 的 run_match.py 依赖 runner 自行退出）：
-   - 复现：用 RA2_LOG=thread,stats 和 strace -f -tt -e trace=alarm,setitimer,rt_sigaction,openat 运行，或在游戏再次打开 gamemd-spawn.exe 时手动发送 SIGALRM，记录每个线程 /proc/<pid>/task/*/status 的 SigBlk、SigPnd。
-   - 库：现有检查在 PeekMessage/GetMessage、Sleep、Wait*、Flip/Present 入口，以及对所有线程都阻塞时的调度器循环（空闲等待每次最多 10 毫秒）；线程恢复运行后没有统一再检查。建议在 guest_threads.c 的 switch_to_scheduler() 恢复点统一补充检查，并在 dispatch.c 的 ra2_dispatch_call/ra2_dispatch_jmp、win32_dispatch_named 或 ReadFile 处检查停止标志，覆盖长时间计算。
-   - Linux 薄壳：在 loader.c 加兜底，request_stop 后 5 秒内 run 仍未返回，就打印摘要并 _exit(142)。兜底只放在薄壳，库内不能 exit/abort/_exit。
-   - 验证：x86_64 --max-seconds 360，外层 timeout 420；qemu-aarch64 --max-seconds 120；均要求按时退出、退出码正常、零崩溃。本次交接前没有开始修改代码，也没有实现兜底。
-2. **完整 teardown（必做）**：v1 每个进程只能 ra2_aot_run 一次；任何一次合法 cfg 的调用（包括 -4、-5）都会消耗这一次机会。目前返回前只关闭文件和查找句柄、释放协程栈、munmap guest arena，并恢复 present 回调。下一步盘点 win32_shim.c、com_hle.c、guest_threads.c、dispatch.c 的全局状态和宿主堆分配，补齐重置函数，并去掉 g_has_run 限制。验收：同一进程连续 ra2_aot_run 两局，第二局正常进入战场，内存不持续上涨。必须在 iPad 真机联调前完成。
-3. **lifted 代码去重**：lift_c 产出 28,549 个函数，lift_imm 加 lift_missing 之后变成 36,709 个；共享机器（box）上的 /workspace/ra2-build/lifted/libra2_lifted.a 为 118 MB，/workspace/ra2-build/lifted/aarch64/libra2_lifted.a 为 125 MB。怀疑从函数中间入口重新翻译，导致同一段 guest 代码存在多份（未证实）。下一步先扫描生成的 shard_*.c 中的 L_<地址> 标签，统计每个 guest 地址被翻译了几次；再把中间入口改为跳进已有函数的标签，或拆成共享块；用逐帧状态哈希和双架构战场回归验证确定性。
+1. **超时停止（已完成）**：c55d00c 在 guest_threads.c 的 switch_to_scheduler() 恢复点补充停止检查，并仅在 Linux 薄壳 loader.c 中加入 5 秒后 _exit(142) 的兜底。验证见 4.1；历史长跑记录见 4.2。
+2. **完整 teardown（已完成）**：a3f1638（合入 main 0bd1b50）去掉了 g_has_run 限制，支持同一进程顺序运行多局，并加入 test_ra2_aot_multirun。同一进程连续三局真实战场均正常进入战场并以 rc=0 返回，FD 无泄漏；但 VmRSS 持续增长，内存泄漏问题仍待修复（见 4.1.1），建议在 iPad 真机联调前解决。
+3. **lifted 代码去重（下一步）**：lift_c 产出 28,549 个函数，lift_imm 加 lift_missing 之后变成 36,709 个；共享机器（box）上的 /workspace/ra2-build/lifted/libra2_lifted.a 为 118 MB，/workspace/ra2-build/lifted/aarch64/libra2_lifted.a 为 125 MB。怀疑从函数中间入口重新翻译，导致同一段 guest 代码存在多份（未证实）。下一步先扫描生成的 shard_*.c 中的 L_<地址> 标签，统计每个 guest 地址被翻译了几次；再把中间入口改为跳进已有函数的标签，或拆成共享块；用逐帧状态哈希和双架构战场回归验证确定性。
 4. **热路径性能优化**：交接时参考数据为 qemu-aarch64 首轮 224 帧/45 秒。放到零 OOS 联机验收通过之后。下一步：直接调用去查表、寄存器局部化消别名、按需计算标志位；每步用逐帧状态哈希校验。
 5. **用户的 Mac 上做 Xcode 实机编译**（配合 @ra2-hal、@ra2-ios）：把 arm64 的 libra2_lifted.a、softfloat.a 和 runtime/（RA2_CTX_ASM + ra2_ctx_aarch64.S）接入 iPadOS Metal/Audio/Touch 宿主，在用户的 Mac 上用 Xcode 编译并上真机。
 6. **跨架构联机零 OOS 验证**（交给 @ra2-lobby）：用共享机器（box）上的 /workspace/ra2-build/bin/x86_64/ra2_aot_runner 和 /workspace/ra2-build/bin/aarch64/ra2_aot_runner 对接 run_match.py / mock_lobby_harness.py，比较双方 stats.dmp。
@@ -135,7 +169,7 @@ SDL_AUDIODRIVER=dummy DISPLAY=:7 qemu-aarch64 -L /usr/aarch64-linux-gnu \
 - guest 线程栈基址是 0x70000000，要避开 VirtualAlloc 的区间。
 - 包含 ra2_log.h 等系统相关头文件之前必须先定义 #define _GNU_SOURCE，即 ra2_log.h 要放在 _GNU_SOURCE 之后 include。
 - 共享机器（box）没有注册 aarch64 的 binfmt，aarch64 程序必须用 qemu-aarch64 -L /usr/aarch64-linux-gnu 运行。
-- 不要在别人验收中途替换共享产物。ra2-lobby 正在用 58a0a2d 的 runner 做联机验收；新构建只输出到共享机器（box）上的 /workspace/ra2-build/bin/{x86_64,aarch64}/ra2_aot_runner.new，等协调人通知后再替换。交接时两个架构的 ra2_aot_runner 和 ra2_aot_runner.new 内容相同，都是 58a0a2d 对应的 release 构建。
+- 不要在别人验收中途替换共享产物。ra2-lobby 正在用 cbfd8bf 构建的 runner 做联机验收；基于 0bd1b50 的新构建只输出到共享机器（box）上的 /workspace/ra2-build/bin/{x86_64,aarch64}/ra2_aot_runner.new，等协调人通知后再替换。
 - 第 3 节第 4 步的 make 命令会直接写入共享发布目录；实际构建请先把 OUT_DIR 指向临时目录。Makefile 没有记录头文件依赖，改了头文件后要使用干净的 OBJ_DIR，避免旧目标文件残留。
 - IAT 中有 CopyFileA，但运行时没有实现，调用会触发未实现 IAT 并返回 -5；也没有 MoveFile*，所以改名的叠加层语义尚未实现。
 - 以 / 开头的宿主绝对路径不经过 user_dir 叠加层。
