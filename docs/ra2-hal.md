@@ -25,7 +25,7 @@ runtime 核心（`loader.c`、`guest_threads.c`、`dispatch.c`、`win32_shim.c` 
 | Linux SDL2 前端 | 完成。`test` 与 `cross-test`（dummy 驱动）通过。 |
 | 资产打包 | 完成。 |
 | iPadOS 壳 | 已按已知问题修改：音频会话、启动错误、超长音频回调分块、单一输入来源、右键松开、`stopAll()` 等待游戏线程、桥接 host/port、Keychain token、`user_dir`。本机没有 Swift / Xcode，**未编译验证**。 |
-| 库入口草案 | `runtime/ra2_aot.h`，注释为“接口草案，待 ra2-aot 确认”。实现 `ra2_aot.c` 归 `ra2-aot`，仓库里还没有。壳通过弱符号探测；库不存在时显示测试图案。 |
+| 库入口草案 | `runtime/ra2_aot.h`，注释为“接口草案，待 ra2-aot 确认”。实现 `ra2_aot.c` 归 `ra2-aot`，仓库里还没有。正式实现 `ra2_aot.c` 已在 `main` `028a487`。壳改为直接调用 `ra2_aot_run` 和 `ra2_aot_request_stop`，弱符号占位已去掉；`build_xcframework.sh` 同时编译 `ra2_aot.c` 和 `ra2_fs.c`。Swift 仍未在 Xcode 中编译。 |
 | Darwin 兼容 | `runtime/ra2_darwin_compat.h` 已加入。只能在 Linux 上用 `clang -target arm64-apple-ios16.0` 生成 Mach-O 目标文件，没有 Apple SDK，不能对照 SDK 头文件做完整编译。 |
 | aarch64 上下文切换 | `runtime/ra2_ctx_aarch64.S` 按 `ra2_ctx.h` 的 `RA2_CTX_ASM` 布局实现 `ra2_ctx_init` / `ra2_ctx_switch`。AAPCS64：保存 x19–x29、lr、sp、d8–d15，不碰 x18。Darwin 符号带下划线前缀。 |
 | 上下文切换测试 | `runtime/tests/test_ra2_ctx.c`。3 个协程与主上下文多轮切换；切换前后校验被调用者保存寄存器；覆盖入口参数和栈对齐。`make -C ra2-ipad/runtime ctx-test-aarch64` 与 `make -C ra2-ipad/runtime ctx-test` 均通过。 |
@@ -226,7 +226,7 @@ mkdir -p /tmp/ra2-mac-check && tar -xf ra2-mac-bundle.tar -C /tmp/ra2-mac-check
 
 ### 7.3 未完成（按优先级）
 
-1. **接入正式的 `ra2_aot_run`。** 等 `ra2-aot` 的正式版（`wip/aot` 上 `a03ccc8..58a0a2d` 一带）合入 `main` 后，拉取并比对 `ra2-ipad/runtime/ra2_aot.h`。把 `RA2EngineController.swift` 中的 `AOTEntryPoint` 接到真实入口，更新停止请求的调用，去掉 `RA2AOTShim.c`、桥接头文件中不再需要的弱符号占位，确认 `build_xcframework.sh` 编译了真实的入口源码。
+1. **接入正式的 `ra2_aot_run`（代码已改，Swift 未编译）。** 壳的默认入口直接调用 `ra2_aot_run`，`stopAll()` 直接调用 `ra2_aot_request_stop`，弱符号探测和库缺失时的占位循环已去掉。`build_xcframework.sh` 会编译 `ra2_aot.c` 和 `ra2_fs.c`，缺文件时失败。原先的待办： 等 `ra2-aot` 的正式版（`wip/aot` 上 `a03ccc8..58a0a2d` 一带）合入 `main` 后，拉取并比对 `ra2-ipad/runtime/ra2_aot.h`。把 `RA2EngineController.swift` 中的 `AOTEntryPoint` 接到真实入口，更新停止请求的调用，去掉 `RA2AOTShim.c`、桥接头文件中不再需要的弱符号占位，确认 `build_xcframework.sh` 编译了真实的入口源码。
 2. **在 Mac 上首次完整构建。** 按第 3 节校验并解包 `ra2-mac-bundle.tar`，设置 `RA2_LIFTED_DIR`、`RA2_BAKED_DIR`、`RA2_SOFTFLOAT_SRC`，运行 `ra2-ipad/ipad/scripts/build_xcframework.sh`。然后在 `ra2-ipad/ipad/app` 运行 `xcodegen generate`，用 Xcode 编译：**先 iOS 模拟器，再 iPad 真机**。修复 7.2 中可能暴露的 Swift 和链接问题。
 3. **teardown。** 由 `ra2-aot` 实现同一进程连续运行两局；合入后，在 iPad 上验收“回大厅再开一局”：第二局能进入战场，内存不持续增长。这是真机联调前的必做项。
 4. **真机联调。** 依次检查触控映射、Metal 呈现、音频延迟，以及桥接连接真实大厅（与 `ra2-lobby` 配合），确认 `spawn.ini` 写入和 `stats.dmp` 读取都使用 `user_dir`。

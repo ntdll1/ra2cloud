@@ -30,8 +30,7 @@ final class RA2EngineController {
     private var engineRunning = false
     private var stopRequested = false
 
-    /// Optional override of the engine entry. When nil, ra2_aot_run() is used if
-    /// the AOT library is linked; otherwise the standby placeholder loop runs.
+    /// Optional override of the engine entry. When nil, ra2_aot_run() is used.
     var aotEntryPoint: AOTEntryPoint?
 
     var onStatusUpdate: ((String) -> Void)?
@@ -80,9 +79,6 @@ final class RA2EngineController {
             // Report instead of swallowing: the game can still run without sound.
             onStatusUpdate?("HAL Ready, audio failed: \(error.localizedDescription)")
         }
-        if ra2_shell_aot_available() == 0 && aotEntryPoint == nil {
-            onStatusUpdate?("AOT library not linked; showing standby pattern")
-        }
     }
 
     func startBridgePolling() {
@@ -114,11 +110,7 @@ final class RA2EngineController {
         stateLock.unlock()
 
         if running {
-            // Prefer the library stop request; fall back to posting WM_QUIT
-            // while the AOT entry is not linked.
-            if ra2_shell_aot_request_stop(0) == 0 {
-                ra2_input_post_quit(0)
-            }
+            ra2_shell_aot_request_stop(0)
             stateLock.lock()
             while engineRunning {
                 stateLock.wait()
@@ -185,12 +177,9 @@ final class RA2EngineController {
         thread.start()
     }
 
-    /// Calls ra2_aot_run() when linked, otherwise the standby placeholder.
+    /// Calls the linked ra2_aot_run() entry.
     private static func defaultEntry(_ launch: AOTLaunch) -> Int32 {
-        if ra2_shell_aot_available() != 0 {
-            return runAOT(launch)
-        }
-        return placeholderStandbyLoop(launch)
+        return runAOT(launch)
     }
 
     private static func runAOT(_ launch: AOTLaunch) -> Int32 {
@@ -235,18 +224,6 @@ final class RA2EngineController {
         }
         ra2_video_unlock(nil)
         ra2_video_present()
-    }
-
-    private static func placeholderStandbyLoop(_ launch: AOTLaunch) -> Int32 {
-        var msg = ra2_win32_msg_t()
-        while true {
-            while ra2_input_pop_message(&msg) {
-                if msg.msg == RA2_WM_QUIT {
-                    return Int32(bitPattern: msg.wparam)
-                }
-            }
-            ra2_hal_sleep_ms(16)
-        }
     }
 
     /// Read-only game assets.
