@@ -70,8 +70,30 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/ucb-bar/berkeley-softfloat-3.git "$RUNNER_TEMP/softfloat-3e"
 
-      - name: Prepare game binaries, bake, and lift (full mode)
+      - name: Set full-mode paths
         if: ${{ inputs.mode == 'full' }}
+        run: |
+          {
+            echo "GAME_DIR=$RUNNER_TEMP/HTRA2Game"
+            echo "DL_DIR=$RUNNER_TEMP/dl"
+            echo "RA2_BAKED_DIR=$RUNNER_TEMP/baked"
+            echo "RA2_LIFTED_DIR=$RUNNER_TEMP/lifted"
+          } >> "$GITHUB_ENV"
+
+      # baked + lifted are pure functions of the pinned game binary and ra2-ipad/tools; cache them
+      # in this repository's private Actions cache (never committed, never uploaded as an artifact).
+      - name: Restore baked/lifted cache (full mode)
+        if: ${{ inputs.mode == 'full' }}
+        id: lifted-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/baked
+            ${{ runner.temp }}/lifted
+          key: ra2-lifted-v1-${{ env.RA2_GAMEMD_MD5 }}-${{ hashFiles('ra2-ipad/tools/*.py', 'ra2-ipad/tools/*.json') }}
+
+      - name: Fetch game binaries (full mode)
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -85,11 +107,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet capstone
 
-          GAME_DIR="$RUNNER_TEMP/HTRA2Game"
-          DL_DIR="$RUNNER_TEMP/dl"
-          BAKED_DIR="$RUNNER_TEMP/baked"
-          LIFTED_DIR="$RUNNER_TEMP/lifted"
-          mkdir -p "$GAME_DIR" "$DL_DIR/updates" "$DL_DIR/x_all" "$BAKED_DIR" "$LIFTED_DIR"
+          mkdir -p "$GAME_DIR" "$DL_DIR/updates" "$DL_DIR/x_all" "$RA2_BAKED_DIR" "$RA2_LIFTED_DIR"
 
           gamemd_md5_ok() {
             [ -s "$GAME_DIR/gamemd-spawn.exe" ] && [ -s "$GAME_DIR/HTEsport.dll" ] && \
@@ -220,17 +238,47 @@ jobs:
           fi
           echo "gamemd-spawn.exe md5 verified: $GOT_MD5"
 
-          export RA2_BAKED_DIR="$BAKED_DIR"
-          export RA2_LIFTED_DIR="$LIFTED_DIR"
-          "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/bake_image.py --game-dir "$GAME_DIR" --out-dir "$BAKED_DIR"
+      - name: Bake images (full mode)
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        run: |
+          mkdir -p "$RA2_BAKED_DIR" "$RA2_LIFTED_DIR"
+          "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/bake_image.py --game-dir "$GAME_DIR" --out-dir "$RA2_BAKED_DIR"
+
+      - name: Discover CFG (full mode)
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/discover_cfg.py
+
+      - name: Lift to C - lift_c (full mode)
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_c.py
+
+      - name: Lift to C - lift_imm (full mode)
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_imm.py
+
+      - name: Lift to C - lift_missing (full mode)
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_missing.py
 
+      - name: Save baked/lifted cache (full mode)
+        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/baked
+            ${{ runner.temp }}/lifted
+          key: ${{ steps.lifted-cache.outputs.cache-primary-key }}
+
+      - name: Show baked SHA-256 (full mode)
+        if: ${{ inputs.mode == 'full' }}
+        run: |
           echo "Baked artifacts SHA-256 (compare with local bake):"
-          (cd "$BAKED_DIR" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json)
-          shasum -a 256 "$GAME_DIR/gamemd-spawn.exe" "$GAME_DIR/HTEsport.dll"
+          (cd "$RA2_BAKED_DIR" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json)
+          if [ -s "${GAME_DIR}/gamemd-spawn.exe" ]; then shasum -a 256 "$GAME_DIR/gamemd-spawn.exe" "$GAME_DIR/HTEsport.dll"; fi
 
       - name: Build RA2AOT.xcframework
         run: |
