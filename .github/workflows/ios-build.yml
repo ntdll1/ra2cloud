@@ -42,7 +42,7 @@ env:
   # Disassembly (and therefore lifted C) depends on the capstone version
   RA2_CAPSTONE_VERSION: 5.0.7
   # Private draft-release asset holding a pre-lifted seed (ra2-lifted-<commit>.tar.zst); empty disables it
-  RA2_LIFTED_SEED_ASSET_ID: ${{ vars.RA2_LIFTED_SEED_ASSET_ID || '' }}
+  RA2_LIFTED_SEED_ASSET_ID: ${{ vars.RA2_LIFTED_SEED_ASSET_ID || '965069143' }}
 
 jobs:
   build-ios:
