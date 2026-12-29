@@ -5,7 +5,7 @@
 # Environment:
 #   RA2_LIFTED_DIR      root directory; aarch64/ C sources if present, otherwise shared root C sources
 #   RA2_BAKED_DIR       default /workspace/ra2-build/baked
-#   RA2_SOFTFLOAT_SRC   default ra2-ipad/third_party/softfloat-3e
+#   RA2_SOFTFLOAT_SRC   default /workspace/ra2-build/softfloat-3e (shared), else ra2-ipad/third_party/softfloat-3e
 #   RA2_MAC_BUNDLE_DIR  default /workspace/ra2-build/mac-bundle
 set -euo pipefail
 
@@ -40,7 +40,13 @@ else
     echo "Using aarch64 lifted C sources from ${LIFTED_SRC}" >&2
 fi
 BAKED_SRC="${RA2_BAKED_DIR:-/workspace/ra2-build/baked}"
-SF_SRC="${RA2_SOFTFLOAT_SRC:-${ROOT_DIR}/third_party/softfloat-3e}"
+if [ -n "${RA2_SOFTFLOAT_SRC:-}" ]; then
+    SF_SRC="${RA2_SOFTFLOAT_SRC}"
+elif [ -d /workspace/ra2-build/softfloat-3e/source ]; then
+    SF_SRC=/workspace/ra2-build/softfloat-3e
+else
+    SF_SRC="${ROOT_DIR}/third_party/softfloat-3e"
+fi
 OUT_DIR="${RA2_MAC_BUNDLE_DIR:-/workspace/ra2-build/mac-bundle}"
 
 [ -d "${LIFTED_SRC}" ] || die "lifted source directory not found: ${LIFTED_SRC}"
