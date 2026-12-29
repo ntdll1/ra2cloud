@@ -335,7 +335,7 @@ Documents/RA2/
 ### 9.3 输入现状
 
 - 触摸：单指轻点是左键（点下时先发 MOUSEMOVE），单指拖动是框选，长按 450 ms；双指轻点是右键。双指缩放和平移默认关（`RA2_TWO_FINGER_NONE`），1:1 按钮已删。光标初始在屏幕中心，直到第一次输入或 SetCursorPos。
-- **fd63704（下一包，未出包）**：双指按住拖动 = 右键拖动（在起点中点按下，跟随两指中点移动，最后一根手指抬起时松开）；App 失去活动时松开所有按住的按键。单测 3b 只做了语法检查，**还没运行**（当时 CPU 被占用）。
+- **fd63704（下一包，未出包）**：双指按住拖动 = 右键拖动（在起点中点按下，跟随两指中点移动，最后一根手指抬起时松开）；App 失去活动时松开所有按住的按键。单测 3b 已在 23:1x 通过（`make test` 和 `cross-test` 都是 ALL 8 HAL TESTS PASSED，HEAD 为 fd63704 之后）。
 - 鼠标：根 VC 设了 `prefersPointerLocked`。锁定后从 GCMouse 读相对位移、左/右/中键和滚轮，叠加到限制在屏幕内的虚拟光标上；没锁定时走 UIKit 的悬停和 indirectPointer 路径，并用 `UIPointerInteraction` 隐藏系统指针。悬停和滚轮识别器都设了 `cancelsTouchesInView=false`。
 - 固定横屏：Info.plist 的 `UISupportedInterfaceOrientations` 和 `~ipad` 都只留 LandscapeLeft/Right，`UIRequiresFullScreen=YES`，根 VC 和 AppDelegate 都返回 `.landscape`。
 
