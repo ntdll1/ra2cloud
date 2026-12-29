@@ -154,13 +154,15 @@ def prepare_game_dir(game_dir, dst):
     dd = ci_find(dst, "ddraw.ini")
     if dd and not os.path.islink(dd):
         txt = Path(dd).read_bytes()
-        if re.search(rb"(?im)^\s*windowed\s*=", txt):
-            txt = re.sub(rb"(?im)^(\s*windowed\s*=).*$", rb"\1true", txt)
-        else:
-            txt += b"\r\nwindowed=true\r\n"
+        for key, val in ((b"windowed", b"true"), (b"border", b"false"), (b"devmode", b"true")):
+            pat = rb"(?im)^(\s*" + key + rb"\s*=).*$"
+            if re.search(pat, txt):
+                txt = re.sub(pat, rb"\1" + val, txt)
+            else:
+                txt += b"\r\n" + key + b"=" + val + b"\r\n"
         Path(dd).write_bytes(txt)
     else:
-        Path(dst, "ddraw.ini").write_bytes(b"[ddraw]\r\nwindowed=true\r\n")
+        Path(dst, "ddraw.ini").write_bytes(b"[ddraw]\r\nwindowed=true\r\nborder=false\r\ndevmode=true\r\n")
     for stale in ("stats.dmp",):
         p = ci_find(dst, stale)
         if p and not os.path.islink(p):
@@ -412,7 +414,38 @@ class Runner:
                     if os.path.isfile(ws):
                         subprocess.run([ws, "-k"], env=env, capture_output=True, timeout=20)
 
-    def surrender(self, display, side):
+    def _pick_wm(self):
+        wm = self.a.wm
+        if wm == "none":
+            return None
+        if wm == "auto":
+            if not self.a.surrender_after:
+                return None
+            for cand in ("openbox", "xfwm4"):
+                if which(cand):
+                    return cand
+            return None
+        return wm if which(wm) else None
+
+    @staticmethod
+    def _is_descendant_pid(pid, ancestor_pid):
+        if not pid or not ancestor_pid:
+            return False
+        cur = pid
+        seen = set()
+        while cur > 1 and cur not in seen:
+            if cur == ancestor_pid:
+                return True
+            seen.add(cur)
+            try:
+                stat = Path(f"/proc/{cur}/stat").read_text()
+                ppid = int(stat.rsplit(")", 1)[1].split()[1])
+            except Exception:
+                return False
+            cur = ppid
+        return False
+
+    def surrender(self, display, side, side_pid=None):
         a = self.a
         if not which("xdotool"):
             log("surrender hook: xdotool not found")
@@ -427,28 +460,57 @@ class Runner:
         if not wins:
             log(f"surrender hook: no window matching {a.surrender_window!r}")
             return False
-        # With two windows, pick by side order is unreliable; click every match
-        # only if a single window matches, otherwise use the first/last.
-        win = wins[0] if side == "p1" or len(wins) == 1 else wins[-1]
+        win = None
+        if side_pid and len(wins) > 1:
+            for cand in wins:
+                r = subprocess.run(["xdotool", "getwindowpid", cand], env=env,
+                                   capture_output=True, text=True, timeout=5)
+                try:
+                    wpid = int(r.stdout.strip())
+                except ValueError:
+                    continue
+                if self._is_descendant_pid(wpid, side_pid):
+                    win = cand
+                    break
+        if not win:
+            win = wins[0] if side == "p1" or len(wins) == 1 else wins[-1]
+        geo = subprocess.run(["xdotool", "getwindowgeometry", "--shell", win], env=env,
+                             capture_output=True, text=True, timeout=10).stdout
+        g = dict(l.split("=", 1) for l in geo.split() if "=" in l)
+        wx, wy = int(g.get("X", 0)), int(g.get("Y", 0))
+        w, h = int(g.get("WIDTH", 1024)), int(g.get("HEIGHT", 768))
+        use_escape = not bool(a.surrender_clicks)
         clicks = []
         if a.surrender_clicks:
             for part in a.surrender_clicks.split(";"):
                 x, y = part.split(",")
                 clicks.append((int(x), int(y)))
         else:
-            geo = subprocess.run(["xdotool", "getwindowgeometry", "--shell", win], env=env,
-                                 capture_output=True, text=True, timeout=10).stdout
-            g = dict(l.split("=", 1) for l in geo.split() if "=" in l)
-            w, h = int(g.get("WIDTH", 1024)), int(g.get("HEIGHT", 768))
-            # Placeholder: in-game menu button near the right edge, then confirm.
-            # Not yet calibrated; override with --surrender-clicks.
-            clicks = [(int(w * 0.93), int(h * 0.95)), (int(w * 0.50), int(h * 0.55))]
+            # Calibrated on a 1024x768 windowed Wine match: global Escape opens the
+            # in-game sidebar menu; clicking the inactive flag area (918, 30) wakes
+            # Wine/cnc-ddraw mouse input without closing the menu; then "放棄任務"
+            # (938, 264) -> "退出" (938, 239).
+            clicks = [(int(w * 918 / 1024), int(h * 30 / 768)),
+                      (int(w * 938 / 1024), int(h * 264 / 768)),
+                      (int(w * 938 / 1024), int(h * 239 / 768))]
+        subprocess.run(["xdotool", "windowraise", win], env=env, capture_output=True, timeout=10)
         subprocess.run(["xdotool", "windowactivate", "--sync", win], env=env, capture_output=True, timeout=10)
+        time.sleep(0.5)
+        if use_escape:
+            # Global XTest key event (without --window, which uses XSendEvent and
+            # is ignored by Wine/DirectInput).
+            subprocess.run(["xdotool", "key", "Escape"], env=env, capture_output=True, timeout=10)
+            time.sleep(0.8)
         for x, y in clicks:
-            subprocess.run(["xdotool", "mousemove", "--window", win, str(x), str(y), "click", "1"],
+            rx, ry = wx + x, wy + y
+            subprocess.run(["xdotool", "mousemove", "--sync", str(rx), str(ry)],
                            env=env, capture_output=True, timeout=10)
-            time.sleep(1.0)
-        log(f"surrender hook: clicked {clicks} in window {win} ({side})")
+            time.sleep(0.35)
+            subprocess.run(["xdotool", "mousedown", "1"], env=env, capture_output=True, timeout=10)
+            time.sleep(0.25)
+            subprocess.run(["xdotool", "mouseup", "1"], env=env, capture_output=True, timeout=10)
+            time.sleep(0.8)
+        log(f"surrender hook: {'Escape + ' if use_escape else ''}clicked {clicks} in window {win} ({side})")
         return True
 
     def run(self):
@@ -553,6 +615,11 @@ class Runner:
             if not a.display:
                 self.start("xvfb", ["Xvfb", display, "-screen", "0", a.screen, "-nolisten", "tcp"])
                 time.sleep(1.0)
+                wm = self._pick_wm()
+                if wm:
+                    wm_cmd = [wm, "--compositor=off"] if wm == "xfwm4" else [wm]
+                    self.start("wm", wm_cmd, env=dict(os.environ, DISPLAY=display), logname="wm.log")
+                    time.sleep(0.5)
             henv = dict(os.environ, RA2_TUNNEL_LOG=os.path.join(self.work, "tunnel.log"))
             self.start("harness", harness_cmd, env=henv, logname="harness.log")
             for _ in range(50):
@@ -620,7 +687,8 @@ class Runner:
                 exited = {side: started[side].poll() is not None for side in started}
                 if a.surrender_after and not surrendered and now - t0 >= a.surrender_after:
                     surrendered = True
-                    self.surrender(display, a.surrender_side)
+                    side_proc = started.get(a.surrender_side)
+                    self.surrender(display, a.surrender_side, side_pid=side_proc.pid if side_proc else None)
                 if all(have.values()):
                     settled_at = settled_at or now
                     if now - settled_at >= a.settle_grace or all(exited.values()):
@@ -762,9 +830,11 @@ def main():
     ap.add_argument("--surrender-after", type=float, default=0,
                     help="seconds after start to try the xdotool surrender hook (0 = disabled)")
     ap.add_argument("--surrender-side", choices=("p1", "p2"), default="p1")
-    ap.add_argument("--surrender-window", default="Alert", help="xdotool window name regex")
+    ap.add_argument("--wm", choices=("auto", "openbox", "xfwm4", "none"), default="auto",
+                    help="lightweight X11 window manager inside Xvfb (auto starts openbox/xfwm4 when --surrender-after > 0)")
+    ap.add_argument("--surrender-window", default="Yuris Revenge", help="xdotool window name regex")
     ap.add_argument("--surrender-clicks", default="",
-                    help='window-relative clicks "x,y;x,y" (default: uncalibrated placeholder)')
+                    help='window-relative clicks "x,y;x,y" (default: calibrated flag, abandon, exit)')
     ap.add_argument("--work-dir", default="")
     ap.add_argument("--keep-stats", action="store_true", default=True)
     ap.add_argument("--summary", default="", help="write JSON summary here (default <work_dir>/summary.json)")
