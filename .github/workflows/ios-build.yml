@@ -188,6 +188,11 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_imm.py
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_missing.py
 
+          echo "Baked artifacts SHA-256 (compare with local bake):"
+          (cd "$BAKED_DIR" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json)
+          shasum -a 256 "$GAME_DIR/gamemd-spawn.exe" "$GAME_DIR/HTEsport.dll"
+          md5 -q "$GAME_DIR/gamemd-spawn.exe"
+
       - name: Build RA2AOT.xcframework
         run: |
           set -euo pipefail
@@ -256,6 +261,11 @@ jobs:
           codesign -d --entitlements :- "$PKG_DIR/Payload/RA2iPad.app"
           (cd "$PKG_DIR" && zip -qry "$ART_DIR/RA2iPad-unsigned.ipa" Payload)
           cp ra2-ipad/ipad/app/RA2iPad.entitlements "$ART_DIR/RA2iPad.entitlements"
+          if [ "${{ inputs.mode }}" = "full" ]; then
+            # manifest.json only (sizes + SHA-256); baked binaries are game-derived and never uploaded
+            cp "$RUNNER_TEMP/baked/manifest.json" "$ART_DIR/baked-manifest.json"
+            (cd "$RUNNER_TEMP/baked" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json) > "$ART_DIR/baked.sha256"
+          fi
           (cd "$ART_DIR" && shasum -a 256 RA2iPad-unsigned.ipa > RA2iPad-unsigned.ipa.sha256)
           ls -lh "$ART_DIR"
           cat "$ART_DIR/RA2iPad-unsigned.ipa.sha256"

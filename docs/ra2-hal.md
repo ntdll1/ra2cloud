@@ -216,6 +216,7 @@ mkdir -p /tmp/ra2-mac-check && tar -xf ra2-mac-bundle.tar -C /tmp/ra2-mac-check
 - 产物为共享 Linux 构建机（box）上的 `/workspace/ra2-build/mac-bundle/ra2-mac-bundle.tar`，278,947,840 字节（约 266 MiB），567 个普通文件。
 - 最新打包（2026-12-29，含新生成的 80 个 `shard_*.c` + `dispatch_table.c`、`baked`、`softfloat-3e`，共 566 个普通文件，266 MiB）：SHA-256 `e8256788464420a27acc6f281987e34cbe1f8bc3b6965ad83b83c6120fbea763`，解包后 `SHA256SUMS` 全部通过。重新打包后 tar 或时间戳可能变化，校验值以当时生成的 `.sha256` 为准。
 - 包含 81 个 lifted 文件：80 个 `shard_*.c` 和 `dispatch_table.c`。两个 iOS 切片的 stub 构建都处理了这 81 个文件。
+- **注意：以上 mac-bundle 是基本块去重之前的旧 80 分片版本，已过时。** 当前 `lift_c.py` 产出 64 分片去重版（C 源码 76.6 MiB，见 HANDOFF.md 1.1）；去重后未重新打 mac-bundle。iPad 构建现在走 GitHub Actions `mode=full`（CI 内现场 bake + lift），见第 8 节。
 - 用 Apple 切片相同的宏和 include 路径，以 2 个并行任务执行 `aarch64-linux-gnu-gcc -std=c11 -O2 -DRA2_CTX_ASM -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN -I ra2-ipad/runtime -I ra2-ipad/ipad -I /tmp/ra2-mac-check/ra2-mac-bundle/softfloat-3e/source/include -Wno-unused-label -Wno-unused-variable -fsyntax-only <分片.c>`，抽查 27 个文件（含全部 8 个最大的 `shard_imm_*.c` 和 `dispatch_table.c`）全部通过。没有做全量编译。
 
 ### 7.2 已完成但未验证
@@ -235,7 +236,7 @@ mkdir -p /tmp/ra2-mac-check && tar -xf ra2-mac-bundle.tar -C /tmp/ra2-mac-check
 ### 7.4 已知问题和坑
 
 - `ra2_aot_run` 运行期间，宿主不能调用 `ra2_video_set_present_callback`；`ra2_aot_run` 返回时会把回调恢复成旧值。iPad 壳用 `ra2_video_acquire_frame` 拉取帧，因此不受影响。
-- v1 每个进程只能成功 `run` 一次；再次调用返回 **-2**。teardown 完成后才能去掉这一限制。
+- ~~v1 每个进程只能成功 `run` 一次~~：已解除。`ra2-aot` 移除了单次运行锁 `g_has_run` 并补全多局 teardown，同一进程可连续多局（5 局验证，第 2–5 局 live heap 恒定，见 HANDOFF.md 1.1）。iPad 真机上的“回大厅再开一局”仍待验收。
 - 共享 Linux 构建机（box）上，`/workspace/ra2-build/lifted/aarch64/` 只有 `.o` / `.a`；C 源码在 `/workspace/ra2-build/lifted/` 顶层，由两个架构共享。`pack_for_mac.sh` 和 `build_xcframework.sh` 已经处理了这个布局。
 - SoftFloat 共享路径是共享 Linux 构建机（box）上的 `/workspace/ra2-build/softfloat-3e`。Mac 上要把 `RA2_SOFTFLOAT_SRC` 设为解包后的 `ra2-mac-bundle/softfloat-3e`，**路径不能带空格**。
 - 共享 Linux 构建机（box）上没有 clang / Apple SDK；语法检查只能使用 `aarch64-linux-gnu-gcc -fsyntax-only`。
@@ -249,7 +250,7 @@ mkdir -p /tmp/ra2-mac-check && tar -xf ra2-mac-bundle.tar -C /tmp/ra2-mac-check
 
 ### 8.1 从 GitHub Actions 获取 `RA2iPad-unsigned.ipa`
 
-1. 在仓库 Actions 页面打开 **iOS / iPadOS Unsigned Build**（`.github/workflows/ios-build.yml`），选择一次成功的运行记录。
+1. 在仓库 Actions 页面打开 **Build iPadOS App (RA2iPad)**（`.github/workflows/ios-build.yml`），选择一次成功的 `mode=full` 运行记录（建议 `runner=macos-15-intel`）。
 2. 下载对应 Artifact：
    - `RA2iPad-unsigned-full`（`mode=full`）：链接完整 lifted AOT 产物的未签名 `RA2iPad-unsigned.ipa`，用于真机实战运行。
    - `RA2iPad-unsigned-stub`（`mode=stub`）：仅链接 `lifted_stub.c` 的未签名 `.ipa`，仅用于验证壳工程编译、签名与 UI 冒烟，不能开局。
@@ -300,7 +301,7 @@ Documents/RA2/
 
 1. 在游戏画面左侧 HUD 点击 **`Bridge`** 打开配置表单：
    - **Host**：仅填写主机名或 IP（如 `192.168.1.10` 或 Tailscale / 隧道主机名），**不要带 `http://`/`https://`、路径、空格或 `:port`**。当前协议为**明文 HTTP**，仅建议在受信任局域网或加密隧道（Tailscale / WireGuard / SSH 端口转发）中使用。
-   - **Port**：Bridge 监听端口（默认 `18080`，范围 `1–65535`）。
+   - **Port**：宿主机发布的大厅端口，默认部署为 **`6080`**（nginx 同时提供 noVNC 和 `/api/*`，见 `IPAD_LAN_CHECKLIST.md`）。App 初始值 `18080` 只是占位，**必须改**。范围 `1–65535`。
    - **Token**：可选 Bearer Token，保存后写入 iOS **Keychain**（不落盘到 `UserDefaults`）。
 2. 点 **Save** 后，若资产校验已通过，状态栏会切换为 `Polling Bridge: Waiting for match on <host>:<port>`，持续长轮询 `GET /api/launch`。
 3. 大厅下发对局后，客户端自动把 `spawn.ini`、`mp.dat`、`spawner.xdp` 写入 `Library/Application Support/RA2/` 并启动 `ra2_aot_run()`。
