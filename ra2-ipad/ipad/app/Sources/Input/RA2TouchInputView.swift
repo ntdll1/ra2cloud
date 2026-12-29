@@ -169,11 +169,23 @@ final class RA2TouchInputView: UIView {
     }
 
     private static func win32VK(for usage: UIKeyboardHIDUsage) -> UInt8? {
+        let raw = usage.rawValue
+        let aRaw = UIKeyboardHIDUsage.keyboardA.rawValue
+        let zRaw = UIKeyboardHIDUsage.keyboardZ.rawValue
+        if raw >= aRaw && raw <= zRaw {
+            return UInt8(0x41 + (raw - aRaw))
+        }
+        let oneRaw = UIKeyboardHIDUsage.keyboard1.rawValue
+        let nineRaw = UIKeyboardHIDUsage.keyboard9.rawValue
+        if raw >= oneRaw && raw <= nineRaw {
+            return UInt8(0x31 + (raw - oneRaw))
+        }
+        let f1Raw = UIKeyboardHIDUsage.keyboardF1.rawValue
+        let f12Raw = UIKeyboardHIDUsage.keyboardF12.rawValue
+        if raw >= f1Raw && raw <= f12Raw {
+            return UInt8(Int(RA2_VK_F1) + (raw - f1Raw))
+        }
         switch usage {
-        case .keyboardA ... .keyboardZ:
-            return UInt8(0x41 + (usage.rawValue - UIKeyboardHIDUsage.keyboardA.rawValue))
-        case .keyboard1 ... .keyboard9:
-            return UInt8(0x31 + (usage.rawValue - UIKeyboardHIDUsage.keyboard1.rawValue))
         case .keyboard0:
             return 0x30
         case .keyboardReturnOrEnter: return UInt8(RA2_VK_RETURN)
@@ -189,8 +201,6 @@ final class RA2TouchInputView: UIView {
         case .keyboardLeftShift, .keyboardRightShift:     return UInt8(RA2_VK_SHIFT)
         case .keyboardLeftControl, .keyboardRightControl: return UInt8(RA2_VK_CONTROL)
         case .keyboardLeftAlt, .keyboardRightAlt:         return UInt8(RA2_VK_MENU)
-        case .keyboardF1 ... .keyboardF12:
-            return UInt8(Int(RA2_VK_F1) + (usage.rawValue - UIKeyboardHIDUsage.keyboardF1.rawValue))
         default:
             return nil
         }
