@@ -75,9 +75,8 @@ final class RA2EngineController {
         // iPad starts in touch mode; mouse/trackpad activity switches to mouse.
         ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH)
         let rc = ra2_hal_init(&cfg)
-        // Host fallback cursor: read the runtime cursor state when available.
-        ra2_shell_install_cursor_provider()
-        RA2HostLog.log("cursor state provider installed, runtime exports ra2_cursor_get_state=\(ra2_shell_cursor_state_available())")
+        // Host fallback cursor: the runtime registers its cursor-state provider
+        // with ra2_input_set_cursor_state_provider(); until then it stays hidden.
         RA2HostLog.log("ra2_hal_init(\(width)x\(height) RGB565) rc=\(rc)")
         guard rc == 0 else {
             onStatusUpdate?("HAL init failed (\(rc))")

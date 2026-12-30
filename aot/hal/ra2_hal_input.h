@@ -175,7 +175,7 @@ void               ra2_input_set_default_device(ra2_input_device_t dev);
 #define RA2_IDC_WAIT  32514u
 
 /* Cursor display state supplied by the runtime (aot-menu-cursor:
- * ra2_cursor_get_state). The host adapts the runtime struct into this one. */
+ * ra2_cursor_get_state). The runtime adapts its own struct into this one. */
 typedef struct {
     uint32_t idc;         /* RA2_IDC_ARROW, RA2_IDC_WAIT, ...; 0 = unknown/named */
     int32_t  game_x;      /* game coordinates, same as GetCursorPos */
@@ -189,8 +189,10 @@ typedef struct {
  * May be called from any thread; must not call back into HAL cursor queries. */
 typedef bool (*ra2_cursor_state_provider_fn)(ra2_cursor_display_state_t *out);
 
-/* Register the runtime cursor-state provider (NULL = none, overlay hidden).
- * Thread-safe. */
+/* Register the cursor-state provider. The runtime calls this during its
+ * initialization (reverse registration: the host does not look up runtime
+ * symbols). NULL unregisters. While no provider is registered, the host
+ * cursor overlay stays hidden. Thread-safe. */
 void ra2_input_set_cursor_state_provider(ra2_cursor_state_provider_fn fn);
 
 typedef struct {
