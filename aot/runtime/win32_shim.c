@@ -9,6 +9,7 @@
 #include "ra2_fs.h"
 #include "ra2_aot_internal.h"
 #include "ra2_hal.h"
+#include "ra2_hal_input.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -412,11 +413,6 @@ static uint32_t        g_cursor_next_handle = RA2_CURSOR_HANDLE_ARROW + 1u;
 static uint32_t        g_current_cursor = 0u;
 static ra2_aot_pointer_device_fn g_pointer_device_hook = NULL;
 
-/* Weak reference to the HAL "last input device" query (ra2-hal
- * wip/hal-pointer-mode, merged into wip/integration). Resolves to NULL when
- * linked against a HAL without it; then the device counts as mouse.
- * RA2_INPUT_DEVICE_MOUSE == 1. */
-extern int ra2_input_get_last_device(void) __attribute__((weak));
 static int             g_synth_cursor_msgs = -1; /* -1 = read env on first use */
 static int             g_synth_cursor_depth = 0;
 
@@ -470,8 +466,7 @@ void ra2_cursor_get_state(ra2_cursor_state_t *out) {
     ra2_input_get_cursor_pos(&x, &y);
     int mouse;
     if (hook) mouse = hook() != 0;
-    else if (ra2_input_get_last_device) mouse = ra2_input_get_last_device() == 1;
-    else mouse = 1; /* no hook and no HAL device state: treat as mouse */
+    else mouse = ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE;
     if (idc & RA2_CURSOR_NAMED_BIT) idc = 0u; /* named resource: not a standard IDC_* */
     memset(out, 0, sizeof(*out));
     out->struct_size = size ? size : (uint32_t)sizeof(*out);
@@ -482,6 +477,20 @@ void ra2_cursor_get_state(ra2_cursor_state_t *out) {
     out->y = y;
     out->win32_visible = (count >= 0 && handle != 0u) ? 1u : 0u;
     out->visible = (out->win32_visible && mouse) ? 1u : 0u;
+}
+
+static bool hal_cursor_state_provider(ra2_cursor_display_state_t *out) {
+    if (!out) return false;
+    ra2_cursor_state_t s;
+    memset(&s, 0, sizeof(s));
+    s.struct_size = (uint32_t)sizeof(s);
+    ra2_cursor_get_state(&s);
+    out->idc = s.idc;
+    out->game_x = s.x;
+    out->game_y = s.y;
+    out->show_count = s.show_count;
+    out->win32_visible = s.win32_visible != 0u;
+    return true;
 }
 
 bool win32_cursor_synth_enabled(void) {
@@ -553,6 +562,7 @@ void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
     g_env_a_va = alloc_static_a(c, "PATH=C:\\HTRA2Game", 2);
     g_env_w_va = alloc_static_w(c, "PATH=C:\\HTRA2Game", 2);
     ra2_threads_init(c);
+    ra2_input_set_cursor_state_provider(hal_cursor_state_provider);
 }
 
 /* Heap allocator with 16-byte header { size, magic } */

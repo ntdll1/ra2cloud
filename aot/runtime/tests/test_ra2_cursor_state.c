@@ -8,6 +8,7 @@
 #include "win32_dialog.h"
 #include "ra2_aot.h"
 #include "ra2_hal.h"
+#include "ra2_hal_input.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -94,6 +95,40 @@ static ra2_cursor_state_t state(void) {
 
 static int g_hook_mouse = 1;
 static int hook(void) { return g_hook_mouse; }
+
+/* Capture the provider that win32_init() registers with HAL (linker --wrap),
+ * while still forwarding registration to the real HAL. */
+static ra2_cursor_state_provider_fn g_registered_provider;
+void __real_ra2_input_set_cursor_state_provider(ra2_cursor_state_provider_fn fn);
+void __wrap_ra2_input_set_cursor_state_provider(ra2_cursor_state_provider_fn fn);
+void __wrap_ra2_input_set_cursor_state_provider(ra2_cursor_state_provider_fn fn) {
+    g_registered_provider = fn;
+    __real_ra2_input_set_cursor_state_provider(fn);
+}
+
+static void check_registered_provider(void) {
+    assert(g_registered_provider);
+    ra2_cursor_state_t s = state();
+    ra2_cursor_display_state_t d;
+    memset(&d, 0, sizeof(d));
+    d.idc = 0xffffffffu;
+    d.game_x = -999;
+    d.game_y = -999;
+    d.show_count = -999;
+    d.win32_visible = s.win32_visible == 0u;
+    assert(g_registered_provider(&d));
+    assert(d.idc == s.idc);
+    assert(d.game_x == s.x);
+    assert(d.game_y == s.y);
+    assert(d.show_count == s.show_count);
+    assert(d.win32_visible == (s.win32_visible != 0u));
+
+    ra2_host_cursor_overlay_t o;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.idc == s.idc && o.game_x == s.x && o.game_y == s.y);
+    assert(o.visible == (s.win32_visible != 0u &&
+                         ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE));
+}
 
 int main(void) {
     uint8_t *arena = mmap(NULL, (size_t)1ULL << 32, PROT_READ | PROT_WRITE,
@@ -224,12 +259,44 @@ int main(void) {
     assert(g_nrec == 2);
     assert(g_rec[0].msg == 0x0084u && g_rec[1].msg == 0x0200u);
 
+    check_registered_provider();
+
     /* Reset between runs restores the arrow cursor. */
     IAT(IAT_SETCURSOR, wait);
+    /* Initialization must register the runtime provider again. */
+    ra2_input_set_cursor_state_provider(NULL);
     win32_init(&cpu, "", "gamemd.exe");
     s = state();
     assert(s.handle == arrow && s.show_count == 0);
 
+    check_registered_provider();
+
+    IAT(IAT_SETCURSOR, wait);
+    ra2_input_set_cursor_pos(217, 89);
+    check_registered_provider();
+
+    IAT(IAT_SHOWCURSOR, 0u);
+    check_registered_provider();
+    IAT(IAT_SHOWCURSOR, 0u);
+    check_registered_provider();
+    IAT(IAT_SHOWCURSOR, 1u);
+    IAT(IAT_SHOWCURSOR, 1u);
+
+    IAT(IAT_SETCURSOR, 0u);
+    check_registered_provider();
+    IAT(IAT_SETCURSOR, arrow);
+
+    /* The provider reports Win32 visibility; HAL decides based on the device. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    s = state();
+    assert(s.visible == 0u && s.win32_visible == 1u);
+    check_registered_provider();
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    s = state();
+    assert(s.visible == 1u);
+    check_registered_provider();
+
+    puts("CURSOR PROVIDER TEST PASSED");
     munmap(arena, (size_t)1ULL << 32);
     puts("CURSOR STATE TEST PASSED");
     return 0;

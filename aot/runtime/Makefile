@@ -124,7 +124,7 @@ lib-test: softfloat
 	gcc $(LIB_TEST_CF) tests/test_ra2_score_dismiss.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_score_dismiss
 	gcc $(LIB_TEST_CF) tests/test_ra2_dialog_invalidate.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dialog_invalidate
 	gcc $(LIB_TEST_CF) tests/test_ra2_showcursor.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_showcursor
-	gcc $(LIB_TEST_CF) tests/test_ra2_cursor_state.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_cursor_state
+	gcc $(LIB_TEST_CF) tests/test_ra2_cursor_state.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -Wl,--wrap=ra2_input_set_cursor_state_provider -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_cursor_state
 	gcc $(LIB_TEST_CF) tests/test_ra2_sysmetrics.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_sysmetrics
 	gcc $(LIB_TEST_CF) tests/test_ra2_foreground.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_foreground
 	gcc $(LIB_TEST_CF) tests/test_ra2_named_mutex.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_named_mutex
@@ -189,7 +189,7 @@ lib-test-a64-build:
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_score_dismiss.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_score_dismiss_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_dialog_invalidate.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dialog_invalidate_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_showcursor.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_showcursor_a64
-	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_cursor_state.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_cursor_state_a64
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_cursor_state.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -Wl,--wrap=ra2_input_set_cursor_state_provider -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_cursor_state_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_sysmetrics.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_sysmetrics_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_foreground.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_foreground_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_named_mutex.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_named_mutex_a64

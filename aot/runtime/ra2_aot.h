@@ -72,9 +72,7 @@ uint32_t ra2_aot_peek_u32(uint32_t va);
  *   visible       win32_visible, and the last input device is a mouse /
  *                 trackpad. The device comes from the hook installed with
  *                 ra2_aot_set_pointer_device_hook(); if none is installed it
- *                 comes from the weak HAL symbol ra2_input_get_last_device()
- *                 when the linked HAL provides it, otherwise it is treated as
- *                 a mouse.
+ *                 comes from HAL ra2_input_get_last_device().
  *
  * When the game draws its own cursor it usually lowers ShowCursor below 0, so
  * a host that draws a pointer only while visible should avoid a double cursor
@@ -99,7 +97,7 @@ void ra2_cursor_get_state(ra2_cursor_state_t *out);
 /* Hook for the HAL "last input device" state (ra2-hal wip/hal-pointer-mode:
  * ra2_input_get_last_device()). Return nonzero for mouse/trackpad, 0 for touch.
  * The hook may be called from any thread and must not call back into the
- * runtime. NULL (default) = use the weak HAL symbol if present, else mouse. Only affects
+ * runtime. NULL (default) = use HAL ra2_input_get_last_device(). Only affects
  * ra2_cursor_get_state().visible. */
 typedef int (*ra2_aot_pointer_device_fn)(void);
 void ra2_aot_set_pointer_device_hook(ra2_aot_pointer_device_fn fn);
