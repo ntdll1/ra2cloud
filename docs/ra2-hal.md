@@ -62,7 +62,15 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 ### P2：结算页表格缺字
 
 - `3b12fc0`：父窗口没有 `WS_CLIPCHILDREN` 时，`InvalidateRect` 会把失效区域传到与之相交的可见子控件。
-- 基线截图中，表格 4 行和右侧按钮都没有文字。修复后的截图尚未拿到，**未验证**。
+- 2026-12-30 用 `05c1c33` 的 x86_64 runner 跑 p2-run2（Wine 对 x86_64，不开 `RA2_AUTO_DISMISS_SCORE`），截图里标题、表头、两行玩家数字和“繼續”按钮都显示出来了；基线 `9fc6978` 的截图里表格是空的。只跑了这一局，aarch64 和 iPad 真机还没验证。右侧 8 个槽原版本来有没有字，未验证。
+
+右侧 8 个槽：
+
+- `0x108` 模板里 x≥400 的控件只有 `0x694`、`0x71c` 和 `0x6d1` 三个。
+- 右侧那排槽由公共侧栏背景函数 `0x72e450` 绘制（`SDBTNBKGD.SHP` / `SDBTNANM.SHP`），槽数 `[0xb0fa20]` 按布局高度算出来，跟玩家数无关。
+- 结算 DlgProc `0x5c9b10` 只按玩家数 `[0xa8d580]` 填行，没人的行保留 `GUI:Blank`。
+- 以上都是静态分析得出的，没有对照原版画面核对。
+- 基线和修复后右侧外观不一样（深色滑轨对灰色面板），可能是入场动画 `0x6071e0` 的不同阶段，未验证。
 
 ### Win32 常量桩与状态跟踪清单
 
@@ -72,10 +80,10 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 
 | API | 桩位置（文件:行） | 当前行为 | 正确行为 | guest 循环调用点 | 风险 | 建议改法 |
 | --- | --- | --- | --- | --- | --- | --- |
-| GetForegroundWindow | `win32_shim.c:3125`（未实现分支） | 两个文件都未处理；调用后报告未实现并停止运行 | 返回当前前台窗口 | `fn_0077dc90`，`0x77de25`：比较前台窗口与 `[0xb73550]`；若不相等，且无其他退出条件，在 `0x77de38` 跳回 `0x77dde9` | 高（停止运行 / 循环条件）；静态推断，未验证 | 在 dialog 中新增处理，返回 `g_active_hwnd`，并结合宿主前后台状态 |
-| GetTopWindow | `win32_shim.c:3125`（未实现分支） | 未实现，调用后停止运行 | `GetTopWindow(NULL)` 返回 Z 序最上面的顶层窗口 | 同一循环 `fn_0077dc90`，`0x77de15`；相等时结束循环，否则继续调用 GetForegroundWindow | 高（停止运行 / 循环条件）；静态推断，未验证 | 返回 Z 序最高的可见顶层窗口；指定父窗口时返回其子窗口 |
-| WaitForMultipleObjects | `win32_shim.c:1697` | 已知内核对象会等待；任一未知句柄立即返回成功。最多检查前 64 个句柄 | 等待对象触发或超时；无效句柄返回失败 | `fn_00787770，0x787d4c`、`fn_00788b00，0x788bfd / 0x788c13`，返回 `WAIT_TIMEOUT (0x102)` 时继续等待 | 高（循环依赖该返回值；已知对象实际会等待）；静态推断，未验证 | 保留现有等待逻辑；记录未知句柄，确认后改为返回失败 |
-| OpenMutexA / CreateMutexA | `win32_shim.c:1672`<br>`win32_shim.c:1667` | OpenMutexA 恒返回 0；CreateMutexA 每次新建互斥量并清除 `ERROR_ALREADY_EXISTS`，不记录名称 | 按名称查找已有互斥量；创建同名对象时报告已存在 | `fn_006bb9a0`，`0x6bbeef`：打开失败后创建；在 `0x6bbfa0`，若句柄为空跳回 `0x6bbeef` | 中；静态推断，未验证 | 保存命名互斥量，按名称打开；重复创建时返回已有对象并设置 `ERROR_ALREADY_EXISTS` |
+| GetForegroundWindow | `win32_dialog.c`（`handle_user32_impl`） | 已实现：恒返回主窗口 `0x00060001`，与 shim 中的 `GetActiveWindow` 一致；USER32 调用先进入 dialog，在那里处理 | 返回当前前台窗口 | `fn_0077dc90`，`0x77de25`：比较前台窗口与 `[0xb73550]`（主窗口句柄）；相等时结束循环 | 已实现，单测 `test_ra2_foreground` 通过；真实对局未验证 | 保留现状 |
+| GetTopWindow | `win32_dialog.c`（`handle_user32_impl`） | 已实现：`GetTopWindow(NULL)` 返回 Z 序最高的可见顶层对话框，没有对话框时返回主窗口 `0x00060001`；指定父窗口时返回其 Z 序最上面的子窗口，没有子窗口或句柄无效时返回 NULL | `GetTopWindow(NULL)` 返回 Z 序最上面的顶层窗口 | 同一循环 `fn_0077dc90`，`0x77de15`；相等时结束循环，否则继续调用 GetForegroundWindow | 已实现，单测 `test_ra2_foreground` 通过；真实对局未验证 | 保留现状 |
+| WaitForMultipleObjects | `win32_shim.c:1697` | 已知内核对象会等待；任一未知句柄立即返回成功。最多检查前 64 个句柄 | 等待对象触发或超时；无效句柄返回失败 | `fn_00787770，0x787d4c`、`fn_00788b00，0x788bfd / 0x788c13`，返回 `WAIT_TIMEOUT (0x102)` 时继续等待 | 高（循环依赖该返回值；已知对象实际会等待）；静态推断，未验证 | 暂不改实现。`test_ra2_wfmo_unknown` 复现现状（未知句柄立即返回 `WAIT_OBJECT_0`），注释写明正确语义应为 `WAIT_FAILED` + `ERROR_INVALID_HANDLE` |
+| OpenMutexA / CreateMutexA | `win32_shim.c`（KERNEL32 分支） | 已实现：按名称跟踪命名互斥量（`ra2_kobj_*`，别名句柄 + 引用计数）。OpenMutex 找到同名对象返回新句柄，否则返回 NULL 并设 `ERROR_FILE_NOT_FOUND`；CreateMutex 遇到同名对象返回新句柄并设 `ERROR_ALREADY_EXISTS`，否则新建并清零错误码。最后一个句柄关闭后名称消失；`win32_init` → `ra2_threads_init` 清空对象表 | 按名称查找已有互斥量；创建同名对象时报告已存在 | `fn_006bb9a0`，`0x6bbeef`：打开失败后创建；在 `0x6bbfa0`，若句柄为空跳回 `0x6bbeef` | 已实现，单测 `test_ra2_named_mutex` 通过；真实对局未验证 | 保留现状 |
 | WaitForSingleObject / WaitForSingleObjectEx | `win32_shim.c:1692`<br>`win32_shim.c:982` | 并非恒立即返回：已知对象等待或超时；未知句柄立即返回成功 | 对象触发、超时或无效句柄分别返回对应结果 | `fn_007b8610，0x7b863e` 检查超时；`fn_006bb9a0，0x6bbf10` 检查失败；均在外层流程中，不是直接重试循环 | 中；静态推断，未验证 | 记录未知句柄，确认没有依赖后改为 `WAIT_FAILED` |
 | GetMessageA | `win32_shim.c:2410` | 没有消息时立即返回 0，相当于 `WM_QUIT` | 没有消息时阻塞等待；`WM_QUIT` 返回 0，其他消息返回正值 | 未发现 IAT 调用点 | 中（潜在）；静态推断，未验证 | 无消息时让出线程并轮询，直到有消息或停止 |
 | SendMessageA / SendDlgItemMessageA | `win32_dialog.c:1292`<br>`win32_dialog.c:1307`<br>`win32_shim.c:2334` | dialog 转发给控件；默认控件过程对未支持的消息返回 0，不保存列表或组合框内容 | 列表、组合框等默认控件应保存条目并返回正确数量 | SendMessageA：`fn_00596e50，0x596e86` 等 5 处删除组合框第 0 项（`0x144`），默认过程计数恒为 0，故会退出；SendDlgItemMessageA：`fn_004e5480，0x4e556e` 位于计数循环 | 中；静态推断，未验证 | 为游戏使用的默认控件实现常用消息，或继续依赖游戏自身的子类过程 |
@@ -108,6 +116,12 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 | EnumProtocolsA / GetPrivateProfileStringA / GetPrivateProfileIntA | `win32_shim.c:2812`<br>`win32_shim.c:2253`<br>`win32_shim.c:2266` | EnumProtocolsA 返回 0 个协议；配置读取始终返回调用者提供的默认值 | 返回实际网络协议列表和配置文件内容 | EnumProtocolsA 1 处；两个配置读取 API 未发现 IAT 调用点 | 低；静态推断，未验证 | 需要时读取真实配置并返回协议列表 |
 | IsIconic / GetQueueStatus | 无处理 | 两个文件均未处理，IAT 中也没有这两个导入 | IsIconic 返回是否最小化；GetQueueStatus 返回消息队列状态 | 未发现 IAT 调用点 | 低；静态推断，未验证 | 暂不实现；以后需要时再接入 |
 | ShowCursor | `win32_shim.c:2309` | 已修复：维护显示计数，初值 0，`win32_init` 清零；dialog 不处理，回落到 shim | 显示加一、隐藏减一，返回新计数 | `fn_007b9930`，`0x7b9a33`：`ShowCursor(FALSE) >= 0`；`fn_007b9750`，`0x7b98fc` 和 `fn_007b9c30`，`0x7b9d4d`：`ShowCursor(TRUE) < 0` | 低（原来是高风险循环；已修复）；静态推断，未验证 | 保留 `05c1c33` 的实现 |
+
+`wip/hal-stubs` 补充说明（静态分析，真实对局未验证）：
+
+- `fn_0077dc90` 是启动外部程序的流程：先 `FindExecutableA`，再 `CreateProcessA`，成功后进入 `0x77dde9` 循环。循环每轮 `Sleep(500)`，然后 `GetExitCodeProcess`；子进程不再是 `STILL_ACTIVE (0x103)` 时置退出标志。若 `[0xa8ed80]` 非零（主窗口处于激活状态），或 `GetTopWindow(NULL) == [0xb73550]`，或 `GetForegroundWindow() == [0xb73550]`，也置退出标志。`[0xb73550]` 由 `CreateWindowExA` 的返回值写入（`0x777cd6`、`0x777d7e`），即主窗口 `0x00060001`。
+- 因此在我们的环境里，只要 `GetForegroundWindow` 返回主窗口，循环第一轮就会结束。`GetTopWindow(NULL)` 在有可见对话框时返回该对话框，不等于主窗口，但随后的前台窗口比较仍会让循环结束。
+- 不过 `FindExecutableA`、`CreateProcessA`、`GetExitCodeProcess` 目前都没有实现。如果 guest 真的走到 `fn_0077dc90`，会在 `FindExecutableA`（`0x77dd10`）处因未实现导入而停止，根本到不了这个循环。补上这两个窗口 API 只是消除了循环内部的停止点，外部程序启动这条路径本身仍未验证。
 
 以上仅为静态推断，未验证。另有 RegEnumKeyExA、GetExitCodeProcess 等未实现导入出现在 guest 循环中；按当前代码，调用它们会使运行时停止，而不会返回固定值。
 
