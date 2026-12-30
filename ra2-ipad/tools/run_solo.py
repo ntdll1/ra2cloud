@@ -1126,6 +1126,11 @@ class Solo:
             if a.window_size:
                 cmd += ["--window-size", a.window_size]
             env["RA2_USER_DIR"] = udir
+            # The Linux SDL2 frontend presents with PRESENTVSYNC on the game thread, which caps
+            # AOT at about half the game's frame rate under Xvfb. Tests run without vsync unless
+            # --vsync is given or SDL_RENDER_VSYNC is already set; --env still overrides.
+            if not a.vsync:
+                env.setdefault("SDL_RENDER_VSYNC", "0")
             env["SDL_AUDIODRIVER"] = "dummy" if not a.record else env.get("SDL_AUDIODRIVER", "dummy")
             import hashlib
             s["runner_sha256"] = hashlib.sha256(Path(a.runner).read_bytes()).hexdigest()
@@ -1137,7 +1142,7 @@ class Solo:
             cmd = ["taskset", "-c", a.cpu] + cmd
         s["command"] = " ".join(cmd)
         s["env"] = {k: env[k] for k in ("DISPLAY", "WINEPREFIX", "SDL_AUDIODRIVER", "SDL_DISKAUDIOFILE",
-                                        "PULSE_SINK", "RA2_USER_DIR", "RA2_LOG") if k in env}
+                                        "PULSE_SINK", "RA2_USER_DIR", "RA2_LOG", "SDL_RENDER_VSYNC") if k in env}
         self.game = self.start("game", cmd, cwd=gdir, env=env, logname="game.log")
         self.game_start_mono = time.monotonic()
         self.ev("process_start", pid=self.game.pid, engine=a.engine, cmd=cmd)
@@ -1479,6 +1484,8 @@ def main():
     ap.add_argument("--winedebug", default="-all")
     ap.add_argument("--wine-prefix-template", default=os.environ.get("RA2_WINE_PREFIX_TEMPLATE",
                                                                       "/workspace/ra2-dl/prefix-test2"))
+    ap.add_argument("--vsync", action="store_true",
+                    help="aot: keep the SDL2 frontend's vsync (default sets SDL_RENDER_VSYNC=0)")
     ap.add_argument("--env", action="append", default=[], metavar="K=V", help="extra env for the game")
     ap.add_argument("--actions", default="", help="action script (text or JSON)")
     ap.add_argument("--stop-after-actions", type=float, default=-1,
