@@ -8,6 +8,7 @@
 # Usage: regress_0oos.sh [x86_64_runner] [aarch64_runner]
 #   defaults: /workspace/ra2-build/bin/{x86_64,aarch64}/ra2_aot_runner
 # Env: RA2_MAP, RA2_BAKED_DIR, RA2_WINE_PREFIX_TEMPLATE, RA2_REGRESS_DIR (work root).
+# AOT sides run with RA2_AUTO_DISMISS_SCORE=1 so they do not wait on the score screen.
 # Prints one line per match and a final "0-OOS regression: PASS|FAIL"; exit 0 on PASS.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -32,7 +33,7 @@ print(*ports)
 PY
 )
 U1=$1 G1A=$2 G1B=$3 U2=$4 G2A=$5 G2B=$6
-COMMON="--map $MAP --aot-split-user-dir --aot-user-dir-args=--user-dir --runner-x86-64 $X86 --runner-aarch64 $A64"
+COMMON="--map $MAP --aot-split-user-dir --aot-user-dir-args=--user-dir --auto-exit-score --runner-x86-64 $X86 --runner-aarch64 $A64"
 nice -n 5 python3 "$HERE/run_match.py" --p1 wine --p2 aot-x86_64 $COMMON \
   --wine-prefix-template "$PREFIX" --udp-port "$U1" --port1 "$G1A" --port2 "$G1B" \
   --start-delay 5 --timeout 300 --settle-grace 15 --surrender-after 25 --surrender-side p1 \
