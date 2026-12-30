@@ -147,6 +147,36 @@ typedef struct {
     bool           extended_ui;
 } ra2_cb_state_t;
 
+#define RA2_LB_MAX_ITEMS          4096u
+#define RA2_LB_DEFAULT_ITEM_H     16
+#define W32_LB_ERR                0xFFFFFFFFu
+#define W32_LB_ERRSPACE           0xFFFFFFFEu
+#define W32_LBS_SORT              0x0002u
+#define W32_LBS_MULTIPLESEL       0x0008u
+#define W32_LBS_OWNERDRAWFIXED    0x0010u
+#define W32_LBS_OWNERDRAWVARIABLE 0x0020u
+#define W32_LBS_HASSTRINGS        0x0040u
+#define W32_LBS_EXTENDEDSEL       0x0800u
+
+typedef struct {
+    char    *text;
+    uint32_t data;
+    uint32_t selected;
+    int32_t  height;
+} ra2_lb_item_t;
+
+typedef struct {
+    ra2_lb_item_t *items;
+    uint32_t       count;
+    uint32_t       cap;
+    int32_t        cur_sel;
+    int32_t        caret;
+    int32_t        anchor;
+    int32_t        item_height;
+    uint32_t       top_index;
+} ra2_lb_state_t;
+
+
 typedef struct {
     bool     used;
     bool     is_dialog;
@@ -172,6 +202,7 @@ typedef struct {
     uint32_t check_state;
     int32_t  tb_min, tb_max, tb_pos; /* msctls_trackbar32 */
     ra2_cb_state_t *cb;              /* ComboBox item storage */
+    ra2_lb_state_t *lb;              /* ListBox item storage */
     int32_t  x, y, w, h; /* screen coordinates */
     char     class_name[64];
     char     text[256];
@@ -262,9 +293,19 @@ static void cb_free(ra2_win_t *w) {
     w->cb = NULL;
 }
 
+static void lb_free(ra2_win_t *w) {
+    if (!w || !w->lb) return;
+    for (uint32_t i = 0; i < w->lb->count; ++i) {
+        free(w->lb->items[i].text);
+    }
+    free(w->lb->items);
+    free(w->lb);
+    w->lb = NULL;
+}
+
 void win32_dialog_reset(void) {
     for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
-        if (g_wins[i].used) cb_free(&g_wins[i]);
+        if (g_wins[i].used) { cb_free(&g_wins[i]); lb_free(&g_wins[i]); }
     }
     memset(g_wins, 0, sizeof(g_wins));
     memset(g_timers, 0, sizeof(g_timers));
@@ -834,6 +875,343 @@ static bool combobox_msg(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp, uint32
     }
 }
 
+
+static bool lb_has_strings(const ra2_win_t *w) {
+    return ((w->style & (W32_LBS_OWNERDRAWFIXED | W32_LBS_OWNERDRAWVARIABLE)) == 0u) ||
+           ((w->style & W32_LBS_HASSTRINGS) != 0u);
+}
+
+static bool lb_multi(const ra2_win_t *w) {
+    return (w->style & (W32_LBS_MULTIPLESEL | W32_LBS_EXTENDEDSEL)) != 0u;
+}
+
+static ra2_lb_state_t *lb_ensure(ra2_win_t *w) {
+    if (w->lb) return w->lb;
+    ra2_lb_state_t *lb = (ra2_lb_state_t *)calloc(1, sizeof(*lb));
+    if (!lb) return NULL;
+    lb->cur_sel = -1;
+    lb->caret = 0;
+    lb->anchor = 0;
+    lb->item_height = RA2_LB_DEFAULT_ITEM_H;
+    w->lb = lb;
+    return lb;
+}
+
+static bool lb_reserve(ra2_lb_state_t *lb, uint32_t need) {
+    if (need > RA2_LB_MAX_ITEMS) return false;
+    if (need <= lb->cap) return true;
+    uint32_t ncap = lb->cap ? lb->cap * 2u : 16u;
+    while (ncap < need) ncap *= 2u;
+    if (ncap > RA2_LB_MAX_ITEMS) ncap = RA2_LB_MAX_ITEMS;
+    ra2_lb_item_t *ni = (ra2_lb_item_t *)realloc(lb->items, (size_t)ncap * sizeof(*ni));
+    if (!ni) return false;
+    lb->items = ni;
+    lb->cap = ncap;
+    return true;
+}
+
+static uint32_t lb_insert_at(const CPU *c, ra2_win_t *w, uint32_t idx, uint32_t lp) {
+    ra2_lb_state_t *lb = lb_ensure(w);
+    if (!lb || !lb_reserve(lb, lb->count + 1u)) return W32_LB_ERRSPACE;
+    bool has_str = lb_has_strings(w);
+    char *copy = NULL;
+    if (has_str) {
+        const char *src = lp ? (const char *)(c->mem + lp) : "";
+        size_t len = strlen(src);
+        copy = (char *)malloc(len + 1u);
+        if (!copy) return W32_LB_ERRSPACE;
+        memcpy(copy, src, len + 1u);
+    }
+    if (idx < lb->count) {
+        memmove(&lb->items[idx + 1u], &lb->items[idx], (size_t)(lb->count - idx) * sizeof(ra2_lb_item_t));
+    }
+    lb->items[idx].text = copy;
+    lb->items[idx].data = has_str ? 0u : lp;
+    lb->items[idx].selected = 0u;
+    lb->items[idx].height = lb->item_height;
+    lb->count++;
+    if (lb->cur_sel >= (int32_t)idx) lb->cur_sel++;
+    return idx;
+}
+
+static uint32_t lb_find_item(const CPU *c, const ra2_win_t *w, uint32_t start_after, uint32_t lp, bool exact) {
+    const ra2_lb_state_t *lb = w->lb;
+    if (!lb || lb->count == 0u) return W32_LB_ERR;
+    uint32_t start = ((int32_t)start_after < 0 || start_after + 1u >= lb->count) ? 0u : (start_after + 1u);
+    if (lb_has_strings(w)) {
+        const char *needle = lp ? (const char *)(c->mem + lp) : "";
+        size_t nlen = strlen(needle);
+        for (uint32_t k = 0; k < lb->count; ++k) {
+            uint32_t idx = (start + k) % lb->count;
+            const char *hay = lb->items[idx].text ? lb->items[idx].text : "";
+            if (exact ? (strcasecmp(hay, needle) == 0) : (strncasecmp(hay, needle, nlen) == 0)) return idx;
+        }
+    } else {
+        for (uint32_t k = 0; k < lb->count; ++k) {
+            uint32_t idx = (start + k) % lb->count;
+            if (lb->items[idx].data == lp) return idx;
+        }
+    }
+    return W32_LB_ERR;
+}
+
+static void lb_clear_items(ra2_lb_state_t *lb) {
+    if (!lb) return;
+    for (uint32_t i = 0; i < lb->count; ++i) {
+        free(lb->items[i].text);
+        lb->items[i].text = NULL;
+    }
+    lb->count = 0u;
+    lb->cur_sel = -1;
+    lb->top_index = 0u;
+    lb->caret = 0;
+    lb->anchor = 0;
+}
+
+static bool listbox_msg(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp, uint32_t lp, uint32_t *ret) {
+    ra2_lb_state_t *lb = w->lb;
+    switch (msg) {
+    case 0x0180u: { /* LB_ADDSTRING */
+        lb = lb_ensure(w);
+        if (!lb) { *ret = W32_LB_ERRSPACE; return true; }
+        uint32_t idx = lb->count;
+        if ((w->style & W32_LBS_SORT) != 0u && lb_has_strings(w)) {
+            const char *src = lp ? (const char *)(c->mem + lp) : "";
+            for (uint32_t i = 0; i < lb->count; ++i) {
+                const char *cur = lb->items[i].text ? lb->items[i].text : "";
+                if (strcasecmp(cur, src) > 0) { idx = i; break; }
+            }
+        }
+        *ret = lb_insert_at(c, w, idx, lp);
+        return true;
+    }
+    case 0x0181u: { /* LB_INSERTSTRING */
+        lb = lb_ensure(w);
+        if (!lb) { *ret = W32_LB_ERRSPACE; return true; }
+        int32_t pos = (int32_t)wp;
+        uint32_t idx;
+        if (pos == -1 || pos == (int32_t)lb->count) idx = lb->count;
+        else if (pos >= 0 && (uint32_t)pos < lb->count) idx = (uint32_t)pos;
+        else { *ret = W32_LB_ERR; return true; }
+        *ret = lb_insert_at(c, w, idx, lp);
+        return true;
+    }
+    case 0x0182u: /* LB_DELETESTRING */
+        if (!lb || wp >= lb->count) { *ret = W32_LB_ERR; return true; }
+        free(lb->items[wp].text);
+        if (wp + 1u < lb->count) {
+            memmove(&lb->items[wp], &lb->items[wp + 1u], (size_t)(lb->count - wp - 1u) * sizeof(ra2_lb_item_t));
+        }
+        lb->count--;
+        if (lb->cur_sel == (int32_t)wp) lb->cur_sel = -1;
+        else if (lb->cur_sel > (int32_t)wp) lb->cur_sel--;
+        if (lb->top_index > 0u && lb->top_index >= lb->count) lb->top_index = lb->count ? lb->count - 1u : 0u;
+        *ret = lb->count;
+        return true;
+    case 0x0184u: /* LB_RESETCONTENT */
+        lb_clear_items(lb);
+        *ret = 0u;
+        return true;
+    case 0x0185u: { /* LB_SETSEL */
+        if (!lb) { *ret = W32_LB_ERR; return true; }
+        int32_t idx = (int32_t)lp;
+        uint32_t on = wp ? 1u : 0u;
+        if (idx == -1) {
+            for (uint32_t i = 0; i < lb->count; ++i) lb->items[i].selected = on;
+            *ret = 0u;
+            return true;
+        }
+        if (idx < 0 || (uint32_t)idx >= lb->count) { *ret = W32_LB_ERR; return true; }
+        lb->items[idx].selected = on;
+        *ret = 0u;
+        return true;
+    }
+    case 0x0186u: { /* LB_SETCURSEL */
+        int32_t idx = (int32_t)wp;
+        if (idx == -1) {
+            if (lb) {
+                lb->cur_sel = -1;
+                for (uint32_t i = 0; i < lb->count; ++i) lb->items[i].selected = 0u;
+            }
+            *ret = W32_LB_ERR;
+            return true;
+        }
+        if (!lb || idx < 0 || (uint32_t)idx >= lb->count) { *ret = W32_LB_ERR; return true; }
+        lb->cur_sel = idx;
+        lb->caret = idx;
+        if (!lb_multi(w)) {
+            for (uint32_t i = 0; i < lb->count; ++i) lb->items[i].selected = (i == (uint32_t)idx) ? 1u : 0u;
+        } else {
+            lb->items[idx].selected = 1u;
+        }
+        *ret = (uint32_t)idx;
+        return true;
+    }
+    case 0x0187u: /* LB_GETSEL */
+        if (!lb || wp >= lb->count) { *ret = W32_LB_ERR; return true; }
+        if (lb_multi(w)) *ret = lb->items[wp].selected ? 1u : 0u;
+        else *ret = (lb->cur_sel == (int32_t)wp) ? 1u : 0u;
+        return true;
+    case 0x0188u: /* LB_GETCURSEL */
+        *ret = lb ? (uint32_t)lb->cur_sel : W32_LB_ERR;
+        return true;
+    case 0x0189u: /* LB_GETTEXT */
+        if (!lb || wp >= lb->count || !lp) { *ret = W32_LB_ERR; return true; }
+        if (lb_has_strings(w)) {
+            const char *src = lb->items[wp].text ? lb->items[wp].text : "";
+            size_t len = strlen(src);
+            memcpy(c->mem + lp, src, len + 1u);
+            *ret = (uint32_t)len;
+        } else {
+            mem_w32(c, lp, lb->items[wp].data);
+            *ret = 4u;
+        }
+        return true;
+    case 0x018Au: /* LB_GETTEXTLEN */
+        if (!lb || wp >= lb->count) { *ret = W32_LB_ERR; return true; }
+        if (lb_has_strings(w)) *ret = (uint32_t)strlen(lb->items[wp].text ? lb->items[wp].text : "");
+        else *ret = 4u;
+        return true;
+    case 0x018Bu: /* LB_GETCOUNT */
+        *ret = lb ? lb->count : 0u;
+        return true;
+    case 0x018Cu: { /* LB_SELECTSTRING */
+        uint32_t idx = lb_find_item(c, w, wp, lp, false);
+        if (idx != W32_LB_ERR && lb) {
+            lb->cur_sel = (int32_t)idx;
+            lb->caret = (int32_t)idx;
+            lb->items[idx].selected = 1u;
+        }
+        *ret = idx;
+        return true;
+    }
+    case 0x018Du: /* LB_DIR */
+        *ret = W32_LB_ERR;
+        return true;
+    case 0x018Eu: /* LB_GETTOPINDEX */
+        *ret = lb ? lb->top_index : 0u;
+        return true;
+    case 0x018Fu: /* LB_FINDSTRING */
+        *ret = lb_find_item(c, w, wp, lp, false);
+        return true;
+    case 0x0190u: { /* LB_GETSELCOUNT */
+        if (!lb) { *ret = 0u; return true; }
+        uint32_t n = 0u;
+        for (uint32_t i = 0; i < lb->count; ++i) if (lb->items[i].selected) n++;
+        *ret = n;
+        return true;
+    }
+    case 0x0191u: { /* LB_GETSELITEMS */
+        if (!lb || !lp) { *ret = W32_LB_ERR; return true; }
+        uint32_t n = 0u;
+        for (uint32_t i = 0; i < lb->count && n < wp; ++i) {
+            if (lb->items[i].selected) {
+                mem_w32(c, lp + n * 4u, i);
+                n++;
+            }
+        }
+        *ret = n;
+        return true;
+    }
+    case 0x0197u: /* LB_SETTOPINDEX */
+        lb = lb_ensure(w);
+        if (!lb || (lb->count && wp >= lb->count)) { *ret = W32_LB_ERR; return true; }
+        lb->top_index = wp;
+        *ret = 0u;
+        return true;
+    case 0x0198u: { /* LB_GETITEMRECT */
+        if (!lb || wp >= lb->count || !lp) { *ret = W32_LB_ERR; return true; }
+        bool variable = (w->style & W32_LBS_OWNERDRAWVARIABLE) != 0u;
+        int32_t ih = (variable && lb->items[wp].height > 0) ? lb->items[wp].height : lb->item_height;
+        int32_t top = 0;
+        for (uint32_t i = lb->top_index; i < wp; ++i) {
+            int32_t h = (variable && lb->items[i].height > 0) ? lb->items[i].height : lb->item_height;
+            top += h;
+        }
+        if (wp < lb->top_index) top = -ih;
+        mem_w32(c, lp + 0u, 0u);
+        mem_w32(c, lp + 4u, (uint32_t)top);
+        mem_w32(c, lp + 8u, (uint32_t)w->w);
+        mem_w32(c, lp + 12u, (uint32_t)(top + ih));
+        *ret = 0u;
+        return true;
+    }
+    case 0x0199u: /* LB_GETITEMDATA */
+        if (!lb || wp >= lb->count) { *ret = W32_LB_ERR; return true; }
+        *ret = lb->items[wp].data;
+        return true;
+    case 0x019Au: /* LB_SETITEMDATA */
+        if (!lb || wp >= lb->count) { *ret = W32_LB_ERR; return true; }
+        lb->items[wp].data = lp;
+        *ret = 0u;
+        return true;
+    case 0x019Bu: { /* LB_SELITEMRANGE */
+        if (!lb) { *ret = W32_LB_ERR; return true; }
+        uint32_t first = lp & 0xFFFFu;
+        uint32_t last = (lp >> 16) & 0xFFFFu;
+        if (first > last) { uint32_t t = first; first = last; last = t; }
+        for (uint32_t i = first; i <= last && i < lb->count; ++i) lb->items[i].selected = wp ? 1u : 0u;
+        *ret = 0u;
+        return true;
+    }
+    case 0x019Cu: /* LB_SETANCHORINDEX */
+        lb = lb_ensure(w);
+        if (!lb) { *ret = W32_LB_ERR; return true; }
+        lb->anchor = (int32_t)wp;
+        *ret = 0u;
+        return true;
+    case 0x019Du: /* LB_GETANCHORINDEX */
+        *ret = lb ? (uint32_t)lb->anchor : 0u;
+        return true;
+    case 0x019Eu: /* LB_SETCARETINDEX */
+        lb = lb_ensure(w);
+        if (!lb || (lb->count && wp >= lb->count)) { *ret = W32_LB_ERR; return true; }
+        lb->caret = (int32_t)wp;
+        *ret = 0u;
+        return true;
+    case 0x019Fu: /* LB_GETCARETINDEX */
+        *ret = lb ? (uint32_t)lb->caret : 0u;
+        return true;
+    case 0x01A0u: { /* LB_SETITEMHEIGHT */
+        int32_t h = (int32_t)(lp & 0xFFFFu);
+        if (h <= 0) { *ret = W32_LB_ERR; return true; }
+        lb = lb_ensure(w);
+        if (!lb) { *ret = W32_LB_ERR; return true; }
+        if ((w->style & W32_LBS_OWNERDRAWVARIABLE) != 0u && wp < lb->count) lb->items[wp].height = h;
+        else lb->item_height = h;
+        *ret = 0u;
+        return true;
+    }
+    case 0x01A1u: /* LB_GETITEMHEIGHT */
+        if (lb && (w->style & W32_LBS_OWNERDRAWVARIABLE) != 0u && wp < lb->count && lb->items[wp].height > 0) {
+            *ret = (uint32_t)lb->items[wp].height;
+        } else {
+            *ret = lb ? (uint32_t)lb->item_height : (uint32_t)RA2_LB_DEFAULT_ITEM_H;
+        }
+        return true;
+    case 0x01A2u: /* LB_FINDSTRINGEXACT */
+        *ret = lb_find_item(c, w, wp, lp, true);
+        return true;
+    case 0x01A8u: /* LB_INITSTORAGE */
+        lb = lb_ensure(w);
+        if (!lb || !lb_reserve(lb, wp)) { *ret = W32_LB_ERRSPACE; return true; }
+        *ret = lb->cap;
+        return true;
+    case 0x01A9u: { /* LB_ITEMFROMPOINT */
+        int32_t y = (int16_t)((lp >> 16) & 0xFFFFu);
+        int32_t ih = lb ? lb->item_height : RA2_LB_DEFAULT_ITEM_H;
+        if (ih <= 0) ih = RA2_LB_DEFAULT_ITEM_H;
+        uint32_t idx = lb ? lb->top_index + (uint32_t)(y < 0 ? 0 : y / ih) : 0u;
+        bool outside = !lb || idx >= lb->count;
+        if (outside && lb && lb->count) idx = lb->count - 1u;
+        *ret = (idx & 0xFFFFu) | (outside ? 0x10000u : 0u);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 /* ---- Default Window / Dialog Message Dispatch --------------------------- */
 
 static uint32_t def_window_proc(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp, uint32_t lp) {
@@ -868,6 +1246,10 @@ static uint32_t def_window_proc(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp,
     if (msg >= 0x0140u && msg <= 0x0160u && strcmp(w->class_name, "ComboBox") == 0) {
         uint32_t r;
         if (combobox_msg(c, w, msg, wp, lp, &r)) return r;
+    }
+    if (msg >= 0x0180u && msg <= 0x01B1u && strcasecmp(w->class_name, "ListBox") == 0) {
+        uint32_t r;
+        if (listbox_msg(c, w, msg, wp, lp, &r)) return r;
     }
     if (msg == W32_BM_GETCHECK) return w->check_state;
     if (msg == W32_BM_SETCHECK) { w->check_state = wp; return 0u; }
@@ -1121,20 +1503,22 @@ static void send_wm_ncdestroy_postorder(CPU *c, uint32_t hwnd) {
     if (g_click_hwnd == hwnd)       { g_click_hwnd = 0u; g_click_notified = false; }
     if (g_active_hwnd == hwnd)      g_active_hwnd      = RA2_MAIN_HWND;
     cb_free(w);
+    lb_free(w);
     w->used = false;
     if (g_active_win_count > 0u) g_active_win_count--;
 }
 
-static void invalidate_under_popup(const ra2_win_t *pop);
+static void invalidate_under_popup(CPU *c, const ra2_win_t *pop);
+static bool win_is_overlay(const ra2_win_t *w);
 
 static void destroy_win_recursive(CPU *c, uint32_t hwnd) {
     ra2_win_t *w = find_win(hwnd);
     if (!w || w->destroying) return;
     ra2_win_t snap = *w;
-    bool was_vis_popup = snap.is_popup && snap.visible;
+    bool was_vis_popup = win_is_overlay(&snap) && snap.visible;
     send_wm_destroy_preorder(c, hwnd);
     send_wm_ncdestroy_postorder(c, hwnd);
-    if (was_vis_popup) invalidate_under_popup(&snap);
+    if (was_vis_popup) invalidate_under_popup(c, &snap);
 }
 
 static ra2_win_t *hit_test_child(uint32_t parent_hwnd, int32_t sx, int32_t sy, bool skip_disabled) {
@@ -1180,17 +1564,52 @@ static void mark_win_dirty(ra2_win_t *w, const int32_t *rect4) {
     }
 }
 
-static void invalidate_under_popup(const ra2_win_t *pop) {
-    if (!pop || !pop->is_popup) return;
+static bool win_is_overlay(const ra2_win_t *w) {
+    if (!w) return false;
+    if (w->is_popup) return true;
+    /* RA2 ComboDropWin is created as WS_CHILD (style 0x50010001), not WS_POPUP. */
+    return strcasecmp(w->class_name, "ComboDropWin") == 0;
+}
+
+static void paint_win_now(CPU *c, ra2_win_t *w) {
+    if (!c || !w || !w->used || !w->visible) return;
+    uint32_t hwnd = w->hwnd;
+    w->paint_queued = false;
+    win32_dialog_dispatch_msg(c, hwnd, 0x0014u /* WM_ERASEBKGND */, 0u, 0u);
+    win32_dialog_dispatch_msg(c, hwnd, W32_WM_PAINT, 0u, 0u);
+    ra2_win_t *w2 = find_win(hwnd);
+    if (w2 && !w2->paint_queued) w2->dirty = false;
+}
+
+static void invalidate_under_popup(CPU *c, const ra2_win_t *pop) {
+    if (!win_is_overlay(pop)) return;
     int32_t pl = pop->x, pt = pop->y, pr = pop->x + pop->w, pb = pop->y + pop->h;
+    uint32_t parent = pop->parent;
+    uint32_t hits[RA2_MAX_WINS];
+    uint32_t nh = 0u;
     for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
         ra2_win_t *w = &g_wins[i];
-        if (!w->used || !w->visible || w->destroying || w == pop) continue;
-        if (w->is_dialog || w->parent != 0u) {
+        if (!w->used || !w->visible || w->destroying || w->hwnd == pop->hwnd) continue;
+        if (w->is_dialog || w->parent != 0u || w->hwnd == parent) {
             int32_t wl = w->x, wt = w->y, wr = w->x + w->w, wb = w->y + w->h;
-            if (pr <= wl || pl >= wr || pb <= wt || pt >= wb) continue;
+            bool overlap = !(pr <= wl || pl >= wr || pb <= wt || pt >= wb);
+            if (!overlap && w->hwnd != parent) continue;
             mark_win_dirty(w, NULL);
+            hits[nh++] = w->hwnd;
         }
+    }
+    /* ComboDropWin closes with DestroyWindow, then the dialog is ValidateRect'd
+     * before the queued WM_PAINT is retrieved. That drops the dirty flag and
+     * leaves the dropdown pixels. Repaint the dialog first, then the controls
+     * that were covered, before returning to the caller. */
+    if (parent) {
+        ra2_win_t *pw = find_win(parent);
+        if (pw && pw->visible && !pw->destroying) paint_win_now(c, pw);
+    }
+    for (uint32_t i = 0; i < nh; ++i) {
+        if (hits[i] == parent) continue;
+        ra2_win_t *w = find_win(hits[i]);
+        if (w && w->dirty) paint_win_now(c, w);
     }
 }
 
@@ -1240,7 +1659,9 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
             if (out_msg)  *out_msg  = W32_WM_PAINT;
             if (out_wp)   *out_wp   = 0u;
             if (out_lp)   *out_lp   = 0u;
-            if (remove)   w->paint_queued = false; /* Keep w->dirty until ValidateRect */
+            if (remove) {
+                w->paint_queued = false; /* Keep w->dirty until ValidateRect */
+            }
             return true;
         }
     }
@@ -1417,7 +1838,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             w->style &= ~W32_WS_VISIBLE;
             w->dirty = false;
             w->paint_queued = false;
-            if (prev && w->is_popup) invalidate_under_popup(w);
+            if (prev && win_is_overlay(w)) invalidate_under_popup(c, w);
         }
         d_stdcall_ret(c, 2, prev ? 1u : 0u);
         win32_dialog_dispatch_msg(c, hwnd, W32_WM_SHOWWINDOW, show ? 1u : 0u, 0u);
@@ -1660,7 +2081,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             if (flags & W32_SWP_HIDEWINDOW) {
                 bool was_vis = w->visible;
                 w->visible = false; w->style &= ~W32_WS_VISIBLE;
-                if (was_vis && w->is_popup) invalidate_under_popup(w);
+                if (was_vis && win_is_overlay(w)) invalidate_under_popup(c, w);
             }
         }
         d_stdcall_ret(c, 7, 1u);
@@ -1843,7 +2264,9 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
     }
     if (strcmp(sym, "ValidateRect") == 0) {
         ra2_win_t *w = find_win(d_arg(c, 1));
-        if (w) { w->dirty = false; w->paint_queued = false; }
+        if (w) {
+            w->dirty = false; w->paint_queued = false;
+        }
         d_stdcall_ret(c, 2, 1u);
         return true;
     }

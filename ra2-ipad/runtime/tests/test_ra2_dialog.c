@@ -29,6 +29,7 @@ static int g_cmd_calls = 0;
 static uint32_t g_last_cmd_wp = 0;
 static uint32_t g_last_cmd_lp = 0;
 static int g_destroy_calls = 0;
+static uint32_t g_paint_calls = 0;
 static int g_ncdestroy_calls = 0;
 typedef struct { uint32_t hwnd; uint32_t msg; } dlog_t;
 static dlog_t g_dlog[16];
@@ -50,6 +51,7 @@ static void fake_dlgproc(CPU *c) {
     g_last_dlg_hwnd = hwnd;
     if (msg == 0x0110u /* WM_INITDIALOG */) { g_initdlg_calls++; g_initdlg_lparam = lp; }
     if (msg == 0x0111u /* WM_COMMAND */)    { g_cmd_calls++; g_last_cmd_wp = wp; g_last_cmd_lp = lp; }
+    if (msg == 0x000Fu /* WM_PAINT */)      { g_paint_calls++; }
     if (msg == 0x0002u /* WM_DESTROY */)    { g_destroy_calls++; dlog_push(hwnd, msg); }
     if (msg == 0x0082u /* WM_NCDESTROY */)  { g_ncdestroy_calls++; dlog_push(hwnd, msg); }
     c->esp += 20u;
@@ -564,6 +566,135 @@ static void test_combobox_and_dropdown(CPU *c) {
     call_u32(c, "DestroyWindow", 1, &dlg);
 }
 
+
+static void drain_paints(void) {
+    uint32_t h, m, wp, lp;
+    int guard = 0;
+    while (win32_dialog_poll_synthetic_msg(0u, 0u, 0u, true, &h, &m, &wp, &lp)) {
+        if (++guard > 256) break;
+    }
+}
+
+static bool paint_pending(uint32_t hwnd) {
+    uint32_t h = 0u, m = 0u, wp = 0u, lp = 0u;
+    return win32_dialog_poll_synthetic_msg(hwnd, 0x000Fu, 0x000Fu, false, &h, &m, &wp, &lp) && h == hwnd && m == 0x000Fu;
+}
+
+static void test_listbox_and_dropdown_invalidate(CPU *c) {
+    uint32_t scratch = SCRATCH_VA + 0x3000u;
+    uint32_t cls = scratch;
+    uint32_t s1 = scratch + 0x40u;
+    uint32_t s2 = scratch + 0x80u;
+    uint32_t s3 = scratch + 0xC0u;
+    uint32_t out = scratch + 0x100u;
+    strcpy((char *)(c->mem + cls), "ListBox");
+    strcpy((char *)(c->mem + s1), "bravo");
+    strcpy((char *)(c->mem + s2), "alpha");
+    strcpy((char *)(c->mem + s3), "charlie");
+
+    uint32_t t = scratch + 0x200u;
+    memset(c->mem + t, 0, 0x200);
+    mem_w32(c, t, 0x40000000u);
+    mem_w16(c, t + 8u, 1u);
+    mem_w16(c, t + 14u, 400u); mem_w16(c, t + 16u, 300u);
+    uint32_t p = (t + 24u + 3u) & ~3u;
+    mem_w32(c, p, 0x50000000u);
+    mem_w16(c, p + 8u, 10u); mem_w16(c, p + 10u, 10u);
+    mem_w16(c, p + 12u, 80u); mem_w16(c, p + 14u, 20u);
+    mem_w16(c, p + 16u, 401u);
+    p = write_u16_str(c, p + 18u, "Static");
+    p = write_u16_str(c, p, "desc");
+    mem_w16(c, p, 0u);
+    uint32_t cd[5] = { BASE_VA, t, 0x00060001u, DLGPROC_VA, 0u };
+    uint32_t dlg = call_u32(c, "CreateDialogIndirectParamA", 5, cd);
+    assert(dlg != 0u);
+    uint32_t sw[2] = { dlg, 1u };
+    call_u32(c, "ShowWindow", 2, sw);
+
+    /* string listbox */
+    uint32_t cw[12] = { 0u, cls, 0u, 0x50010000u /* WS_CHILD|WS_VISIBLE */,
+                        20u, 40u, 160u, 120u, dlg, 402u, BASE_VA, 0u };
+    uint32_t hlb = call_u32(c, "CreateWindowExA", 12, cw);
+    assert(hlb != 0u && hlb != 0x00060001u);
+    assert(send4(c, hlb, 0x018Bu, 0u, 0u) == 0u);
+    assert(send4(c, hlb, 0x0188u, 0u, 0u) == 0xFFFFFFFFu);
+    assert(send4(c, hlb, 0x0180u, 0u, s1) == 0u);
+    assert(send4(c, hlb, 0x0180u, 0u, s2) == 1u);
+    assert(send4(c, hlb, 0x018Bu, 0u, 0u) == 2u);
+    assert(send4(c, hlb, 0x0181u, 1u, s3) == 1u);
+    assert(send4(c, hlb, 0x018Bu, 0u, 0u) == 3u);
+    assert(send4(c, hlb, 0x0189u, 1u, out) == 7u);
+    assert(strcmp((const char *)(c->mem + out), "charlie") == 0);
+    assert(send4(c, hlb, 0x018Au, 0u, 0u) == 5u);
+    assert(send4(c, hlb, 0x0186u, 2u, 0u) == 2u);
+    assert(send4(c, hlb, 0x0188u, 0u, 0u) == 2u);
+    assert(send4(c, hlb, 0x019Au, 2u, 0xABCD1234u) == 0u);
+    assert(send4(c, hlb, 0x0199u, 2u, 0u) == 0xABCD1234u);
+    assert(send4(c, hlb, 0x018Fu, 0xFFFFFFFFu, s2) == 2u);
+    assert(send4(c, hlb, 0x01A2u, 0xFFFFFFFFu, s2) == 2u);
+    assert(send4(c, hlb, 0x018Cu, 0xFFFFFFFFu, s1) == 0u);
+    assert(send4(c, hlb, 0x0188u, 0u, 0u) == 0u);
+    assert(send4(c, hlb, 0x01A0u, 0u, 18u) == 0u);
+    assert(send4(c, hlb, 0x01A1u, 0u, 0u) == 18u);
+    assert(send4(c, hlb, 0x0198u, 0u, out) == 0u);
+    assert((int32_t)mem_r32(c, out + 12u) - (int32_t)mem_r32(c, out + 4u) == 18);
+    assert(send4(c, hlb, 0x0197u, 1u, 0u) == 0u);
+    assert(send4(c, hlb, 0x018Eu, 0u, 0u) == 1u);
+    assert(send4(c, hlb, 0x019Eu, 1u, 0u) == 0u);
+    assert(send4(c, hlb, 0x019Fu, 0u, 0u) == 1u);
+    assert(send4(c, hlb, 0x0182u, 0u, 0u) == 2u);
+    assert(send4(c, hlb, 0x0184u, 0u, 0u) == 0u);
+    assert(send4(c, hlb, 0x018Bu, 0u, 0u) == 0u);
+    assert(send4(c, hlb, 0x0188u, 0u, 0u) == 0xFFFFFFFFu);
+
+    /* sorted strings */
+    uint32_t cw_sort[12] = { 0u, cls, 0u, 0x50010002u /* LBS_SORT */,
+                             20u, 40u, 160u, 120u, dlg, 403u, BASE_VA, 0u };
+    uint32_t hsort = call_u32(c, "CreateWindowExA", 12, cw_sort);
+    assert(send4(c, hsort, 0x0180u, 0u, s1) == 0u);
+    assert(send4(c, hsort, 0x0180u, 0u, s2) == 0u);
+    assert(send4(c, hsort, 0x0189u, 0u, out) == 5u);
+    assert(strcmp((const char *)(c->mem + out), "alpha") == 0);
+
+    /* owner-draw without LBS_HASSTRINGS stores lParam as item data */
+    uint32_t cw_od[12] = { 0u, cls, 0u, 0x50010010u /* LBS_OWNERDRAWFIXED */,
+                           20u, 40u, 160u, 120u, dlg, 404u, BASE_VA, 0u };
+    uint32_t hod = call_u32(c, "CreateWindowExA", 12, cw_od);
+    assert(send4(c, hod, 0x0180u, 0u, 0x11112222u) == 0u);
+    assert(send4(c, hod, 0x0180u, 0u, 0x33334444u) == 1u);
+    assert(send4(c, hod, 0x0199u, 1u, 0u) == 0x33334444u);
+    assert(send4(c, hod, 0x018Au, 0u, 0u) == 4u);
+    /* LB_SETSEL applies to multiple-selection list boxes */
+    uint32_t cw_ms[12] = { 0u, cls, 0u, 0x50010018u /* OWNERDRAWFIXED|MULTIPLESEL */,
+                           20u, 40u, 160u, 120u, dlg, 405u, BASE_VA, 0u };
+    uint32_t hms = call_u32(c, "CreateWindowExA", 12, cw_ms);
+    assert(send4(c, hms, 0x0180u, 0u, 0x11112222u) == 0u);
+    assert(send4(c, hms, 0x0180u, 0u, 0x33334444u) == 1u);
+    assert(send4(c, hms, 0x0185u, 1u, 1u) == 0u);
+    assert(send4(c, hms, 0x0187u, 1u, 0u) == 1u);
+    assert(send4(c, hms, 0x0187u, 0u, 0u) == 0u);
+    assert(send4(c, hms, 0x0190u, 0u, 0u) == 1u);
+
+    /* ComboDropWin created as WS_CHILD must invalidate the parent dialog when destroyed */
+    uint32_t nm = scratch + 0x500u;
+    strcpy((char *)(c->mem + nm), "ComboDropWin");
+    uint32_t cw_drop[12] = { 0u, nm, 0u, 0x50010001u /* WS_CHILD|WS_VISIBLE */,
+                             30u, 50u, 140u, 90u, dlg, 0u, BASE_VA, 0u };
+    uint32_t hdrop = call_u32(c, "CreateWindowExA", 12, cw_drop);
+    assert(hdrop != 0u && hdrop != dlg);
+    call_u32(c, "ValidateRect", 2, (uint32_t[]){ dlg, 0u });
+    drain_paints();
+    assert(!paint_pending(dlg));
+    uint32_t paints_before = g_paint_calls;
+    assert(call_u32(c, "DestroyWindow", 1, &hdrop) == 1u);
+    assert(g_paint_calls > paints_before);
+    /* Closing path validates the dialog before a queued paint would be read. */
+    call_u32(c, "ValidateRect", 2, (uint32_t[]){ dlg, 0u });
+    assert(!paint_pending(dlg));
+
+    call_u32(c, "DestroyWindow", 1, &dlg);
+}
+
 int main(void) {
     uint8_t *mem = calloc(1, 0x00500000u);
     assert(mem != NULL);
@@ -920,6 +1051,7 @@ int main(void) {
 
     test_common_control_classes(&cpu);
     test_combobox_and_dropdown(&cpu);
+    test_listbox_and_dropdown_invalidate(&cpu);
 
     free(mem);
     printf("DIALOG TEST PASSED\n");
