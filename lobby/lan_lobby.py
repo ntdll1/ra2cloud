@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-Local Mock Lobby HTTP Bridge + CnCNet/RA2OL UDP Tunnel Relay for RA2 iPad AOT testing.
+RA2 LAN Lobby HTTP Bridge + CnCNet/RA2OL UDP Tunnel Relay.
+
+Usage (from the repository root):
+  python3 lobby/lan_lobby.py --host 0.0.0.0
 
 Implements the exact ra2cloud single-port HTTP bridge contract:
   - GET  /                                -> built-in zero-dependency Web UI (light classic form)
@@ -39,16 +42,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 def _detect_fixture_dir():
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(os.path.dirname(here))
+    # Resolve relative to this file so the lobby works from any working directory.
+    here = os.path.dirname(os.path.realpath(__file__))
+    root = os.path.dirname(here)
     for c in (
-        os.path.join(here, "..", "fixtures"),
-        os.path.join(root, "ra2-ipad", "fixtures"),
         os.path.join(root, "aot", "fixtures"),
+        os.path.join(root, "ra2-ipad", "fixtures"),
         os.path.join(root, "fixtures"),
     ):
         c = os.path.normpath(c)
         if os.path.isdir(c):
+            # The parent directory includes skirmish presets and spawn_2p_sample.ini.
             return c
     return ""
 
@@ -178,7 +182,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         <div class="hint-box">
           <div><strong>How to Join</strong></div>
           <div>Connect all devices to the same local network. iPad: enter the lobby address in the game <code id="hintUrl">http://&lt;LAN_IP&gt;:16080</code>.</div>
-          <div>Windows: copy <code>ra2ol_win_client.ps1</code> to the game directory and run: <code id="hintPs1">powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server http://&lt;LAN_IP&gt;:16080</code></div>
+          <div>Windows: copy <code>game-client/ra2ol_win_client.ps1</code> to the game directory and run: <code id="hintPs1">powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server http://&lt;LAN_IP&gt;:16080</code></div>
+          <div>Host: start the lobby from the repository root with <code>python3 lobby/lan_lobby.py --host 0.0.0.0</code>.</div>
           <div>Players join the room automatically when they connect. The host then clicks "Start Match".</div>
         </div>
       </div>
@@ -2676,9 +2681,9 @@ def make_handler(state: LobbyState, tunnel):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="RA2Cloud local mock lobby (HTTP bridge + UDP tunnel + built-in Web UI). "
+        description="RA2 LAN Lobby (HTTP bridge + UDP tunnel + built-in Web UI). "
                     "Runs with zero arguments using sensible local defaults.",
-        epilog="Mock lobby for local testing only; do not run on a publicly reachable machine.")
+        epilog="Example: python3 lobby/lan_lobby.py --host 0.0.0.0. For local networks only; do not run on a publicly reachable machine.")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--http-port", type=int, default=16080)
     ap.add_argument("--udp-port", type=int, default=50000)
@@ -2688,7 +2693,7 @@ def main():
                          "LOCAL TESTING ONLY: do not run on a publicly reachable machine.")
     ap.add_argument("--token", default="")
     ap.add_argument("--fixture-dir", default=FIXTURE_DIR,
-                    help="optional preset directory (default: auto-detected bundled fixtures)")
+                    help="optional preset directory (default: bundled aot/fixtures, including aot/fixtures/skirmish)")
     ap.add_argument("--auto-enqueue", action="store_true")
     ap.add_argument("--spawn-ini", default="",
                     help="spawn.ini used for --auto-enqueue and for /api/enqueue requests without a "
@@ -2711,7 +2716,7 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.http_port), make_handler(state, tunnel))
     actual_port = srv.server_address[1]
     state.http_port = actual_port
-    print(f"Mock lobby listening on http://{args.host}:{actual_port} "
+    print(f"RA2 LAN Lobby listening on http://{args.host}:{actual_port} "
           f"(Web UI: http://{args.host}:{actual_port}/ ; "
           f"UDP tunnel: {udp_host}:{tunnel.port if tunnel.port else 'disabled'}; "
           f"default spawn.ini: {args.spawn_ini or os.path.join(args.fixture_dir, 'spawn_2p_sample.ini')})",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two consecutive matches against ONE long-lived mock_lobby_harness.py.
+"""Two consecutive matches against ONE long-lived lobby/lan_lobby.py.
 
 Starts a single mock lobby (HTTP + UDP tunnel on 50000), then runs run_match.py
 twice with --harness-url so both matches share the same lobby process, job
@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-HARNESS = HERE / "mock_lobby_harness.py"
+HARNESS = HERE.parent.parent / "lobby" / "lan_lobby.py"
 RUN_MATCH = HERE / "run_match.py"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

@@ -1,4 +1,4 @@
-/* Self-test for runtime/ra2_bridge_client.[ch] against mock_lobby_harness.py.
+/* Self-test for runtime/ra2_bridge_client.[ch] against lobby/lan_lobby.py.
  *
  * usage: test_bridge_client <port> <out_dir> [token] [normal|missing|empty]
  *   normal  (default) write a 2416-byte dummy stats.dmp, expect RA2_BRIDGE_OK

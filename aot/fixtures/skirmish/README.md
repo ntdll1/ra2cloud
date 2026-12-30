@@ -19,7 +19,7 @@
 用 mock 大厅投递（请求体是 spawn.ini 原文，只接受 POST）：
 
 ```sh
-python3 aot/tools/mock_lobby_harness.py --host 0.0.0.0 --http-port <port> \
+python3 lobby/lan_lobby.py --host 0.0.0.0 --http-port <port> \
   --udp-host 0.0.0.0 --udp-port 50000 --token "$RA2OL_API_TOKEN" \
   --fixture-dir aot/fixtures/skirmish --game-dir aot/fixtures/skirmish
 curl -X POST -H "Authorization: Bearer $RA2OL_API_TOKEN" \
