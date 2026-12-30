@@ -304,8 +304,8 @@ final class RA2GameViewController: UIViewController {
     @objc private func tapWaypoint()       { ra2_input_set_mode(RA2_INPUT_MODE_WAYPOINT, false) }
 
     @objc private func tapSell() {
-        ra2_input_key_event(UInt8(ascii: "X"), true, UInt32(UnicodeScalar("x").value))
-        ra2_input_key_event(UInt8(ascii: "X"), false, 0)
+        ra2_input_key_event(UInt8(ascii: "L"), true, UInt32(UnicodeScalar("l").value))
+        ra2_input_key_event(UInt8(ascii: "L"), false, 0)
     }
 
     @objc private func tapBridgeSettings() {
