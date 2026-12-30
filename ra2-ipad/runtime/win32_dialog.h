@@ -20,6 +20,12 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
 /* Returns true if hwnd is a dialog or child window managed by win32_dialog. */
 bool win32_dialog_is_managed_hwnd(uint32_t hwnd);
 
+/* True for an HWND that win32_dialog handed out and has since destroyed. */
+bool win32_dialog_is_dead_hwnd(uint32_t hwnd);
+
+/* Track guest WM_COMMAND notifications sent during a button click. */
+void win32_dialog_note_command(uint32_t target, uint32_t msg, uint32_t wp, uint32_t lp);
+
 /* Dispatch a message to a managed dialog/child HWND. */
 uint32_t win32_dialog_dispatch_msg(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 

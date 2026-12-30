@@ -2211,6 +2211,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "PostMessageA") == 0 || strcmp(sym, "PostMessageW") == 0) {
             uint32_t hwnd = arg(c, 1), msg = arg(c, 2), wp = arg(c, 3), lp = arg(c, 4);
+            win32_dialog_note_command(hwnd, msg, wp, lp);
             int ok = posted_push(hwnd ? hwnd : 0x00060001u, msg, wp, lp);
             stdcall_ret(c, 4, ok ? 1u : 0u);
             return;
@@ -2348,6 +2349,9 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                         (unsigned)msg, (unsigned)wp, (unsigned)lp, (unsigned)g_wndproc_va);
             if (msg && win32_dialog_is_managed_hwnd(hwnd)) {
                 c->eax = win32_dialog_dispatch_msg(c, hwnd, msg, wp, lp);
+            } else if (win32_dialog_is_dead_hwnd(hwnd)) {
+                /* Destroyed dialog/child HWND: drop rather than routing to main wndproc */
+                c->eax = 0u;
             } else if (g_wndproc_va && msg) {
                 c->eax = call_guest_wndproc(c, hwnd, msg, wp, lp);
             }

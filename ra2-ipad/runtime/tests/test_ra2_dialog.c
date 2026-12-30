@@ -19,13 +19,22 @@
 #define DLGPROC_VA   0x00401000u
 #define ENUMCB_VA    0x00401100u
 #define SUBPROC_VA   0x00401200u
+#define CHKPROC_VA   0x00401300u
 
+static uint32_t g_last_dlg_hwnd = 0;
 static int g_initdlg_calls = 0;
 static uint32_t g_initdlg_lparam = 0;
 static int g_cmd_calls = 0;
 static uint32_t g_last_cmd_wp = 0;
 static uint32_t g_last_cmd_lp = 0;
 static int g_destroy_calls = 0;
+static int g_ncdestroy_calls = 0;
+typedef struct { uint32_t hwnd; uint32_t msg; } dlog_t;
+static dlog_t g_dlog[16];
+static int g_dlog_n = 0;
+static void dlog_push(uint32_t h, uint32_t m) {
+    if (g_dlog_n < 16) { g_dlog[g_dlog_n].hwnd = h; g_dlog[g_dlog_n].msg = m; g_dlog_n++; }
+}
 static int g_enum_count = 0;
 static uint32_t g_enum_hwnds[16];
 static int g_subproc_calls = 0;
@@ -37,10 +46,11 @@ static void fake_dlgproc(CPU *c) {
     uint32_t msg  = mem_r32(c, c->esp + 8u);
     uint32_t wp   = mem_r32(c, c->esp + 12u);
     uint32_t lp   = mem_r32(c, c->esp + 16u);
-    (void)hwnd;
+    g_last_dlg_hwnd = hwnd;
     if (msg == 0x0110u /* WM_INITDIALOG */) { g_initdlg_calls++; g_initdlg_lparam = lp; }
     if (msg == 0x0111u /* WM_COMMAND */)    { g_cmd_calls++; g_last_cmd_wp = wp; g_last_cmd_lp = lp; }
-    if (msg == 0x0002u /* WM_DESTROY */)    { g_destroy_calls++; }
+    if (msg == 0x0002u /* WM_DESTROY */)    { g_destroy_calls++; dlog_push(hwnd, msg); }
+    if (msg == 0x0082u /* WM_NCDESTROY */)  { g_ncdestroy_calls++; dlog_push(hwnd, msg); }
     c->esp += 20u;
     c->eax = 1u;
     c->eip = ret;
@@ -64,6 +74,7 @@ static void fake_subproc(CPU *c) {
     uint32_t wp   = mem_r32(c, c->esp + 12u);
     uint32_t lp   = mem_r32(c, c->esp + 16u);
     g_subproc_calls++;
+    if (msg == 0x0002u || msg == 0x0082u) dlog_push(hwnd, msg);
     /* Forward to previous button proc via CallWindowProcA */
     push32(c, lp);
     push32(c, wp);
@@ -78,11 +89,38 @@ static void fake_subproc(CPU *c) {
     c->eip = ret;
 }
 
+/* Mimics game checkbox proc 0x6163a0: notifies the parent on press, then forwards. */
+static uint32_t g_chk_parent = 0;
+static int g_chk_swallow_down = 0;
+static void fake_chkproc(CPU *c) {
+    uint32_t ret  = mem_r32(c, c->esp);
+    uint32_t hwnd = mem_r32(c, c->esp + 4u);
+    uint32_t msg  = mem_r32(c, c->esp + 8u);
+    uint32_t wp   = mem_r32(c, c->esp + 12u);
+    uint32_t lp   = mem_r32(c, c->esp + 16u);
+    uint32_t res = 0u;
+    if (msg == 0x0201u) {
+        push32(c, hwnd); push32(c, 1670u); push32(c, 0x0111u); push32(c, g_chk_parent);
+        push32(c, 0xDEADBEEFu);
+        assert(win32_dialog_handle_user32(c, "SendMessageA", 0u));
+    }
+    if (!(msg == 0x0201u && g_chk_swallow_down)) {
+        push32(c, lp); push32(c, wp); push32(c, msg); push32(c, hwnd); push32(c, g_prev_btn_proc);
+        push32(c, 0xDEADBEEFu);
+        assert(win32_dialog_handle_user32(c, "CallWindowProcA", 0u));
+        res = c->eax;
+    }
+    c->esp += 20u;
+    c->eax = res;
+    c->eip = ret;
+}
+
 typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;
 const ra2_fn_entry_t ra2_fn_table[] = {
     { DLGPROC_VA, fake_dlgproc },
     { ENUMCB_VA,  fake_enumcb  },
     { SUBPROC_VA, fake_subproc },
+    { CHKPROC_VA, fake_chkproc },
 };
 const size_t ra2_fn_table_count = sizeof(ra2_fn_table) / sizeof(ra2_fn_table[0]);
 
@@ -274,14 +312,16 @@ int main(void) {
     /* Click inside button rect (400..500 DLU -> 600..750 px, 320..340 DLU -> 520..553 px) */
     uint32_t msg_va = SCRATCH_VA + 0x100u;
     mem_w32(&cpu, msg_va + 0u,  0x00060001u);
-    mem_w32(&cpu, msg_va + 4u,  0x0202u /* WM_LBUTTONUP */);
+    mem_w32(&cpu, msg_va + 4u,  0x0201u /* WM_LBUTTONDOWN */);
     mem_w32(&cpu, msg_va + 8u,  0u);
     mem_w32(&cpu, msg_va + 12u, (530u << 16) | 650u);
     mem_w32(&cpu, msg_va + 20u, 650u);
     mem_w32(&cpu, msg_va + 24u, 530u);
     uint32_t a_idm[2] = { hdlg, msg_va };
     assert(call_u32(&cpu, "IsDialogMessageA", 2, a_idm) == 1u);
-    assert(g_subproc_calls == 1);
+    mem_w32(&cpu, msg_va + 4u,  0x0202u /* WM_LBUTTONUP */);
+    assert(call_u32(&cpu, "IsDialogMessageA", 2, a_idm) == 1u);
+    assert(g_subproc_calls == 2);
     assert(g_cmd_calls == 1 && g_last_cmd_wp == 1670u);
 
     /* ESC via IsDialogMessageA -> WM_COMMAND(IDCANCEL=2) */
@@ -361,16 +401,50 @@ int main(void) {
         int32_t by = ((int32_t)mem_r32(&cpu, rva + 4u) + (int32_t)mem_r32(&cpu, rva + 12u)) / 2;
         uint32_t mva = SCRATCH_VA + 0x280u;
         mem_w32(&cpu, mva + 0u, 0x00060001u);
-        mem_w32(&cpu, mva + 4u, 0x0202u /* WM_LBUTTONUP */);
         mem_w32(&cpu, mva + 8u, 0u);
         mem_w32(&cpu, mva + 12u, ((uint32_t)(uint16_t)bx) | (((uint32_t)(uint16_t)by) << 16));
         mem_w32(&cpu, mva + 20u, (uint32_t)bx);
         mem_w32(&cpu, mva + 24u, (uint32_t)by);
-        g_last_cmd_wp = 0u; g_last_cmd_lp = 0u;
         uint32_t ida[2] = { h2, mva };
+        /* Stray WM_LBUTTONUP without prior press must NOT fire WM_COMMAND */
+        g_last_cmd_wp = 0u; g_last_cmd_lp = 0u;
+        mem_w32(&cpu, mva + 4u, 0x0202u /* WM_LBUTTONUP */);
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
+        assert(g_last_cmd_wp == 0u);
+        /* Proper WM_LBUTTONDOWN + WM_LBUTTONUP over same button fires WM_COMMAND & toggles check */
+        mem_w32(&cpu, mva + 4u, 0x0201u /* WM_LBUTTONDOWN */);
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
+        mem_w32(&cpu, mva + 4u, 0x0202u /* WM_LBUTTONUP */);
         assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
         assert(g_last_cmd_wp == 1670u && g_last_cmd_lp == hb2);
         assert(call_u32(&cpu, "SendMessageA", 4, gca) == 1u);
+
+        /* Press on the button, release outside it: no click, and the press is forgotten */
+        g_last_cmd_wp = 0u;
+        mem_w32(&cpu, mva + 4u, 0x0201u);
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
+        mem_w32(&cpu, mva + 20u, 5u); mem_w32(&cpu, mva + 24u, 300u);
+        mem_w32(&cpu, mva + 4u, 0x0202u);
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
+        mem_w32(&cpu, mva + 20u, (uint32_t)bx); mem_w32(&cpu, mva + 24u, (uint32_t)by);
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
+        assert(g_last_cmd_wp == 0u);
+
+        /* Checkbox subclass that notifies on press: exactly one WM_COMMAND per click */
+        uint32_t cka[3] = { hb2, (uint32_t)(-4), CHKPROC_VA };
+        g_prev_btn_proc = call_u32(&cpu, "SetWindowLongA", 3, cka);
+        g_chk_parent = h2;
+        for (int mode = 0; mode < 2; ++mode) {
+            g_chk_swallow_down = mode;
+            g_cmd_calls = 0;
+            mem_w32(&cpu, mva + 4u, 0x0201u);
+            assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
+            mem_w32(&cpu, mva + 4u, 0x0202u);
+            assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
+            assert(g_cmd_calls == 1 && g_last_cmd_lp == hb2);
+        }
+        cka[2] = g_prev_btn_proc;
+        call_u32(&cpu, "SetWindowLongA", 3, cka);
 
         uint32_t sta[4] = { h2, 7u, 250u, 0u };
         assert(call_u32(&cpu, "SetTimer", 4, sta) == 7u);
@@ -414,6 +488,117 @@ int main(void) {
         assert(g_cmd_calls == 1 && g_last_cmd_wp == 0x6d1u && g_last_cmd_lp != 0u);
         unsetenv("RA2_AUTO_DISMISS_SCORE");
         call_u32(&cpu, "DestroyWindow", 1, &hs2);
+    }
+
+
+    /* 9) ra2-aot review fixes: stacked dialogs, WM_NCDESTROY order, GetUpdateRect,
+     *    game capture preservation, destroyed-HWND drop, and 0x5d3490 auto-confirm */
+    {
+        /* (a) GetUpdateRect stays non-empty after WM_PAINT dequeue, and zeroes rect after ValidateRect */
+        uint32_t cd_a[5] = { BASE_VA, tmpl, 0x00060001u, DLGPROC_VA, 0u };
+        uint32_t hA = call_u32(&cpu, "CreateDialogIndirectParamA", 5, cd_a);
+        uint32_t swA[2] = { hA, 1u };
+        call_u32(&cpu, "ShowWindow", 2, swA);
+        uint32_t sh = 0, sm = 0, sw = 0, sl = 0;
+        assert(win32_dialog_poll_synthetic_msg(hA, 0u, 0u, true, &sh, &sm, &sw, &sl));
+        assert(sh == hA && sm == 0x000Fu /* WM_PAINT */);
+        /* Dequeueing WM_PAINT must NOT clear the update region before ValidateRect! */
+        uint32_t ur_va = SCRATCH_VA + 0x340u;
+        uint32_t ur_a[3] = { hA, ur_va, 0u };
+        assert(call_u32(&cpu, "GetUpdateRect", 3, ur_a) == 1u);
+        assert(mem_r32(&cpu, ur_va + 8u) == 800u && mem_r32(&cpu, ur_va + 12u) == 600u);
+        /* Second poll must NOT infinite-loop re-queuing WM_PAINT */
+        assert(!win32_dialog_poll_synthetic_msg(hA, 0u, 0u, true, &sh, &sm, &sw, &sl));
+        /* ValidateRect clears update region; GetUpdateRect now returns 0 AND zeroes output rect */
+        uint32_t val_a[2] = { hA, 0u };
+        call_u32(&cpu, "ValidateRect", 2, val_a);
+        assert(call_u32(&cpu, "GetUpdateRect", 3, ur_a) == 0u);
+        assert(mem_r32(&cpu, ur_va + 0u) == 0u && mem_r32(&cpu, ur_va + 4u) == 0u &&
+               mem_r32(&cpu, ur_va + 8u) == 0u && mem_r32(&cpu, ur_va + 12u) == 0u);
+
+        /* (b) Stacked dialogs: hB over hA -> IsDialogMessageA(hA) returns 0, IsDialogMessageA(hB) returns 1 */
+        uint32_t hB = call_u32(&cpu, "CreateDialogIndirectParamA", 5, cd_a);
+        uint32_t swB[2] = { hB, 1u };
+        call_u32(&cpu, "ShowWindow", 2, swB);
+        uint32_t mva = SCRATCH_VA + 0x380u;
+        mem_w32(&cpu, mva + 0u, 0x00060001u);
+        mem_w32(&cpu, mva + 4u, 0x0200u /* WM_MOUSEMOVE */);
+        mem_w32(&cpu, mva + 8u, 0u);
+        mem_w32(&cpu, mva + 12u, (100u << 16) | 100u);
+        mem_w32(&cpu, mva + 20u, 100u);
+        mem_w32(&cpu, mva + 24u, 100u);
+        uint32_t idA[2] = { hA, mva };
+        uint32_t idB[2] = { hB, mva };
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, idA) == 0u);
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, idB) == 1u);
+        uint32_t wfp[2] = { 100u, 100u };
+        assert(call_u32(&cpu, "WindowFromPoint", 2, wfp) == hB);
+        /* Raising hA flips the order even though hB sits in a later slot */
+        call_u32(&cpu, "BringWindowToTop", 1, &hA);
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, idB) == 0u);
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, idA) == 1u);
+        assert(call_u32(&cpu, "WindowFromPoint", 2, wfp) == hA);
+        call_u32(&cpu, "BringWindowToTop", 1, &hB);
+        /* Focus or capture left on the lower dialog does not pull input down */
+        call_u32(&cpu, "SetFocus", 1, &hA);
+        mem_w32(&cpu, mva + 4u, 0x0100u /* WM_KEYDOWN */);
+        mem_w32(&cpu, mva + 8u, 0x41u);
+        g_last_dlg_hwnd = 0u;
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, idB) == 1u);
+        assert(g_last_dlg_hwnd == hB);
+        call_u32(&cpu, "SetCapture", 1, &hA);
+        mem_w32(&cpu, mva + 4u, 0x0200u);
+        mem_w32(&cpu, mva + 8u, 0u);
+        g_last_dlg_hwnd = 0u;
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, idB) == 1u);
+        assert(g_last_dlg_hwnd == hB);
+        call_u32(&cpu, "ReleaseCapture", 0, NULL);
+
+        /* (c) Game SetCapture is NOT clobbered by button press */
+        uint32_t gdiB[2] = { hB, 1670u };
+        uint32_t btnB = call_u32(&cpu, "GetDlgItem", 2, gdiB);
+        uint32_t sc_a[1] = { hB };
+        call_u32(&cpu, "SetCapture", 1, sc_a);
+        uint32_t md_a[4] = { btnB, 0x0201u /* WM_LBUTTONDOWN */, 0u, (5u << 16) | 5u };
+        call_u32(&cpu, "SendMessageA", 4, md_a);
+        assert(call_u32(&cpu, "GetCapture", 0, NULL) == hB);
+        call_u32(&cpu, "ReleaseCapture", 0, NULL);
+
+        /* (d) Win32 destroy order: WM_DESTROY parent->child, then WM_NCDESTROY child->parent */
+        uint32_t swlB[3] = { btnB, (uint32_t)(-4), SUBPROC_VA };
+        g_prev_btn_proc = call_u32(&cpu, "SetWindowLongA", 3, swlB);
+        g_dlog_n = 0;
+        call_u32(&cpu, "DestroyWindow", 1, &hB);
+        assert(g_dlog_n == 4);
+        assert(g_dlog[0].hwnd == hB   && g_dlog[0].msg == 0x0002u /* WM_DESTROY parent */);
+        assert(g_dlog[1].hwnd == btnB && g_dlog[1].msg == 0x0002u /* WM_DESTROY child */);
+        assert(g_dlog[2].hwnd == btnB && g_dlog[2].msg == 0x0082u /* WM_NCDESTROY child */);
+        assert(g_dlog[3].hwnd == hB   && g_dlog[3].msg == 0x0082u /* WM_NCDESTROY parent */);
+
+        /* (e) SendMessageA to destroyed dialog HWND is handled & dropped (returns 0), not routed to main wndproc */
+        push32(&cpu, 0u); push32(&cpu, 0u); push32(&cpu, 0x000Fu); push32(&cpu, hB);
+        push32(&cpu, 0x11111111u);
+        assert(win32_dialog_handle_user32(&cpu, "SendMessageA", 0x00501000u));
+        assert(cpu.eax == 0u);
+        assert(win32_dialog_is_dead_hwnd(hB) && !win32_dialog_is_dead_hwnd(0x00060001u));
+        /* Lower dialog takes input again once the top one is gone */
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, idA) == 1u);
+
+        call_u32(&cpu, "DestroyWindow", 1, &hA);
+
+        /* (f) RA2_AUTO_DISMISS_SCORE=1 also auto-confirms 0x5d3490 message box (tmpl 0xce -> ctrl 0x5ae) */
+        uint32_t lp_ce = SCRATCH_VA + 0x3C0u;
+        mem_w16(&cpu, lp_ce, 0xCEu);
+        mem_w32(&cpu, lp_ce + 4u, 0u);
+        setenv("RA2_AUTO_DISMISS_SCORE", "1", 1);
+        g_cmd_calls = 0; g_last_cmd_wp = 0;
+        uint32_t cd_ce[5] = { BASE_VA, tmpl, 0x00060001u, DLGPROC_VA, lp_ce };
+        uint32_t hCE = call_u32(&cpu, "CreateDialogIndirectParamA", 5, cd_ce);
+        uint32_t swCE[2] = { hCE, 1u };
+        call_u32(&cpu, "ShowWindow", 2, swCE);
+        assert(g_cmd_calls == 1 && g_last_cmd_wp == 0x5AEu);
+        unsetenv("RA2_AUTO_DISMISS_SCORE");
+        call_u32(&cpu, "DestroyWindow", 1, &hCE);
     }
 
     free(mem);
