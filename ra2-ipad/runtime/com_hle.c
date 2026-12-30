@@ -194,6 +194,7 @@ typedef struct {
     uint32_t lock_offset;
     uint32_t lock_bytes1;
     uint32_t lock_bytes2;
+    uint32_t shadow_cap;
 } dsb_obj_t;
 static dsb_obj_t g_dsb_objs[MAX_DSB_OBJS];
 
@@ -432,7 +433,21 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
     if (mid == M_UNK_RELEASE) {
         uint32_t rc = (self && mem_r32(c, self + 12u) > 0) ? mem_r32(c, self + 12u) - 1u : 0u;
         if (self) mem_w32(c, self + 12u, rc);
-        if (self && mem_r32(c, self + 4u) == COM_TYPE_DSBUF) diag_dsb(c, "Release", obj_idx, rc);
+        if (self && mem_r32(c, self + 4u) == COM_TYPE_DSBUF) {
+            diag_dsb(c, "Release", obj_idx, rc);
+            /* The game recreates a channel's buffer whenever the format changes.
+             * Give the slot back, or the HAL pool (32 buffers) runs dry. */
+            if (rc == 0u && obj_idx < MAX_DSB_OBJS && g_dsb_objs[obj_idx].used) {
+                dsb_obj_t *b = &g_dsb_objs[obj_idx];
+                if (b->hal_handle >= 0) {
+                    ra2_audio_stop(b->hal_handle);
+                    ra2_audio_destroy_buffer(b->hal_handle);
+                }
+                b->hal_handle = -1;
+                b->used = 0;
+                mem_w32(c, self + 8u, MAX_DSB_OBJS); /* detach the dead object from the slot */
+            }
+        }
         stdcall_ret(c, 1, rc);
         return;
     }
@@ -789,7 +804,13 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
                     b->volume = 0;
                     b->pan = 0;
                     b->hal_handle = is_prim ? -1 : ra2_audio_create_buffer(&ad);
-                    b->shadow_va = win32_guest_alloc(c, ad.buffer_bytes, 1);
+                    b->lock_offset = b->lock_bytes1 = b->lock_bytes2 = 0;
+                    if (b->shadow_va && b->shadow_cap >= ad.buffer_bytes) {
+                        memset(c->mem + b->shadow_va, 0, ad.buffer_bytes);
+                    } else {
+                        b->shadow_va = win32_guest_alloc(c, ad.buffer_bytes, 1);
+                        b->shadow_cap = b->shadow_va ? ad.buffer_bytes : 0u;
+                    }
                     uint32_t obj_va = make_com_obj(c, g_vtbl_dsb, COM_TYPE_DSBUF, i);
                     diag_dsb(c, "Create", i, flags);
                     if (out_pp) mem_w32(c, out_pp, obj_va);

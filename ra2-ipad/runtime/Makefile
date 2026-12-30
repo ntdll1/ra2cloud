@@ -116,7 +116,9 @@ lib-test: softfloat
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_fatal
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_coro_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_coro_fatal
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_multirun.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_multirun
+	gcc $(LIB_TEST_CF) tests/test_ra2_dsound.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dsound
 	$(LIB_TEST_DIR)/test_ra2_aot_run
+	$(LIB_TEST_DIR)/test_ra2_dsound
 	$(LIB_TEST_DIR)/test_ra2_aot_fatal
 	$(LIB_TEST_DIR)/test_ra2_aot_coro_fatal
 	$(LIB_TEST_DIR)/test_ra2_aot_multirun
@@ -124,12 +126,14 @@ lib-test: softfloat
 lib-test-aarch64:
 	$(MAKE) ARCH=aarch64 SF_LIB=../third_party/softfloat-3e/build/Linux-AArch64-GCC/softfloat.a lib-test-a64-build
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_run_a64
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_dsound_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_fatal_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_coro_fatal_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_multirun_a64
 
 lib-test-a64-build:
 	mkdir -p $(LIB_TEST_DIR)
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_dsound.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dsound_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_run.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_run_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_fatal_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_coro_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_coro_fatal_a64
