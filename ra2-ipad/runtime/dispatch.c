@@ -254,6 +254,8 @@ static void ra2_dispatch_loop(CPU *c, uint32_t target_va, int is_jmp) {
         if (target_va == 0x1001dbf0u) { c->eip = pop32(c); return; }
         if (c->halted) { ra2_check_halted(c); return; }
         c->call_count++;
+        /* Guest code that runs long without an IAT call still sees a stop. */
+        if ((c->call_count & 0xFFu) == 0u) ra2_aot_check_stop();
 
         /* Synthetic IAT stub (from indirect call/jmp via cached [iat_slot]) */
         if (target_va >= 0x7F000000u && target_va < 0x7F010000u) {

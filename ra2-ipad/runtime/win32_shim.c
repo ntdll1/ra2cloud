@@ -688,6 +688,10 @@ static void diag_trace_api(CPU *c, const char *sym) {
 }
 
 static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
+    /* Guest busy waits and long loading stretches may only poll timers or do
+     * file I/O without reaching a yield point. Observe a stop request here
+     * without yielding, so guest scheduling is unchanged. */
+    ra2_aot_check_stop();
     c->iat_count++;
     if (ra2_log_mask & RA2_LOG_DIAG) diag_trace_api(c, sym);
     if (ra2_log_mask & (RA2_LOG_STATS | RA2_LOG_IAT)) record_api(dll, sym);

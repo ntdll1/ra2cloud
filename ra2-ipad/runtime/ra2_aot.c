@@ -46,9 +46,13 @@ int32_t ra2_aot_stop_code(void) {
     return (int32_t)atomic_load_explicit(&g_stop_code, memory_order_acquire);
 }
 
-void ra2_aot_request_stop(int32_t exit_code) {
+void ra2_aot_request_stop_async(int32_t exit_code) {
     atomic_store_explicit(&g_stop_code, (int)exit_code, memory_order_release);
     atomic_store_explicit(&g_stop_requested, 1, memory_order_release);
+}
+
+void ra2_aot_request_stop(int32_t exit_code) {
+    ra2_aot_request_stop_async(exit_code);
     ra2_input_post_quit(exit_code);
 }
 

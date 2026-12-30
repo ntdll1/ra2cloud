@@ -36,7 +36,7 @@
 - `command_line == NULL` 时默认 `gamemd-spawn.exe -SPAWN`。`g_exe_path` 为 `C:\HTRA2Game\gamemd-spawn.exe`。
 - 返回值：`>= 0` guest 退出码；`-1` 配置错误；`-2` 并发重入（已有一局在运行）；`-3` arena 映射失败；`-4` baked 加载失败；`-5` guest 致命错误。
 - 同一进程可以顺序多次调用 `ra2_aot_run()`。返回前回收 arena、句柄、套接字、协程栈和 HAL 音频缓冲，并清理 HAL 输入队列。连续 5 局验收：第 2–5 局堆在用量恒为 7,871,392 B，FD 恒为 3。
-- `ra2_aot_request_stop(exit_code)` 可从任意线程调用。停止标志在 PeekMessage/GetMessage、Sleep/Wait、Flip/Present 和 `switch_to_scheduler()` 恢复点检查。`ra2_aot_run()` 开始时会清除此前的停止请求。
+- `ra2_aot_request_stop(exit_code)` 可从任意线程调用。停止标志在 PeekMessage/GetMessage、Sleep/Wait、Flip/Present、`switch_to_scheduler()` 恢复点、每次 Win32 IAT 调用以及每 256 次 guest 分发时检查；后两处只检查标志，不让出线程。`ra2_aot_run()` 开始时会清除此前的停止请求。
 - guest 致命错误若发生在协程栈或调度器栈上，先切回宿主栈再返回 -5，进程不退出。
 - `uint32_t ra2_aot_peek_u32(uint32_t va)`：只读、无锁，读运行中 guest 的 32 位值；未运行时返回 0。`0xA8ED84` 是 `CurrentFrame`，用于算逻辑 fps。
 - **约定**：`ra2_aot_run()` 运行期间宿主不能调用 `ra2_video_set_present_callback`，否则会破坏库内回调串接，返回时还会被旧回调覆盖。
@@ -76,8 +76,8 @@ SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy qemu-aarch64 -L /usr/aarch64-linux-g
 - **结算时卡死（`a6d4fd1` 已修复，之前的版本都有）**：写统计数据时 `fn_006c7bb1` 调用测 CPU 主频的 `fn_005cafc0`。计时器频率报为 1 GHz，“纳秒差 × 100000”在差值达到 42.95 微秒后溢出 32 位，换算结果可能为 0，在 `0x5cb0d1` 触发整数除零。现象是没有 `stats.dmp`、进程不退出、占满一个核。2026-12-29 的 0-OOS 重跑中 aarch64（qemu）端出现；真机上是否遇到过**未验证**。修复：`dispatch.c` 让 `fn_005cafc0` 固定返回 2000；静态分析显示该值只用于统计和显示。回归测试：`make -C ra2-ipad/runtime cpu-speed-test [ARCH=aarch64] LIFTED_LIB=<libra2_lifted.a>`。
 - 整数除零（`103b32a`）：以前只设置 `halted` 和退出码 `0xC0000094`，表现为静默卡死。现在 `ra2_divide_by_zero` 打印 `[DIV0]` 日志（eip 是最近一次调度入口或返回地址）并以致命错误结束；旧的预编译 lifted 库在下一次进入运行时时同样处理。回归测试 `runtime/tests/test_ra2_div_zero.c`。
 - `CopyFileA` 在 IAT 中但未实现，调用会走未实现 IAT 的致命错误（-5）。没有 `MoveFile*`。
-- 网络握手等待期间不响应停止请求：`ra2_aot_run()` 5 秒内不返回，薄壳以 142 退出。未修复。`win32_shim.c` 中没有阻塞的 wsock 循环，游戏用 `WSAAsyncSelect`，`PeekMessageA` 已检查停止，所以只改 wsock 很可能无效，真正卡住的位置**未验证**。复现：`python3 ra2-ipad/tools/test_handshake_stop.py --runner <路径>`（aarch64 加 `--arch aarch64`，`--dump-after` 抓调用栈），只用模拟 runner 跑过。
-- SIGALRM 处理器调用 `ra2_aot_request_stop()`，后者会锁 HAL 输入互斥锁，不是严格异步信号安全的；理论上可能死锁，未观察到。
+- 网络握手等待期间不响应停止请求：此前 `ra2_aot_run()` 5 秒内不返回，薄壳以 142 退出。静态排查：握手等待循环 `0x684370`（超时固定 600 tick，约 9.6 秒）每轮经 `0x54f000` 和 `0x48d080` 调用 `PeekMessageA`，本身会检查停止；但首个 UDP 包是加载进度包，在场景加载 3% 时（`0x687594`）就发出，两次进度更新之间的加载代码不经过让出点。因此停止请求可能落在加载阶段，这一点**未验证**。现在每次 Win32 IAT 调用和每 256 次 guest 分发都会检查停止标志，单测 `runtime/tests/test_ra2_stop_poll.c`。复现：`python3 ra2-ipad/tools/test_handshake_stop.py --runner <路径>`（aarch64 加 `--arch aarch64`，`--dump-after` 抓调用栈），尚未用真实 runner 跑过。
+- SIGALRM 处理器现在调用 `ra2_aot_request_stop_async()`，只设置原子标志，不再锁 HAL 输入互斥锁。
 - 薄壳的 `g_sig_cpu` 库化后没有赋值，SIGSEGV 诊断中的 eip/esp 显示为 0。
 - 包含 `ra2_log.h` 等头文件之前要先 `#define _GNU_SOURCE`。
 - `--max-seconds` 长跑：修复前有一次 360 秒未自行退出，之后同版本重跑正常，未稳定复现。恢复点停止检查和 5 秒兜底加入后，没有重跑 360 秒长测，**未验证**。
