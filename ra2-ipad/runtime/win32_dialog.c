@@ -21,11 +21,15 @@
 #define RA2_DEF_CTLPROC_SENTINEL  0x7DF00003u
 
 /* Win32 constants */
+#define W32_WS_POPUP              0x80000000u
+#define W32_WS_CHILD              0x40000000u
 #define W32_WS_VISIBLE            0x10000000u
 #define W32_WS_DISABLED           0x08000000u
 #define W32_WS_TABSTOP            0x00010000u
 #define W32_DS_SETFONT            0x00000040u
+#define W32_CW_USEDEFAULT         ((int32_t)0x80000000u)
 
+#define W32_WM_CREATE             0x0001u
 #define W32_WM_DESTROY            0x0002u
 #define W32_WM_SETFOCUS           0x0007u
 #define W32_WM_KILLFOCUS          0x0008u
@@ -35,6 +39,7 @@
 #define W32_WM_PAINT              0x000Fu
 #define W32_WM_ERASEBKGND         0x0014u
 #define W32_WM_SHOWWINDOW         0x0018u
+#define W32_WM_NCCREATE           0x0081u
 #define W32_WM_NCDESTROY          0x0082u
 #define W32_WM_NCHITTEST          0x0084u
 #define W32_WM_CAPTURECHANGED     0x0215u
@@ -55,6 +60,45 @@
 #define W32_WM_RBUTTONUP          0x0205u
 #define W32_BM_GETCHECK           0x00F0u
 #define W32_BM_SETCHECK           0x00F1u
+
+/* ComboBox styles and messages */
+#define W32_CBS_OWNERDRAWFIXED    0x0010u
+#define W32_CBS_OWNERDRAWVARIABLE 0x0020u
+#define W32_CBS_SORT              0x0100u
+#define W32_CBS_HASSTRINGS        0x0200u
+#define W32_CB_ERR                0xFFFFFFFFu
+#define W32_CB_ERRSPACE           0xFFFFFFFEu
+#define W32_CB_GETEDITSEL         0x0140u
+#define W32_CB_LIMITTEXT          0x0141u
+#define W32_CB_SETEDITSEL         0x0142u
+#define W32_CB_ADDSTRING          0x0143u
+#define W32_CB_DELETESTRING       0x0144u
+#define W32_CB_DIR                0x0145u
+#define W32_CB_GETCOUNT           0x0146u
+#define W32_CB_GETCURSEL          0x0147u
+#define W32_CB_GETLBTEXT          0x0148u
+#define W32_CB_GETLBTEXTLEN       0x0149u
+#define W32_CB_INSERTSTRING       0x014Au
+#define W32_CB_RESETCONTENT       0x014Bu
+#define W32_CB_FINDSTRING         0x014Cu
+#define W32_CB_SELECTSTRING       0x014Du
+#define W32_CB_SETCURSEL          0x014Eu
+#define W32_CB_SHOWDROPDOWN       0x014Fu
+#define W32_CB_GETITEMDATA        0x0150u
+#define W32_CB_SETITEMDATA        0x0151u
+#define W32_CB_GETDROPPEDCONTROLRECT 0x0152u
+#define W32_CB_SETITEMHEIGHT      0x0153u
+#define W32_CB_GETITEMHEIGHT      0x0154u
+#define W32_CB_SETEXTENDEDUI      0x0155u
+#define W32_CB_GETEXTENDEDUI      0x0156u
+#define W32_CB_GETDROPPEDSTATE    0x0157u
+#define W32_CB_FINDSTRINGEXACT    0x0158u
+#define W32_CB_GETTOPINDEX        0x015Bu
+#define W32_CB_SETTOPINDEX        0x015Cu
+#define W32_CB_GETDROPPEDWIDTH    0x015Fu
+#define W32_CB_SETDROPPEDWIDTH    0x0160u
+#define RA2_CB_MAX_ITEMS          4096u
+#define RA2_CB_DEFAULT_ITEM_H     16
 
 #define W32_VK_RETURN             0x0Du
 #define W32_VK_ESCAPE             0x1Bu
@@ -85,8 +129,27 @@
 #define W32_SWP_HIDEWINDOW        0x0080u
 
 typedef struct {
+    char    *text;
+    uint32_t data;
+} ra2_cb_item_t;
+
+typedef struct {
+    ra2_cb_item_t *items;
+    uint32_t       count;
+    uint32_t       cap;
+    int32_t        cur_sel;
+    int32_t        item_height;
+    int32_t        sel_height;
+    int32_t        dropped_width;
+    uint32_t       top_index;
+    bool           dropped;
+    bool           extended_ui;
+} ra2_cb_state_t;
+
+typedef struct {
     bool     used;
     bool     is_dialog;
+    bool     is_popup;
     bool     visible;
     bool     enabled;
     bool     destroying;
@@ -107,6 +170,7 @@ typedef struct {
     uint32_t msg_result;
     uint32_t check_state;
     int32_t  tb_min, tb_max, tb_pos; /* msctls_trackbar32 */
+    ra2_cb_state_t *cb;              /* ComboBox item storage */
     int32_t  x, y, w, h; /* screen coordinates */
     char     class_name[64];
     char     text[256];
@@ -187,7 +251,20 @@ static uint32_t call_guest_stdcall2(CPU *c, uint32_t fn_va, uint32_t a1, uint32_
     return c->eax;
 }
 
+static void cb_free(ra2_win_t *w) {
+    if (!w || !w->cb) return;
+    for (uint32_t i = 0; i < w->cb->count; ++i) {
+        free(w->cb->items[i].text);
+    }
+    free(w->cb->items);
+    free(w->cb);
+    w->cb = NULL;
+}
+
 void win32_dialog_reset(void) {
+    for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+        if (g_wins[i].used) cb_free(&g_wins[i]);
+    }
     memset(g_wins, 0, sizeof(g_wins));
     memset(g_timers, 0, sizeof(g_timers));
     memset(g_classes, 0, sizeof(g_classes));
@@ -397,19 +474,25 @@ static void atom_to_class(uint16_t ord, char *out, size_t cap) {
     snprintf(out, cap, "%s", name);
 }
 
-/* GetClassNameA reports the registered spelling of a class, not the spelling in
- * the dialog template. The game compares these names case-sensitively. */
-static void set_class_name(ra2_win_t *w, const char *name) {
+static const char *find_known_control_class(const char *name) {
     static const char *const known[] = {
         "Button", "Edit", "Static", "ListBox", "ScrollBar", "ComboBox",
         "msctls_trackbar32", "msctls_progress32", "msctls_hotkey32",
         "msctls_updown32", "msctls_statusbar32", "SysListView32",
         "SysTreeView32", "SysTabControl32", "SysHeader32", "tooltips_class32",
     };
-    const char *canon = name;
+    if (!name || !name[0]) return NULL;
     for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
-        if (strcasecmp(known[i], name) == 0) { canon = known[i]; break; }
+        if (strcasecmp(known[i], name) == 0) return known[i];
     }
+    return NULL;
+}
+
+/* GetClassNameA reports the registered spelling of a class, not the spelling in
+ * the dialog template. The game compares these names case-sensitively. */
+static void set_class_name(ra2_win_t *w, const char *name) {
+    const char *known_canon = find_known_control_class(name);
+    const char *canon = known_canon ? known_canon : name;
     if (canon == name) {
         for (uint32_t i = 0; i < RA2_MAX_CLASSES; ++i) {
             if (g_classes[i].used && strcasecmp(g_classes[i].name, name) == 0) {
@@ -451,6 +534,279 @@ static bool trackbar_msg(ra2_win_t *w, uint32_t msg, uint32_t lp, uint32_t *ret)
     return true;
 }
 
+static bool cb_has_strings(const ra2_win_t *w) {
+    return ((w->style & (W32_CBS_OWNERDRAWFIXED | W32_CBS_OWNERDRAWVARIABLE)) == 0u) ||
+           ((w->style & W32_CBS_HASSTRINGS) != 0u);
+}
+
+static ra2_cb_state_t *cb_ensure(ra2_win_t *w) {
+    if (w->cb) return w->cb;
+    ra2_cb_state_t *cb = (ra2_cb_state_t *)calloc(1, sizeof(*cb));
+    if (!cb) return NULL;
+    cb->cur_sel     = -1;
+    cb->item_height = RA2_CB_DEFAULT_ITEM_H;
+    cb->sel_height  = RA2_CB_DEFAULT_ITEM_H;
+    w->cb = cb;
+    return cb;
+}
+
+static bool cb_reserve(ra2_cb_state_t *cb, uint32_t need) {
+    if (need > RA2_CB_MAX_ITEMS) return false;
+    if (need <= cb->cap) return true;
+    uint32_t ncap = cb->cap ? cb->cap * 2u : 16u;
+    while (ncap < need) ncap *= 2u;
+    if (ncap > RA2_CB_MAX_ITEMS) ncap = RA2_CB_MAX_ITEMS;
+    ra2_cb_item_t *ni = (ra2_cb_item_t *)realloc(cb->items, (size_t)ncap * sizeof(*ni));
+    if (!ni) return false;
+    cb->items = ni;
+    cb->cap   = ncap;
+    return true;
+}
+
+static uint32_t cb_find_item(const CPU *c, const ra2_win_t *w, uint32_t start_after, uint32_t lp, bool exact) {
+    const ra2_cb_state_t *cb = w->cb;
+    if (!cb || cb->count == 0u) return W32_CB_ERR;
+    uint32_t start = ((int32_t)start_after < 0 || start_after + 1u >= cb->count) ? 0u : (start_after + 1u);
+    if (cb_has_strings(w)) {
+        const char *needle = lp ? (const char *)(c->mem + lp) : "";
+        size_t nlen = strlen(needle);
+        for (uint32_t k = 0; k < cb->count; ++k) {
+            uint32_t idx = (start + k) % cb->count;
+            const char *hay = cb->items[idx].text ? cb->items[idx].text : "";
+            if (exact ? (strcasecmp(hay, needle) == 0) : (strncasecmp(hay, needle, nlen) == 0)) {
+                return idx;
+            }
+        }
+    } else {
+        for (uint32_t k = 0; k < cb->count; ++k) {
+            uint32_t idx = (start + k) % cb->count;
+            if (cb->items[idx].data == lp) return idx;
+        }
+    }
+    return W32_CB_ERR;
+}
+
+static uint32_t cb_insert_at(const CPU *c, ra2_win_t *w, uint32_t idx, uint32_t lp) {
+    ra2_cb_state_t *cb = cb_ensure(w);
+    if (!cb || !cb_reserve(cb, cb->count + 1u)) return W32_CB_ERRSPACE;
+    bool has_str = cb_has_strings(w);
+    char *copy = NULL;
+    if (has_str) {
+        const char *s = lp ? (const char *)(c->mem + lp) : "";
+        size_t len = strlen(s);
+        copy = (char *)malloc(len + 1u);
+        if (!copy) return W32_CB_ERRSPACE;
+        memcpy(copy, s, len + 1u);
+    }
+    if (idx < cb->count) {
+        memmove(&cb->items[idx + 1u], &cb->items[idx], (size_t)(cb->count - idx) * sizeof(ra2_cb_item_t));
+    }
+    cb->items[idx].text = copy;
+    cb->items[idx].data = has_str ? 0u : lp;
+    cb->count++;
+    if (cb->cur_sel >= (int32_t)idx) cb->cur_sel++;
+    return idx;
+}
+
+static bool combobox_msg(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp, uint32_t lp, uint32_t *ret) {
+    ra2_cb_state_t *cb = w->cb;
+    switch (msg) {
+    case W32_CB_GETEDITSEL:
+        if (wp) mem_w32(c, wp, 0u);
+        if (lp) mem_w32(c, lp, 0u);
+        *ret = 0u;
+        return true;
+    case W32_CB_LIMITTEXT:
+    case W32_CB_SETEDITSEL:
+        *ret = 1u;
+        return true;
+    case W32_CB_DIR:
+        *ret = W32_CB_ERR;
+        return true;
+    case W32_CB_ADDSTRING: {
+        cb = cb_ensure(w);
+        if (!cb) { *ret = W32_CB_ERRSPACE; return true; }
+        uint32_t idx = cb->count;
+        if ((w->style & W32_CBS_SORT) != 0u && cb_has_strings(w)) {
+            const char *s = lp ? (const char *)(c->mem + lp) : "";
+            for (uint32_t i = 0; i < cb->count; ++i) {
+                const char *cur = cb->items[i].text ? cb->items[i].text : "";
+                if (strcasecmp(cur, s) > 0) { idx = i; break; }
+            }
+        }
+        *ret = cb_insert_at(c, w, idx, lp);
+        return true;
+    }
+    case W32_CB_INSERTSTRING: {
+        cb = cb_ensure(w);
+        if (!cb) { *ret = W32_CB_ERRSPACE; return true; }
+        int32_t pos = (int32_t)wp;
+        uint32_t idx;
+        if (pos == -1 || pos == (int32_t)cb->count) idx = cb->count;
+        else if (pos >= 0 && (uint32_t)pos < cb->count) idx = (uint32_t)pos;
+        else { *ret = W32_CB_ERR; return true; }
+        *ret = cb_insert_at(c, w, idx, lp);
+        return true;
+    }
+    case W32_CB_DELETESTRING:
+        if (!cb || wp >= cb->count) { *ret = W32_CB_ERR; return true; }
+        free(cb->items[wp].text);
+        if (wp + 1u < cb->count) {
+            memmove(&cb->items[wp], &cb->items[wp + 1u], (size_t)(cb->count - wp - 1u) * sizeof(ra2_cb_item_t));
+        }
+        cb->count--;
+        if (cb->cur_sel == (int32_t)wp) {
+            cb->cur_sel = -1;
+            w->text[0] = '\0';
+        } else if (cb->cur_sel > (int32_t)wp) {
+            cb->cur_sel--;
+        }
+        if (cb->top_index > 0u && cb->top_index >= cb->count) {
+            cb->top_index = cb->count ? (cb->count - 1u) : 0u;
+        }
+        *ret = cb->count;
+        return true;
+    case W32_CB_RESETCONTENT:
+        if (cb) {
+            for (uint32_t i = 0; i < cb->count; ++i) free(cb->items[i].text);
+            cb->count     = 0u;
+            cb->cur_sel   = -1;
+            cb->top_index = 0u;
+        }
+        w->text[0] = '\0';
+        *ret = 0u;
+        return true;
+    case W32_CB_GETCOUNT:
+        *ret = cb ? cb->count : 0u;
+        return true;
+    case W32_CB_GETCURSEL:
+        *ret = cb ? (uint32_t)cb->cur_sel : W32_CB_ERR;
+        return true;
+    case W32_CB_SETCURSEL: {
+        int32_t idx = (int32_t)wp;
+        if (idx == -1) {
+            if (cb) cb->cur_sel = -1;
+            w->text[0] = '\0';
+            *ret = W32_CB_ERR;
+            return true;
+        }
+        if (!cb || idx < 0 || (uint32_t)idx >= cb->count) { *ret = W32_CB_ERR; return true; }
+        cb->cur_sel = idx;
+        if (cb_has_strings(w)) {
+            snprintf(w->text, sizeof(w->text), "%s", cb->items[idx].text ? cb->items[idx].text : "");
+        }
+        *ret = (uint32_t)idx;
+        return true;
+    }
+    case W32_CB_GETLBTEXT:
+        if (!cb || wp >= cb->count) { *ret = W32_CB_ERR; return true; }
+        if (cb_has_strings(w)) {
+            const char *s = cb->items[wp].text ? cb->items[wp].text : "";
+            size_t len = strlen(s);
+            if (lp) memcpy(c->mem + lp, s, len + 1u);
+            *ret = (uint32_t)len;
+        } else {
+            if (lp) mem_w32(c, lp, cb->items[wp].data);
+            *ret = 4u;
+        }
+        return true;
+    case W32_CB_GETLBTEXTLEN:
+        if (!cb || wp >= cb->count) { *ret = W32_CB_ERR; return true; }
+        if (cb_has_strings(w)) {
+            const char *s = cb->items[wp].text ? cb->items[wp].text : "";
+            *ret = (uint32_t)strlen(s);
+        } else {
+            *ret = 4u;
+        }
+        return true;
+    case W32_CB_GETITEMDATA:
+        if (!cb || wp >= cb->count) { *ret = W32_CB_ERR; return true; }
+        *ret = cb->items[wp].data;
+        return true;
+    case W32_CB_SETITEMDATA:
+        if (!cb || wp >= cb->count) { *ret = W32_CB_ERR; return true; }
+        cb->items[wp].data = lp;
+        *ret = 0u;
+        return true;
+    case W32_CB_FINDSTRING:
+        *ret = cb_find_item(c, w, wp, lp, false);
+        return true;
+    case W32_CB_FINDSTRINGEXACT:
+        *ret = cb_find_item(c, w, wp, lp, true);
+        return true;
+    case W32_CB_SELECTSTRING: {
+        uint32_t idx = cb_find_item(c, w, wp, lp, false);
+        if (idx != W32_CB_ERR && cb) {
+            cb->cur_sel = (int32_t)idx;
+            if (cb_has_strings(w)) {
+                snprintf(w->text, sizeof(w->text), "%s", cb->items[idx].text ? cb->items[idx].text : "");
+            }
+        }
+        *ret = idx;
+        return true;
+    }
+    case W32_CB_SHOWDROPDOWN:
+        cb = cb_ensure(w);
+        if (cb) cb->dropped = (wp != 0u);
+        *ret = 1u;
+        return true;
+    case W32_CB_GETDROPPEDSTATE:
+        *ret = (cb && cb->dropped) ? 1u : 0u;
+        return true;
+    case W32_CB_GETDROPPEDCONTROLRECT:
+        if (lp) {
+            mem_w32(c, lp +  0u, (uint32_t)w->x);
+            mem_w32(c, lp +  4u, (uint32_t)w->y);
+            mem_w32(c, lp +  8u, (uint32_t)(w->x + w->w));
+            mem_w32(c, lp + 12u, (uint32_t)(w->y + w->h));
+        }
+        *ret = 1u;
+        return true;
+    case W32_CB_SETITEMHEIGHT: {
+        int32_t h = (int32_t)lp;
+        if (h <= 0) { *ret = W32_CB_ERR; return true; }
+        cb = cb_ensure(w);
+        if (!cb) { *ret = W32_CB_ERR; return true; }
+        if ((int32_t)wp == -1) cb->sel_height = h;
+        else cb->item_height = h;
+        *ret = 0u;
+        return true;
+    }
+    case W32_CB_GETITEMHEIGHT:
+        if ((int32_t)wp == -1) *ret = cb ? (uint32_t)cb->sel_height : (uint32_t)RA2_CB_DEFAULT_ITEM_H;
+        else *ret = cb ? (uint32_t)cb->item_height : (uint32_t)RA2_CB_DEFAULT_ITEM_H;
+        return true;
+    case W32_CB_SETEXTENDEDUI:
+        cb = cb_ensure(w);
+        if (cb) cb->extended_ui = (wp != 0u);
+        *ret = 0u;
+        return true;
+    case W32_CB_GETEXTENDEDUI:
+        *ret = (cb && cb->extended_ui) ? 1u : 0u;
+        return true;
+    case W32_CB_GETTOPINDEX:
+        *ret = cb ? cb->top_index : 0u;
+        return true;
+    case W32_CB_SETTOPINDEX:
+        if (!cb || wp >= cb->count) { *ret = W32_CB_ERR; return true; }
+        cb->top_index = wp;
+        *ret = 0u;
+        return true;
+    case W32_CB_GETDROPPEDWIDTH:
+        *ret = (cb && cb->dropped_width > 0) ? (uint32_t)cb->dropped_width : (uint32_t)w->w;
+        return true;
+    case W32_CB_SETDROPPEDWIDTH:
+        if ((int32_t)wp <= 0) { *ret = W32_CB_ERR; return true; }
+        cb = cb_ensure(w);
+        if (!cb) { *ret = W32_CB_ERR; return true; }
+        cb->dropped_width = (int32_t)wp;
+        *ret = (uint32_t)cb->dropped_width;
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* ---- Default Window / Dialog Message Dispatch --------------------------- */
 
 static uint32_t def_window_proc(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp, uint32_t lp) {
@@ -474,11 +830,17 @@ static uint32_t def_window_proc(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp,
     if (msg == W32_WM_GETTEXTLENGTH) {
         return (uint32_t)strlen(w->text);
     }
+    if (msg == W32_WM_NCCREATE) return 1u;
+    if (msg == W32_WM_CREATE) return 0u;
     if (msg == W32_WM_NCHITTEST) return W32_HTCLIENT;
     if (msg == W32_WM_ERASEBKGND) return 1u;
     if (msg >= 0x0400u && msg <= 0x0408u && strcmp(w->class_name, "msctls_trackbar32") == 0) {
         uint32_t r;
         if (trackbar_msg(w, msg, lp, &r)) return r;
+    }
+    if (msg >= 0x0140u && msg <= 0x0160u && strcmp(w->class_name, "ComboBox") == 0) {
+        uint32_t r;
+        if (combobox_msg(c, w, msg, wp, lp, &r)) return r;
     }
     if (msg == W32_BM_GETCHECK) return w->check_state;
     if (msg == W32_BM_SETCHECK) { w->check_state = wp; return 0u; }
@@ -731,6 +1093,7 @@ static void send_wm_ncdestroy_postorder(CPU *c, uint32_t hwnd) {
     if (g_pressed_btn_hwnd == hwnd) g_pressed_btn_hwnd = 0u;
     if (g_click_hwnd == hwnd)       { g_click_hwnd = 0u; g_click_notified = false; }
     if (g_active_hwnd == hwnd)      g_active_hwnd      = RA2_MAIN_HWND;
+    cb_free(w);
     w->used = false;
     if (g_active_win_count > 0u) g_active_win_count--;
 }
@@ -751,6 +1114,23 @@ static ra2_win_t *hit_test_child(uint32_t parent_hwnd, int32_t sx, int32_t sy, b
         if (sx >= w->x && sx < w->x + w->w && sy >= w->y && sy < w->y + w->h) {
             best = w;
         }
+    }
+    return best;
+}
+
+static ra2_win_t *hit_test_popup(int32_t sx, int32_t sy, bool skip_disabled) {
+    ra2_win_t *best = NULL;
+    for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+        ra2_win_t *w = &g_wins[i];
+        if (!w->used || !w->is_popup || !w->visible || w->destroying) continue;
+        if (skip_disabled && !w->enabled) continue;
+        if (sx >= w->x && sx < w->x + w->w && sy >= w->y && sy < w->y + w->h) {
+            if (!best || w->z_order >= best->z_order) best = w;
+        }
+    }
+    if (best) {
+        ra2_win_t *child = hit_test_child(best->hwnd, sx, sy, skip_disabled);
+        if (child) return child;
     }
     return best;
 }
@@ -887,31 +1267,78 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         return true;
     }
     if (strcmp(sym, "CreateWindowExA") == 0) {
-        uint32_t parent = d_arg(c, 9);
-        if (!parent) return false; /* Main window stays 0x00060001u in win32_shim.c */
+        uint32_t ex_style = d_arg(c, 1), cls_va = d_arg(c, 2), txt_va = d_arg(c, 3);
+        uint32_t style    = d_arg(c, 4);
+        int32_t  rx       = (int32_t)d_arg(c, 5), ry = (int32_t)d_arg(c, 6);
+        int32_t  rw       = (int32_t)d_arg(c, 7), rh = (int32_t)d_arg(c, 8);
+        uint32_t parent   = d_arg(c, 9), menu_id = d_arg(c, 10);
+        uint32_t hinst    = d_arg(c, 11), lp_param = d_arg(c, 12);
+        const char *cls_name = "Static";
+        if (cls_va >= 0x10000u) {
+            cls_name = (const char *)(c->mem + cls_va);
+        } else if (cls_va >= 0xC002u && cls_va < 0xC002u + RA2_MAX_CLASSES &&
+                   g_classes[cls_va - 0xC002u].used) {
+            cls_name = g_classes[cls_va - 0xC002u].name;
+        }
+        uint32_t reg_wp = lookup_registered_class(cls_name);
+        if (!parent && !reg_wp && !find_known_control_class(cls_name)) {
+            return false; /* Main window stays 0x00060001u in win32_shim.c */
+        }
         ra2_win_t *w = alloc_win();
         if (!w) { d_stdcall_ret(c, 12, 0u); return true; }
-        uint32_t cls_va = d_arg(c, 2), txt_va = d_arg(c, 3);
-        w->ex_style = d_arg(c, 1);
-        w->style    = d_arg(c, 4);
-        w->visible  = (w->style & W32_WS_VISIBLE) != 0u;
-        w->enabled  = (w->style & W32_WS_DISABLED) == 0u;
-        int32_t rx  = (int32_t)d_arg(c, 5), ry = (int32_t)d_arg(c, 6);
-        w->w        = (int32_t)d_arg(c, 7);
-        w->h        = (int32_t)d_arg(c, 8);
+        if (rx == W32_CW_USEDEFAULT) rx = 0;
+        if (ry == W32_CW_USEDEFAULT) ry = 0;
+        if (rw == W32_CW_USEDEFAULT) rw = 0;
+        if (rh == W32_CW_USEDEFAULT) rh = 0;
+        w->ex_style = ex_style;
+        w->style    = style;
+        w->visible  = (style & W32_WS_VISIBLE) != 0u;
+        w->enabled  = (style & W32_WS_DISABLED) == 0u;
+        w->w        = rw;
+        w->h        = rh;
         w->parent   = parent;
-        w->ctrl_id  = d_arg(c, 10);
-        ra2_win_t *p = find_win(parent);
-        w->x        = (p ? p->x : 0) + rx;
-        w->y        = (p ? p->y : 0) + ry;
-        if (cls_va >= 0x10000u) set_class_name(w, (const char *)(c->mem + cls_va));
-        else snprintf(w->class_name, sizeof(w->class_name), "Static");
+        w->ctrl_id  = menu_id;
+        bool is_child = ((style & W32_WS_CHILD) != 0u) && parent != 0u;
+        w->is_popup   = !is_child;
+        if (is_child) {
+            ra2_win_t *p = find_win(parent);
+            w->x = (p ? p->x : 0) + rx;
+            w->y = (p ? p->y : 0) + ry;
+        } else {
+            w->x = rx;
+            w->y = ry;
+            if (w->visible) w->z_order = g_next_z++;
+        }
+        set_class_name(w, cls_name);
         if (txt_va) snprintf(w->text, sizeof(w->text), "%s", (const char *)(c->mem + txt_va));
-        uint32_t reg_wp = lookup_registered_class(w->class_name);
         if (reg_wp) w->wndproc = reg_wp;
         else w->wndproc = (strcmp(w->class_name, "Button") == 0)
                         ? RA2_DEF_BTNPROC_SENTINEL : RA2_DEF_CTLPROC_SENTINEL;
-        d_stdcall_ret(c, 12, w->hwnd);
+        uint32_t hwnd = w->hwnd;
+        d_stdcall_ret(c, 12, hwnd);
+        if (reg_wp) {
+            uint32_t cs_va = c->esp - 48u;
+            c->esp = cs_va;
+            mem_w32(c, cs_va +  0u, lp_param);
+            mem_w32(c, cs_va +  4u, hinst);
+            mem_w32(c, cs_va +  8u, menu_id);
+            mem_w32(c, cs_va + 12u, parent);
+            mem_w32(c, cs_va + 16u, (uint32_t)rh);
+            mem_w32(c, cs_va + 20u, (uint32_t)rw);
+            mem_w32(c, cs_va + 24u, (uint32_t)ry);
+            mem_w32(c, cs_va + 28u, (uint32_t)rx);
+            mem_w32(c, cs_va + 32u, style);
+            mem_w32(c, cs_va + 36u, txt_va);
+            mem_w32(c, cs_va + 40u, cls_va);
+            mem_w32(c, cs_va + 44u, ex_style);
+            (void)win32_dialog_dispatch_msg(c, hwnd, W32_WM_NCCREATE, 0u, cs_va);
+            uint32_t cr = win32_dialog_dispatch_msg(c, hwnd, W32_WM_CREATE, 0u, cs_va);
+            c->esp = cs_va + 48u;
+            if (cr == 0xFFFFFFFFu) {
+                destroy_win_recursive(c, hwnd);
+                g_ret_val = 0u;
+            }
+        }
         return true;
     }
     if (strcmp(sym, "DestroyWindow") == 0) {
@@ -931,7 +1358,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         w->visible = show;
         if (show) {
             w->style |= W32_WS_VISIBLE;
-            if (is_dlg && !prev) w->z_order = g_next_z++;
+            if ((is_dlg || w->is_popup) && !prev) w->z_order = g_next_z++;
             g_active_hwnd = hwnd;
             mark_win_dirty(w, NULL);
             for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
@@ -1143,7 +1570,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         if (w) {
             int32_t nx = (int32_t)d_arg(c, 2), ny = (int32_t)d_arg(c, 3);
             int32_t nw = (int32_t)d_arg(c, 4), nh = (int32_t)d_arg(c, 5);
-            ra2_win_t *p = find_win(w->parent);
+            ra2_win_t *p = w->is_popup ? NULL : find_win(w->parent);
             int32_t new_sx = (p ? p->x : 0) + nx;
             int32_t new_sy = (p ? p->y : 0) + ny;
             int32_t dx = new_sx - w->x, dy = new_sy - w->y;
@@ -1164,7 +1591,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         if (w) {
             uint32_t flags = d_arg(c, 7);
             if (!(flags & W32_SWP_NOMOVE)) {
-                ra2_win_t *p = find_win(w->parent);
+                ra2_win_t *p = w->is_popup ? NULL : find_win(w->parent);
                 int32_t nsx = (p ? p->x : 0) + (int32_t)d_arg(c, 3);
                 int32_t nsy = (p ? p->y : 0) + (int32_t)d_arg(c, 4);
                 int32_t dx = nsx - w->x, dy = nsy - w->y;
@@ -1178,8 +1605,9 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
                 w->h = (int32_t)d_arg(c, 6);
             }
             if (flags & W32_SWP_SHOWWINDOW) {
-                if (w->is_dialog && !w->visible) w->z_order = g_next_z++;
+                if ((w->is_dialog || w->is_popup) && !w->visible) w->z_order = g_next_z++;
                 w->visible = true;  w->style |=  W32_WS_VISIBLE;
+                mark_win_dirty(w, NULL);
             }
             if (flags & W32_SWP_HIDEWINDOW) { w->visible = false; w->style &= ~W32_WS_VISIBLE; }
         }
@@ -1255,7 +1683,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         if (hwnd) {
             g_active_hwnd = hwnd;
             ra2_win_t *fw = find_win(hwnd);
-            if (fw && fw->is_dialog) fw->z_order = g_next_z++;
+            if (fw && (fw->is_dialog || fw->is_popup)) fw->z_order = g_next_z++;
         }
         d_stdcall_ret(c, 1, 1u);
         return true;
@@ -1281,15 +1709,20 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
     if (strcmp(sym, "WindowFromPoint") == 0) {
         int32_t sx = (int32_t)d_arg(c, 1), sy = (int32_t)d_arg(c, 2);
         uint32_t res = RA2_MAIN_HWND;
-        ra2_win_t *top = NULL;
-        for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
-            ra2_win_t *d = &g_wins[i];
-            if (!d->used || !d->is_dialog || !d->visible || d->destroying) continue;
-            if (!top || d->z_order >= top->z_order) top = d;
-        }
-        if (top) {
-            ra2_win_t *hit = hit_test_child(top->hwnd, sx, sy, false);
-            res = hit ? hit->hwnd : top->hwnd;
+        ra2_win_t *pop = hit_test_popup(sx, sy, false);
+        if (pop) {
+            res = pop->hwnd;
+        } else {
+            ra2_win_t *top = NULL;
+            for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                ra2_win_t *d = &g_wins[i];
+                if (!d->used || !d->is_dialog || !d->visible || d->destroying) continue;
+                if (!top || d->z_order >= top->z_order) top = d;
+            }
+            if (top) {
+                ra2_win_t *hit = hit_test_child(top->hwnd, sx, sy, false);
+                res = hit ? hit->hwnd : top->hwnd;
+            }
         }
         d_stdcall_ret(c, 2, res);
         return true;
@@ -1463,6 +1896,139 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         d_stdcall_ret(c, 2, found);
         return true;
     }
+    if (strcmp(sym, "IsDlgButtonChecked") == 0) {
+        uint32_t parent = d_arg(c, 1), id = d_arg(c, 2);
+        uint32_t child = 0u;
+        for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+            if (g_wins[i].used && g_wins[i].parent == parent && g_wins[i].ctrl_id == id) {
+                child = g_wins[i].hwnd;
+                break;
+            }
+        }
+        d_stdcall_ret(c, 2, 0u);
+        if (child) g_ret_val = win32_dialog_dispatch_msg(c, child, W32_BM_GETCHECK, 0u, 0u);
+        return true;
+    }
+    if (strcmp(sym, "CheckDlgButton") == 0) {
+        uint32_t parent = d_arg(c, 1), id = d_arg(c, 2), chk = d_arg(c, 3);
+        uint32_t child = 0u;
+        for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+            if (g_wins[i].used && g_wins[i].parent == parent && g_wins[i].ctrl_id == id) {
+                child = g_wins[i].hwnd;
+                break;
+            }
+        }
+        d_stdcall_ret(c, 3, child ? 1u : 0u);
+        if (child) (void)win32_dialog_dispatch_msg(c, child, W32_BM_SETCHECK, chk, 0u);
+        return true;
+    }
+    if (strcmp(sym, "SetActiveWindow") == 0) {
+        uint32_t nh = d_arg(c, 1), prev = g_active_hwnd;
+        if (nh) {
+            g_active_hwnd = nh;
+            ra2_win_t *fw = find_win(nh);
+            if (fw && (fw->is_dialog || fw->is_popup)) fw->z_order = g_next_z++;
+        }
+        d_stdcall_ret(c, 1, prev);
+        return true;
+    }
+    if (strcmp(sym, "RedrawWindow") == 0) {
+        uint32_t hwnd = d_arg(c, 1), r_va = d_arg(c, 2), flags = d_arg(c, 4);
+        int32_t r4[4];
+        const int32_t *rp = NULL;
+        if (r_va) {
+            r4[0] = (int32_t)mem_r32(c, r_va);      r4[1] = (int32_t)mem_r32(c, r_va + 4u);
+            r4[2] = (int32_t)mem_r32(c, r_va + 8u); r4[3] = (int32_t)mem_r32(c, r_va + 12u);
+            rp = r4;
+        }
+        ra2_win_t *w = hwnd ? find_win(hwnd) : NULL;
+        if (hwnd == 0u) {
+            for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                if (g_wins[i].used && g_wins[i].visible) mark_win_dirty(&g_wins[i], rp);
+            }
+        } else if (w) {
+            mark_win_dirty(w, rp);
+        }
+        d_stdcall_ret(c, 4, 1u);
+        if (w && w->visible && (flags & 0x0300u /* RDW_UPDATENOW | RDW_ERASENOW */)) {
+            w->paint_queued = false;
+            if (flags & 0x0204u /* RDW_ERASENOW | RDW_ERASE */) {
+                win32_dialog_dispatch_msg(c, hwnd, W32_WM_ERASEBKGND, 0u, 0u);
+            }
+            if (flags & 0x0100u /* RDW_UPDATENOW */) {
+                win32_dialog_dispatch_msg(c, hwnd, W32_WM_PAINT, 0u, 0u);
+                ra2_win_t *w2 = find_win(hwnd);
+                if (w2 && !w2->paint_queued) w2->dirty = false;
+            }
+        }
+        return true;
+    }
+    if (strcmp(sym, "LockWindowUpdate") == 0) {
+        d_stdcall_ret(c, 1, 1u);
+        return true;
+    }
+    if (strcmp(sym, "GetSysColor") == 0) {
+        d_stdcall_ret(c, 1, 0u);
+        return true;
+    }
+    if (strcmp(sym, "GetDC") == 0) {
+        d_stdcall_ret(c, 1, 0x00070001u);
+        return true;
+    }
+    if (strcmp(sym, "ReleaseDC") == 0) {
+        d_stdcall_ret(c, 2, 1u);
+        return true;
+    }
+    if (strcmp(sym, "BeginPaint") == 0) {
+        uint32_t hwnd = d_arg(c, 1), ps_va = d_arg(c, 2);
+        ra2_win_t *w = find_win(hwnd);
+        if (ps_va) {
+            memset(c->mem + ps_va, 0, 64u);
+            mem_w32(c, ps_va +  0u, 0x00070001u); /* hdc */
+            mem_w32(c, ps_va +  4u, 0u);          /* fErase */
+            if (w) {
+                mem_w32(c, ps_va +  8u, (uint32_t)(w->dirty ? w->inv_l : 0));
+                mem_w32(c, ps_va + 12u, (uint32_t)(w->dirty ? w->inv_t : 0));
+                mem_w32(c, ps_va + 16u, (uint32_t)(w->dirty ? w->inv_r : w->w));
+                mem_w32(c, ps_va + 20u, (uint32_t)(w->dirty ? w->inv_b : w->h));
+            }
+        }
+        if (w) { w->dirty = false; w->paint_queued = false; }
+        d_stdcall_ret(c, 2, 0x00070001u);
+        return true;
+    }
+    if (strcmp(sym, "EndPaint") == 0) {
+        d_stdcall_ret(c, 2, 1u);
+        return true;
+    }
+    if (strcmp(sym, "AdjustWindowRect") == 0) {
+        d_stdcall_ret(c, 3, 1u);
+        return true;
+    }
+    if (strcmp(sym, "AdjustWindowRectEx") == 0) {
+        d_stdcall_ret(c, 4, 1u);
+        return true;
+    }
+    if (strcmp(sym, "GetNextDlgTabItem") == 0) {
+        uint32_t hdlg = d_arg(c, 1), hctl = d_arg(c, 2), prev = d_arg(c, 3);
+        uint32_t tabs[RA2_MAX_WINS];
+        uint32_t n = 0u;
+        int cur = -1;
+        for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+            ra2_win_t *w = &g_wins[i];
+            if (!w->used || w->parent != hdlg || !w->visible || !w->enabled) continue;
+            if ((w->style & W32_WS_TABSTOP) == 0u) continue;
+            if (w->hwnd == hctl) cur = (int)n;
+            tabs[n++] = w->hwnd;
+        }
+        uint32_t res = 0u;
+        if (n > 0u) {
+            if (cur < 0) res = prev ? tabs[n - 1u] : tabs[0];
+            else res = prev ? tabs[(cur + (int)n - 1) % (int)n] : tabs[(cur + 1) % (int)n];
+        }
+        d_stdcall_ret(c, 3, res);
+        return true;
+    }
     if (strcmp(sym, "TranslateAcceleratorA") == 0) {
         d_stdcall_ret(c, 3, 0u);
         return true;
@@ -1497,7 +2063,8 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
                     target = hit_test_child(hdlg, ptx, pty, true);
                 }
             } else {
-                target = hit_test_child(hdlg, ptx, pty, true);
+                target = hit_test_popup(ptx, pty, true);
+                if (!target) target = hit_test_child(hdlg, ptx, pty, true);
             }
             if (!target) target = dlg;
             int32_t lx = ptx - target->x;

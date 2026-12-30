@@ -20,6 +20,7 @@
 #define ENUMCB_VA    0x00401100u
 #define SUBPROC_VA   0x00401200u
 #define CHKPROC_VA   0x00401300u
+#define DROPPROC_VA  0x00401400u
 
 static uint32_t g_last_dlg_hwnd = 0;
 static int g_initdlg_calls = 0;
@@ -115,12 +116,42 @@ static void fake_chkproc(CPU *c) {
     c->eip = ret;
 }
 
+static int g_drop_nccreate = 0;
+static int g_drop_create = 0;
+static uint32_t g_drop_create_param = 0;
+static int g_drop_create_fail = 0;
+static int g_drop_lbuttondown = 0;
+static int g_drop_destroy = 0;
+static int g_drop_ncdestroy = 0;
+
+static void fake_dropproc(CPU *c) {
+    uint32_t ret  = mem_r32(c, c->esp);
+    uint32_t hwnd = mem_r32(c, c->esp + 4u);
+    uint32_t msg  = mem_r32(c, c->esp + 8u);
+    uint32_t wp   = mem_r32(c, c->esp + 12u);
+    uint32_t lp   = mem_r32(c, c->esp + 16u);
+    (void)hwnd; (void)wp;
+    uint32_t res = 0u;
+    if (msg == 0x0081u /* WM_NCCREATE */) { g_drop_nccreate++; res = 1u; }
+    else if (msg == 0x0001u /* WM_CREATE */) {
+        g_drop_create++;
+        if (lp) g_drop_create_param = mem_r32(c, lp);
+        res = g_drop_create_fail ? 0xFFFFFFFFu : 0u;
+    } else if (msg == 0x0201u /* WM_LBUTTONDOWN */) { g_drop_lbuttondown++; res = 0u; }
+    else if (msg == 0x0002u /* WM_DESTROY */) { g_drop_destroy++; res = 0u; }
+    else if (msg == 0x0082u /* WM_NCDESTROY */) { g_drop_ncdestroy++; res = 0u; }
+    c->esp += 20u;
+    c->eax = res;
+    c->eip = ret;
+}
+
 typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;
 const ra2_fn_entry_t ra2_fn_table[] = {
-    { DLGPROC_VA, fake_dlgproc },
-    { ENUMCB_VA,  fake_enumcb  },
-    { SUBPROC_VA, fake_subproc },
-    { CHKPROC_VA, fake_chkproc },
+    { DLGPROC_VA,  fake_dlgproc  },
+    { ENUMCB_VA,   fake_enumcb   },
+    { SUBPROC_VA,  fake_subproc  },
+    { CHKPROC_VA,  fake_chkproc  },
+    { DROPPROC_VA, fake_dropproc },
 };
 const size_t ra2_fn_table_count = sizeof(ra2_fn_table) / sizeof(ra2_fn_table[0]);
 
@@ -301,6 +332,226 @@ static void test_common_control_classes(CPU *c) {
     call_u32(c, "GetClassNameA", 3, gc2);
     assert(strcmp((const char *)(c->mem + buf + 0x100u), "msctls_trackbar32") == 0);
     assert(send4(c, h2, 0x0402u, 0u, 0u) == 100u);
+    /* TBM_SETRANGEMIN / TBM_SETRANGEMAX / clamping */
+    send4(c, h2, 0x0407u /* TBM_SETRANGEMIN */, 1u, 10u);
+    send4(c, h2, 0x0408u /* TBM_SETRANGEMAX */, 1u, 20u);
+    assert(send4(c, h2, 0x0400u /* TBM_GETPOS */, 0u, 0u) == 10u);
+    send4(c, h2, 0x0405u /* TBM_SETPOS */, 1u, 15u);
+    assert(send4(c, h2, 0x0400u, 0u, 0u) == 15u);
+    send4(c, h2, 0x0405u, 1u, 5u);
+    assert(send4(c, h2, 0x0400u, 0u, 0u) == 10u);
+    send4(c, h2, 0x0405u, 1u, 99u);
+    assert(send4(c, h2, 0x0400u, 0u, 0u) == 20u);
+    call_u32(c, "DestroyWindow", 1, &dlg);
+}
+
+static void test_combobox_and_dropdown(CPU *c) {
+    uint32_t scratch = SCRATCH_VA + 0x2000u;
+    uint32_t cls_cb = scratch + 0x00u;
+    uint32_t s1     = scratch + 0x40u;
+    uint32_t s2     = scratch + 0x80u;
+    uint32_t s3     = scratch + 0xC0u;
+    uint32_t s4     = scratch + 0x100u;
+    uint32_t out    = scratch + 0x140u;
+    strcpy((char *)(c->mem + cls_cb), "COMBOBOX");
+    strcpy((char *)(c->mem + s1), "800x600");
+    strcpy((char *)(c->mem + s2), "1024x768");
+    strcpy((char *)(c->mem + s3), "640x480");
+    strcpy((char *)(c->mem + s4), "1024");
+
+    /* Create a host dialog to test ComboBox + ComboDropWin popup interaction */
+    uint32_t t = scratch + 0x200u;
+    memset(c->mem + t, 0, 0x200);
+    mem_w32(c, t, 0x40000000u);
+    mem_w16(c, t + 8u, 1u);
+    mem_w16(c, t + 14u, 400u); mem_w16(c, t + 16u, 300u);
+    uint32_t p = (t + 24u + 3u) & ~3u;
+    mem_w32(c, p, 0x50010003u /* WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX */);
+    mem_w16(c, p + 8u, 10u); mem_w16(c, p + 10u, 10u);
+    mem_w16(c, p + 12u, 80u); mem_w16(c, p + 14u, 20u);
+    mem_w16(c, p + 16u, 301u);
+    p = write_u16_str(c, p + 18u, "Button");
+    p = write_u16_str(c, p, "Opt1");
+    mem_w16(c, p, 0u);
+
+    uint32_t cd[5] = { BASE_VA, t, 0x00060001u, DLGPROC_VA, 0u };
+    uint32_t dlg = call_u32(c, "CreateDialogIndirectParamA", 5, cd);
+    assert(dlg != 0u);
+    uint32_t swd[2] = { dlg, 1u };
+    call_u32(c, "ShowWindow", 2, swd);
+
+    /* 1) Unsorted ComboBox item storage */
+    uint32_t cw[12] = { 0u, cls_cb, 0u, 0x50010003u /* WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST */,
+                        20u, 40u, 160u, 24u, dlg, 302u, BASE_VA, 0u };
+    uint32_t hcb = call_u32(c, "CreateWindowExA", 12, cw);
+    assert(hcb != 0u && hcb != 0x00060001u);
+
+    /* Empty defaults: nonzero item height (prevents DIV0), CB_ERR for cursel/delete/get */
+    assert(send4(c, hcb, 0x0146u /* CB_GETCOUNT */, 0u, 0u) == 0u);
+    assert(send4(c, hcb, 0x0147u /* CB_GETCURSEL */, 0u, 0u) == 0xFFFFFFFFu);
+    assert(send4(c, hcb, 0x0154u /* CB_GETITEMHEIGHT */, 0u, 0u) > 0u);
+    assert(send4(c, hcb, 0x0154u /* CB_GETITEMHEIGHT */, 0xFFFFFFFFu, 0u) > 0u);
+    assert(send4(c, hcb, 0x0153u /* CB_SETITEMHEIGHT */, 0u, 0u) == 0xFFFFFFFFu);
+    assert(send4(c, hcb, 0x0154u /* CB_GETITEMHEIGHT */, 0u, 0u) > 0u);
+    assert(send4(c, hcb, 0x0144u /* CB_DELETESTRING */, 0u, 0u) == 0xFFFFFFFFu);
+    assert(send4(c, hcb, 0x0149u /* CB_GETLBTEXTLEN */, 0u, 0u) == 0xFFFFFFFFu);
+    assert(send4(c, hcb, 0x0150u /* CB_GETITEMDATA */, 0u, 0u) == 0xFFFFFFFFu);
+    assert(send4(c, hcb, 0x0157u /* CB_GETDROPPEDSTATE */, 0u, 0u) == 0u);
+
+    /* Add / insert / read / item data */
+    assert(send4(c, hcb, 0x0143u /* CB_ADDSTRING */, 0u, s1) == 0u);
+    assert(send4(c, hcb, 0x0143u /* CB_ADDSTRING */, 0u, s2) == 1u);
+    assert(send4(c, hcb, 0x014Au /* CB_INSERTSTRING */, 0u, s3) == 0u); /* [640x480, 800x600, 1024x768] */
+    assert(send4(c, hcb, 0x014Au /* CB_INSERTSTRING */, 99u, s1) == 0xFFFFFFFFu);
+    assert(send4(c, hcb, 0x0146u /* CB_GETCOUNT */, 0u, 0u) == 3u);
+    assert(send4(c, hcb, 0x0149u /* CB_GETLBTEXTLEN */, 2u, 0u) == 8u);
+    assert(send4(c, hcb, 0x0148u /* CB_GETLBTEXT */, 2u, out) == 8u);
+    assert(strcmp((const char *)(c->mem + out), "1024x768") == 0);
+    assert(send4(c, hcb, 0x0151u /* CB_SETITEMDATA */, 1u, 0xCAFEBABEu) == 0u);
+    assert(send4(c, hcb, 0x0150u /* CB_GETITEMDATA */, 1u, 0u) == 0xCAFEBABEu);
+
+    /* Selection, WM_GETTEXT sync, FindString / FindStringExact / SelectString */
+    assert(send4(c, hcb, 0x014Eu /* CB_SETCURSEL */, 1u, 0u) == 1u);
+    assert(send4(c, hcb, 0x0147u /* CB_GETCURSEL */, 0u, 0u) == 1u);
+    assert(send4(c, hcb, 0x000Du /* WM_GETTEXT */, 64u, out) == 7u);
+    assert(strcmp((const char *)(c->mem + out), "800x600") == 0);
+    assert(send4(c, hcb, 0x014Cu /* CB_FINDSTRING */, 0xFFFFFFFFu, s4) == 2u);
+    assert(send4(c, hcb, 0x0158u /* CB_FINDSTRINGEXACT */, 0xFFFFFFFFu, s4) == 0xFFFFFFFFu);
+    assert(send4(c, hcb, 0x0158u /* CB_FINDSTRINGEXACT */, 0xFFFFFFFFu, s2) == 2u);
+    assert(send4(c, hcb, 0x014Du /* CB_SELECTSTRING */, 0xFFFFFFFFu, s4) == 2u);
+    assert(send4(c, hcb, 0x0147u /* CB_GETCURSEL */, 0u, 0u) == 2u);
+    assert(send4(c, hcb, 0x000Du /* WM_GETTEXT */, 64u, out) == 8u);
+    assert(strcmp((const char *)(c->mem + out), "1024x768") == 0);
+
+    /* Dropdown state, rect, height, extended UI, top index, dropped width */
+    assert(send4(c, hcb, 0x014Fu /* CB_SHOWDROPDOWN */, 1u, 0u) == 1u);
+    assert(send4(c, hcb, 0x0157u /* CB_GETDROPPEDSTATE */, 0u, 0u) == 1u);
+    assert(send4(c, hcb, 0x014Fu /* CB_SHOWDROPDOWN */, 0u, 0u) == 1u);
+    assert(send4(c, hcb, 0x0157u /* CB_GETDROPPEDSTATE */, 0u, 0u) == 0u);
+    assert(send4(c, hcb, 0x0152u /* CB_GETDROPPEDCONTROLRECT */, 0u, out) == 1u);
+    assert((int32_t)mem_r32(c, out + 8u) - (int32_t)mem_r32(c, out + 0u) == 160);
+    assert(send4(c, hcb, 0x0153u /* CB_SETITEMHEIGHT */, 0u, 18u) == 0u);
+    assert(send4(c, hcb, 0x0154u /* CB_GETITEMHEIGHT */, 0u, 0u) == 18u);
+    assert(send4(c, hcb, 0x0155u /* CB_SETEXTENDEDUI */, 1u, 0u) == 0u);
+    assert(send4(c, hcb, 0x0156u /* CB_GETEXTENDEDUI */, 0u, 0u) == 1u);
+    assert(send4(c, hcb, 0x015Cu /* CB_SETTOPINDEX */, 1u, 0u) == 0u);
+    assert(send4(c, hcb, 0x015Bu /* CB_GETTOPINDEX */, 0u, 0u) == 1u);
+    assert(send4(c, hcb, 0x0160u /* CB_SETDROPPEDWIDTH */, 220u, 0u) == 220u);
+    assert(send4(c, hcb, 0x015Fu /* CB_GETDROPPEDWIDTH */, 0u, 0u) == 220u);
+
+    /* Delete adjusts cursel; deleting all items terminates cleanly */
+    assert(send4(c, hcb, 0x0144u /* CB_DELETESTRING */, 0u, 0u) == 2u); /* cursel 2 -> 1 */
+    assert(send4(c, hcb, 0x0147u /* CB_GETCURSEL */, 0u, 0u) == 1u);
+    assert(send4(c, hcb, 0x0150u /* CB_GETITEMDATA */, 0u, 0u) == 0xCAFEBABEu);
+    uint32_t del_guard = 0u;
+    while (send4(c, hcb, 0x0144u /* CB_DELETESTRING */, 0u, 0u) != 0xFFFFFFFFu) {
+        assert(++del_guard < 16u);
+    }
+    assert(send4(c, hcb, 0x0146u /* CB_GETCOUNT */, 0u, 0u) == 0u);
+    assert(send4(c, hcb, 0x0147u /* CB_GETCURSEL */, 0u, 0u) == 0xFFFFFFFFu);
+
+    /* ResetContent */
+    assert(send4(c, hcb, 0x0143u, 0u, s1) == 0u);
+    assert(send4(c, hcb, 0x014Eu, 0u, 0u) == 0u);
+    assert(send4(c, hcb, 0x014Bu /* CB_RESETCONTENT */, 0u, 0u) == 0u);
+    assert(send4(c, hcb, 0x0146u, 0u, 0u) == 0u);
+    assert(send4(c, hcb, 0x0147u, 0u, 0u) == 0xFFFFFFFFu);
+
+    /* 2) Owner-drawn ComboBox without CBS_HASSTRINGS stores opaque 32-bit lParam safely */
+    uint32_t cw_od[12] = { 0u, cls_cb, 0u, 0x50000013u /* WS_CHILD|WS_VISIBLE|CBS_OWNERDRAWFIXED|CBS_DROPDOWNLIST */,
+                           20u, 80u, 160u, 24u, dlg, 303u, BASE_VA, 0u };
+    uint32_t hod = call_u32(c, "CreateWindowExA", 12, cw_od);
+    assert(hod != 0u);
+    assert(send4(c, hod, 0x0143u, 0u, 42u) == 0u); /* small integer, NOT a string pointer */
+    assert(send4(c, hod, 0x0149u, 0u, 0u) == 4u);
+    assert(send4(c, hod, 0x0148u, 0u, out) == 4u);
+    assert(mem_r32(c, out) == 42u);
+    assert(send4(c, hod, 0x0150u, 0u, 0u) == 42u);
+
+    /* 3) ComboDropWin top-level WS_POPUP with parent==0: must NOT return main window 0x00060001 */
+    uint32_t wc_va = scratch + 0x440u, nm_va = scratch + 0x480u;
+    strcpy((char *)(c->mem + nm_va), "ComboDropWin");
+    mem_w32(c, wc_va + 4u, DROPPROC_VA);
+    mem_w32(c, wc_va + 36u, nm_va);
+    push32(c, wc_va);
+    push32(c, 0x11111111u);
+    assert(win32_dialog_handle_user32(c, "RegisterClassA", 0x00501000u));
+    uint32_t drop_atom = c->eax;
+    assert(drop_atom >= 0xC002u);
+
+    g_drop_nccreate = g_drop_create = g_drop_lbuttondown = g_drop_destroy = g_drop_ncdestroy = 0;
+    g_drop_create_param = 0u;
+    g_drop_create_fail = 0;
+    uint32_t cw_drop[12] = { 0x00000008u /* WS_EX_TOPMOST */, nm_va, 0u,
+                             0x90000000u /* WS_POPUP|WS_VISIBLE */,
+                             120u, 140u, 160u, 96u, 0u /* parent == NULL */, 0u, BASE_VA, 0x13572468u };
+    uint32_t hdrop = call_u32(c, "CreateWindowExA", 12, cw_drop);
+    assert(hdrop != 0u && hdrop != 0x00060001u);
+    assert(win32_dialog_is_managed_hwnd(hdrop));
+    assert(g_drop_nccreate == 1 && g_drop_create == 1 && g_drop_create_param == 0x13572468u);
+
+    /* Popup uses screen coordinates directly and receives WindowFromPoint + IsDialogMessageA clicks */
+    uint32_t r_drop[2] = { hdrop, out };
+    call_u32(c, "GetWindowRect", 2, r_drop);
+    assert(mem_r32(c, out + 0u) == 120u && mem_r32(c, out + 4u) == 140u &&
+           mem_r32(c, out + 8u) == 280u && mem_r32(c, out + 12u) == 236u);
+    uint32_t wfp_a[2] = { 150u, 160u };
+    assert(call_u32(c, "WindowFromPoint", 2, wfp_a) == hdrop);
+    uint32_t mva = scratch + 0x4C0u;
+    mem_w32(c, mva + 0u, 0x00060001u);
+    mem_w32(c, mva + 4u, 0x0201u /* WM_LBUTTONDOWN */);
+    mem_w32(c, mva + 8u, 0u);
+    mem_w32(c, mva + 12u, (160u << 16) | 150u);
+    mem_w32(c, mva + 20u, 150u);
+    mem_w32(c, mva + 24u, 160u);
+    uint32_t idm_a[2] = { dlg, mva };
+    assert(call_u32(c, "IsDialogMessageA", 2, idm_a) == 1u);
+    assert(g_drop_lbuttondown == 1);
+
+    /* Destroying ComboDropWin runs WM_DESTROY/WM_NCDESTROY on popup only; dialog stays alive */
+    assert(call_u32(c, "DestroyWindow", 1, &hdrop) == 1u);
+    assert(g_drop_destroy == 1 && g_drop_ncdestroy == 1);
+    assert(!win32_dialog_is_managed_hwnd(hdrop));
+    assert(win32_dialog_is_managed_hwnd(dlg));
+
+    /* Creating via class atom when WM_CREATE returns -1 aborts cleanly */
+    g_drop_create_fail = 1;
+    uint32_t cw_atom[12] = { 0u, drop_atom, 0u, 0x80000000u, 10u, 10u, 50u, 50u, 0u, 0u, BASE_VA, 0u };
+    assert(call_u32(c, "CreateWindowExA", 12, cw_atom) == 0u);
+    g_drop_create_fail = 0;
+
+    /* 4) Additional dialog/dropdown USER32 APIs (must not hit unimplemented IAT) */
+    uint32_t chk_a[3] = { dlg, 301u, 1u };
+    assert(call_u32(c, "CheckDlgButton", 3, chk_a) == 1u);
+    uint32_t ichk_a[2] = { dlg, 301u };
+    assert(call_u32(c, "IsDlgButtonChecked", 2, ichk_a) == 1u);
+    uint32_t bp_a[2] = { dlg, out };
+    assert(call_u32(c, "BeginPaint", 2, bp_a) == 0x00070001u);
+    assert(call_u32(c, "EndPaint", 2, bp_a) == 1u);
+    uint32_t gdc_a[1] = { dlg };
+    uint32_t hdc = call_u32(c, "GetDC", 1, gdc_a);
+    assert(hdc == 0x00070001u);
+    uint32_t rdc_a[2] = { dlg, hdc };
+    assert(call_u32(c, "ReleaseDC", 2, rdc_a) == 1u);
+    uint32_t rw_a[4] = { dlg, 0u, 0u, 0x0105u };
+    assert(call_u32(c, "RedrawWindow", 4, rw_a) == 1u);
+    uint32_t lwu_a[1] = { dlg };
+    assert(call_u32(c, "LockWindowUpdate", 1, lwu_a) == 1u);
+    uint32_t saw_a[1] = { dlg };
+    assert(call_u32(c, "SetActiveWindow", 1, saw_a) != 0u);
+    uint32_t gsc_a[1] = { 5u };
+    assert(call_u32(c, "GetSysColor", 1, gsc_a) == 0u);
+    uint32_t awr_a[3] = { out, 0u, 0u };
+    assert(call_u32(c, "AdjustWindowRect", 3, awr_a) == 1u);
+    uint32_t awrx_a[4] = { out, 0u, 0u, 0u };
+    assert(call_u32(c, "AdjustWindowRectEx", 4, awrx_a) == 1u);
+    uint32_t tab_a[3] = { dlg, 0u, 0u };
+    uint32_t tab1 = call_u32(c, "GetNextDlgTabItem", 3, tab_a);
+    assert(tab1 != 0u);
+    tab_a[1] = tab1;
+    uint32_t tab2 = call_u32(c, "GetNextDlgTabItem", 3, tab_a);
+    assert(tab2 == hcb);
+
     call_u32(c, "DestroyWindow", 1, &dlg);
 }
 
@@ -659,6 +910,7 @@ int main(void) {
     }
 
     test_common_control_classes(&cpu);
+    test_combobox_and_dropdown(&cpu);
 
     free(mem);
     printf("DIALOG TEST PASSED\n");
