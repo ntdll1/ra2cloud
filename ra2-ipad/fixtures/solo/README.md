@@ -10,6 +10,8 @@ python3 ra2-ipad/tools/run_solo_suite.py run --engine aot-x86_64 \
 python3 ra2-ipad/tools/run_solo_suite.py analyze <work-dir>
 ```
 
+AOT 引擎默认给游戏设 `SDL_RENDER_VSYNC=0`。Linux SDL2 前端开着垂直同步时，游戏只能跑到约一半帧率（灰熊场景同样时长 3323 帧，关掉后 6929 帧，Wine 6957 帧）。要保留垂直同步，给 `run_solo.py` 加 `--vsync`，或事先设好 `SDL_RENDER_VSYNC`。
+
 输出默认在 `/workspace/ra2-build/logs/solo-suite/<engine>-<time>/`，每个场景有 `summary.json`、`timeline.jsonl`、`shots/` 和 `<场景>.result.json`。有 lift 在跑时套件不会启动，运行中遇到 lift 或可用内存低于 `--min-mem-mb` 会停掉当前场景。
 
 | 场景 | 内容 | 观察点 |
