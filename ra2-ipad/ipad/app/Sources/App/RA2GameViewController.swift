@@ -156,7 +156,7 @@ final class RA2GameViewController: UIViewController {
         checkingAssets = true
         assetRetryButton.isEnabled = false
         if !assetPanel.isHidden {
-            assetTextView.text = "正在检查游戏资产……"
+            assetTextView.text = "Checking game assets..."
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let problems = RA2Assets.validate()
@@ -185,7 +185,7 @@ final class RA2GameViewController: UIViewController {
         assetPanel.addSubview(assetTextView)
 
         assetRetryButton.translatesAutoresizingMaskIntoConstraints = false
-        assetRetryButton.setTitle("重新检查", for: .normal)
+        assetRetryButton.setTitle("Check Again", for: .normal)
         assetRetryButton.titleLabel?.font = .boldSystemFont(ofSize: 17)
         assetRetryButton.addTarget(self, action: #selector(recheckAssets), for: .touchUpInside)
         assetPanel.addSubview(assetRetryButton)
@@ -214,7 +214,7 @@ final class RA2GameViewController: UIViewController {
         }
         let nl = "\n"
         let lines = problems.map { "• " + $0 }.joined(separator: nl)
-        assetTextView.text = "无法启动游戏" + nl + nl + RA2Assets.importInstructions + nl + nl + lines
+        assetTextView.text = "Unable to start the game" + nl + nl + RA2Assets.importInstructions + nl + nl + lines
         assetPanel.isHidden = false
         view.bringSubviewToFront(assetPanel)
     }

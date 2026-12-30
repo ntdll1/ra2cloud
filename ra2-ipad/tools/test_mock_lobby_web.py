@@ -103,16 +103,16 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("text/html", hdrs.get("Content-Type", ""))
         html = raw.decode("utf-8")
-        self.assertIn("<title>RA2 局域网大厅</title>", html)
-        self.assertIn("<h1>RA2 局域网大厅</h1>", html)
+        self.assertIn("<title>RA2 LAN Lobby</title>", html)
+        self.assertIn("<h1>RA2 LAN Lobby</h1>", html)
         self.assertIsNone(re.search(r'<script[^>]+src=["\']https?://', html, re.I))
         self.assertIsNone(re.search(r'<link[^>]+href=["\']https?://', html, re.I))
         self.assertIn("border-radius: 0", html)
         self.assertNotIn("gradient(", html.lower())
         self.assertIn('<details id="advDetails">', html)
         for label in (
-            "房间槽位（1 ~ 8）", "地图", "初始部队", "初始金钱", "游戏速度",
-            "超级武器", "升级工具箱", "开始游戏", "ra2ol_win_client.ps1",
+            "Room Slots (1-8)", "Map", "Starting Units", "Starting Credits", "Game Settings",
+            "Superweapons", "Crates", "Start Match", "Clear Queue", "ra2ol_win_client.ps1",
         ):
             self.assertIn(label, html)
 
@@ -126,7 +126,7 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertNotEqual(st["config"]["detected_lan_ip"], "127.0.0.1")
         self.assertIsInstance(st["config"]["detected_lan_ips"], list)
         self.assertIn('id="fTunnelIpSelect"', html)
-        self.assertIn("1 - 默认 (62.5fps)", html)
+        self.assertIn("1 - Default (62.5 fps)", html)
 
     def test_multi_client_online_and_8slot_1p_2p_3p_protocol(self):
         """Online iPad (no target) + Windows (targeted) clients get paired spawn.ini delivered."""
@@ -453,8 +453,11 @@ class MockLobbyWebTest(unittest.TestCase):
                 html = html.decode("utf-8")
                 self.assertIn('id="relayPanel"', html)
                 self.assertIn('id="fNetMode"', html)
-                self.assertGreater(html.index('id="relayPanel"'), html.index('<details id="advDetails">'))
-                self.assertLess(html.index('id="relayPanel"'), html.index('</details>'))
+                relay = html.split('<details id="relayDetails">', 1)[1].split("</details>", 1)[0]
+                self.assertIn('id="relayPanel"', relay)
+                self.assertIn('id="fNetMode"', relay)
+                advanced = html.split('<details id="advDetails">', 1)[1].split("</details>", 1)[0]
+                self.assertNotIn('id="relayPanel"', advanced)
                 code, _, raw = http_req(f"{base}/api/ui/state")
                 st = json.loads(raw)
                 self.assertIn("udp_sources", st["health"])
@@ -607,7 +610,7 @@ function makePage(initialClients, storage) {
   vm.runInContext(script, context);
   const flush = () => new Promise(resolve => setImmediate(resolve));
   return {
-    get, storage, flush,
+    get, storage, flush, context,
     roles: () => Array.from({length: 8}, (_, i) => get("slotRole_" + i).value),
     set(i, value) { const e = get("slotRole_" + i); e.value = value; e.onchange(); },
     async poll(ids, offline = []) {
@@ -631,7 +634,9 @@ function makePage(initialClients, storage) {
   assert.deepStrictEqual(initial.roles(), [
     "client:A", "client:B", "empty", "empty", "empty", "empty", "empty", "ai:2"
   ]);
+  assert.strictEqual(initial.get("fShortGame").checked, true);
   const defaults = await initial.start();
+  assert.strictEqual(defaults.settings.ShortGame, true);
   assert.deepStrictEqual(defaults.slots[defaults.slots.length - 1], {
     slot: 8, side: 7, color: 7, pos: "", team: 0, kind: "ai", difficulty: 2
   });
@@ -729,6 +734,32 @@ function makePage(initialClients, storage) {
   initial.get("fCrates").checked = false;
   const toggled = await initial.start();
 
+  // Rendered English labels and dynamic status values.
+  const english = makePage(["Alice"]);
+  await english.flush();
+  const roleLabels = english.get("slotRole_0").options.map(o => o.textContent);
+  for (const label of ["Easy AI", "Normal AI", "Hard AI"]) assert(roleLabels.includes(label), label);
+  if (english.get("clientTable").children.length) {
+    assert(english.get("clientTable").children[0].innerHTML.includes("<td>Windows</td>"));
+    assert(english.get("clientTable").children[0].innerHTML.includes("Online"));
+  } else {
+    assert.fail("Expected a client row");
+  }
+  const rendered = JSON.parse(JSON.stringify(input.state));
+  rendered.clients = [{client_id: "offline", player_id: "P1", name: "Bob", ip: "192.168.1.20",
+                        kind: "ipad", online: false, last_seen_ago: 5}];
+  rendered.results = {
+    a: {rc: 0, stats_len: 12, ok: true},
+    b: {rc: 1, stats_len: 0, ok: false, reason: "missing_or_empty_stats"}
+  };
+  english.context.__state = rendered;
+  english.run("renderState(__state)");
+  assert(english.get("clientTable").children[0].innerHTML.includes("Offline for 5 s"));
+  assert(english.get("clientTable").children[0].innerHTML.includes("<td>iPad</td>"));
+  const done = english.get("doneTable").children.map(c => c.innerHTML).join("");
+  assert(done.includes("Success"));
+  assert(done.includes("Failed: missing or empty stats"));
+
   process.stdout.write(JSON.stringify({
     defaults, toggled,
     game_dir: initial.get("cfgGameDir").value,
@@ -740,7 +771,7 @@ function makePage(initialClients, storage) {
 
 ROOM_RULE_FIXTURE = {
     # key: (frontend id, default value, toggled value)
-    "ShortGame": ("fShortGame", b"False", b"True"),
+    "ShortGame": ("fShortGame", b"True", b"False"),
     "MCVRedeploy": ("fMCVRedeploy", b"True", b"False"),
     "BuildOffAlly": ("fBuildOffAlly", b"True", b"False"),
     "MultiEngineer": ("fMultiEngineer", b"False", b"True"),
@@ -868,9 +899,11 @@ class MockLobbyPolishTest(unittest.TestCase):
                 "settings": bad,
             }, expected=400)
 
-        # Generated defaults retain the same names, values, and boolean formats as the sample.
+        # Remaining defaults match the sample; the lobby now enables Short Game by default.
         with open(os.path.join(FIXTURE_DIR, "spawn_2p_sample.ini"), "rb") as f:
-            self.assert_rules(f.read())
+            sample = f.read()
+        self.assertIn(b"ShortGame=False", sample)
+        self.assert_rules(sample.replace(b"ShortGame=False", b"ShortGame=True"))
 
     def test_frontend_autofill_defaults_and_session_dismissals(self):
         base = self.start_server()
@@ -909,7 +942,7 @@ class MockLobbyPolishTest(unittest.TestCase):
         out = json.loads(run.stdout)
         self.assertEqual(out["game_dir"], "")
         self.assertEqual(out["fixture_dir"], "")
-        self.assertIn("自动使用仓库自带 fixtures", out["fixture_placeholder"])
+        self.assertIn("Use bundled presets automatically", out["fixture_placeholder"])
 
         # Feed the actual frontend payloads through the backend generator.
         mod = self.module()
@@ -933,7 +966,7 @@ class MockLobbyPolishTest(unittest.TestCase):
         base = self.start_server(["--game-dir", game])
         _, _, raw = http_req(base + "/")
         html = raw.decode("utf-8")
-        for token in ("dlList", "download_url", "/api/ui/download", "a.download", "下载"):
+        for token in ("dlList", "download_url", "/api/ui/download", "a.download", "Download"):
             self.assertNotIn(token, html)
 
         res = self.request_json(base, "/api/ui/start", {
@@ -965,8 +998,8 @@ class MockLobbyPolishTest(unittest.TestCase):
         _, _, raw = http_req(base + "/")
         html = raw.decode("utf-8")
         self.assertNotIn("/workspace/HTRA2Game", html)
-        self.assertIn("额外地图目录（可选", html)
-        self.assertIn("预设目录（可选", html)
+        self.assertIn("Additional Map Directory (optional", html)
+        self.assertIn("Preset Directory (optional", html)
         with open(HARNESS, "r", encoding="utf-8") as f:
             self.assertNotIn("/workspace/HTRA2Game", f.read())
 
@@ -1005,17 +1038,17 @@ class MockLobbyPolishTest(unittest.TestCase):
         self.assertEqual(code, 200)
         html = raw.decode("utf-8")
 
-        self.assertIn("<title>RA2 局域网大厅</title>", html)
-        self.assertIn("<h1>RA2 局域网大厅</h1>", html)
+        self.assertIn("<title>RA2 LAN Lobby</title>", html)
+        self.assertIn("<h1>RA2 LAN Lobby</h1>", html)
         self.assertIsNone(re.search(r"mock", html, re.I))
-        self.assertNotIn("零改 iPad 客户端", html)
-        self.assertIn("如何加入游戏", html)
+        self.assertNotIn("unmodified iPad client", html)
+        self.assertIn("How to Join", html)
 
         # The Web status bar has no leading whitespace before its status text.
         bar = re.search(r'<div class="bar">([\s\S]*?)<div class="layout">', html).group(1)
         self.assertIsNone(re.search(r'(?:>|\n)[^\S\n]+Polling', bar))
         self.assertIsNone(re.search(r'(?:&nbsp;|\s)+Polling', html))
-        self.assertIn("<span>在线玩家：", bar)
+        self.assertIn("<span>Online players:", bar)
 
         # "Polling Bridge" itself is displayed by the iPad client's top-left status label.
         swift = os.path.join(HERE, "..", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
@@ -1044,7 +1077,7 @@ class MockLobbyPolishTest(unittest.TestCase):
                     self.stack.pop()
 
             def handle_data(self, data):
-                inside = any(t == "details" and a.get("id") == "advDetails" for t, a in self.stack)
+                inside = any(t == "details" and a.get("id") in ("advDetails", "relayDetails") for t, a in self.stack)
                 hidden = any(t in ("script", "style") for t, _ in self.stack)
                 if not inside and not hidden:
                     self.outside_text.append(data)
@@ -1054,8 +1087,7 @@ class MockLobbyPolishTest(unittest.TestCase):
         details = [d for t, d, _ in scan.elements if t == "details" and d.get("id") == "advDetails"]
         self.assertEqual(len(details), 1)
         self.assertNotIn("open", details[0])
-        for eid in ("networkSettings", "fNetMode", "fTunnelIpSelect", "fTunnelIp",
-                    "cfgUdpHost", "cfgUdpPort", "directIpRows", "relayPanel"):
+        for eid in ("clientTable", "cfgGameDir", "cfgFixtureDir", "cfgToken", "doneTable"):
             found = [(d, inside) for _, d, inside in scan.elements if d.get("id") == eid]
             self.assertEqual(len(found), 1, eid)
             self.assertTrue(found[0][1], eid)
@@ -1063,10 +1095,10 @@ class MockLobbyPolishTest(unittest.TestCase):
         self.assertNotIn('id="stUdp"', html)
         self.assertIn('<option value="direct" selected>', html)
         outside = "".join(scan.outside_text)
-        for text in ("网络模式", "局域网 IP", "UDP 中继", "UDP 监听"):
+        for text in ("Network Mode", "Detected LAN IP", "Save UDP Relay Settings", "UDP Relay Listening Address"):
             self.assertNotIn(text, outside)
 
-        for text in ("手动原始 spawn.ini 入队", 'id="rawIni"', 'id="rawTarget"',
+        for text in ("Manual raw spawn.ini", 'id="rawIni"', 'id="rawTarget"',
                      'id="presetSelect"', "enqueueRaw", "loadPreset"):
             self.assertNotIn(text, html)
 
@@ -1102,6 +1134,90 @@ class MockLobbyPolishTest(unittest.TestCase):
         for job in tunnel["jobs"]:
             self.assertIn("[Tunnel]\r\n", job["spawn_ini"])
         self.assertEqual(self.request_json(base, "/api/ui/state")["last_match"]["network_mode"], "tunnel")
+
+    def test_short_game_enabled_by_default_and_can_be_disabled(self):
+        mod = self.module()
+        slots = [{"kind": "human", "client_id": "__default__"}, {"kind": "ai", "difficulty": 2}]
+        for extra, expected in (
+            ({}, "ShortGame=True"),
+            ({"settings": {}}, "ShortGame=True"),
+            ({"settings": None}, "ShortGame=True"),
+            ({"settings": {"ShortGame": True}}, "ShortGame=True"),
+            ({"settings": {"ShortGame": False}}, "ShortGame=False"),
+        ):
+            entries, _, _, _, _ = mod.build_room_spawn_inis(dict({"slots": slots}, **extra))
+            self.assertIn("\r\n" + expected + "\r\n", entries[0]["spawn_ini"])
+        self.assertIn('<label><input id="fShortGame" type="checkbox" checked> Short Game</label>',
+                      mod.WEB_UI_HTML)
+
+    def test_relay_and_advanced_settings_are_separate_collapsed_groups(self):
+        from html.parser import HTMLParser
+
+        html = self.module().WEB_UI_HTML
+        parents = {}
+        stack = []
+        details = []
+
+        class Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                d = dict(attrs)
+                group = [a.get("id") for t, a in stack if t == "details"]
+                if tag == "details":
+                    sibling = [a.get("id") or a.get("class") for a in [x[1] for x in stack]]
+                    details.append((d.get("id"), d, group, sibling))
+                key = d.get("id") or d.get("onclick")
+                if key:
+                    parents[key] = group
+                if tag not in ("meta", "input", "br", "link", "img", "hr"):
+                    stack.append((tag, d))
+
+            def handle_endtag(self, tag):
+                if stack and stack[-1][0] == tag:
+                    stack.pop()
+
+        Parser().feed(html)
+        self.assertEqual([d[0] for d in details], ["relayDetails", "advDetails"])
+        for _, attrs, nested, ancestors in details:
+            self.assertNotIn("open", attrs)
+            self.assertEqual(nested, [])
+        self.assertEqual(details[0][3], details[1][3])
+        self.assertRegex(html, r'<details id="relayDetails">\s*<summary>UDP Tunnel Relay</summary>')
+        self.assertRegex(html, r'<details id="advDetails">\s*<summary>Advanced Settings</summary>')
+        for key in ("networkSettings", "fNetMode", "fTunnelIpSelect", "fTunnelIp",
+                    "cfgUdpHost", "cfgUdpPort", "directIpRows", "relayPanel",
+                    "relaySaveActions", "saveRelayConfig()"):
+            self.assertEqual(parents.get(key), ["relayDetails"], key)
+        for key in ("clientTable", "cfgGameDir", "cfgFixtureDir", "cfgToken", "doneTable"):
+            self.assertEqual(parents.get(key), ["advDetails"], key)
+        self.assertRegex(html, r"\.relay-save-actions\s*\{[^}]*margin:\s*4px 0 12px;")
+        self.assertRegex(html, r"#networkSettings #relayPanel\s*\{[^}]*margin-top:\s*12px;")
+        between = html.split('id="relaySaveActions"', 1)[1].split('id="relayPanel"', 1)[0]
+        self.assertIn("Save UDP Relay Settings", between)
+
+    def test_lobby_files_and_ui_are_english_only(self):
+        cjk = re.compile("[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
+        swift = os.path.join(HERE, "..", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
+        for path in (HARNESS, WIN_PS1, os.path.abspath(__file__), swift):
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+            hits = [n for n, line in enumerate(text.splitlines(), 1) if cjk.search(line)]
+            self.assertEqual(hits, [], os.path.basename(path))
+
+        base = self.start_server()
+        code, _, raw = http_req(base + "/")
+        self.assertEqual(code, 200)
+        html = raw.decode("utf-8")
+        self.assertIsNone(cjk.search(html))
+        self.assertIn('<html lang="en">', html)
+        for label in ("RA2 LAN Lobby", "Room Slots (1-8)", "Game Settings", "Game Rules",
+                      "UDP Tunnel Relay", "Advanced Settings", "Start Match", "Clear Queue",
+                      "Easy AI", "Normal AI", "Hard AI", "Short Game"):
+            self.assertIn(label, html)
+        error = self.request_json(base, "/api/ui/start", {
+            "slots": [{"kind": "ai", "difficulty": 2}],
+        }, expected=400)
+        self.assertEqual(error["detail"], "At least 1 human player is required")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

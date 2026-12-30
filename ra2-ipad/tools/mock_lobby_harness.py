@@ -57,11 +57,11 @@ FIXTURE_DIR = _detect_fixture_dir()
 OFFICIAL_MAP_DIRS = ("/workspace/ra2-dl/ht/x_all/RA2/Map/Official",)
 
 WEB_UI_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RA2 局域网大厅</title>
+<title>RA2 LAN Lobby</title>
 <style>
   * { box-sizing: border-box; border-radius: 0 !important; }
   body {
@@ -132,7 +132,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
   .msg.err { color: #b71c1c; }
   .hint-box { border: 1px solid #d8d8d8; background: #fafafa; padding: 8px 10px; font-size: 12px; color: #333333; margin-top: 10px; }
   .hint-box code { background: #eeeeee; padding: 1px 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
-  details { background: #ffffff; border: 1px solid #cccccc; padding: 8px 12px; }
+  details { background: #ffffff; border: 1px solid #cccccc; padding: 8px 12px; margin-bottom: 10px; }
+  .relay-save-actions { margin: 4px 0 12px; gap: 8px; }
+  #networkSettings #relayPanel { margin-top: 12px; margin-bottom: 0; }
   details summary { cursor: pointer; font-weight: 600; font-size: 13px; }
   .adv-body { margin-top: 10px; border-top: 1px solid #e0e0e0; padding-top: 10px; }
   table.mini { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
@@ -147,186 +149,191 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="bar">
-    <h1>RA2 局域网大厅</h1>
+    <h1>RA2 LAN Lobby</h1>
     <div class="status-line">
-      <span>在线玩家：<strong id="stOnline">0</strong></span>
-      <span>等待启动：<strong id="stQueue">0</strong></span>
-      <span>已完成：<strong id="stDone">0</strong></span>
-      <button type="button" onclick="refreshState()">刷新</button>
+      <span>Online players: <strong id="stOnline">0</strong></span>
+      <span>Waiting to start: <strong id="stQueue">0</strong></span>
+      <span>Completed: <strong id="stDone">0</strong></span>
+      <button type="button" onclick="refreshState()">Refresh</button>
     </div>
   </div>
 
   <div class="layout">
     <div>
       <div class="panel">
-        <div class="panel-title">房间槽位（1 ~ 8）</div>
+        <div class="panel-title">Room Slots (1-8)</div>
         <table class="slots">
           <thead>
             <tr>
               <th style="width:28px">#</th>
-              <th>玩家 / 电脑</th>
-              <th style="width:86px">国家</th>
-              <th style="width:76px">颜色</th>
-              <th style="width:68px">位置</th>
-              <th style="width:68px">队伍</th>
+              <th>Player / AI</th>
+              <th style="width:86px">Country</th>
+              <th style="width:76px">Color</th>
+              <th style="width:68px">Position</th>
+              <th style="width:68px">Team</th>
             </tr>
           </thead>
           <tbody id="slotBody"></tbody>
         </table>
         <div class="hint-box">
-          <div><strong>如何加入游戏</strong></div>
-          <div>请让所有设备连接同一局域网。iPad：在游戏中填写大厅地址 <code id="hintUrl">http://&lt;LAN_IP&gt;:16080</code>。</div>
-          <div>Windows：将 <code>ra2ol_win_client.ps1</code> 复制到游戏目录后运行：<code id="hintPs1">powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server http://&lt;LAN_IP&gt;:16080</code></div>
-          <div>连接成功后，玩家会自动加入房间，由房主点击「开始游戏」。</div>
+          <div><strong>How to Join</strong></div>
+          <div>Connect all devices to the same local network. iPad: enter the lobby address in the game <code id="hintUrl">http://&lt;LAN_IP&gt;:16080</code>.</div>
+          <div>Windows: copy <code>ra2ol_win_client.ps1</code> to the game directory and run: <code id="hintPs1">powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server http://&lt;LAN_IP&gt;:16080</code></div>
+          <div>Players join the room automatically when they connect. The host then clicks "Start Match".</div>
         </div>
       </div>
       <div class="panel" id="matchRulesPanel">
-        <div class="panel-title">游戏规则</div>
+        <div class="panel-title">Game Rules</div>
         <div class="checks rule-grid">
-          <label title="Superweapons"><input id="fSw" type="checkbox" checked> 超级武器</label>
-          <label title="Crates"><input id="fCrates" type="checkbox" checked> 升级工具箱</label>
-          <label title="ShortGame"><input id="fShortGame" type="checkbox"> 快速游戏</label>
-          <label title="MCVRedeploy"><input id="fMCVRedeploy" type="checkbox" checked> 基地重新部署</label>
-          <label title="BuildOffAlly"><input id="fBuildOffAlly" type="checkbox" checked> 盟友旁建造</label>
-          <label title="MultiEngineer"><input id="fMultiEngineer" type="checkbox"> 多重工程师</label>
-          <label title="BridgeDestroy"><input id="fBridgeDestroy" type="checkbox" checked> 可摧毁桥梁</label>
-          <label title="AlliesAllowed"><input id="fAlliesAllowed" type="checkbox" checked> 允许结盟</label>
-          <label title="FogOfWar"><input id="fFogOfWar" type="checkbox"> 战争迷雾</label>
-          <label title="Ra2Mode"><input id="fRa2Mode" type="checkbox"> 原版红警2模式</label>
-          <label title="Bases"><input id="fBases" type="checkbox" checked> 初始基地</label>
-          <label title="AttackNeutralUnits"><input id="fAttackNeutralUnits" type="checkbox" checked> 自动攻击中立单位</label>
-          <label title="DisableChat"><input id="fDisableChat" type="checkbox"> 禁用聊天</label>
+          <label><input id="fSw" type="checkbox" checked> Superweapons</label>
+          <label><input id="fCrates" type="checkbox" checked> Crates</label>
+          <label><input id="fShortGame" type="checkbox" checked> Short Game</label>
+          <label><input id="fMCVRedeploy" type="checkbox" checked> MCV Redeployment</label>
+          <label><input id="fBuildOffAlly" type="checkbox" checked> Build Off Ally</label>
+          <label><input id="fMultiEngineer" type="checkbox"> Multiplayer Engineers</label>
+          <label><input id="fBridgeDestroy" type="checkbox" checked> Bridge Destruction</label>
+          <label><input id="fAlliesAllowed" type="checkbox" checked> Allies Allowed</label>
+          <label><input id="fFogOfWar" type="checkbox"> Fog of War</label>
+          <label><input id="fRa2Mode" type="checkbox"> Original Red Alert 2 Mode</label>
+          <label><input id="fBases" type="checkbox" checked> Starting Bases</label>
+          <label><input id="fAttackNeutralUnits" type="checkbox" checked> Attack Neutral Units</label>
+          <label><input id="fDisableChat" type="checkbox"> Disable Chat</label>
         </div>
       </div>
     </div>
 
     <div>
       <div class="panel">
-        <div class="panel-title">对局设置</div>
+        <div class="panel-title">Game Settings</div>
         <div class="field">
-          <label for="fMap">地图</label>
+          <label for="fMap">Map</label>
           <select id="fMap"></select>
         </div>
         <div class="row2">
           <div class="field">
-            <label for="fUnits">初始部队</label>
+            <label for="fUnits">Starting Units</label>
             <input id="fUnits" type="number" min="0" max="10" value="10">
           </div>
           <div class="field">
-            <label for="fCredits">初始金钱</label>
+            <label for="fCredits">Starting Credits</label>
             <input id="fCredits" type="number" min="0" max="100000" step="1000" value="10000">
           </div>
         </div>
         <div class="field">
-          <label for="fSpeed">游戏速度</label>
+          <label for="fSpeed">Game Speed</label>
           <select id="fSpeed"></select>
         </div>
         <div class="actions">
-          <button type="button" class="primary" onclick="startMatch()">开始游戏</button>
-          <button type="button" onclick="clearQueues()">清空队列</button>
+          <button type="button" class="primary" onclick="startMatch()">Start Match</button>
+          <button type="button" onclick="clearQueues()">Clear Queue</button>
         </div>
         <div id="startMsg" class="msg"></div>
       </div>
     </div>
   </div>
 
-  <details id="advDetails">
-    <summary>高级设置</summary>
+  <details id="relayDetails">
+    <summary>UDP Tunnel Relay</summary>
     <div class="adv-body">
-      <div class="panel-title">在线客户端列表</div>
-      <table class="mini">
-        <thead><tr><th>ID</th><th>名称</th><th>路由键 (target)</th><th>类型</th><th>来源 IP</th><th>状态</th></tr></thead>
-        <tbody id="clientTable"><tr><td colspan="6">暂无玩家连接</td></tr></tbody>
-      </table>
-
-      <div id="networkSettings" style="margin-top:12px">
-        <div class="panel-title">联机方式与 UDP 中继</div>
+      <div id="networkSettings">
         <div class="field">
-          <label for="fNetMode">网络模式</label>
+          <label for="fNetMode">Network Mode</label>
           <select id="fNetMode" onchange="onNetModeChange()">
-            <option value="direct" selected>局域网直连（默认）</option>
-            <option value="tunnel">UDP 中继</option>
+            <option value="direct" selected>LAN Direct (Default)</option>
+            <option value="tunnel">UDP Tunnel Relay</option>
           </select>
         </div>
         <div id="directBox">
-          <div class="sub">自动使用各玩家连接大厅时的 IP；如有需要可手动填写。请确保游戏 UDP 端口（28581 起）互通。</div>
+          <div class="sub">The lobby automatically uses the IP address each player connects from; you can enter a different address if needed. Make sure game UDP ports (starting at 28581) are reachable between players.</div>
           <div id="directIpRows"></div>
         </div>
         <div id="tunnelBox" style="display:none">
           <div class="row2">
             <div class="field">
-              <label for="fTunnelIpSelect">检测到的局域网 IP</label>
+              <label for="fTunnelIpSelect">Detected LAN IP</label>
               <select id="fTunnelIpSelect" onchange="onTunnelIpSelect()"></select>
             </div>
             <div class="field">
-              <label for="fTunnelIp">局域网 IP（可手动填写）</label>
-              <input id="fTunnelIp" type="text" placeholder="例如 192.168.1.10">
+              <label for="fTunnelIp">LAN IP (manual entry optional)</label>
+              <input id="fTunnelIp" type="text" placeholder="e.g. 192.168.1.10">
             </div>
           </div>
         </div>
         <div class="row2" style="margin-top:8px">
-          <div class="field"><label for="cfgUdpHost">UDP 中继监听地址</label><input id="cfgUdpHost" type="text"></div>
-          <div class="field"><label for="cfgUdpPort">UDP 中继端口（0 为关闭）</label><input id="cfgUdpPort" type="number" min="0" max="65535"></div>
+          <div class="field"><label for="cfgUdpHost">UDP Relay Listening Address</label><input id="cfgUdpHost" type="text"></div>
+          <div class="field"><label for="cfgUdpPort">UDP Relay Port (0 to disable)</label><input id="cfgUdpPort" type="number" min="0" max="65535"></div>
         </div>
-        <div class="actions" style="margin-top:4px">
-          <button type="button" onclick="saveRelayConfig()">保存 UDP 中继设置</button>
+        <div id="relaySaveActions" class="actions relay-save-actions">
+          <button type="button" onclick="saveRelayConfig()">Save UDP Relay Settings</button>
           <span id="relayCfgMsg" class="msg" style="margin:0"></span>
         </div>
       <div class="panel" id="relayPanel">
-        <div class="panel-title" style="margin-top:12px">UDP 中继实时统计（每 2 秒自动刷新）</div>
+        <div class="panel-title" style="margin-top:12px">Live UDP Relay Statistics (refreshes every 2 seconds)</div>
         <div class="status-line" id="relaySummary">
-          <span>监听：<strong id="rlBind">-</strong></span>
-          <span>收 rx：<strong id="rlRx">0</strong></span>
-          <span>转 fwd：<strong id="rlFwd">0</strong></span>
-          <span>排队 queued：<strong id="rlQueued">0</strong></span>
-          <span>丢 drop：<strong id="rlDrop">0</strong></span>
-          <span>待发队列：<strong id="rlPending">0</strong></span>
+          <span>Listening: <strong id="rlBind">-</strong></span>
+          <span>Received: <strong id="rlRx">0</strong></span>
+          <span>Forwarded: <strong id="rlFwd">0</strong></span>
+          <span>Queued: <strong id="rlQueued">0</strong></span>
+          <span>Dropped: <strong id="rlDrop">0</strong></span>
+          <span>Pending: <strong id="rlPending">0</strong></span>
         </div>
         <div class="row2" style="margin-top:8px">
           <div>
-            <div class="sub" style="font-size:12px;color:#333">已注册隧道客户端 src_id -&gt; ip:port</div>
+            <div class="sub" style="font-size:12px;color:#333">Registered Relay Clients</div>
             <table class="mini">
-              <thead><tr><th>src_id</th><th>hex</th><th>来源 ip:port</th><th>收包数</th><th>最近</th></tr></thead>
-              <tbody id="relayClients"><tr><td colspan="5">尚无客户端向中继发过 UDP 包</td></tr></tbody>
+              <thead><tr><th>Client ID</th><th>Hex ID</th><th>Source Address</th><th>Packets</th><th>Last Seen</th></tr></thead>
+              <tbody id="relayClients"><tr><td colspan="5">No clients have sent packets to the relay yet</td></tr></tbody>
             </table>
           </div>
           <div>
-            <div class="sub" style="font-size:12px;color:#333">所有 UDP 来源（含未注册）</div>
+            <div class="sub" style="font-size:12px;color:#333">All UDP Sources (including unregistered)</div>
             <table class="mini">
-              <thead><tr><th>来源 ip:port</th><th>包数</th><th>最近 src_id</th><th>最近</th></tr></thead>
-              <tbody id="relaySources"><tr><td colspan="4">尚无 UDP 包</td></tr></tbody>
+              <thead><tr><th>Source Address</th><th>Packets</th><th>Last Client ID</th><th>Last Seen</th></tr></thead>
+              <tbody id="relaySources"><tr><td colspan="4">No UDP packets yet</td></tr></tbody>
             </table>
           </div>
         </div>
-        <div class="hint-box" id="relayDiag">等待对局开始。</div>
-        <div class="panel-title" style="margin-top:10px">最近一次开局下发的 spawn.ini 网络字段</div>
+        <div class="hint-box" id="relayDiag">Waiting for a match to start.</div>
+        <div class="panel-title" style="margin-top:10px">Last Match Network Details</div>
         <table class="mini">
-          <thead><tr><th>玩家</th><th>target</th><th>模式</th><th>Port</th><th>[OtherN]</th><th>[Tunnel]</th><th>客户端来源 IP</th></tr></thead>
-          <tbody id="lastMatchTable"><tr><td colspan="7">尚未开局</td></tr></tbody>
+          <thead><tr><th>Player</th><th>Recipient</th><th>Mode</th><th>Port</th><th>Other Players</th><th>Relay Address</th><th>Client Source IP</th></tr></thead>
+          <tbody id="lastMatchTable"><tr><td colspan="7">No match started yet</td></tr></tbody>
         </table>
       </div>
 
       </div>
 
-      <div class="panel-title" style="margin-top:12px">服务器参数</div>
+    </div>
+  </details>
+
+  <details id="advDetails">
+    <summary>Advanced Settings</summary>
+    <div class="adv-body">
+      <div class="panel-title">Connected Clients</div>
+      <table class="mini">
+        <thead><tr><th>ID</th><th>Name</th><th>Client Identifier</th><th>Type</th><th>Source IP</th><th>Status</th></tr></thead>
+        <tbody id="clientTable"><tr><td colspan="6">No players connected</td></tr></tbody>
+      </table>
+
+      <div class="panel-title" style="margin-top:12px">Server Settings</div>
       <div class="row2">
-        <div class="field"><label for="cfgGameDir">额外地图目录（可选，--game-dir）</label><input id="cfgGameDir" type="text" placeholder="留空则不扫描；可填写地图及 spawner.xdp 所在目录"></div>
-        <div class="field"><label for="cfgFixtureDir">预设目录（可选，--fixture-dir）</label><input id="cfgFixtureDir" type="text" placeholder="自动使用仓库自带 fixtures"></div>
+        <div class="field"><label for="cfgGameDir">Additional Map Directory (optional)</label><input id="cfgGameDir" type="text" placeholder="Leave blank to skip; enter the directory containing maps and spawner.xdp"></div>
+        <div class="field"><label for="cfgFixtureDir">Preset Directory (optional)</label><input id="cfgFixtureDir" type="text" placeholder="Use bundled presets automatically"></div>
       </div>
       <div class="row2">
-        <div class="field"><label>服务端 Token（留空不变）</label><input id="cfgToken" type="password" placeholder="设置新 Token"></div>
-        <div class="field"><label>请求 Bearer Token（本页）</label><input id="uiBearer" type="password" placeholder="若服务端已设 Token"></div>
+        <div class="field"><label>Server Token (leave blank to keep current)</label><input id="cfgToken" type="password" placeholder="Set a new token"></div>
+        <div class="field"><label>Access Token for This Page</label><input id="uiBearer" type="password" placeholder="Required if the server has a token"></div>
       </div>
       <div class="actions" style="margin-top:4px">
-        <button type="button" onclick="saveConfig()">保存服务器设置</button>
-        <button type="button" onclick="clearToken()">清除 Token</button>
+        <button type="button" onclick="saveConfig()">Save Server Settings</button>
+        <button type="button" onclick="clearToken()">Clear Token</button>
         <span id="cfgMsg" class="msg" style="margin:0"></span>
       </div>
 
-      <div class="panel-title" style="margin-top:12px">最近完成记录（/api/done）</div>
+      <div class="panel-title" style="margin-top:12px">Recent Matches</div>
       <table class="mini">
-        <thead><tr><th>Job ID</th><th>RC</th><th>stats.dmp</th><th>结果</th></tr></thead>
-        <tbody id="doneTable"><tr><td colspan="4">暂无记录</td></tr></tbody>
+        <thead><tr><th>Match ID</th><th>Exit Code</th><th>Stats Size</th><th>Result</th></tr></thead>
+        <tbody id="doneTable"><tr><td colspan="4">No matches recorded</td></tr></tbody>
       </table>
     </div>
   </details>
@@ -360,15 +367,15 @@ function saveDismissedClients() {
 }
 
 const SIDES = [
-  [0,"随机"],[1,"美国"],[2,"韩国"],[3,"法国"],[4,"德国"],[5,"英国"],
-  [6,"利比亚"],[7,"伊拉克"],[8,"苏俄"],[9,"古巴"],[10,"尤里"]
+  [0,"Random"],[1,"America"],[2,"Korea"],[3,"France"],[4,"Germany"],[5,"Great Britain"],
+  [6,"Libya"],[7,"Iraq"],[8,"Russia"],[9,"Cuba"],[10,"Yuri"]
 ];
 const COLORS = [
-  [0,"黄色"],[1,"红色"],[2,"蓝色"],[3,"绿色"],[4,"橙色"],[5,"天蓝"],[6,"紫色"],[7,"粉色"]
+  [0,"Yellow"],[1,"Red"],[2,"Blue"],[3,"Green"],[4,"Orange"],[5,"Light Blue"],[6,"Purple"],[7,"Pink"]
 ];
-const DIFFS = [[2,"简单电脑 (2)"],[1,"中等电脑 (1)"],[0,"冷酷电脑 (0)"]];
+const DIFFS = [[2,"Easy AI"],[1,"Normal AI"],[0,"Hard AI"]];
 const SPEEDS = [
-  [1,"1 - 默认 (62.5fps)"],[2,"2 - 较慢 (31fps)"],[3,"3 - 偏慢 (21fps)"],[4,"4 - 慢速 (16fps)"],[0,"0 - 不限帧 (_fast)"]
+  [1,"1 - Default (62.5 fps)"],[2,"2 - Slower (31 fps)"],[3,"3 - Slow (21 fps)"],[4,"4 - Slowest (16 fps)"],[0,"0 - Unlimited frame rate"]
 ];
 const SLOT_DEFAULTS = [
   { role: "empty",              side: 1, color: 1, pos: "", team: 0 },
@@ -386,6 +393,26 @@ function authHeaders(extra) {
   const tok = $("uiBearer").value.trim();
   if (tok) h["Authorization"] = "Bearer " + tok;
   return h;
+}
+
+function displayMapLabel(label) {
+  const names = { fixture: "Bundled", game: "Additional", official: "Official" };
+  return String(label == null ? "" : label).replace(/^\[(fixture|game|official)\] /,
+    (_, tag) => "[" + names[tag] + "] ");
+}
+
+function displayLanLabel(item) {
+  return String(item.label || item.ip || "")
+    .replace("docker?", "possible Docker network")
+    .replace("proxy/fake-ip", "proxy")
+    .replace("cgnat/vpn", "shared network or VPN");
+}
+
+function displayResult(r) {
+  if (r.ok) return "Success";
+  if (r.reason === "missing_or_empty_stats") return "Failed: missing or empty stats";
+  if (String(r.reason || "").startsWith("nonzero_rc:")) return "Failed: game exited with an error";
+  return r.reason || "Failed";
 }
 
 async function api(path, method, body) {
@@ -427,26 +454,26 @@ function buildRoleOptions(sel, clients, keepValue) {
   sel.innerHTML = "";
   const oEmpty = document.createElement("option");
   oEmpty.value = "empty";
-  oEmpty.textContent = "空";
+  oEmpty.textContent = "Empty";
   sel.appendChild(oEmpty);
 
   const gClients = document.createElement("optgroup");
-  gClients.label = "真人 / 在线客户端";
+  gClients.label = "Online Players";
   for (const c of clients) {
     if (!c.online && prev !== "client:" + c.client_id) continue;
     const o = document.createElement("option");
     o.value = "client:" + c.client_id;
-    o.textContent = `${c.player_id} · ${c.name}${c.online ? "" : " (离线)"}`;
+    o.textContent = `${c.player_id} - ${c.name}${c.online ? "" : " (offline)"}`;
     gClients.appendChild(o);
   }
   const oDef = document.createElement("option");
   oDef.value = "client:__default__";
-  oDef.textContent = "默认真人（公共队列）";
+  oDef.textContent = "Default Player (shared queue)";
   gClients.appendChild(oDef);
   sel.appendChild(gClients);
 
   const gAi = document.createElement("optgroup");
-  gAi.label = "电脑 AI";
+  gAi.label = "Computer Players";
   for (const [dval, dlabel] of DIFFS) {
     const o = document.createElement("option");
     o.value = "ai:" + dval;
@@ -463,8 +490,8 @@ function buildRoleOptions(sel, clients, keepValue) {
 function initSlots(clients) {
   const tbody = $("slotBody");
   tbody.innerHTML = "";
-  const posOpts = [["", "随机"], ...Array.from({length: 8}, (_, i) => [String(i), "位置 " + (i + 1)])];
-  const teamOpts = [[0, "无"], [1, "A 队"], [2, "B 队"], [3, "C 队"], [4, "D 队"]];
+  const posOpts = [["", "Random"], ...Array.from({length: 8}, (_, i) => [String(i), "Position " + (i + 1)])];
+  const teamOpts = [[0, "None"], [1, "Team A"], [2, "Team B"], [3, "Team C"], [4, "Team D"]];
 
   for (let i = 0; i < 8; i++) {
     const def = SLOT_DEFAULTS[i];
@@ -663,8 +690,8 @@ function renderState(st) {
     initSlots(latestClients);
     const lanList = st.config.detected_lan_ips || [];
     const ipItems = lanList.length
-      ? lanList.map(x => [x.ip, x.label])
-      : [["", "未检测到局域网 IP，请手动填写"]];
+      ? lanList.map(x => [x.ip, displayLanLabel(x)])
+      : [["", "No LAN IP detected; enter one manually"]];
     fillSelect($("fTunnelIpSelect"), ipItems, false);
     if (st.config.detected_lan_ip && !$("fTunnelIp").value.trim()) {
       $("fTunnelIp").value = st.config.detected_lan_ip;
@@ -674,8 +701,8 @@ function renderState(st) {
     const fixtureDir = st.config.fixture_dir || "";
     $("cfgFixtureDir").value = (fixtureDir && fixtureDir !== st.config.bundled_fixture_dir) ? fixtureDir : "";
     $("cfgFixtureDir").placeholder = st.config.bundled_fixture_dir
-      ? "自动使用仓库自带 fixtures"
-      : "未检测到仓库预设目录，可手动填写";
+      ? "Use bundled presets automatically"
+      : "No bundled preset directory found; enter one manually";
     $("cfgUdpHost").value = st.config.udp_host || "";
     $("cfgUdpPort").value = String(st.config.udp_port || 0);
     initialized = true;
@@ -687,23 +714,25 @@ function renderState(st) {
   autoFillOnlinePlayers(latestClients);
 
   const maps = st.maps || [];
-  const mapItems = maps.length ? maps.map(m => [m.path || m.name || m, m.label || m.name || m]) : [["", "mp.dat (默认)"]];
+  const mapItems = maps.length ? maps.map(m => [m.path || m.name || m, displayMapLabel(m.label || m.name || m)]) : [["", "mp.dat (default)"]];
   fillSelect($("fMap"), mapItems, true);
 
   const ct = $("clientTable");
   if (!latestClients.length) {
-    ct.innerHTML = '<tr><td colspan="6">暂无玩家连接</td></tr>';
+    ct.innerHTML = '<tr><td colspan="6">No players connected</td></tr>';
   } else {
     ct.innerHTML = "";
     for (const c of latestClients) {
       const tr = document.createElement("tr");
+      const kinds = { ipad: "iPad", windows: "Windows", client: "Client" };
       tr.innerHTML =
-        `<td class="mono">${c.player_id}</td>` +
-        `<td>${c.name}</td>` +
-        `<td class="mono">${c.client_id}</td>` +
-        `<td>${c.kind}</td>` +
-        `<td class="mono">${c.ip}</td>` +
-        `<td class="${c.online ? "tag-on" : "tag-off"}">${c.online ? "在线" : ("离线 " + c.last_seen_ago + "s")}</td>`;
+        '<td class="mono">' + esc(c.player_id) + '</td>' +
+        '<td>' + esc(c.name) + '</td>' +
+        '<td class="mono">' + esc(c.client_id) + '</td>' +
+        '<td>' + esc(Object.prototype.hasOwnProperty.call(kinds, c.kind) ? kinds[c.kind] : (c.kind || "Client")) + '</td>' +
+        '<td class="mono">' + esc(c.ip) + '</td>' +
+        '<td class="' + (c.online ? 'tag-on' : 'tag-off') + '">' +
+        esc(c.online ? "Online" : ("Offline for " + c.last_seen_ago + " s")) + '</td>';
       ct.appendChild(tr);
     }
   }
@@ -711,12 +740,12 @@ function renderState(st) {
   const dt = $("doneTable");
   const resEntries = Object.entries(st.results || {});
   if (!resEntries.length) {
-    dt.innerHTML = '<tr><td colspan="4">暂无记录</td></tr>';
+    dt.innerHTML = '<tr><td colspan="4">No matches recorded</td></tr>';
   } else {
     dt.innerHTML = "";
     for (const [jid, r] of resEntries.slice(-20).reverse()) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td class="mono">${jid}</td><td>${r.rc}</td><td>${r.stats_len} B</td><td>${r.ok ? "OK" : (r.reason || "FAIL")}</td>`;
+        tr.innerHTML = '<td class="mono">' + esc(jid) + '</td><td>' + esc(r.rc) + '</td><td>' + esc(r.stats_len) + ' B</td><td>' + esc(displayResult(r)) + '</td>';
       dt.appendChild(tr);
     }
   }
@@ -727,7 +756,7 @@ async function refreshState() {
     const st = await api("/api/ui/state");
     renderState(st);
   } catch (e) {
-    setMsg("startMsg", "读取状态失败: " + e.message, true);
+    setMsg("startMsg", "Failed to load lobby status: " + e.message, true);
   }
 }
 
@@ -753,7 +782,7 @@ function renderDirectRows() {
     if (role.startsWith("client:")) humans.push(role.slice(7));
   }
   if (!humans.length) {
-    box.innerHTML = '<div class="sub">当前没有真人槽位</div>';
+    box.innerHTML = '<div class="sub">No human players in the room</div>';
     return;
   }
   for (const cid of humans) {
@@ -761,11 +790,11 @@ function renderDirectRows() {
     const row = document.createElement("div");
     row.className = "field";
     const label = document.createElement("label");
-    label.textContent = `${c ? c.name : cid}（${cid}）直连 IP，检测到来源：${c ? c.ip : "未知"}`;
+    label.textContent = `${c ? c.name : cid} (${cid}) direct IP; detected source: ${c ? c.ip : "unknown"}`;
     const inp = document.createElement("input");
     inp.type = "text";
     inp.setAttribute("data-cid", cid);
-    inp.placeholder = c ? c.ip : "例如 192.168.1.37";
+    inp.placeholder = c ? c.ip : "e.g. 192.168.1.37";
     if (prev[cid]) inp.value = prev[cid];
     row.appendChild(label);
     row.appendChild(inp);
@@ -776,7 +805,7 @@ function renderDirectRows() {
 function renderRelay(st) {
   const h = st.health || {};
   const cfg = st.config || {};
-  $("rlBind").textContent = cfg.udp_running ? `${cfg.udp_host || "0.0.0.0"}:${h.udp_tunnel_port || cfg.udp_port}` : "关闭";
+  $("rlBind").textContent = cfg.udp_running ? `${cfg.udp_host || "0.0.0.0"}:${h.udp_tunnel_port || cfg.udp_port}` : "Disabled";
   $("rlRx").textContent = String(h.udp_packets_received || 0);
   $("rlFwd").textContent = String(h.udp_packets_forwarded || 0);
   $("rlQueued").textContent = String(h.udp_packets_queued_initially || 0);
@@ -784,50 +813,50 @@ function renderRelay(st) {
   $("rlPending").textContent = String(h.udp_pending_packets || 0);
   const clients = h.udp_clients || [];
   const ct = $("relayClients");
-  ct.innerHTML = clients.length ? "" : '<tr><td colspan="5">尚无客户端向中继发过 UDP 包</td></tr>';
+  ct.innerHTML = clients.length ? "" : '<tr><td colspan="5">No clients have sent packets to the relay yet</td></tr>';
   for (const c of clients) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td class="mono">${esc(c.id)}</td><td class="mono">${esc(c.hex)}</td><td class="mono">${esc(c.addr)}</td><td>${esc(c.packets == null ? "-" : c.packets)}</td><td>${c.last_seen_ago == null ? "-" : esc(c.last_seen_ago) + "s 前"}</td>`;
+    tr.innerHTML = `<td class="mono">${esc(c.id)}</td><td class="mono">${esc(c.hex)}</td><td class="mono">${esc(c.addr)}</td><td>${esc(c.packets == null ? "-" : c.packets)}</td><td>${c.last_seen_ago == null ? "-" : esc(c.last_seen_ago) + " s ago"}</td>`;
     ct.appendChild(tr);
   }
   const sources = h.udp_sources || [];
   const so = $("relaySources");
-  so.innerHTML = sources.length ? "" : '<tr><td colspan="4">尚无 UDP 包</td></tr>';
+  so.innerHTML = sources.length ? "" : '<tr><td colspan="4">No UDP packets yet</td></tr>';
   for (const s of sources) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td class="mono">${esc(s.addr)}</td><td>${esc(s.packets)}</td><td class="mono">${esc(s.last_src_id)}</td><td>${esc(s.last_seen_ago)}s 前</td>`;
+    tr.innerHTML = `<td class="mono">${esc(s.addr)}</td><td>${esc(s.packets)}</td><td class="mono">${esc(s.last_src_id)}</td><td>${esc(s.last_seen_ago)} s ago</td>`;
     so.appendChild(tr);
   }
   const lm = st.last_match;
   const diag = $("relayDiag");
   const rx = h.udp_packets_received || 0, fwd = h.udp_packets_forwarded || 0;
   if (lm && lm.network_mode === "direct") {
-    diag.textContent = "最近一局为局域网直连模式：游戏 UDP 不经过中继，中继计数不代表直连是否连通。";
+    diag.textContent = "The last match used LAN direct mode. Game traffic did not pass through the relay, so relay statistics do not indicate whether the direct connection works.";
   } else if (lm && lm.network_mode === "tunnel" && (lm.players || []).length >= 2) {
     const seenIds = new Set(clients.map(c => Number(c.id)));
     const missing = (lm.players || []).filter(p => !seenIds.has(Number(p.port)));
     if (missing.length) {
-      diag.textContent = "中继尚未收到这些玩家的 UDP 包：" + missing.map(p => `${p.name} (Port ${p.port}, target ${p.target || "公共队列"})`).join("；") +
-        `。rx=${rx} fwd=${fwd}。请在该玩家机器上检查 spawn.ini 是否含 [Tunnel] 且 Ip 指向本大厅、Windows 防火墙/安全软件是否拦截 gamemd-spawn.exe 的 UDP 出站。`;
+      diag.textContent = "The relay has not received UDP packets from these players: " + missing.map(p => `${p.name} (port ${p.port}, recipient ${p.target || "shared queue"})`).join("; ") +
+        `. Received ${rx}, forwarded ${fwd}. On those players' computers, check that spawn.ini contains [Tunnel] with Ip pointing to this lobby, and that Windows Firewall or other security software is not blocking outbound UDP traffic from gamemd-spawn.exe.`;
     } else if (rx > 0 && fwd === 0) {
-      diag.textContent = `所有玩家都已向中继发过包，但 fwd=0（rx=${rx}）。请检查 src_id/dst_id 是否与 spawn.ini 的 Port 一致。`;
+      diag.textContent = `All players have sent packets to the relay, but none were forwarded (received ${rx}). Check that the relay client IDs match the Port values in spawn.ini.`;
     } else {
-      diag.textContent = `所有玩家均已注册到中继，rx=${rx} fwd=${fwd}。`;
+      diag.textContent = `All players are registered with the relay. Received ${rx} packets; forwarded ${fwd}.`;
     }
   } else if (rx > 0 && fwd === 0) {
-    diag.textContent = `中继收到 ${rx} 个包但转发 0 个：只有一端在向中继发 UDP，或对端尚未注册。`;
+    diag.textContent = `The relay received ${rx} packets but forwarded none. Only one player may be sending packets, or the other player has not registered yet.`;
   } else {
-    diag.textContent = "等待对局开始。";
+    diag.textContent = "Waiting for a match to start.";
   }
   const tb = $("lastMatchTable");
   if (!lm || !(lm.players || []).length) {
-    tb.innerHTML = '<tr><td colspan="7">尚未开局</td></tr>';
+    tb.innerHTML = '<tr><td colspan="7">No match started yet</td></tr>';
   } else {
     tb.innerHTML = "";
     for (const p of lm.players) {
       const tr = document.createElement("tr");
-      const others = (p.others || []).map(o => `${o.name} Ip=${o.ip} Port=${o.port}`).join("；");
-      tr.innerHTML = `<td>${esc(p.name)}</td><td class="mono">${esc(p.target || "公共队列")}</td><td>${esc(lm.network_mode)}</td><td class="mono">${esc(p.port)}</td><td class="mono">${esc(others)}</td><td class="mono">${esc(p.tunnel || "（无）")}${p.tunnel_ip_format === "uint32" ? " (uint32 for Binkw64)" : ""}</td><td class="mono">${esc(p.client_ip || "-")}</td>`;
+      const others = (p.others || []).map(o => `${o.name} (${o.ip}:${o.port})`).join("; ");
+      tr.innerHTML = `<td>${esc(p.name)}</td><td class="mono">${esc(p.target || "shared queue")}</td><td>${esc(lm.network_mode === "direct" ? "LAN Direct" : "UDP Tunnel Relay")}</td><td class="mono">${esc(p.port)}</td><td class="mono">${esc(others)}</td><td class="mono">${esc(p.tunnel || "(none)")}${p.tunnel_ip_format === "uint32" ? " (encoded for Windows client)" : ""}</td><td class="mono">${esc(p.client_ip || "-")}</td>`;
       tb.appendChild(tr);
     }
   }
@@ -842,7 +871,7 @@ async function startMatch() {
   try {
     const slots = collectSlots();
     if (slots.length < 2) {
-      setMsg("startMsg", "总人数（真人 + 电脑）至少为 2，单人游戏请至少保留 1 个电脑 AI", true);
+      setMsg("startMsg", "At least 2 players (human or AI) are required. For a single-player game, keep at least 1 AI.", true);
       return;
     }
     const payload = {
@@ -867,21 +896,21 @@ async function startMatch() {
       payload.direct_ips = overrides;
     }
     const res = await api("/api/ui/start", "POST", payload);
-    const summary = res.jobs.map(j => `${j.name} -> ${j.target || "公共队列"} (${j.job_id})`).join("；");
-    setMsg("startMsg", `已发送 ${res.jobs.length} 条开局信息（Seed=${res.seed}）：${summary}`, false);
+    const summary = res.jobs.map(j => `${j.name} -> ${j.target || "shared queue"} (${j.job_id})`).join("; ");
+    setMsg("startMsg", `Sent launch data to ${res.jobs.length} player(s) (seed ${res.seed}): ${summary}`, false);
     await refreshState();
   } catch (e) {
-    setMsg("startMsg", "启动失败: " + e.message, true);
+    setMsg("startMsg", "Failed to start match: " + e.message, true);
   }
 }
 
 async function clearQueues() {
   try {
     await api("/api/ui/clear", "POST", { queues: true });
-    setMsg("startMsg", "队列已清空", false);
+    setMsg("startMsg", "Queue cleared", false);
     await refreshState();
   } catch (e) {
-    setMsg("startMsg", "清空失败: " + e.message, true);
+    setMsg("startMsg", "Failed to clear queue: " + e.message, true);
   }
 }
 
@@ -890,17 +919,15 @@ async function saveConfig() {
     const body = {
       game_dir: $("cfgGameDir").value.trim(),
       fixture_dir: $("cfgFixtureDir").value.trim(),
-      udp_host: $("cfgUdpHost").value.trim(),
-      udp_port: parseInt($("cfgUdpPort").value || "0", 10),
     };
     const nt = $("cfgToken").value;
     if (nt) body.token = nt;
     const st = await api("/api/ui/config", "POST", body);
     if (nt) { $("uiBearer").value = nt; $("cfgToken").value = ""; }
     renderState(st);
-    setMsg("cfgMsg", "设置已生效", false);
+    setMsg("cfgMsg", "Settings saved", false);
   } catch (e) {
-    setMsg("cfgMsg", "保存失败: " + e.message, true);
+    setMsg("cfgMsg", "Failed to save settings: " + e.message, true);
   }
 }
 
@@ -912,9 +939,9 @@ async function saveRelayConfig() {
     };
     const st = await api("/api/ui/config", "POST", body);
     renderState(st);
-    setMsg("relayCfgMsg", "中继设置已生效", false);
+    setMsg("relayCfgMsg", "Relay settings saved", false);
   } catch (e) {
-    setMsg("relayCfgMsg", "保存失败: " + e.message, true);
+    setMsg("relayCfgMsg", "Failed to save relay settings: " + e.message, true);
   }
 }
 
@@ -924,9 +951,9 @@ async function clearToken() {
     $("uiBearer").value = "";
     $("cfgToken").value = "";
     renderState(st);
-    setMsg("cfgMsg", "Token 已清除", false);
+    setMsg("cfgMsg", "Token cleared", false);
   } catch (e) {
-    setMsg("cfgMsg", "清除失败: " + e.message, true);
+    setMsg("cfgMsg", "Failed to clear token: " + e.message, true);
   }
 }
 
@@ -979,7 +1006,7 @@ def _score_lan_candidate(ip_str: str, iface: str = "", host_ip: str = ""):
         score -= 50
         if not note:
             note = "virtual"
-    elif any(k in low_if for k in ("en0", "en1", "wlan", "wlp", "wi-fi", "wifi", "eth", "enp", "eno", "ethernet", "以太网")):
+    elif any(k in low_if for k in ("en0", "en1", "wlan", "wlp", "wi-fi", "wifi", "eth", "enp", "eno", "ethernet", "\u4ee5\u592a\u7f51")):
         score += 20
 
     if host_ip and ip_str == host_ip:
@@ -1623,7 +1650,7 @@ def _tunnel_ip_to_uint32(ip: str):
 
 
 ROOM_BOOLEAN_SETTINGS = {
-    "ShortGame": (False, "True", "False"),
+    "ShortGame": (True, "True", "False"),
     "MCVRedeploy": (True, "True", "False"),
     "BuildOffAlly": (True, "True", "False"),
     "MultiEngineer": (False, "True", "False"),
@@ -1642,15 +1669,15 @@ def _room_boolean_settings(spec: dict):
     if requested is None:
         requested = {}
     if not isinstance(requested, dict):
-        raise ValueError("settings 必须是对象")
+        raise ValueError("settings must be an object")
     unknown = set(requested) - set(ROOM_BOOLEAN_SETTINGS)
     if unknown:
-        raise ValueError("未知的对局设置: " + ", ".join(sorted(str(k) for k in unknown)))
+        raise ValueError("Unknown game settings: " + ", ".join(sorted(str(k) for k in unknown)))
     result = {}
     for key, (default, yes, no) in ROOM_BOOLEAN_SETTINGS.items():
         value = requested.get(key, default)
         if not isinstance(value, bool):
-            raise ValueError(f"settings.{key} 必须是布尔值")
+            raise ValueError(f"settings.{key} must be a boolean")
         result[key] = yes if value else no
     return result
 
@@ -1671,7 +1698,7 @@ def build_room_spawn_inis(spec: dict):
             cid = str(s.get("client_id") or "__default__").strip()
             if cid and cid != "__default__":
                 if cid in seen_clients:
-                    raise ValueError(f"客户端 {cid} 不能重复占用多个槽位")
+                    raise ValueError(f"Client {cid} cannot occupy multiple slots")
                 seen_clients.add(cid)
             humans.append(s)
         elif kind == "ai":
@@ -1680,22 +1707,22 @@ def build_room_spawn_inis(spec: dict):
     n_humans = len(humans)
     n_ais = len(ais)
     if n_humans < 1:
-        raise ValueError("至少需要 1 个真人玩家槽位")
+        raise ValueError("At least 1 human player is required")
     if n_humans + n_ais < 2:
-        raise ValueError("总人数（真人 + 电脑）至少为 2，单人游戏请至少添加 1 个电脑 AI")
+        raise ValueError("At least 2 players (human or AI) are required. For a single-player game, add at least 1 AI.")
     if n_humans + n_ais > 8:
-        raise ValueError("房间总人数（真人 + 电脑）不能超过 8")
+        raise ValueError("A room cannot have more than 8 players (human and AI combined)")
 
     tunnel_ip = str(spec.get("tunnel_ip") or "").strip()
     tunnel_port = int(spec.get("tunnel_port", 50000))
     network_mode = str(spec.get("network_mode") or "direct").strip().lower()
     if network_mode not in ("tunnel", "direct"):
-        raise ValueError("network_mode 必须是 tunnel 或 direct")
+        raise ValueError("network_mode must be tunnel or direct")
     if n_humans >= 2 and network_mode == "tunnel":
         if not tunnel_ip:
-            raise ValueError("多人联机必须填写局域网 [Tunnel] IP")
+            raise ValueError("Multiplayer games using the relay require a LAN relay IP")
         if tunnel_port < 1 or tunnel_port > 65535:
-            raise ValueError("UDP 中继端口必须在 1-65535 之间")
+            raise ValueError("UDP relay port must be between 1 and 65535")
 
     seed = int(spec["seed"]) if spec.get("seed") is not None else random.randint(10000, 999999)
     game_id = int(spec["game_id"]) if spec.get("game_id") is not None else random.randint(10000000, 99999999)
@@ -1744,8 +1771,8 @@ def build_room_spawn_inis(spec: dict):
                 ok = False
             if not ok or ip in ("0.0.0.0",):
                 raise ValueError(
-                    f"直连模式缺少玩家 {h['name']}（{h['client_id']}）的有效局域网 IPv4，"
-                    "请确认该客户端已轮询大厅，或手动填写其局域网 IP")
+                    f"Direct mode requires a valid LAN IPv4 address for player {h['name']} ({h['client_id']}). "
+                    "Make sure the client is connected to the lobby, or enter its LAN IP manually.")
 
     entries = []
     for my_idx, me in enumerate(norm_humans):
