@@ -23,6 +23,7 @@ static int g_initdlg_calls = 0;
 static uint32_t g_initdlg_lparam = 0;
 static int g_cmd_calls = 0;
 static uint32_t g_last_cmd_wp = 0;
+static uint32_t g_last_cmd_lp = 0;
 static int g_destroy_calls = 0;
 static int g_enum_count = 0;
 static uint32_t g_enum_hwnds[16];
@@ -37,7 +38,7 @@ static void fake_dlgproc(CPU *c) {
     uint32_t lp   = mem_r32(c, c->esp + 16u);
     (void)hwnd;
     if (msg == 0x0110u /* WM_INITDIALOG */) { g_initdlg_calls++; g_initdlg_lparam = lp; }
-    if (msg == 0x0111u /* WM_COMMAND */)    { g_cmd_calls++; g_last_cmd_wp = wp; }
+    if (msg == 0x0111u /* WM_COMMAND */)    { g_cmd_calls++; g_last_cmd_wp = wp; g_last_cmd_lp = lp; }
     if (msg == 0x0002u /* WM_DESTROY */)    { g_destroy_calls++; }
     c->esp += 20u;
     c->eax = 1u;
@@ -205,6 +206,7 @@ static void build_synthetic_pe(CPU *c) {
     p = write_u16_str(c, p, "GUI:Continue");
     mem_w16(c, p, 0u);
 }
+
 
 int main(void) {
     uint8_t *mem = calloc(1, 0x00500000u);

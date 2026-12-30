@@ -5,10 +5,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Reset all dialog/window/capture/focus state between ra2_aot_run() sessions. */
+/* Reset all dialog/window/capture/focus/timer/class state between ra2_aot_run() sessions. */
 void win32_dialog_reset(void);
 
-/* PE .rsrc resource APIs (FindResourceA, LoadResource, LockResource).
+/* PE .rsrc resource APIs (FindResourceA [RT_DIALOG], LoadResource, LockResource).
  * Returns true if sym was handled (and stdcall return already performed). */
 bool win32_dialog_handle_kernel32(CPU *c, const char *sym);
 
@@ -22,5 +22,11 @@ bool win32_dialog_is_managed_hwnd(uint32_t hwnd);
 
 /* Dispatch a message to a managed dialog/child HWND. */
 uint32_t win32_dialog_dispatch_msg(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+
+/* Poll synthetic WM_TIMER / WM_PAINT messages for managed dialogs when PeekMessageA
+ * has no input or posted message. Returns true if a synthetic message was produced. */
+bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32_t fmax,
+                                     bool remove, uint32_t *out_hwnd, uint32_t *out_msg,
+                                     uint32_t *out_wp, uint32_t *out_lp);
 
 #endif /* RA2_WIN32_DIALOG_H */

@@ -4,6 +4,7 @@
 #include "cpu_state.h"
 #include "ra2_log.h"
 #include "../ipad/ra2_hal_video.h"
+#include "../ipad/ra2_hal.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -30,7 +31,15 @@
 #define W32_WM_SETTEXT            0x000Cu
 #define W32_WM_GETTEXT            0x000Du
 #define W32_WM_GETTEXTLENGTH      0x000Eu
+#define W32_WM_PAINT              0x000Fu
+#define W32_WM_ERASEBKGND         0x0014u
 #define W32_WM_SHOWWINDOW         0x0018u
+#define W32_WM_NCHITTEST          0x0084u
+#define W32_WM_TIMER              0x0113u
+#define W32_WM_CTLCOLORMSGBOX     0x0132u
+#define W32_WM_CTLCOLORSTATIC     0x0138u
+#define W32_HTCLIENT              1u
+#define W32_BS_AUTOCHECKBOX       0x03u
 #define W32_WM_KEYDOWN            0x0100u
 #define W32_WM_INITDIALOG         0x0110u
 #define W32_WM_COMMAND            0x0111u
@@ -49,6 +58,7 @@
 
 /* GetWindowLong / SetWindowLong indices */
 #define W32_GWL_WNDPROC           (-4)
+#define W32_GWL_HWNDPARENT        (-8)
 #define W32_GWL_ID                (-12)
 #define W32_GWL_STYLE             (-16)
 #define W32_GWL_EXSTYLE           (-20)
@@ -74,6 +84,9 @@ typedef struct {
     bool     is_dialog;
     bool     visible;
     bool     enabled;
+    bool     dirty;
+    int32_t  inv_l, inv_t, inv_r, inv_b;
+    uint32_t template_id;
     uint32_t hwnd;
     uint32_t parent;
     uint32_t ctrl_id;
@@ -90,11 +103,32 @@ typedef struct {
     char     text[256];
 } ra2_win_t;
 
-static ra2_win_t g_wins[RA2_MAX_WINS];
-static uint32_t  g_next_hwnd    = RA2_DLG_HWND_BASE;
-static uint32_t  g_focus_hwnd   = RA2_MAIN_HWND;
-static uint32_t  g_capture_hwnd = 0u;
-static uint32_t  g_active_hwnd  = RA2_MAIN_HWND;
+#define RA2_MAX_TIMERS  32u
+#define RA2_MAX_CLASSES 16u
+
+typedef struct {
+    bool     used;
+    uint32_t hwnd;
+    uint32_t id;
+    uint32_t interval_ms;
+    uint64_t next_ms;
+} ra2_timer_t;
+
+typedef struct {
+    bool     used;
+    char     name[64];
+    uint32_t wndproc;
+} ra2_reg_class_t;
+
+static ra2_win_t       g_wins[RA2_MAX_WINS];
+static uint32_t        g_active_win_count = 0u;
+static ra2_timer_t     g_timers[RA2_MAX_TIMERS];
+static uint32_t        g_active_timer_count = 0u;
+static ra2_reg_class_t g_classes[RA2_MAX_CLASSES];
+static uint32_t        g_next_hwnd    = RA2_DLG_HWND_BASE;
+static uint32_t        g_focus_hwnd   = RA2_MAIN_HWND;
+static uint32_t        g_capture_hwnd = 0u;
+static uint32_t        g_active_hwnd  = RA2_MAIN_HWND;
 
 /* Local stdcall argument/return helpers (matching win32_shim.c) */
 static inline uint32_t d_arg(CPU *c, int n) {
@@ -134,6 +168,10 @@ static uint32_t call_guest_stdcall2(CPU *c, uint32_t fn_va, uint32_t a1, uint32_
 
 void win32_dialog_reset(void) {
     memset(g_wins, 0, sizeof(g_wins));
+    memset(g_timers, 0, sizeof(g_timers));
+    memset(g_classes, 0, sizeof(g_classes));
+    g_active_win_count   = 0u;
+    g_active_timer_count = 0u;
     g_next_hwnd    = RA2_DLG_HWND_BASE;
     g_focus_hwnd   = RA2_MAIN_HWND;
     g_capture_hwnd = 0u;
@@ -202,6 +240,7 @@ static uint32_t rsrc_find_child(CPU *c, uint32_t rsrc_base, uint32_t dir_va, uin
 }
 
 static uint32_t pe_find_resource(CPU *c, uint32_t hmodule, uint32_t lp_name, uint32_t lp_type) {
+    if (lp_type != 5u /* RT_DIALOG */) return 0u;
     uint32_t base = hmodule ? hmodule : 0x00400000u;
     if (mem_r16(c, base) != 0x5A4Du) return 0u; /* "MZ" */
     uint32_t pe_off = mem_r32(c, base + 0x3Cu);
@@ -316,14 +355,23 @@ static uint32_t def_window_proc(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp,
     if (msg == W32_WM_GETTEXTLENGTH) {
         return (uint32_t)strlen(w->text);
     }
+    if (msg == W32_WM_NCHITTEST) return W32_HTCLIENT;
+    if (msg == W32_WM_ERASEBKGND) return 1u;
     if (msg == W32_BM_GETCHECK) return w->check_state;
     if (msg == W32_BM_SETCHECK) { w->check_state = wp; return 0u; }
 
-    /* Default Button click -> notify parent dialog with WM_COMMAND(BN_CLICKED=0) */
-    if (msg == W32_WM_LBUTTONUP && strcasecmp(w->class_name, "Button") == 0 && w->parent) {
-        ra2_win_t *p = find_win(w->parent);
-        if (p && p->is_dialog) {
-            return win32_dialog_dispatch_msg(c, p->hwnd, W32_WM_COMMAND, w->ctrl_id & 0xFFFFu, w->hwnd);
+    /* Default Button click -> toggle BS_AUTOCHECKBOX & notify parent dialog with WM_COMMAND(BN_CLICKED=0, lParam=hwnd) */
+    if (msg == W32_WM_LBUTTONUP && strcmp(w->class_name, "Button") == 0 && w->parent) {
+        int32_t lx = (int16_t)(lp & 0xFFFFu);
+        int32_t ly = (int16_t)((lp >> 16) & 0xFFFFu);
+        if (lx >= 0 && lx < w->w && ly >= 0 && ly < w->h) {
+            if ((w->style & 0x0Fu) == W32_BS_AUTOCHECKBOX) {
+                w->check_state = (w->check_state == 0u) ? 1u : 0u;
+            }
+            ra2_win_t *p = find_win(w->parent);
+            if (p && p->is_dialog) {
+                return win32_dialog_dispatch_msg(c, p->hwnd, W32_WM_COMMAND, w->ctrl_id & 0xFFFFu, w->hwnd);
+            }
         }
     }
     return 0u;
@@ -350,7 +398,8 @@ uint32_t win32_dialog_dispatch_msg(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t
 }
 
 static uint32_t create_dialog_from_template(CPU *c, uint32_t tmpl_va, uint32_t parent_hwnd,
-                                            uint32_t dlgproc_va, uint32_t lparam_init) {
+                                            uint32_t dlgproc_va, uint32_t lparam_init,
+                                            uint32_t known_tmpl_id) {
     if (!tmpl_va) return 0u;
     uint32_t pos = tmpl_va;
     uint16_t sig = mem_r16(c, pos + 2u);
@@ -402,6 +451,9 @@ static uint32_t create_dialog_from_template(CPU *c, uint32_t tmpl_va, uint32_t p
     dlg->y         = dlu_to_px_y(y);
     dlg->w         = dlu_to_px_x(cx);
     dlg->h         = dlu_to_px_y(cy);
+    if (dlg->w < 1) dlg->w = 1;
+    if (dlg->h < 1) dlg->h = 1;
+    dlg->template_id = known_tmpl_id ? known_tmpl_id : (lparam_init ? (uint32_t)mem_r16(c, lparam_init) : 0u);
     dlg->dlgproc   = dlgproc_va;
     dlg->wndproc   = RA2_DEF_DLGPROC_SENTINEL;
     snprintf(dlg->class_name, sizeof(dlg->class_name), "#32770");
@@ -480,10 +532,17 @@ static void destroy_win_recursive(CPU *c, uint32_t hwnd) {
     w = find_win(hwnd);
     if (!w) return;
     win32_dialog_dispatch_msg(c, hwnd, W32_WM_DESTROY, 0u, 0u);
+    for (uint32_t ti = 0; ti < RA2_MAX_TIMERS; ++ti) {
+        if (g_timers[ti].used && g_timers[ti].hwnd == hwnd) {
+            g_timers[ti].used = false;
+            if (g_active_timer_count > 0u) g_active_timer_count--;
+        }
+    }
     if (g_focus_hwnd == hwnd)   g_focus_hwnd   = RA2_MAIN_HWND;
     if (g_capture_hwnd == hwnd) g_capture_hwnd = 0u;
     if (g_active_hwnd == hwnd)  g_active_hwnd  = RA2_MAIN_HWND;
     w->used = false;
+    if (g_active_win_count > 0u) g_active_win_count--;
 }
 
 static ra2_win_t *hit_test_child(uint32_t parent_hwnd, int32_t sx, int32_t sy, bool skip_disabled) {
@@ -499,13 +558,100 @@ static ra2_win_t *hit_test_child(uint32_t parent_hwnd, int32_t sx, int32_t sy, b
     return best;
 }
 
+static void mark_win_dirty(ra2_win_t *w, const int32_t *rect4) {
+    if (!w) return;
+    w->dirty = true;
+    if (rect4) {
+        w->inv_l = rect4[0]; w->inv_t = rect4[1];
+        w->inv_r = rect4[2]; w->inv_b = rect4[3];
+    } else {
+        w->inv_l = 0; w->inv_t = 0;
+        w->inv_r = w->w; w->inv_b = w->h;
+    }
+}
+
+static uint32_t lookup_registered_class(const char *name) {
+    if (!name || !name[0]) return 0u;
+    for (uint32_t i = 0; i < RA2_MAX_CLASSES; ++i) {
+        if (g_classes[i].used && strcasecmp(g_classes[i].name, name) == 0) {
+            return g_classes[i].wndproc;
+        }
+    }
+    return 0u;
+}
+
+bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32_t fmax,
+                                     bool remove, uint32_t *out_hwnd, uint32_t *out_msg,
+                                     uint32_t *out_wp, uint32_t *out_lp) {
+    if (g_active_win_count == 0u && g_active_timer_count == 0u) return false;
+    /* 1. Expired timers (WM_TIMER = 0x0113) */
+    if (g_active_timer_count > 0u &&
+        ((fmin == 0u && fmax == 0u) || (W32_WM_TIMER >= fmin && W32_WM_TIMER <= fmax))) {
+        uint64_t now = ra2_hal_time_ms();
+        for (uint32_t i = 0; i < RA2_MAX_TIMERS; ++i) {
+            ra2_timer_t *t = &g_timers[i];
+            if (!t->used) continue;
+            if (hwnd_filter && t->hwnd != hwnd_filter) continue;
+            if (now >= t->next_ms) {
+                if (out_hwnd) *out_hwnd = t->hwnd;
+                if (out_msg)  *out_msg  = W32_WM_TIMER;
+                if (out_wp)   *out_wp   = t->id;
+                if (out_lp)   *out_lp   = 0u;
+                if (remove) {
+                    uint32_t iv = t->interval_ms ? t->interval_ms : 10u;
+                    t->next_ms = now + iv;
+                }
+                return true;
+            }
+        }
+    }
+    /* 2. Dirty visible managed windows (WM_PAINT = 0x000F) */
+    if (g_active_win_count > 0u &&
+        ((fmin == 0u && fmax == 0u) || (W32_WM_PAINT >= fmin && W32_WM_PAINT <= fmax))) {
+        for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+            ra2_win_t *w = &g_wins[i];
+            if (!w->used || !w->visible || !w->dirty) continue;
+            if (hwnd_filter && w->hwnd != hwnd_filter) continue;
+            if (out_hwnd) *out_hwnd = w->hwnd;
+            if (out_msg)  *out_msg  = W32_WM_PAINT;
+            if (out_wp)   *out_wp   = 0u;
+            if (out_lp)   *out_lp   = 0u;
+            if (remove)   w->dirty  = false;
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ---- USER32 Dispatch ---------------------------------------------------- */
 
 bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_va) {
+    if (strcmp(sym, "RegisterClassA") == 0 && main_wndproc_va != 0u) {
+        uint32_t wc_va = d_arg(c, 1);
+        uint32_t atom = 0xC002u;
+        if (wc_va) {
+            uint32_t wp = mem_r32(c, wc_va + 4u);
+            uint32_t name_va = mem_r32(c, wc_va + 36u);
+            const char *cname = name_va ? (const char *)(c->mem + name_va) : "";
+            for (uint32_t i = 0; i < RA2_MAX_CLASSES; ++i) {
+                if (!g_classes[i].used || strcasecmp(g_classes[i].name, cname) == 0) {
+                    g_classes[i].used = true;
+                    snprintf(g_classes[i].name, sizeof(g_classes[i].name), "%s", cname);
+                    g_classes[i].wndproc = wp;
+                    atom = 0xC002u + i;
+                    break;
+                }
+            }
+            RA2_LOG(RA2_LOG_DIAG, "[DIAG] RegisterClassA(secondary '%s', wndproc=0x%08x) -> atom=0x%x (main unchanged)\n",
+                    cname, wp, atom);
+        }
+        d_stdcall_ret(c, 1, atom);
+        return true;
+    }
     if (strcmp(sym, "CreateDialogIndirectParamA") == 0) {
         uint32_t tmpl = d_arg(c, 2), parent = d_arg(c, 3), proc = d_arg(c, 4), lp = d_arg(c, 5);
         d_stdcall_ret(c, 5, 0u);
-        c->eax = create_dialog_from_template(c, tmpl, parent, proc, lp);
+        c->eax = create_dialog_from_template(c, tmpl, parent, proc, lp, 0u);
         return true;
     }
     if (strcmp(sym, "CreateDialogParamA") == 0) {
@@ -513,7 +659,7 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         uint32_t hrsrc = pe_find_resource(c, hinst, name, 5u /* RT_DIALOG */);
         uint32_t tmpl  = hrsrc ? ((hinst ? hinst : 0x00400000u) + mem_r32(c, hrsrc)) : 0u;
         d_stdcall_ret(c, 5, 0u);
-        c->eax = create_dialog_from_template(c, tmpl, parent, proc, lp);
+        c->eax = create_dialog_from_template(c, tmpl, parent, proc, lp, (name < 0x10000u) ? name : 0u);
         return true;
     }
     if (strcmp(sym, "CreateWindowExA") == 0) {
@@ -537,8 +683,10 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         if (cls_va >= 0x10000u) snprintf(w->class_name, sizeof(w->class_name), "%s", (const char *)(c->mem + cls_va));
         else snprintf(w->class_name, sizeof(w->class_name), "Static");
         if (txt_va) snprintf(w->text, sizeof(w->text), "%s", (const char *)(c->mem + txt_va));
-        w->wndproc  = (strcasecmp(w->class_name, "Button") == 0)
-                    ? RA2_DEF_BTNPROC_SENTINEL : RA2_DEF_CTLPROC_SENTINEL;
+        uint32_t reg_wp = lookup_registered_class(w->class_name);
+        if (reg_wp) w->wndproc = reg_wp;
+        else w->wndproc = (strcmp(w->class_name, "Button") == 0)
+                        ? RA2_DEF_BTNPROC_SENTINEL : RA2_DEF_CTLPROC_SENTINEL;
         d_stdcall_ret(c, 12, w->hwnd);
         return true;
     }
@@ -664,7 +812,8 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         uint32_t val = 0u;
         if (w) {
             switch (idx) {
-                case W32_GWL_WNDPROC:   val = w->wndproc; break;
+                case W32_GWL_WNDPROC:    val = w->wndproc; break;
+                case W32_GWL_HWNDPARENT: val = w->parent; break;
                 case W32_GWL_ID:        val = w->ctrl_id; break;
                 case W32_GWL_STYLE:     val = w->style; break;
                 case W32_GWL_EXSTYLE:   val = w->ex_style; break;
@@ -686,7 +835,8 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         uint32_t nv = d_arg(c, 3), old = 0u;
         if (w) {
             switch (idx) {
-                case W32_GWL_WNDPROC:   old = w->wndproc;    w->wndproc    = nv; break;
+                case W32_GWL_WNDPROC:    old = w->wndproc;    w->wndproc    = nv; break;
+                case W32_GWL_HWNDPARENT: old = w->parent;     w->parent     = nv; break;
                 case W32_GWL_ID:        old = w->ctrl_id;    w->ctrl_id    = nv; break;
                 case W32_GWL_STYLE:     old = w->style;      w->style      = nv; w->visible = (nv & W32_WS_VISIBLE) != 0u; w->enabled = (nv & W32_WS_DISABLED) == 0u; break;
                 case W32_GWL_EXSTYLE:   old = w->ex_style;   w->ex_style   = nv; break;
@@ -902,6 +1052,128 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         ra2_win_t *w = find_win(hwnd);
         d_stdcall_ret(c, 4, 0u);
         if (w) c->eax = def_window_proc(c, w, msg, wp, lp);
+        return true;
+    }
+    if (strcmp(sym, "InvalidateRect") == 0) {
+        uint32_t hwnd = d_arg(c, 1), r_va = d_arg(c, 2);
+        int32_t r4[4];
+        const int32_t *rp = NULL;
+        if (r_va) {
+            r4[0] = (int32_t)mem_r32(c, r_va);      r4[1] = (int32_t)mem_r32(c, r_va + 4u);
+            r4[2] = (int32_t)mem_r32(c, r_va + 8u); r4[3] = (int32_t)mem_r32(c, r_va + 12u);
+            rp = r4;
+        }
+        if (hwnd == 0u) {
+            for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                if (g_wins[i].used && g_wins[i].visible) mark_win_dirty(&g_wins[i], rp);
+            }
+        } else {
+            ra2_win_t *w = find_win(hwnd);
+            if (w) mark_win_dirty(w, rp);
+        }
+        d_stdcall_ret(c, 3, 1u);
+        return true;
+    }
+    if (strcmp(sym, "ValidateRect") == 0) {
+        ra2_win_t *w = find_win(d_arg(c, 1));
+        if (w) w->dirty = false;
+        d_stdcall_ret(c, 2, 1u);
+        return true;
+    }
+    if (strcmp(sym, "GetUpdateRect") == 0) {
+        uint32_t hwnd = d_arg(c, 1), r_va = d_arg(c, 2), berase = d_arg(c, 3);
+        ra2_win_t *w = find_win(hwnd);
+        uint32_t has = (w && w->dirty) ? 1u : 0u;
+        if (has && r_va) {
+            mem_w32(c, r_va,      (uint32_t)w->inv_l);
+            mem_w32(c, r_va + 4u, (uint32_t)w->inv_t);
+            mem_w32(c, r_va + 8u, (uint32_t)w->inv_r);
+            mem_w32(c, r_va + 12u,(uint32_t)w->inv_b);
+        }
+        d_stdcall_ret(c, 3, has);
+        if (has && berase) win32_dialog_dispatch_msg(c, hwnd, W32_WM_ERASEBKGND, 0u, 0u);
+        return true;
+    }
+    if (strcmp(sym, "UpdateWindow") == 0) {
+        uint32_t hwnd = d_arg(c, 1);
+        ra2_win_t *w = find_win(hwnd);
+        if (!w) return false; /* Main window handled by win32_shim.c */
+        d_stdcall_ret(c, 1, 1u);
+        if (w->visible && w->dirty) {
+            w->dirty = false;
+            win32_dialog_dispatch_msg(c, hwnd, W32_WM_ERASEBKGND, 0u, 0u);
+            win32_dialog_dispatch_msg(c, hwnd, W32_WM_PAINT, 0u, 0u);
+        }
+        return true;
+    }
+    if (strcmp(sym, "IntersectRect") == 0) {
+        uint32_t dst = d_arg(c, 1), s1 = d_arg(c, 2), s2 = d_arg(c, 3);
+        uint32_t non_empty = 0u;
+        if (dst && s1 && s2) {
+            int32_t l1 = (int32_t)mem_r32(c, s1),      t1 = (int32_t)mem_r32(c, s1 + 4u);
+            int32_t r1 = (int32_t)mem_r32(c, s1 + 8u), b1 = (int32_t)mem_r32(c, s1 + 12u);
+            int32_t l2 = (int32_t)mem_r32(c, s2),      t2 = (int32_t)mem_r32(c, s2 + 4u);
+            int32_t r2 = (int32_t)mem_r32(c, s2 + 8u), b2 = (int32_t)mem_r32(c, s2 + 12u);
+            int32_t l = (l1 > l2) ? l1 : l2, t = (t1 > t2) ? t1 : t2;
+            int32_t r = (r1 < r2) ? r1 : r2, b = (b1 < b2) ? b1 : b2;
+            if (l < r && t < b) {
+                mem_w32(c, dst, (uint32_t)l); mem_w32(c, dst + 4u, (uint32_t)t);
+                mem_w32(c, dst + 8u, (uint32_t)r); mem_w32(c, dst + 12u, (uint32_t)b);
+                non_empty = 1u;
+            } else {
+                mem_w32(c, dst, 0u); mem_w32(c, dst + 4u, 0u);
+                mem_w32(c, dst + 8u, 0u); mem_w32(c, dst + 12u, 0u);
+            }
+        }
+        d_stdcall_ret(c, 3, non_empty);
+        return true;
+    }
+    if (strcmp(sym, "SetTimer") == 0) {
+        uint32_t hwnd = d_arg(c, 1), id = d_arg(c, 2), elapse = d_arg(c, 3);
+        if (elapse < 10u) elapse = 10u;
+        uint64_t now = ra2_hal_time_ms();
+        uint32_t ret = 0u;
+        for (uint32_t i = 0; i < RA2_MAX_TIMERS; ++i) {
+            if (g_timers[i].used && g_timers[i].hwnd == hwnd && g_timers[i].id == id) {
+                g_timers[i].interval_ms = elapse;
+                g_timers[i].next_ms     = now + elapse;
+                ret = id ? id : 1u;
+                break;
+            }
+        }
+        if (!ret) {
+            for (uint32_t i = 0; i < RA2_MAX_TIMERS; ++i) {
+                if (!g_timers[i].used) {
+                    g_timers[i].used        = true;
+                    g_timers[i].hwnd        = hwnd;
+                    g_timers[i].id          = id;
+                    g_timers[i].interval_ms = elapse;
+                    g_timers[i].next_ms     = now + elapse;
+                    g_active_timer_count++;
+                    ret = id ? id : (i + 1u);
+                    break;
+                }
+            }
+        }
+        d_stdcall_ret(c, 4, ret);
+        return true;
+    }
+    if (strcmp(sym, "KillTimer") == 0) {
+        uint32_t hwnd = d_arg(c, 1), id = d_arg(c, 2);
+        uint32_t found = 0u;
+        for (uint32_t i = 0; i < RA2_MAX_TIMERS; ++i) {
+            if (g_timers[i].used && g_timers[i].hwnd == hwnd && g_timers[i].id == id) {
+                g_timers[i].used = false;
+                if (g_active_timer_count > 0u) g_active_timer_count--;
+                found = 1u;
+                break;
+            }
+        }
+        d_stdcall_ret(c, 2, found);
+        return true;
+    }
+    if (strcmp(sym, "TranslateAcceleratorA") == 0) {
+        d_stdcall_ret(c, 3, 0u);
         return true;
     }
     if (strcmp(sym, "IsDialogMessageA") == 0) {

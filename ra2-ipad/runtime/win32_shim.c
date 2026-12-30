@@ -2158,7 +2158,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "LoadCursorA") == 0) { stdcall_ret(c, 2, 0x00050002u); return; }
         if (strcmp(sym, "RegisterClassA") == 0) {
             uint32_t wc_va = arg(c, 1);
-            if (wc_va) {
+            if (wc_va && !g_wndproc_va) {
                 uint32_t wp = mem_r32(c, wc_va + 4u);
                 if (wp) g_wndproc_va = wp;
             }
@@ -2247,6 +2247,24 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
                         mem_w32(c, msg_va + 4u, pm.msg);
                         mem_w32(c, msg_va + 8u, pm.wp);
                         mem_w32(c, msg_va + 12u, pm.lp);
+                        mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
+                        mem_w32(c, msg_va + 20u, 0u);
+                        mem_w32(c, msg_va + 24u, 0u);
+                    }
+                    stdcall_ret(c, 5, 1u);
+                    return;
+                }
+            }
+            {
+                uint32_t shwnd = 0u, smsg = 0u, swp = 0u, slp = 0u;
+                if (win32_dialog_poll_synthetic_msg(arg(c, 2), fmin, fmax,
+                                                    (rm & 0x0001u /* PM_REMOVE */) != 0u,
+                                                    &shwnd, &smsg, &swp, &slp)) {
+                    if (msg_va) {
+                        mem_w32(c, msg_va + 0u, shwnd);
+                        mem_w32(c, msg_va + 4u, smsg);
+                        mem_w32(c, msg_va + 8u, swp);
+                        mem_w32(c, msg_va + 12u, slp);
                         mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
                         mem_w32(c, msg_va + 20u, 0u);
                         mem_w32(c, msg_va + 24u, 0u);
@@ -2604,7 +2622,15 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "ImmNotifyIME") == 0) { stdcall_ret(c, 4, 1u); return; }
     }
     if (strcasecmp(dll, "GDI32.dll") == 0) {
+        static uint32_t g_gdi_bkcolor = 0u, g_gdi_bkmode = 1u, g_gdi_textcolor = 0x00FFFFFFu;
         if (strcmp(sym, "GetStockObject") == 0) { stdcall_ret(c, 1, 0x00080001u); return; }
+        if (strcmp(sym, "SelectObject") == 0)   { stdcall_ret(c, 2, 0x00080001u); return; }
+        if (strcmp(sym, "SetBkColor") == 0)     { uint32_t prev = g_gdi_bkcolor;   g_gdi_bkcolor   = arg(c, 2); stdcall_ret(c, 2, prev); return; }
+        if (strcmp(sym, "GetBkColor") == 0)     { stdcall_ret(c, 1, g_gdi_bkcolor); return; }
+        if (strcmp(sym, "SetBkMode") == 0)      { uint32_t prev = g_gdi_bkmode;    g_gdi_bkmode    = arg(c, 2); stdcall_ret(c, 2, prev); return; }
+        if (strcmp(sym, "GetBkMode") == 0)      { stdcall_ret(c, 1, g_gdi_bkmode); return; }
+        if (strcmp(sym, "SetTextColor") == 0)   { uint32_t prev = g_gdi_textcolor; g_gdi_textcolor = arg(c, 2); stdcall_ret(c, 2, prev); return; }
+        if (strcmp(sym, "GetTextColor") == 0)   { stdcall_ret(c, 1, g_gdi_textcolor); return; }
     }
     if (strcasecmp(dll, "WSOCK32.dll") == 0 || strcasecmp(dll, "WS2_32.dll") == 0) {
         if (strcmp(sym, "ord#115") == 0 || strcmp(sym, "WSAStartup") == 0) {
