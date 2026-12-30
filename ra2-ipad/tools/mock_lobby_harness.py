@@ -3,31 +3,36 @@
 Local Mock Lobby HTTP Bridge + CnCNet/RA2OL UDP Tunnel Relay for RA2 iPad AOT testing.
 
 Implements the exact ra2cloud single-port HTTP bridge contract:
+  - GET  /                                -> built-in zero-dependency Web UI (light classic form)
   - GET  /api/health
-  - GET  /api/launch?timeout=25   -> 204 or 200 JSON (optional gzip)
-                                     {"job_id", "cmd" (Base64), "files": {"spawn.ini", "mp.dat", "spawner.xdp"}}
+  - GET  /api/launch?timeout=25           -> 204 or 200 JSON (optional gzip)
+                                             {"job_id", "cmd" (Base64), "files": {"spawn.ini", "mp.dat", "spawner.xdp"}}
   - GET  /api/launch?timeout=25&client_id=<id>
-                                  -> directed claim: only jobs enqueued with target=<id>
-  - POST /api/done/<job_id>       -> {"rc": int, "stats_dmp": "<base64>"} (legacy "stats.dmp" accepted)
-  - GET  /api/results             -> recorded /api/done results
-  - POST /api/enqueue             -> (test helper) enqueue a launch job on demand.
-                                     Body may be raw spawn.ini (legacy) or JSON
-                                     {"target", "spawn_ini" | "spawn_ini_b64", "files", "cmd"}.
-                                     /api/enqueue takes cmd as a plain command line and the
-                                     harness encodes it as Base64, like the real lobby shim.
-                                     Missing mp.dat / spawner.xdp are taken from the game dir.
+                                          -> directed claim: only jobs enqueued with target=<id>
+  - POST /api/done/<job_id>               -> {"rc": int, "stats_dmp": "<base64>"} (legacy "stats.dmp" accepted)
+  - GET  /api/results                     -> recorded /api/done results
+  - POST /api/enqueue                     -> (test helper) enqueue a launch job on demand.
+  - GET  /api/ui/state                    -> runtime config, detected LAN IP, presets/maps, tunnel stats, results
+  - GET  /api/ui/preset?path=...          -> read a fixture .ini preset inside fixture_dir
+  - GET  /api/ui/download/<job_id>/spawn.ini -> download paired Windows spawn.ini for a 2P job
+  - POST /api/ui/start                    -> generate 1P or paired 2P spawn.ini and enqueue immediately
+  - POST /api/ui/config                   -> update runtime config
+  - POST /api/ui/clear                    -> clear queued jobs and/or recorded results
 
-Also runs a local CnCNet/RA2OL UDP tunnel relay on UDP 127.0.0.1:<udp_port>
-(CnCNet tunnel packet format: 2-byte big-endian src_id + 2-byte big-endian dst_id + payload).
+Also runs a local CnCNet/RA2OL UDP tunnel relay on UDP <udp_host>:<udp_port>.
 """
 import argparse
 import base64
 import gzip
+import ipaddress
 import json
 import os
 import queue
+import random
+import re
 import socket
 import struct
+import subprocess
 import threading
 import time
 import uuid
@@ -35,6 +40,1149 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 FIXTURE_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures"))
+OFFICIAL_MAP_DIRS = ("/workspace/ra2-dl/ht/x_all/RA2/Map/Official",)
+
+WEB_UI_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RA2Cloud 局域网大厅</title>
+<style>
+  * { box-sizing: border-box; border-radius: 0 !important; }
+  body {
+    margin: 0;
+    background: #f5f5f5;
+    color: #111111;
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 16px auto; padding: 0 12px; }
+  .bar {
+    background: #ffffff;
+    border: 1px solid #cccccc;
+    padding: 8px 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .bar h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .status-line { font-size: 12px; color: #333333; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .layout { display: grid; grid-template-columns: 1fr 290px; gap: 10px; align-items: start; }
+  @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } }
+  .panel { background: #ffffff; border: 1px solid #cccccc; padding: 12px; margin-bottom: 10px; }
+  .panel-title { font-size: 13px; font-weight: 600; margin: 0 0 8px 0; padding-bottom: 5px; border-bottom: 1px solid #e0e0e0; }
+  table.slots { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.slots th, table.slots td { border: 1px solid #d8d8d8; padding: 4px 5px; text-align: left; }
+  table.slots th { background: #f0f0f0; font-weight: 600; color: #222222; }
+  table.slots tr.empty-row { background: #fafafa; color: #777777; }
+  table.slots select { width: 100%; padding: 3px 4px; border: 1px solid #bbbbbb; background: #ffffff; color: #111111; font: inherit; }
+  table.slots tr.empty-row select { color: #777777; background: #f8f8f8; }
+  .field { margin-bottom: 8px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: #222222; margin-bottom: 3px; }
+  .field input[type="text"], .field input[type="number"], .field input[type="password"], .field select, textarea {
+    width: 100%;
+    padding: 4px 6px;
+    border: 1px solid #bbbbbb;
+    background: #ffffff;
+    color: #111111;
+    font: inherit;
+  }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .checks { display: flex; gap: 14px; flex-wrap: wrap; margin: 8px 0; }
+  .checks label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
+  .net-box { border: 1px solid #d0d0d0; background: #f9f9f9; padding: 8px; margin: 8px 0; }
+  .net-box .sub { font-size: 11px; color: #555555; margin-bottom: 6px; }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  button, a.btn {
+    display: inline-block;
+    padding: 6px 12px;
+    border: 1px solid #888888;
+    background: #efefef;
+    color: #111111;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  button:hover, a.btn:hover { background: #e2e2e2; }
+  button.primary { background: #222222; color: #ffffff; border-color: #222222; }
+  button.primary:hover { background: #000000; }
+  .msg { font-size: 12px; margin-top: 8px; min-height: 16px; }
+  .msg.ok { color: #1b5e20; }
+  .msg.err { color: #b71c1c; }
+  .hint-box { border: 1px solid #d8d8d8; background: #fafafa; padding: 8px 10px; font-size: 12px; color: #333333; margin-top: 10px; }
+  .hint-box code { background: #eeeeee; padding: 1px 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+  .dl-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  details { background: #ffffff; border: 1px solid #cccccc; padding: 8px 12px; }
+  details summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+  .adv-body { margin-top: 10px; border-top: 1px solid #e0e0e0; padding-top: 10px; }
+  table.mini { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+  table.mini th, table.mini td { border: 1px solid #dddddd; padding: 4px 6px; text-align: left; }
+  table.mini th { background: #f0f0f0; }
+  textarea { min-height: 130px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .tag-on { color: #1b5e20; font-weight: 600; }
+  .tag-off { color: #777777; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <h1>RA2Cloud 局域网大厅</h1>
+    <div class="status-line">
+      <span>在线客户端：<strong id="stOnline">0</strong></span>
+      <span>待领任务：<strong id="stQueue">0</strong></span>
+      <span>UDP 中继：<strong id="stUdp">-</strong></span>
+      <span>已完成：<strong id="stDone">0</strong></span>
+      <button type="button" onclick="refreshState()">刷新</button>
+    </div>
+  </div>
+
+  <div class="layout">
+    <div>
+      <div class="panel">
+        <div class="panel-title">房间槽位（1 ~ 8）</div>
+        <table class="slots">
+          <thead>
+            <tr>
+              <th style="width:28px">#</th>
+              <th>玩家 / 电脑</th>
+              <th style="width:86px">国家</th>
+              <th style="width:76px">颜色</th>
+              <th style="width:68px">位置</th>
+              <th style="width:68px">队伍</th>
+            </tr>
+          </thead>
+          <tbody id="slotBody"></tbody>
+        </table>
+        <div class="hint-box">
+          <div><strong>接入方式（零改 iPad 客户端）：</strong></div>
+          <div>1. iPad 端填大厅地址 <code id="hintUrl">http://&lt;LAN_IP&gt;:16080</code>，轮询 <code>/api/launch</code> 即自动注册为在线玩家。</div>
+          <div>2. Windows 端将 <code>ra2ol_win_client.ps1</code> 放到 <code>HTRA2Game</code> 目录运行：<code id="hintPs1">powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server http://&lt;LAN_IP&gt;:16080</code></div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="panel">
+        <div class="panel-title">对局设置</div>
+        <div class="field">
+          <label for="fMap">地图</label>
+          <select id="fMap"></select>
+        </div>
+        <div class="row2">
+          <div class="field">
+            <label for="fUnits">初始部队</label>
+            <input id="fUnits" type="number" min="0" max="10" value="10">
+          </div>
+          <div class="field">
+            <label for="fCredits">初始金钱</label>
+            <input id="fCredits" type="number" min="0" max="100000" step="1000" value="10000">
+          </div>
+        </div>
+        <div class="field">
+          <label for="fSpeed">游戏速度</label>
+          <select id="fSpeed"></select>
+        </div>
+        <div class="checks">
+          <label><input id="fSw" type="checkbox" checked> 超级武器</label>
+          <label><input id="fCrates" type="checkbox" checked> 升级工具箱</label>
+        </div>
+
+        <div class="net-box">
+          <div class="sub">联机方式（2+ 真人生效）</div>
+          <div class="field">
+            <label for="fNetMode">网络模式</label>
+            <select id="fNetMode" onchange="onNetModeChange()">
+              <option value="tunnel" selected>UDP 中继（默认，写 [Tunnel]，[OtherN] Ip=0.0.0.0）</option>
+              <option value="direct">局域网直连（无 [Tunnel]，[OtherN] Ip=对方真实局域网 IP）</option>
+            </select>
+          </div>
+          <div class="sub">联机中继（2+ 真人写入 <code>[Tunnel]</code>，禁止默认 127.0.0.1）</div>
+          <div class="field">
+            <label for="fTunnelIpSelect">检测到的本机网卡 IP</label>
+            <select id="fTunnelIpSelect" onchange="onTunnelIpSelect()"></select>
+          </div>
+          <div class="row2">
+            <div class="field" style="margin-bottom:0">
+              <label for="fTunnelIp">局域网 IP（可手填）</label>
+              <input id="fTunnelIp" type="text" placeholder="例如 192.168.1.10">
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <label for="fTunnelPort">UDP 中继端口</label>
+              <input id="fTunnelPort" type="number" min="1" max="65535" value="50000">
+            </div>
+          </div>
+          <div id="directBox" style="display:none; margin-top:8px">
+            <div class="sub">直连模式：默认使用各客户端轮询 <code>/api/launch</code> 时的来源 IP；可在下方手填覆盖。要求各客户端 UDP 游戏端口（28581 起）互相可达，Windows 防火墙需放行 gamemd-spawn.exe。</div>
+            <div id="directIpRows"></div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="primary" onclick="startMatch()">开始游戏</button>
+          <button type="button" onclick="clearQueues()">清空队列</button>
+        </div>
+        <div id="startMsg" class="msg"></div>
+        <div id="dlList" class="dl-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="relayPanel">
+    <div class="panel-title">UDP 中继实时统计（每 2 秒自动刷新）</div>
+    <div class="status-line" id="relaySummary">
+      <span>监听：<strong id="rlBind">-</strong></span>
+      <span>收 rx：<strong id="rlRx">0</strong></span>
+      <span>转 fwd：<strong id="rlFwd">0</strong></span>
+      <span>排队 queued：<strong id="rlQueued">0</strong></span>
+      <span>丢 drop：<strong id="rlDrop">0</strong></span>
+      <span>待发队列：<strong id="rlPending">0</strong></span>
+    </div>
+    <div class="row2" style="margin-top:8px">
+      <div>
+        <div class="sub" style="font-size:12px;color:#333">已注册隧道客户端 src_id -&gt; ip:port</div>
+        <table class="mini">
+          <thead><tr><th>src_id</th><th>hex</th><th>来源 ip:port</th><th>收包数</th><th>最近</th></tr></thead>
+          <tbody id="relayClients"><tr><td colspan="5">尚无客户端向中继发过 UDP 包</td></tr></tbody>
+        </table>
+      </div>
+      <div>
+        <div class="sub" style="font-size:12px;color:#333">所有 UDP 来源（含未注册）</div>
+        <table class="mini">
+          <thead><tr><th>来源 ip:port</th><th>包数</th><th>最近 src_id</th><th>最近</th></tr></thead>
+          <tbody id="relaySources"><tr><td colspan="4">尚无 UDP 包</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="hint-box" id="relayDiag">等待对局开始。</div>
+    <div class="panel-title" style="margin-top:10px">最近一次开局下发的 spawn.ini 网络字段</div>
+    <table class="mini">
+      <thead><tr><th>玩家</th><th>target</th><th>模式</th><th>Port</th><th>[OtherN]</th><th>[Tunnel]</th><th>客户端来源 IP</th></tr></thead>
+      <tbody id="lastMatchTable"><tr><td colspan="7">尚未开局</td></tr></tbody>
+    </table>
+  </div>
+
+  <details id="advDetails">
+    <summary>高级设置（在线客户端、服务器路径、UDP/Token、原始 spawn.ini）</summary>
+    <div class="adv-body">
+      <div class="panel-title">在线客户端列表</div>
+      <table class="mini">
+        <thead><tr><th>ID</th><th>名称</th><th>路由键 (target)</th><th>类型</th><th>来源 IP</th><th>状态</th></tr></thead>
+        <tbody id="clientTable"><tr><td colspan="6">暂无轮询客户端</td></tr></tbody>
+      </table>
+
+      <div class="panel-title" style="margin-top:12px">服务器参数</div>
+      <div class="row2">
+        <div class="field"><label>游戏目录 (--game-dir)</label><input id="cfgGameDir" type="text"></div>
+        <div class="field"><label>预设目录 (--fixture-dir)</label><input id="cfgFixtureDir" type="text"></div>
+      </div>
+      <div class="row2">
+        <div class="field"><label>UDP 监听地址</label><input id="cfgUdpHost" type="text"></div>
+        <div class="field"><label>UDP 中继端口（0 关闭）</label><input id="cfgUdpPort" type="number" min="0" max="65535"></div>
+      </div>
+      <div class="row2">
+        <div class="field"><label>服务端 Token（留空不变）</label><input id="cfgToken" type="password" placeholder="设置新 Token"></div>
+        <div class="field"><label>请求 Bearer Token（本页）</label><input id="uiBearer" type="password" placeholder="若服务端已设 Token"></div>
+      </div>
+      <div class="actions" style="margin-top:4px">
+        <button type="button" onclick="saveConfig()">保存服务器设置</button>
+        <button type="button" onclick="clearToken()">清除 Token</button>
+        <span id="cfgMsg" class="msg" style="margin:0"></span>
+      </div>
+
+      <div class="panel-title" style="margin-top:12px">手动原始 spawn.ini 入队</div>
+      <div class="row2">
+        <div class="field"><label>加载预设</label><select id="presetSelect" onchange="loadPreset()"></select></div>
+        <div class="field"><label>目标 target（留空进公共队列）</label><input id="rawTarget" type="text" placeholder="例如 ipad@192.168.1.20 或 win-PC"></div>
+      </div>
+      <textarea id="rawIni" placeholder="[Settings]&#10;..."></textarea>
+      <div class="actions" style="margin-top:6px">
+        <button type="button" onclick="enqueueRaw()">原始 INI 入队</button>
+        <span id="rawMsg" class="msg" style="margin:0"></span>
+      </div>
+
+      <div class="panel-title" style="margin-top:12px">最近完成记录（/api/done）</div>
+      <table class="mini">
+        <thead><tr><th>Job ID</th><th>RC</th><th>stats.dmp</th><th>结果</th></tr></thead>
+        <tbody id="doneTable"><tr><td colspan="4">暂无记录</td></tr></tbody>
+      </table>
+    </div>
+  </details>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let initialized = false;
+let latestClients = [];
+
+const SIDES = [
+  [0,"随机"],[1,"美国"],[2,"韩国"],[3,"法国"],[4,"德国"],[5,"英国"],
+  [6,"利比亚"],[7,"伊拉克"],[8,"苏俄"],[9,"古巴"],[10,"尤里"]
+];
+const COLORS = [
+  [0,"黄色"],[1,"红色"],[2,"蓝色"],[3,"绿色"],[4,"橙色"],[5,"天蓝"],[6,"紫色"],[7,"粉色"]
+];
+const DIFFS = [[2,"简单电脑 (2)"],[1,"中等电脑 (1)"],[0,"冷酷电脑 (0)"]];
+const SPEEDS = [
+  [1,"1 - 默认 (62.5fps)"],[2,"2 - 较慢 (31fps)"],[3,"3 - 偏慢 (21fps)"],[4,"4 - 慢速 (16fps)"],[0,"0 - 不限帧 (_fast)"]
+];
+const SLOT_DEFAULTS = [
+  { role: "client:__default__", side: 1, color: 1, pos: "", team: 0 },
+  { role: "ai:1",               side: 8, color: 2, pos: "", team: 0 },
+  { role: "empty",              side: 2, color: 0, pos: "", team: 0 },
+  { role: "empty",              side: 3, color: 3, pos: "", team: 0 },
+  { role: "empty",              side: 4, color: 4, pos: "", team: 0 },
+  { role: "empty",              side: 5, color: 5, pos: "", team: 0 },
+  { role: "empty",              side: 6, color: 6, pos: "", team: 0 },
+  { role: "empty",              side: 7, color: 7, pos: "", team: 0 },
+];
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const tok = $("uiBearer").value.trim();
+  if (tok) h["Authorization"] = "Bearer " + tok;
+  return h;
+}
+
+async function api(path, method, body) {
+  const opts = { method: method || "GET", headers: authHeaders() };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const text = await resp.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (_) { data = { raw: text }; }
+  if (!resp.ok) throw new Error((data && (data.detail || data.error)) || ("HTTP " + resp.status));
+  return data;
+}
+
+function setMsg(id, text, isErr) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = "msg " + (isErr ? "err" : "ok");
+}
+
+function fillSelect(sel, items, keepValue) {
+  const prev = keepValue ? sel.value : null;
+  sel.innerHTML = "";
+  for (const [val, label] of items) {
+    const o = document.createElement("option");
+    o.value = String(val);
+    o.textContent = label;
+    sel.appendChild(o);
+  }
+  if (prev !== null && Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function buildRoleOptions(sel, clients, keepValue) {
+  const prev = keepValue ? sel.value : null;
+  sel.innerHTML = "";
+  const oEmpty = document.createElement("option");
+  oEmpty.value = "empty";
+  oEmpty.textContent = "空";
+  sel.appendChild(oEmpty);
+
+  const gClients = document.createElement("optgroup");
+  gClients.label = "真人 / 在线客户端";
+  for (const c of clients) {
+    if (!c.online && prev !== "client:" + c.client_id) continue;
+    const o = document.createElement("option");
+    o.value = "client:" + c.client_id;
+    o.textContent = `${c.player_id} · ${c.name}${c.online ? "" : " (离线)"}`;
+    gClients.appendChild(o);
+  }
+  const oDef = document.createElement("option");
+  oDef.value = "client:__default__";
+  oDef.textContent = "默认真人（公共队列）";
+  gClients.appendChild(oDef);
+  sel.appendChild(gClients);
+
+  const gAi = document.createElement("optgroup");
+  gAi.label = "电脑 AI";
+  for (const [dval, dlabel] of DIFFS) {
+    const o = document.createElement("option");
+    o.value = "ai:" + dval;
+    o.textContent = dlabel;
+    gAi.appendChild(o);
+  }
+  sel.appendChild(gAi);
+
+  if (prev !== null && Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function initSlots(clients) {
+  const tbody = $("slotBody");
+  tbody.innerHTML = "";
+  const posOpts = [["", "随机"], ...Array.from({length: 8}, (_, i) => [String(i), "位置 " + (i + 1)])];
+  const teamOpts = [[0, "无"], [1, "A 队"], [2, "B 队"], [3, "C 队"], [4, "D 队"]];
+
+  for (let i = 0; i < 8; i++) {
+    const def = SLOT_DEFAULTS[i];
+    const tr = document.createElement("tr");
+    tr.id = "slotRow_" + i;
+
+    const tdIdx = document.createElement("td");
+    tdIdx.textContent = String(i + 1);
+    tr.appendChild(tdIdx);
+
+    const tdRole = document.createElement("td");
+    const sRole = document.createElement("select");
+    sRole.id = "slotRole_" + i;
+    buildRoleOptions(sRole, clients, false);
+    if (i === 0 && clients.some(c => c.online)) {
+      sRole.value = "client:" + clients.find(c => c.online).client_id;
+    } else {
+      sRole.value = def.role;
+    }
+    sRole.onchange = () => updateRowStyle(i);
+    tdRole.appendChild(sRole);
+    tr.appendChild(tdRole);
+
+    const tdSide = document.createElement("td");
+    const sSide = document.createElement("select");
+    sSide.id = "slotSide_" + i;
+    fillSelect(sSide, SIDES, false);
+    sSide.value = String(def.side);
+    tdSide.appendChild(sSide);
+    tr.appendChild(tdSide);
+
+    const tdColor = document.createElement("td");
+    const sColor = document.createElement("select");
+    sColor.id = "slotColor_" + i;
+    fillSelect(sColor, COLORS, false);
+    sColor.value = String(def.color);
+    tdColor.appendChild(sColor);
+    tr.appendChild(tdColor);
+
+    const tdPos = document.createElement("td");
+    const sPos = document.createElement("select");
+    sPos.id = "slotPos_" + i;
+    fillSelect(sPos, posOpts, false);
+    sPos.value = def.pos;
+    tdPos.appendChild(sPos);
+    tr.appendChild(tdPos);
+
+    const tdTeam = document.createElement("td");
+    const sTeam = document.createElement("select");
+    sTeam.id = "slotTeam_" + i;
+    fillSelect(sTeam, teamOpts, false);
+    sTeam.value = String(def.team);
+    tdTeam.appendChild(sTeam);
+    tr.appendChild(tdTeam);
+
+    tbody.appendChild(tr);
+    updateRowStyle(i);
+  }
+}
+
+function updateRowStyle(i) {
+  const tr = $("slotRow_" + i);
+  const role = $("slotRole_" + i).value;
+  const isEmpty = role === "empty";
+  tr.className = isEmpty ? "empty-row" : "";
+  for (const k of ["slotSide_", "slotColor_", "slotPos_", "slotTeam_"]) {
+    $(k + i).disabled = isEmpty;
+  }
+}
+
+function collectSlots() {
+  const out = [];
+  for (let i = 0; i < 8; i++) {
+    const role = $("slotRole_" + i).value;
+    if (role === "empty") continue;
+    const base = {
+      slot: i + 1,
+      side: parseInt($("slotSide_" + i).value, 10),
+      color: parseInt($("slotColor_" + i).value, 10),
+      pos: $("slotPos_" + i).value,
+      team: parseInt($("slotTeam_" + i).value, 10),
+    };
+    if (role.startsWith("client:")) {
+      const cid = role.slice(7);
+      const found = latestClients.find(c => c.client_id === cid);
+      out.push(Object.assign(base, {
+        kind: "human",
+        client_id: cid,
+        name: found ? found.name : `Player${i + 1}`,
+      }));
+    } else if (role.startsWith("ai:")) {
+      out.push(Object.assign(base, {
+        kind: "ai",
+        difficulty: parseInt(role.slice(3), 10),
+      }));
+    }
+  }
+  return out;
+}
+
+function renderState(st) {
+  latestClients = st.clients || [];
+  const onlineCount = latestClients.filter(c => c.online).length;
+  const qTotal = st.health.queued_jobs + Object.values(st.health.queued_targeted || {}).reduce((a, b) => a + b, 0);
+  $("stOnline").textContent = String(onlineCount);
+  $("stQueue").textContent = String(qTotal);
+  $("stUdp").textContent = st.config.udp_running ? (":" + st.config.udp_port) : "关闭";
+  $("stDone").textContent = String(st.health.completed_jobs || 0);
+  renderRelay(st);
+  if ($("fNetMode").value === "direct") renderDirectRows();
+
+  const lanIp = st.config.detected_lan_ip || "<LAN_IP>";
+  const srvUrl = `http://${lanIp}:${st.config.http_port}`;
+  $("hintUrl").textContent = srvUrl;
+  $("hintPs1").textContent = `powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server ${srvUrl}`;
+
+  if (!initialized) {
+    fillSelect($("fSpeed"), SPEEDS, false);
+    $("fSpeed").value = "1";
+    initSlots(latestClients);
+    const lanList = st.config.detected_lan_ips || [];
+    const ipItems = lanList.length
+      ? lanList.map(x => [x.ip, x.label])
+      : [["", "未检测到局域网 IP，请手动填写"]];
+    fillSelect($("fTunnelIpSelect"), ipItems, false);
+    if (st.config.detected_lan_ip && !$("fTunnelIp").value.trim()) {
+      $("fTunnelIp").value = st.config.detected_lan_ip;
+      $("fTunnelIpSelect").value = st.config.detected_lan_ip;
+    }
+    if (st.config.udp_port) $("fTunnelPort").value = String(st.config.udp_port);
+    $("cfgGameDir").value = st.config.game_dir || "";
+    $("cfgFixtureDir").value = st.config.fixture_dir || "";
+    $("cfgUdpHost").value = st.config.udp_host || "";
+    $("cfgUdpPort").value = String(st.config.udp_port || 0);
+    initialized = true;
+  } else {
+    for (let i = 0; i < 8; i++) {
+      buildRoleOptions($("slotRole_" + i), latestClients, true);
+    }
+  }
+
+  const maps = st.maps || [];
+  const mapItems = maps.length ? maps.map(m => [m.path || m.name || m, m.label || m.name || m]) : [["", "mp.dat (默认)"]];
+  fillSelect($("fMap"), mapItems, true);
+
+  const presets = st.presets || [];
+  const presetItems = [["", "选择预设..."]].concat(presets.map(p => [p.path, p.name]));
+  fillSelect($("presetSelect"), presetItems, true);
+
+  const ct = $("clientTable");
+  if (!latestClients.length) {
+    ct.innerHTML = '<tr><td colspan="6">暂无轮询客户端</td></tr>';
+  } else {
+    ct.innerHTML = "";
+    for (const c of latestClients) {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        `<td class="mono">${c.player_id}</td>` +
+        `<td>${c.name}</td>` +
+        `<td class="mono">${c.client_id}</td>` +
+        `<td>${c.kind}</td>` +
+        `<td class="mono">${c.ip}</td>` +
+        `<td class="${c.online ? "tag-on" : "tag-off"}">${c.online ? "在线" : ("离线 " + c.last_seen_ago + "s")}</td>`;
+      ct.appendChild(tr);
+    }
+  }
+
+  const dt = $("doneTable");
+  const resEntries = Object.entries(st.results || {});
+  if (!resEntries.length) {
+    dt.innerHTML = '<tr><td colspan="4">暂无记录</td></tr>';
+  } else {
+    dt.innerHTML = "";
+    for (const [jid, r] of resEntries.slice(-20).reverse()) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="mono">${jid}</td><td>${r.rc}</td><td>${r.stats_len} B</td><td>${r.ok ? "OK" : (r.reason || "FAIL")}</td>`;
+      dt.appendChild(tr);
+    }
+  }
+}
+
+async function refreshState() {
+  try {
+    const st = await api("/api/ui/state");
+    renderState(st);
+  } catch (e) {
+    setMsg("startMsg", "读取状态失败: " + e.message, true);
+  }
+}
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+
+function onNetModeChange() {
+  const direct = $("fNetMode").value === "direct";
+  $("directBox").style.display = direct ? "block" : "none";
+  if (direct) renderDirectRows();
+}
+
+function renderDirectRows() {
+  const box = $("directIpRows");
+  const prev = {};
+  for (const inp of box.querySelectorAll("input[data-cid]")) prev[inp.getAttribute("data-cid")] = inp.value;
+  box.innerHTML = "";
+  const humans = [];
+  for (let i = 0; i < 8; i++) {
+    const role = $("slotRole_" + i) ? $("slotRole_" + i).value : "empty";
+    if (role.startsWith("client:")) humans.push(role.slice(7));
+  }
+  if (!humans.length) {
+    box.innerHTML = '<div class="sub">当前没有真人槽位</div>';
+    return;
+  }
+  for (const cid of humans) {
+    const c = latestClients.find(x => x.client_id === cid);
+    const row = document.createElement("div");
+    row.className = "field";
+    const label = document.createElement("label");
+    label.textContent = `${c ? c.name : cid}（${cid}）直连 IP，检测到来源：${c ? c.ip : "未知"}`;
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.setAttribute("data-cid", cid);
+    inp.placeholder = c ? c.ip : "例如 192.168.1.37";
+    if (prev[cid]) inp.value = prev[cid];
+    row.appendChild(label);
+    row.appendChild(inp);
+    box.appendChild(row);
+  }
+}
+
+function renderRelay(st) {
+  const h = st.health || {};
+  const cfg = st.config || {};
+  $("rlBind").textContent = cfg.udp_running ? `${cfg.udp_host || "0.0.0.0"}:${h.udp_tunnel_port || cfg.udp_port}` : "关闭";
+  $("rlRx").textContent = String(h.udp_packets_received || 0);
+  $("rlFwd").textContent = String(h.udp_packets_forwarded || 0);
+  $("rlQueued").textContent = String(h.udp_packets_queued_initially || 0);
+  $("rlDrop").textContent = String(h.udp_packets_dropped || 0);
+  $("rlPending").textContent = String(h.udp_pending_packets || 0);
+  const clients = h.udp_clients || [];
+  const ct = $("relayClients");
+  ct.innerHTML = clients.length ? "" : '<tr><td colspan="5">尚无客户端向中继发过 UDP 包</td></tr>';
+  for (const c of clients) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="mono">${esc(c.id)}</td><td class="mono">${esc(c.hex)}</td><td class="mono">${esc(c.addr)}</td><td>${esc(c.packets == null ? "-" : c.packets)}</td><td>${c.last_seen_ago == null ? "-" : esc(c.last_seen_ago) + "s 前"}</td>`;
+    ct.appendChild(tr);
+  }
+  const sources = h.udp_sources || [];
+  const so = $("relaySources");
+  so.innerHTML = sources.length ? "" : '<tr><td colspan="4">尚无 UDP 包</td></tr>';
+  for (const s of sources) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="mono">${esc(s.addr)}</td><td>${esc(s.packets)}</td><td class="mono">${esc(s.last_src_id)}</td><td>${esc(s.last_seen_ago)}s 前</td>`;
+    so.appendChild(tr);
+  }
+  const lm = st.last_match;
+  const diag = $("relayDiag");
+  const rx = h.udp_packets_received || 0, fwd = h.udp_packets_forwarded || 0;
+  if (lm && lm.network_mode === "direct") {
+    diag.textContent = "最近一局为局域网直连模式：游戏 UDP 不经过中继，中继计数不代表直连是否连通。";
+  } else if (lm && lm.network_mode === "tunnel" && (lm.players || []).length >= 2) {
+    const seenIds = new Set(clients.map(c => Number(c.id)));
+    const missing = (lm.players || []).filter(p => !seenIds.has(Number(p.port)));
+    if (missing.length) {
+      diag.textContent = "中继尚未收到这些玩家的 UDP 包：" + missing.map(p => `${p.name} (Port ${p.port}, target ${p.target || "公共队列"})`).join("；") +
+        `。rx=${rx} fwd=${fwd}。请在该玩家机器上检查 spawn.ini 是否含 [Tunnel] 且 Ip 指向本大厅、Windows 防火墙/安全软件是否拦截 gamemd-spawn.exe 的 UDP 出站。`;
+    } else if (rx > 0 && fwd === 0) {
+      diag.textContent = `所有玩家都已向中继发过包，但 fwd=0（rx=${rx}）。请检查 src_id/dst_id 是否与 spawn.ini 的 Port 一致。`;
+    } else {
+      diag.textContent = `所有玩家均已注册到中继，rx=${rx} fwd=${fwd}。`;
+    }
+  } else if (rx > 0 && fwd === 0) {
+    diag.textContent = `中继收到 ${rx} 个包但转发 0 个：只有一端在向中继发 UDP，或对端尚未注册。`;
+  } else {
+    diag.textContent = "等待对局开始。";
+  }
+  const tb = $("lastMatchTable");
+  if (!lm || !(lm.players || []).length) {
+    tb.innerHTML = '<tr><td colspan="7">尚未开局</td></tr>';
+  } else {
+    tb.innerHTML = "";
+    for (const p of lm.players) {
+      const tr = document.createElement("tr");
+      const others = (p.others || []).map(o => `${o.name} Ip=${o.ip} Port=${o.port}`).join("；");
+      tr.innerHTML = `<td>${esc(p.name)}</td><td class="mono">${esc(p.target || "公共队列")}</td><td>${esc(lm.network_mode)}</td><td class="mono">${esc(p.port)}</td><td class="mono">${esc(others)}</td><td class="mono">${esc(p.tunnel || "（无）")}${p.tunnel_ip_format === "uint32" ? " (uint32 for Binkw64)" : ""}</td><td class="mono">${esc(p.client_ip || "-")}</td>`;
+      tb.appendChild(tr);
+    }
+  }
+}
+
+function onTunnelIpSelect() {
+  const v = $("fTunnelIpSelect").value.trim();
+  if (v) $("fTunnelIp").value = v;
+}
+
+async function startMatch() {
+  try {
+    const slots = collectSlots();
+    if (slots.length < 2) {
+      setMsg("startMsg", "总人数（真人 + 电脑）至少为 2，单人游戏请至少保留 1 个电脑 AI", true);
+      return;
+    }
+    const payload = {
+      slots: slots,
+      map_name: $("fMap").value,
+      unit_count: parseInt($("fUnits").value, 10),
+      credits: parseInt($("fCredits").value, 10),
+      game_speed: parseInt($("fSpeed").value, 10),
+      superweapons: $("fSw").checked,
+      crates: $("fCrates").checked,
+      tunnel_ip: $("fTunnelIp").value.trim(),
+      tunnel_port: parseInt($("fTunnelPort").value || "50000", 10),
+      network_mode: $("fNetMode").value || "tunnel",
+    };
+    if (payload.network_mode === "direct") {
+      const overrides = {};
+      for (const inp of $("directIpRows").querySelectorAll("input[data-cid]")) {
+        const v = inp.value.trim();
+        if (v) overrides[inp.getAttribute("data-cid")] = v;
+      }
+      payload.direct_ips = overrides;
+    }
+    const res = await api("/api/ui/start", "POST", payload);
+    const summary = res.jobs.map(j => `${j.name} -> ${j.target || "公共队列"} (${j.job_id})`).join("；");
+    setMsg("startMsg", `已入队 ${res.jobs.length} 份任务（Seed=${res.seed}）：${summary}`, false);
+    const dl = $("dlList");
+    dl.innerHTML = "";
+    for (const j of res.jobs) {
+      const a = document.createElement("a");
+      a.className = "btn";
+      a.href = j.download_url;
+      a.download = "spawn.ini";
+      a.textContent = `下载 ${j.name} 的 spawn.ini (Port ${j.port})`;
+      dl.appendChild(a);
+    }
+    await refreshState();
+  } catch (e) {
+    setMsg("startMsg", "启动失败: " + e.message, true);
+  }
+}
+
+async function clearQueues() {
+  try {
+    await api("/api/ui/clear", "POST", { queues: true });
+    setMsg("startMsg", "队列已清空", false);
+    await refreshState();
+  } catch (e) {
+    setMsg("startMsg", "清空失败: " + e.message, true);
+  }
+}
+
+async function saveConfig() {
+  try {
+    const body = {
+      game_dir: $("cfgGameDir").value.trim(),
+      fixture_dir: $("cfgFixtureDir").value.trim(),
+      udp_host: $("cfgUdpHost").value.trim(),
+      udp_port: parseInt($("cfgUdpPort").value || "0", 10),
+    };
+    const nt = $("cfgToken").value;
+    if (nt) body.token = nt;
+    const st = await api("/api/ui/config", "POST", body);
+    if (nt) { $("uiBearer").value = nt; $("cfgToken").value = ""; }
+    renderState(st);
+    setMsg("cfgMsg", "设置已生效", false);
+  } catch (e) {
+    setMsg("cfgMsg", "保存失败: " + e.message, true);
+  }
+}
+
+async function clearToken() {
+  try {
+    const st = await api("/api/ui/config", "POST", { token: "" });
+    $("uiBearer").value = "";
+    $("cfgToken").value = "";
+    renderState(st);
+    setMsg("cfgMsg", "Token 已清除", false);
+  } catch (e) {
+    setMsg("cfgMsg", "清除失败: " + e.message, true);
+  }
+}
+
+async function loadPreset() {
+  const p = $("presetSelect").value;
+  if (!p) return;
+  try {
+    const res = await api("/api/ui/preset?path=" + encodeURIComponent(p));
+    $("rawIni").value = res.content;
+    setMsg("rawMsg", "已加载预设", false);
+  } catch (e) {
+    setMsg("rawMsg", "加载失败: " + e.message, true);
+  }
+}
+
+async function enqueueRaw() {
+  try {
+    const body = { spawn_ini: $("rawIni").value, map_name: $("fMap").value };
+    const t = $("rawTarget").value.trim();
+    if (t) body.target = t;
+    const res = await api("/api/enqueue", "POST", body);
+    setMsg("rawMsg", "已入队: " + res.job_id, false);
+    await refreshState();
+  } catch (e) {
+    setMsg("rawMsg", "入队失败: " + e.message, true);
+  }
+}
+
+refreshState();
+setInterval(refreshState, 2000);
+</script>
+</body>
+</html>
+"""
+
+
+def _is_usable_lan_ipv4(ip: str) -> bool:
+    if not ip or ":" in ip:
+        return False
+    return not (ip.startswith("127.") or ip.startswith("0.") or ip.startswith("169.254."))
+
+
+def _score_lan_candidate(ip_str: str, iface: str = "", host_ip: str = ""):
+    """Return (valid, score, note) for a local IPv4 candidate. Higher score = preferred."""
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False, -999, ""
+    if addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_multicast:
+        return False, -999, ""
+
+    score = 10
+    note = ""
+    if addr in ipaddress.IPv4Network("192.168.0.0/16"):
+        score += 50
+    elif addr in ipaddress.IPv4Network("10.0.0.0/8"):
+        score += 45
+    elif addr in ipaddress.IPv4Network("172.16.0.0/12"):
+        score += 20
+        if ip_str.startswith(("172.17.", "172.18.", "172.19.")):
+            score -= 35
+            note = "docker?"
+
+    if addr in ipaddress.IPv4Network("198.18.0.0/15"):
+        score -= 80
+        note = "proxy/fake-ip"
+    elif addr in ipaddress.IPv4Network("100.64.0.0/10"):
+        score -= 40
+        note = "cgnat/vpn"
+
+    low_if = (iface or "").lower()
+    if any(k in low_if for k in ("utun", "tun", "tap", "wg", "tailscale", "docker", "br-", "veth",
+                                 "vmnet", "vbox", "virbr", "vethernet", "wsl", "zerotier", "clash",
+                                 "mihomo", "bridge", "awdl", "llw")):
+        score -= 50
+        if not note:
+            note = "virtual"
+    elif any(k in low_if for k in ("en0", "en1", "wlan", "wlp", "wi-fi", "wifi", "eth", "enp", "eno", "ethernet", "以太网")):
+        score += 20
+
+    if host_ip and ip_str == host_ip:
+        score += 25
+    return True, score, note
+
+
+def list_lan_ips(host_header: str = ""):
+    """Enumerate local non-loopback IPv4 addresses across macOS/Linux/Windows using stdlib only."""
+    host_ip = ""
+    if host_header:
+        h = host_header.strip()
+        if h.startswith("["):
+            h = ""
+        elif ":" in h:
+            h = h.split(":", 1)[0]
+        try:
+            a = ipaddress.IPv4Address(h)
+            if not (a.is_loopback or a.is_unspecified or a.is_link_local):
+                host_ip = h
+        except ValueError:
+            pass
+
+    found = {}
+
+    def _add(ip_str, iface=""):
+        ip_str = ip_str.strip()
+        ok, _, _ = _score_lan_candidate(ip_str, iface, host_ip)
+        if not ok:
+            return
+        if ip_str not in found or (iface and not found[ip_str]):
+            found[ip_str] = iface
+
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "-o", "addr", "show"],
+            stderr=subprocess.DEVNULL, timeout=2.0, text=True,
+        )
+        for line in out.splitlines():
+            m = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", line.strip())
+            if m:
+                _add(m.group(2), m.group(1))
+    except Exception:
+        pass
+
+    if not found:
+        try:
+            out = subprocess.check_output(
+                ["ifconfig"],
+                stderr=subprocess.DEVNULL, timeout=2.0, text=True,
+            )
+            cur_if = ""
+            for line in out.splitlines():
+                if line and not line[0].isspace() and ":" in line:
+                    cur_if = line.split(":", 1)[0].strip()
+                m = re.search(r"\binet\s+(?:addr:)?(\d+\.\d+\.\d+\.\d+)\b", line)
+                if m:
+                    _add(m.group(1), cur_if)
+        except Exception:
+            pass
+
+    if not found and os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["ipconfig"],
+                stderr=subprocess.DEVNULL, timeout=2.0, text=True, errors="replace",
+            )
+            cur_if = ""
+            for line in out.splitlines():
+                if line and not line[0].isspace() and line.rstrip().endswith(":"):
+                    cur_if = line.rstrip(": \r\n")
+                m = re.search(r"(?:IPv4[^:]*|IP Address[^:]*):\s*(\d+\.\d+\.\d+\.\d+)", line)
+                if m:
+                    _add(m.group(1), cur_if)
+        except Exception:
+            pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add(info[4][0], "")
+    except OSError:
+        pass
+
+    if host_ip:
+        _add(host_ip, found.get(host_ip, "HTTP Host"))
+
+    ranked = []
+    for ip_str, iface in found.items():
+        ok, score, note = _score_lan_candidate(ip_str, iface, host_ip)
+        if not ok:
+            continue
+        tags = [t for t in (iface, note) if t]
+        label = f"{ip_str} ({', '.join(tags)})" if tags else ip_str
+        ranked.append((score, ip_str, label, iface))
+    ranked.sort(key=lambda x: (-x[0], x[1]))
+    return [{"ip": ip_s, "label": lbl, "iface": ifc} for _, ip_s, lbl, ifc in ranked]
+
+
+def detect_lan_ip(host_header: str = "") -> str:
+    """Return the highest-priority non-loopback local IPv4 address (never 127.0.0.1)."""
+    ips = list_lan_ips(host_header=host_header)
+    return ips[0]["ip"] if ips else ""
+
+
+def build_skirmish_spawn_ini(params: dict) -> str:
+    """Build a valid 1P-vs-AI RA2/YR spawn.ini from Web UI match settings."""
+    total_players = max(2, min(8, int(params.get("total_players", 2))))
+    ai_players = total_players - 1
+    difficulty = max(0, min(2, int(params.get("difficulty", 1))))
+    side = max(0, min(9, int(params.get("side", 1))))
+    color = max(0, min(7, int(params.get("color", 1))))
+    unit_count = max(0, min(50, int(params.get("unit_count", 10))))
+    credits = max(0, min(1000000, int(params.get("credits", 10000))))
+    game_speed = max(0, min(6, int(params.get("game_speed", 1))))
+    superweapons = bool(params.get("superweapons", True))
+    crates = bool(params.get("crates", True))
+    seed = int(params.get("seed") or random.randint(10000, 99999))
+
+    def _b(v: bool) -> str:
+        return "True" if v else "False"
+
+    lines = [
+        "[Settings]",
+        "Name=Player1",
+        "Scenario=mp.dat",
+        "PlayerCount=1",
+        f"Side={side}",
+        "IsSpectator=False",
+        f"Color={color}",
+        f"AIPlayers={ai_players}",
+        f"Seed={seed}",
+        "Ra2Mode=False",
+        "ShortGame=False",
+        f"Crates={_b(crates)}",
+        "BuildOffAlly=True",
+        f"Superweapons={_b(superweapons)}",
+        "MCVRedeploy=True",
+        "MultiEngineer=False",
+        "BridgeDestroy=True",
+        "AlliesAllowed=True",
+        f"Credits={credits}",
+        f"UnitCount={unit_count}",
+        f"GameSpeed={game_speed}",
+        "GameMode=1",
+        "Bases=Yes",
+        "FogOfWar=No",
+        "SidebarHack=Yes",
+        "AttackNeutralUnits=Yes",
+        "ConnTimeout=600",
+        "ReconnectTimeout=400",
+        "disable_reconn=True",
+        "clicks=10",
+        "quick_match=False",
+        "fix_bug=False",
+        "AST=False",
+        "GameID=22628865",
+        "UU=63443",
+        "block_t=false",
+        "sss=False",
+        "ss=True",
+        "Protocol=1",
+        "DisableChat=False",
+        "Port=28581",
+        "game_version=0",
+        "ally_repair=false",
+        "",
+        "[HouseHandicaps]",
+    ]
+    for i in range(2, total_players + 1):
+        lines.append(f"Multi{i}={difficulty}")
+
+    lines += ["", "[HouseCountries]"]
+    ai_countries = [c for c in range(10) if c != side]
+    for idx, i in enumerate(range(2, total_players + 1)):
+        lines.append(f"Multi{i}={ai_countries[idx % len(ai_countries)]}")
+
+    lines += ["", "[HouseColors]"]
+    ai_colors = [c for c in (4, 2, 3, 5, 6, 7, 0, 1) if c != color]
+    for idx, i in enumerate(range(2, total_players + 1)):
+        lines.append(f"Multi{i}={ai_colors[idx % len(ai_colors)]}")
+
+    lines += ["", "[SpawnLocations]"]
+    for i in range(1, total_players + 1):
+        lines.append(f"Multi{i}=")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_2p_spawn_inis(params: dict):
+    """Build paired (ipad_p1_ini, win_p2_ini, seed, game_id) for 2P LAN (iPad vs Win)."""
+    ai_players = max(0, min(6, int(params.get("ai_players", 0))))
+    total_players = 2 + ai_players
+    difficulty = max(0, min(2, int(params.get("difficulty", 1))))
+    p1_side = max(0, min(9, int(params.get("side", 1))))
+    p1_color = max(0, min(7, int(params.get("color", 1))))
+    p2_side = max(0, min(9, int(params.get("p2_side", 6))))
+    p2_color = max(0, min(7, int(params.get("p2_color", 5))))
+    unit_count = max(0, min(50, int(params.get("unit_count", 10))))
+    credits = max(0, min(1000000, int(params.get("credits", 10000))))
+    game_speed = max(0, min(6, int(params.get("game_speed", 1))))
+    superweapons = bool(params.get("superweapons", True))
+    crates = bool(params.get("crates", True))
+    tunnel_ip = str(params.get("tunnel_ip") or "").strip()
+    if not tunnel_ip:
+        raise ValueError("tunnel_ip is required for 2P LAN mode")
+    tunnel_port = int(params.get("tunnel_port", 50000))
+    if tunnel_port <= 0 or tunnel_port > 65535:
+        raise ValueError("tunnel_port must be 1..65535")
+    seed = int(params.get("seed") or random.randint(100000, 999999))
+    game_id = int(params.get("game_id") or random.randint(10000000, 99999999))
+    port1 = int(params.get("port1", 28581))
+    port2 = int(params.get("port2", 28582))
+
+    def _b(v: bool) -> str:
+        return "True" if v else "False"
+
+    ai_countries = [c for c in range(10) if c not in (p1_side, p2_side)]
+    ai_colors = [c for c in (4, 2, 3, 6, 7, 0, 1, 5) if c not in (p1_color, p2_color)]
+
+    def _render(me_name, me_side, me_color, me_port, ot_name, ot_side, ot_color, ot_port):
+        lines = [
+            "[Settings]",
+            f"Name={me_name}",
+            "Scenario=mp.dat",
+            "PlayerCount=2",
+            f"Side={me_side}",
+            "IsSpectator=False",
+            f"Color={me_color}",
+            f"AIPlayers={ai_players}",
+            f"Seed={seed}",
+            "Ra2Mode=False",
+            "ShortGame=False",
+            f"Crates={_b(crates)}",
+            "BuildOffAlly=True",
+            f"Superweapons={_b(superweapons)}",
+            "MCVRedeploy=True",
+            "MultiEngineer=False",
+            "BridgeDestroy=True",
+            "AlliesAllowed=True",
+            f"Credits={credits}",
+            f"UnitCount={unit_count}",
+            f"GameSpeed={game_speed}",
+            "GameMode=1",
+            "Bases=Yes",
+            "FogOfWar=No",
+            "SidebarHack=Yes",
+            "AttackNeutralUnits=Yes",
+            "ConnTimeout=600",
+            "ReconnectTimeout=400",
+            "disable_reconn=True",
+            "clicks=10",
+            "quick_match=False",
+            "fix_bug=False",
+            "AST=False",
+            f"GameID={game_id}",
+            "UU=63443",
+            "block_t=false",
+            "sss=False",
+            "ss=True",
+            "Protocol=1",
+            "DisableChat=False",
+            f"Port={me_port}",
+            "game_version=0",
+            "ally_repair=false",
+            "",
+            "[Other1]",
+            f"Name={ot_name}",
+            f"Side={ot_side}",
+            "IsSpectator=False",
+            f"Color={ot_color}",
+            "Ip=0.0.0.0",
+            f"Port={ot_port}",
+        ]
+        if ai_players > 0:
+            lines += ["", "[HouseHandicaps]"]
+            for i in range(3, total_players + 1):
+                lines.append(f"Multi{i}={difficulty}")
+            lines += ["", "[HouseCountries]"]
+            for idx, i in enumerate(range(3, total_players + 1)):
+                lines.append(f"Multi{i}={ai_countries[idx % len(ai_countries)]}")
+            lines += ["", "[HouseColors]"]
+            for idx, i in enumerate(range(3, total_players + 1)):
+                lines.append(f"Multi{i}={ai_colors[idx % len(ai_colors)]}")
+
+        lines += ["", "[SpawnLocations]"]
+        for i in range(1, total_players + 1):
+            lines.append(f"Multi{i}=")
+
+        lines += [
+            "",
+            "[Tunnel]",
+            f"Ip={tunnel_ip}",
+            f"Port={tunnel_port}",
+            "",
+        ]
+        return "\n".join(lines)
+
+    ipad_ini = _render("Player1", p1_side, p1_color, port1, "Player2", p2_side, p2_color, port2)
+    win_ini = _render("Player2", p2_side, p2_color, port2, "Player1", p1_side, p1_color, port1)
+    return ipad_ini, win_ini, seed, game_id
 
 
 class UDPTunnelRelay(threading.Thread):
@@ -46,28 +1194,25 @@ class UDPTunnelRelay(threading.Thread):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((host, port))
-        self.clients = {}  # client_id (uint16) -> (ip, port)
+        self.port = self.sock.getsockname()[1]
+        self.clients = {}
         self.packets_forwarded = 0
         self.packets_received = 0
         self.packets_dropped = 0
         self.running = True
         self.log_path = os.environ.get("RA2_TUNNEL_LOG", "")
         self.log_left = 60
-        # Packets whose destination client has not sent anything yet are held briefly
-        # (dst_id -> [(time, data)]) and flushed as soon as that client registers,
-        # so a peer that starts a few seconds earlier does not lose its handshake packets.
         self.pending = {}
         self.pending_ttl = 15.0
         self.packets_queued = 0
-        # Lobby reuse: client_id -> endpoint mappings survive the end of a match.
-        # A mapping whose local UDP port is no longer bound by any socket is stale
-        # (that game process has exited), so packets for it are queued like packets
-        # for an unknown destination instead of being sent to a dead port.
         self.stale_mappings_cleared = 0
+        # Diagnostics: per registered id and per source address packet counters.
+        self.client_packets = {}
+        self.client_last_seen = {}
+        self.sources = {}
 
     @staticmethod
     def _bound_udp_ports():
-        """Local UDP ports currently bound on this host, or None if unknown."""
         ports = set()
         seen = False
         for path in ("/proc/net/udp", "/proc/net/udp6"):
@@ -86,15 +1231,27 @@ class UDPTunnelRelay(threading.Thread):
                         pass
         return ports if seen else None
 
+    @staticmethod
+    def _is_loopback_ip(ip: str) -> bool:
+        return ip.startswith("127.") or ip in ("::1", "0.0.0.127", "localhost")
+
+    def clear_sessions(self):
+        self.clients.clear()
+        self.pending.clear()
+        self.client_packets.clear()
+        self.client_last_seen.clear()
+        self.sources.clear()
+
     def _drop_stale_target(self, dst_id):
         target = self.clients.get(dst_id)
         if not target:
             return None
-        bound = self._bound_udp_ports()
-        if bound is not None and target[1] not in bound:
-            del self.clients[dst_id]
-            self.stale_mappings_cleared += 1
-            return None
+        if self._is_loopback_ip(target[0]):
+            bound = self._bound_udp_ports()
+            if bound is not None and target[1] not in bound:
+                del self.clients[dst_id]
+                self.stale_mappings_cleared += 1
+                return None
         return target
 
     def run(self):
@@ -107,18 +1264,23 @@ class UDPTunnelRelay(threading.Thread):
             except OSError:
                 break
             self.packets_received += 1
+            now_rx = time.time()
+            skey = f"{addr[0]}:{addr[1]}"
+            srec = self.sources.setdefault(skey, {"packets": 0, "last_src_id": None, "last_seen": now_rx})
+            srec["packets"] += 1
+            srec["last_seen"] = now_rx
             if len(data) < 4:
                 self.packets_dropped += 1
+                srec["last_src_id"] = "short"
                 continue
-            # RA2OL / CnCNet5 tunnel v2: 4-byte header = uint16 BE sender_id + uint16 BE receiver_id.
-            # sender_id/receiver_id are the players' spawn.ini Port values interpreted as uint16
-            # (e.g. Port=-12353 -> 53183 = 0xcfbf, Port=28581 -> 0x6fa5).
             src_id, dst_id = struct.unpack("!HH", data[:4])
+            srec["last_src_id"] = src_id
             if src_id != 0:
                 self.clients[src_id] = addr
+                self.client_packets[src_id] = self.client_packets.get(src_id, 0) + 1
+                self.client_last_seen[src_id] = now_rx
             action = "drop_unknown_dst"
             if dst_id == 0:
-                # Registration / keepalive to the tunnel server itself: learn endpoint, no forward.
                 action = "keepalive"
             else:
                 target = self._drop_stale_target(dst_id)
@@ -134,7 +1296,6 @@ class UDPTunnelRelay(threading.Thread):
                         action = "queued_unknown_dst"
                     else:
                         self.packets_dropped += 1
-            # Flush any packets that were waiting for this sender to register.
             if src_id in self.pending:
                 now = time.time()
                 for ts, pdata in self.pending.pop(src_id):
@@ -143,7 +1304,6 @@ class UDPTunnelRelay(threading.Thread):
                         self.packets_forwarded += 1
                     else:
                         self.packets_dropped += 1
-            # Expire stale queued packets.
             now = time.time()
             for did in list(self.pending):
                 keep = [(ts, pd) for ts, pd in self.pending[did] if now - ts <= self.pending_ttl]
@@ -167,8 +1327,112 @@ class UDPTunnelRelay(threading.Thread):
             pass
 
 
+class TunnelManager:
+    """Thread-safe holder that allows live reconfiguration of the UDP tunnel relay."""
+    def __init__(self, host: str, port: int):
+        self.lock = threading.Lock()
+        self.host = host
+        self.port = port
+        self.relay = None
+        if port > 0:
+            self.relay = UDPTunnelRelay(host, port)
+            self.port = self.relay.port
+            self.relay.start()
+
+    def reconfigure(self, host: str, port: int):
+        with self.lock:
+            if port < 0 or port > 65535:
+                raise ValueError("udp_port must be 0..65535")
+            if port == 0:
+                if self.relay:
+                    self.relay.stop()
+                    self.relay = None
+                self.host = host
+                self.port = 0
+                return
+            if self.relay and self.host == host and self.port == port:
+                return
+            old_relay, old_host, old_port = self.relay, self.host, self.port
+            if old_relay:
+                old_relay.stop()
+                self.relay = None
+            try:
+                new_relay = UDPTunnelRelay(host, port)
+                new_relay.start()
+                self.relay = new_relay
+                self.host = host
+                self.port = new_relay.port
+            except OSError:
+                if old_relay and old_port > 0:
+                    try:
+                        rb = UDPTunnelRelay(old_host, old_port)
+                        rb.start()
+                        self.relay = rb
+                        self.host = old_host
+                        self.port = rb.port
+                    except OSError:
+                        self.port = 0
+                raise
+
+    def clear_sessions(self):
+        with self.lock:
+            if self.relay is not None:
+                self.relay.clear_sessions()
+
+    def stats(self):
+        with self.lock:
+            r = self.relay
+            if not r:
+                return {
+                    "udp_running": False,
+                    "udp_host": self.host,
+                    "udp_port": 0,
+                    "udp_tunnel_port": None,
+                    "udp_packets_forwarded": 0,
+                    "udp_packets_received": 0,
+                    "udp_packets_dropped": 0,
+                    "udp_packets_queued_initially": 0,
+                    "stale_mappings_cleared": 0,
+                    "udp_clients": [],
+                    "udp_sources": [],
+                    "udp_pending_packets": 0,
+                }
+            now = time.time()
+            clients = [
+                {"id": cid, "hex": f"0x{cid:04x}", "addr": f"{addr[0]}:{addr[1]}",
+                 "packets": r.client_packets.get(cid, 0),
+                 "last_seen_ago": round(max(0.0, now - r.client_last_seen.get(cid, now)), 1)}
+                for cid, addr in sorted(r.clients.items())
+            ]
+            sources = [
+                {"addr": k, "packets": v["packets"], "last_src_id": v["last_src_id"],
+                 "last_seen_ago": round(max(0.0, now - v["last_seen"]), 1)}
+                for k, v in sorted(r.sources.items(), key=lambda kv: -kv[1]["packets"])
+            ]
+            pending_now = sum(len(q) for q in r.pending.values())
+            return {
+                "udp_running": True,
+                "udp_host": r.host,
+                "udp_port": r.port,
+                "udp_tunnel_port": r.port,
+                "udp_packets_forwarded": r.packets_forwarded,
+                "udp_packets_received": r.packets_received,
+                "udp_packets_dropped": r.packets_dropped,
+                "udp_packets_queued_initially": r.packets_queued,
+                "stale_mappings_cleared": r.stale_mappings_cleared,
+                "udp_clients": clients,
+                "udp_sources": sources,
+                "udp_pending_packets": pending_now,
+            }
+
+    def stop(self):
+        with self.lock:
+            if self.relay:
+                self.relay.stop()
+                self.relay = None
+
+
 def _find_ci(directory: str, names):
-    """Case-insensitive lookup of the first existing name inside directory."""
     if not directory or not os.path.isdir(directory):
         return None
     try:
@@ -184,30 +1448,323 @@ def _find_ci(directory: str, names):
     return None
 
 
+def _discover_presets(fixture_dir: str):
+    out = []
+    if not fixture_dir or not os.path.isdir(fixture_dir):
+        return out
+    base = os.path.abspath(fixture_dir)
+    for root, dirs, files in os.walk(base):
+        rel_root = os.path.relpath(root, base)
+        depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
+        if depth >= 2:
+            dirs[:] = []
+        dirs.sort()
+        for fn in sorted(files):
+            if fn.lower().endswith(".ini"):
+                full = os.path.join(root, fn)
+                label = fn if rel_root == "." else os.path.join(rel_root, fn)
+                out.append({"label": label, "path": full})
+    return out
+
+
+def _discover_maps(fixture_dir: str, game_dir: str):
+    out = []
+    seen = set()
+    candidates = [
+        ("fixture", fixture_dir),
+        ("game", game_dir),
+        *[("official", d) for d in OFFICIAL_MAP_DIRS],
+    ]
+    for tag, d in candidates:
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fn in names:
+            low = fn.lower()
+            if low == "mp.dat" or low.endswith((".map", ".yrm")):
+                full = os.path.join(d, fn)
+                if os.path.isfile(full) and full not in seen:
+                    seen.add(full)
+                    out.append({"label": f"[{tag}] {fn}", "path": full})
+    return out[:200]
+
+
+
+ALLY_KEYS = (
+    "HouseAllyOne",
+    "HouseAllyTwo",
+    "HouseAllyThree",
+    "HouseAllyFour",
+    "HouseAllyFive",
+    "HouseAllySix",
+    "HouseAllySeven",
+)
+BASE_PORT = 28581
+CLIENT_ONLINE_TTL = 35.0
+
+
+def _sanitize_player_name(name, fallback):
+    s = re.sub(r"[^A-Za-z0-9_-]+", "", str(name or ""))
+    return (s or fallback)[:16]
+
+
+def _tunnel_ip_to_uint32(ip: str):
+    """Dotted IPv4 -> big-endian decimal uint32 string (192.168.1.190 -> 3232235966).
+
+    The Windows HTPlatform Binkw64.dll parses [Tunnel] Ip= as a big-endian decimal
+    uint32 and rewrites spawn.ini in place, so a dotted value such as
+    192.168.1.190 becomes 0.0.0.192. Giving it the decimal uint32 makes it rewrite
+    the value back to the dotted address. Returns None if ip is not dotted IPv4.
+    """
+    try:
+        return str(int(ipaddress.IPv4Address(str(ip).strip())))
+    except ValueError:
+        return None
+
+
+def build_room_spawn_inis(spec: dict):
+    """Build CnCNet / HTPlatform spawn.ini text for every human player in the 8-slot room."""
+    slots = spec.get("slots")
+    if not isinstance(slots, list) or not slots:
+        raise ValueError("slots must be a non-empty list")
+
+    humans, ais = [], []
+    seen_clients = set()
+    for s in slots:
+        if not isinstance(s, dict):
+            continue
+        kind = str(s.get("kind") or "").strip().lower()
+        if kind == "human":
+            cid = str(s.get("client_id") or "__default__").strip()
+            if cid and cid != "__default__":
+                if cid in seen_clients:
+                    raise ValueError(f"客户端 {cid} 不能重复占用多个槽位")
+                seen_clients.add(cid)
+            humans.append(s)
+        elif kind == "ai":
+            ais.append(s)
+
+    n_humans = len(humans)
+    n_ais = len(ais)
+    if n_humans < 1:
+        raise ValueError("至少需要 1 个真人玩家槽位")
+    if n_humans + n_ais < 2:
+        raise ValueError("总人数（真人 + 电脑）至少为 2，单人游戏请至少添加 1 个电脑 AI")
+    if n_humans + n_ais > 8:
+        raise ValueError("房间总人数（真人 + 电脑）不能超过 8")
+
+    tunnel_ip = str(spec.get("tunnel_ip") or "").strip()
+    tunnel_port = int(spec.get("tunnel_port", 50000))
+    network_mode = str(spec.get("network_mode") or "tunnel").strip().lower()
+    if network_mode not in ("tunnel", "direct"):
+        raise ValueError("network_mode 必须是 tunnel 或 direct")
+    if n_humans >= 2 and network_mode == "tunnel":
+        if not tunnel_ip:
+            raise ValueError("多人联机必须填写局域网 [Tunnel] IP")
+        if tunnel_port < 1 or tunnel_port > 65535:
+            raise ValueError("UDP 中继端口必须在 1-65535 之间")
+
+    seed = int(spec["seed"]) if spec.get("seed") is not None else random.randint(10000, 999999)
+    game_id = int(spec["game_id"]) if spec.get("game_id") is not None else random.randint(10000000, 99999999)
+    unit_count = max(0, min(10, int(spec.get("unit_count", 10))))
+    credits = max(0, min(100000, int(spec.get("credits", 10000))))
+    game_speed = max(0, min(6, int(spec.get("game_speed", 1))))
+    sw = "True" if bool(spec.get("superweapons", True)) else "False"
+    cr = "True" if bool(spec.get("crates", True)) else "False"
+
+    norm_humans = []
+    for idx, h in enumerate(humans):
+        pos_raw = h.get("pos", "")
+        pos_val = "" if pos_raw in (None, "", -1, "random") else str(int(pos_raw))
+        norm_humans.append({
+            "client_id": str(h.get("client_id") or "__default__").strip(),
+            "name": _sanitize_player_name(h.get("name"), f"Player{idx + 1}"),
+            "side": int(h.get("side", 1)),
+            "color": int(h.get("color", idx % 8)),
+            "pos": pos_val,
+            "team": int(h.get("team", 0) or 0),
+            "port": BASE_PORT + idx,
+            "lan_ip": str(h.get("lan_ip") or "").strip(),
+            "tunnel_ip_format": str(h.get("tunnel_ip_format") or "dotted").strip().lower(),
+        })
+
+    norm_ais = []
+    for idx, a in enumerate(ais):
+        pos_raw = a.get("pos", "")
+        pos_val = "" if pos_raw in (None, "", -1, "random") else str(int(pos_raw))
+        norm_ais.append({
+            "difficulty": max(0, min(2, int(a.get("difficulty", 1)))),
+            "side": int(a.get("side", 0)),
+            "color": int(a.get("color", (n_humans + idx) % 8)),
+            "pos": pos_val,
+            "team": int(a.get("team", 0) or 0),
+        })
+
+    direct = network_mode == "direct" and n_humans >= 2
+    if direct:
+        for h in norm_humans:
+            ip = h["lan_ip"]
+            try:
+                ok = ipaddress.IPv4Address(ip) is not None
+            except ValueError:
+                ok = False
+            if not ok or ip in ("0.0.0.0",):
+                raise ValueError(
+                    f"直连模式缺少玩家 {h['name']}（{h['client_id']}）的有效局域网 IPv4，"
+                    "请确认该客户端已轮询大厅，或手动填写其局域网 IP")
+
+    entries = []
+    for my_idx, me in enumerate(norm_humans):
+        others = [h for j, h in enumerate(norm_humans) if j != my_idx]
+        ordered_houses = [me] + others + norm_ais
+
+        lines = [
+            "[Settings]",
+            f"Name={me['name']}",
+            "Scenario=mp.dat",
+            f"PlayerCount={n_humans}",
+            f"Side={me['side']}",
+            "IsSpectator=False",
+            f"Color={me['color']}",
+            f"AIPlayers={n_ais}",
+            f"Seed={seed}",
+            "Ra2Mode=False",
+            "ShortGame=False",
+            f"Crates={cr}",
+            "BuildOffAlly=True",
+            f"Superweapons={sw}",
+            "MCVRedeploy=True",
+            "MultiEngineer=False",
+            "BridgeDestroy=True",
+            "AlliesAllowed=True",
+            f"Credits={credits}",
+            f"UnitCount={unit_count}",
+            f"GameSpeed={game_speed}",
+            "GameMode=1",
+            "Bases=Yes",
+            "FogOfWar=No",
+            "SidebarHack=Yes",
+            "AttackNeutralUnits=Yes",
+            "ConnTimeout=600",
+            "ReconnectTimeout=400",
+            "disable_reconn=True",
+            "clicks=10",
+            "quick_match=False",
+            "fix_bug=False",
+            "AST=False",
+            f"GameID={game_id}",
+            "UU=63443",
+            "block_t=false",
+            "sss=True",
+            "ss=True",
+            "Protocol=1",
+            "DisableChat=False",
+            f"Port={me['port']}",
+            "game_version=0",
+            "ally_repair=false",
+        ]
+
+        for oidx, oh in enumerate(others, start=1):
+            lines += [
+                "",
+                f"[Other{oidx}]",
+                f"Name={oh['name']}",
+                f"Side={oh['side']}",
+                "IsSpectator=False",
+                f"Color={oh['color']}",
+                f"Ip={oh['lan_ip'] if direct else '0.0.0.0'}",
+                f"Port={oh['port']}",
+            ]
+
+        if n_ais > 0:
+            lines += ["", "[HouseHandicaps]"]
+            for aidx, ai in enumerate(norm_ais):
+                lines.append(f"Multi{n_humans + 1 + aidx}={ai['difficulty']}")
+            lines += ["", "[HouseCountries]"]
+            for aidx, ai in enumerate(norm_ais):
+                lines.append(f"Multi{n_humans + 1 + aidx}={ai['side']}")
+            lines += ["", "[HouseColors]"]
+            for aidx, ai in enumerate(norm_ais):
+                lines.append(f"Multi{n_humans + 1 + aidx}={ai['color']}")
+
+        for hidx, house in enumerate(ordered_houses):
+            team = house["team"]
+            if team <= 0:
+                continue
+            ally_indices = [
+                oidx for oidx, other in enumerate(ordered_houses)
+                if oidx != hidx and other["team"] == team
+            ]
+            if ally_indices:
+                lines += ["", f"[Multi{hidx + 1}_Alliances]"]
+                for k, aindex in enumerate(ally_indices[:len(ALLY_KEYS)]):
+                    lines.append(f"{ALLY_KEYS[k]}={aindex}")
+
+        lines += ["", "[SpawnLocations]"]
+        for hidx, house in enumerate(ordered_houses):
+            lines.append(f"Multi{hidx + 1}={house['pos']}")
+
+        tunnel_ip_written = tunnel_ip
+        tunnel_fmt = "dotted"
+        if n_humans >= 2 and not direct:
+            if me["tunnel_ip_format"] == "uint32":
+                converted = _tunnel_ip_to_uint32(tunnel_ip)
+                if converted is not None:
+                    tunnel_ip_written = converted
+                    tunnel_fmt = "uint32"
+            lines += [
+                "",
+                "[Tunnel]",
+                f"Ip={tunnel_ip_written}",
+                f"Port={tunnel_port}",
+            ]
+
+        entries.append({
+            "client_id": me["client_id"],
+            "name": me["name"],
+            "port": me["port"],
+            "spawn_ini": "\r\n".join(lines) + "\r\n",
+            "lan_ip": me["lan_ip"],
+            "others": [
+                {"name": oh["name"], "ip": oh["lan_ip"] if direct else "0.0.0.0", "port": oh["port"]}
+                for oh in others
+            ],
+            "tunnel": "" if (direct or n_humans < 2) else f"{tunnel_ip_written}:{tunnel_port}",
+            "tunnel_ip_format": "" if (direct or n_humans < 2) else tunnel_fmt,
+        })
+
+    return entries, seed, game_id, n_humans, n_ais
+
+
 class FixtureError(Exception):
     pass
 
 
 class LobbyState:
-    """Job queues.
-
-    Jobs without a target go to the legacy FIFO queue (old clients keep the old
-    behaviour).  Jobs with a target go to a per-client queue and are only handed
-    to GET /api/launch?...&client_id=<target>.
-    """
+    """Job queues and live runtime configuration."""
 
     def __init__(self, token: str, fixture_dir: str, auto_enqueue: bool,
-                 game_dir: str = "", map_name: str = "", spawn_ini: str = ""):
+                 game_dir: str = "", map_name: str = "", spawn_ini: str = "",
+                 http_host: str = "127.0.0.1", http_port: int = 16080):
         self.token = token
         self.spawn_ini = spawn_ini
         self.fixture_dir = fixture_dir
         self.game_dir = game_dir
         self.map_name = map_name
-        self.jobs = queue.Queue()          # legacy untargeted FIFO
-        self.targeted = {}                 # target -> [payload, ...]
+        self.http_host = http_host
+        self.http_port = http_port
+        self.jobs = queue.Queue()
+        self.targeted = {}
         self.cond = threading.Condition()
         self.results = {}
         self.done_events = {}
+        self.win_downloads = {}  # job_id -> spawn.ini text (bounded)
+        self.last_match = None  # network summary of the latest room start (diagnostics)
+        self.clients = {}
+        self._next_player_num = 1
         self.lock = threading.Lock()
         if auto_enqueue:
             try:
@@ -215,51 +1772,68 @@ class LobbyState:
             except FixtureError as e:
                 print(f"[mock] WARNING --auto-enqueue skipped: {e}", flush=True)
 
-    # ---- fixtures -------------------------------------------------------
     def _spawn_bytes(self):
-        if self.spawn_ini:
-            # --spawn-ini: explicit default spawn.ini (e.g. a 1P-vs-AI fixture).
-            if not os.path.isfile(self.spawn_ini):
-                raise FixtureError(f"--spawn-ini file not found: {self.spawn_ini}")
-            with open(self.spawn_ini, "rb") as f:
+        with self.lock:
+            spawn_ini = self.spawn_ini
+            fixture_dir = self.fixture_dir
+        if spawn_ini:
+            if not os.path.isfile(spawn_ini):
+                raise FixtureError(f"--spawn-ini file not found: {spawn_ini}")
+            with open(spawn_ini, "rb") as f:
                 return f.read()
-        path = _find_ci(self.fixture_dir, ["spawn_2p_sample.ini"])
+        path = _find_ci(fixture_dir, ["spawn_2p_sample.ini"])
         if not path:
-            raise FixtureError(f"spawn_2p_sample.ini not found in fixture dir {self.fixture_dir}")
+            raise FixtureError(f"spawn_2p_sample.ini not found in fixture dir {fixture_dir}")
         with open(path, "rb") as f:
             return f.read()
 
-    def _map_bytes(self):
-        path = _find_ci(self.fixture_dir, ["mp.dat"])
-        if not path and self.map_name:
-            if os.path.isfile(self.map_name):
-                path = self.map_name
+    def _map_bytes(self, map_override: str = ""):
+        with self.lock:
+            fixture_dir = self.fixture_dir
+            game_dir = self.game_dir
+            map_name = map_override or self.map_name
+        path = None
+        if map_name:
+            if os.path.isfile(map_name):
+                path = map_name
             else:
-                path = _find_ci(self.game_dir, [self.map_name])
+                path = _find_ci(game_dir, [map_name])
             if not path:
-                raise FixtureError(f"map {self.map_name!r} not found (game dir {self.game_dir!r})")
+                raise FixtureError(f"map {map_name!r} not found (game dir {game_dir!r})")
         if not path:
-            path = _find_ci(self.game_dir, ["mp.dat"])
+            path = _find_ci(fixture_dir, ["mp.dat"])
+        if not path:
+            path = _find_ci(game_dir, ["mp.dat"])
         if not path:
             raise FixtureError(
                 "no map for mp.dat: put mp.dat in the fixture dir, or pass --map <name.map> "
-                f"with the game assets available (game dir {self.game_dir!r}"
-                f"{'' if os.path.isdir(self.game_dir) else ' does not exist'}; override with --game-dir or RA2_GAME_DIR)")
+                f"with the game assets available (game dir {game_dir!r}"
+                f"{'' if os.path.isdir(game_dir) else ' does not exist'}; override with --game-dir or RA2_GAME_DIR)")
         with open(path, "rb") as f:
-            return f.read()
+            data = f.read()
+        if len(data) == 0:
+            raise FixtureError(f"map file too small/corrupt ({len(data)} bytes): {path}")
+        return data
 
     def _spawner_bytes(self):
-        path = _find_ci(self.fixture_dir, ["spawner.xdp"]) or \
-            _find_ci(self.game_dir, ["spawner.xdp", "spawner2.xdp"])
+        with self.lock:
+            fixture_dir = self.fixture_dir
+            game_dir = self.game_dir
+        path = _find_ci(fixture_dir, ["spawner.xdp"]) or \
+            _find_ci(game_dir, ["spawner.xdp", "spawner2.xdp"])
         if not path:
             raise FixtureError(
                 "no spawner.xdp: put it in the fixture dir, or make the game assets available "
-                f"(looked for spawner.xdp / spawner2.xdp in game dir {self.game_dir!r}"
-                f"{'' if os.path.isdir(self.game_dir) else ', which does not exist'}; override with --game-dir or RA2_GAME_DIR)")
+                f"(looked for spawner.xdp / spawner2.xdp in game dir {game_dir!r}"
+                f"{'' if os.path.isdir(game_dir) else ', which does not exist'}; override with --game-dir or RA2_GAME_DIR)")
         with open(path, "rb") as f:
-            return f.read()
+            data = f.read()
+        if len(data) == 0:
+            raise FixtureError(f"spawner.xdp too small/corrupt ({len(data)} bytes): {path}")
+        return data
 
-    def build_fixture_files(self, spawn_override: bytes = None, file_overrides: dict = None):
+    def build_fixture_files(self, spawn_override: bytes = None, file_overrides: dict = None,
+                            map_override: str = ""):
         file_overrides = file_overrides or {}
         raw = {
             "spawn.ini": spawn_override if spawn_override is not None else None,
@@ -272,18 +1846,19 @@ class LobbyState:
         if raw["spawn.ini"] is None:
             raw["spawn.ini"] = self._spawn_bytes()
         if raw["mp.dat"] is None:
-            raw["mp.dat"] = self._map_bytes()
+            raw["mp.dat"] = self._map_bytes(map_override=map_override)
         if raw["spawner.xdp"] is None:
             raw["spawner.xdp"] = self._spawner_bytes()
         return {k: base64.b64encode(v).decode("ascii") for k, v in raw.items()}
 
-    # ---- queue ----------------------------------------------------------
     def enqueue_fixture_job(self, spawn_override: bytes = None, target: str = None,
-                            file_overrides: dict = None, cmd: str = None):
+                            file_overrides: dict = None, cmd: str = None,
+                            map_override: str = ""):
         payload = {
             "job_id": f"mock-{uuid.uuid4().hex[:10]}",
             "cmd": base64.b64encode((cmd or "gamemd-spawn.exe -SPAWN").encode("utf-8")).decode("ascii"),
-            "files": self.build_fixture_files(spawn_override, file_overrides),
+            "files": (self.build_fixture_files(spawn_override, file_overrides, map_override=map_override)
+                      if map_override else self.build_fixture_files(spawn_override, file_overrides)),
         }
         if target:
             payload["target"] = target
@@ -296,16 +1871,156 @@ class LobbyState:
             self.cond.notify_all()
         return payload["job_id"]
 
-    def claim(self, client_id: str, timeout: float):
-        """Return a job for client_id (or an untargeted job when client_id is empty)."""
+    def save_win_download(self, job_id: str, ini_text: str):
+        with self.lock:
+            self.win_downloads[job_id] = ini_text
+            while len(self.win_downloads) > 64:
+                oldest = next(iter(self.win_downloads))
+                del self.win_downloads[oldest]
+
+    def register_poll_start(self, raw_target: str, raw_name: str, client_ip: str,
+                            tunnel_ip_format: str = ""):
+        now = time.time()
+        with self.lock:
+            if raw_target:
+                cid = raw_target
+                is_default = False
+                kind = "windows" if cid.lower().startswith("win") else "client"
+                default_name = raw_name or cid
+            else:
+                cid = f"ipad@{client_ip}"
+                is_default = True
+                kind = "ipad"
+                default_name = raw_name or f"iPad ({client_ip})"
+            rec = self.clients.get(cid)
+            if rec is None:
+                pid = f"P{self._next_player_num}"
+                self._next_player_num += 1
+                rec = {
+                    "client_id": cid,
+                    "player_id": pid,
+                    "name": default_name,
+                    "ip": client_ip,
+                    "kind": kind,
+                    "is_default_queue": is_default,
+                    "active_polls": 0,
+                    "last_seen": now,
+                }
+                self.clients[cid] = rec
+            else:
+                if raw_name:
+                    rec["name"] = raw_name
+                rec["ip"] = client_ip
+                rec["last_seen"] = now
+            rec["active_polls"] += 1
+            if tunnel_ip_format:
+                rec["tunnel_ip_format"] = tunnel_ip_format
+            elif "tunnel_ip_format" not in rec:
+                rec["tunnel_ip_format"] = "uint32" if kind == "windows" else "dotted"
+            return cid
+
+    def register_poll_end(self, client_id: str):
+        now = time.time()
+        with self.lock:
+            rec = self.clients.get(client_id)
+            if rec is not None:
+                rec["active_polls"] = max(0, rec["active_polls"] - 1)
+                rec["last_seen"] = now
+
+    def resolve_direct_ips(self, slots, overrides):
+        """Fill each human slot's lan_ip for direct mode: explicit slot lan_ip, then
+        direct_ips override keyed by client_id, then the source IP recorded from
+        that client's /api/launch polling."""
+        if not isinstance(slots, list):
+            return slots
+        overrides = overrides if isinstance(overrides, dict) else {}
+        with self.lock:
+            known = {cid: rec.get("ip", "") for cid, rec in self.clients.items()}
+            default_ids = [cid for cid, rec in self.clients.items() if rec.get("is_default_queue")]
+        out = []
+        for sl in slots:
+            if not isinstance(sl, dict) or str(sl.get("kind") or "").strip().lower() != "human":
+                out.append(sl)
+                continue
+            sl = dict(sl)
+            cid = str(sl.get("client_id") or "__default__").strip()
+            ip = str(sl.get("lan_ip") or "").strip() or str(overrides.get(cid) or "").strip()
+            if not ip:
+                if cid == "__default__":
+                    ip = known.get(default_ids[0], "") if len(default_ids) == 1 else ""
+                else:
+                    ip = known.get(cid, "")
+            if ip.startswith("::ffff:"):
+                ip = ip[7:]
+            sl["lan_ip"] = ip
+            out.append(sl)
+        return out
+
+    def annotate_tunnel_formats(self, slots):
+        """Mark Windows clients (kind windows, PowerShell UA, platform=win) so their
+        [Tunnel] Ip= is written as a big-endian decimal uint32."""
+        if not isinstance(slots, list):
+            return slots
+        with self.lock:
+            fmts = {cid: rec.get("tunnel_ip_format") or ("uint32" if rec.get("kind") == "windows" else "dotted")
+                    for cid, rec in self.clients.items()}
+            kinds = {cid: rec.get("kind") for cid, rec in self.clients.items()}
+            default_ids = [cid for cid, rec in self.clients.items() if rec.get("is_default_queue")]
+        out = []
+        for sl in slots:
+            if not isinstance(sl, dict) or str(sl.get("kind") or "").strip().lower() != "human":
+                out.append(sl)
+                continue
+            sl = dict(sl)
+            cid = str(sl.get("client_id") or "__default__").strip()
+            if cid == "__default__":
+                key = default_ids[0] if len(default_ids) == 1 else ""
+            else:
+                key = cid
+            fmt = fmts.get(key, "")
+            if kinds.get(key) == "windows" or cid.lower().startswith("win"):
+                fmt = "uint32"
+            sl["tunnel_ip_format"] = fmt or "dotted"
+            out.append(sl)
+        return out
+
+    def last_match_snapshot(self):
+        with self.lock:
+            return dict(self.last_match) if self.last_match else None
+
+    def list_clients(self):
+        now = time.time()
+        with self.lock:
+            out = []
+            for cid, rec in self.clients.items():
+                online = rec["active_polls"] > 0 or (now - rec["last_seen"]) < CLIENT_ONLINE_TTL
+                out.append({
+                    "client_id": cid,
+                    "player_id": rec["player_id"],
+                    "name": rec["name"],
+                    "ip": rec["ip"],
+                    "kind": rec["kind"],
+                    "is_default_queue": rec["is_default_queue"],
+                    "online": online,
+                    "active_polls": rec["active_polls"],
+                    "last_seen_ago": round(max(0.0, now - rec["last_seen"]), 1),
+                })
+            out.sort(key=lambda r: (not r["online"], r["player_id"]))
+            return out
+
+    def claim(self, raw_target: str, timeout: float, auto_client_id: str = ""):
         deadline = time.time() + timeout
         with self.cond:
             while True:
-                if client_id:
-                    q = self.targeted.get(client_id)
+                if raw_target:
+                    q = self.targeted.get(raw_target)
                     if q:
                         return q.pop(0)
                 else:
+                    if auto_client_id:
+                        q = self.targeted.get(auto_client_id)
+                        if q:
+                            return q.pop(0)
                     try:
                         return self.jobs.get_nowait()
                     except queue.Empty:
@@ -315,6 +2030,19 @@ class LobbyState:
                     return None
                 self.cond.wait(remaining)
 
+    def clear_queues(self):
+        with self.cond:
+            while True:
+                try:
+                    self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+            self.targeted.clear()
+
+    def clear_results(self):
+        with self.lock:
+            self.results.clear()
+
     def queue_summary(self):
         with self.cond:
             return {
@@ -322,19 +2050,76 @@ class LobbyState:
                 "queued_targeted": {k: len(v) for k, v in self.targeted.items() if v},
             }
 
+    def config_snapshot(self, tunnel_mgr: TunnelManager = None):
+        with self.lock:
+            tstats = tunnel_mgr.stats() if tunnel_mgr else {
+                "udp_running": False, "udp_host": "", "udp_port": 0
+            }
+            return {
+                "host": self.http_host,
+                "http_port": self.http_port,
+                "udp_host": tstats["udp_host"],
+                "udp_port": tstats["udp_port"],
+                "udp_running": tstats["udp_running"],
+                "detected_lan_ip": detect_lan_ip(),
+                "game_dir": self.game_dir,
+                "game_dir_exists": bool(self.game_dir and os.path.isdir(self.game_dir)),
+                "map_name": self.map_name,
+                "spawn_ini": self.spawn_ini,
+                "fixture_dir": self.fixture_dir,
+                "fixture_dir_exists": bool(self.fixture_dir and os.path.isdir(self.fixture_dir)),
+                "has_token": bool(self.token),
+            }
 
-def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
+
+def make_handler(state: LobbyState, tunnel):
+    def _tunnel_stats():
+        if isinstance(tunnel, TunnelManager):
+            return tunnel.stats()
+        if tunnel is None:
+            return {
+                "udp_running": False,
+                "udp_host": "",
+                "udp_port": 0,
+                "udp_tunnel_port": None,
+                "udp_packets_forwarded": 0,
+                "udp_packets_received": 0,
+                "udp_packets_dropped": 0,
+                "udp_packets_queued_initially": 0,
+                "stale_mappings_cleared": 0,
+                "udp_clients": [],
+                "udp_sources": [],
+                "udp_pending_packets": 0,
+            }
+        return {
+            "udp_running": True,
+            "udp_host": tunnel.host,
+            "udp_port": tunnel.port,
+            "udp_tunnel_port": tunnel.port,
+            "udp_packets_forwarded": tunnel.packets_forwarded,
+            "udp_packets_received": tunnel.packets_received,
+            "udp_packets_dropped": tunnel.packets_dropped,
+            "udp_packets_queued_initially": tunnel.packets_queued,
+            "stale_mappings_cleared": tunnel.stale_mappings_cleared,
+            "udp_clients": [
+                {"id": cid, "hex": f"0x{cid:04x}", "addr": f"{addr[0]}:{addr[1]}"}
+                for cid, addr in sorted(tunnel.clients.items())
+            ],
+        }
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             sys_ts = time.strftime("%H:%M:%S")
             print(f"[{sys_ts}] {self.address_string()} {fmt % args}", flush=True)
 
         def _auth_ok(self):
-            if not state.token:
+            with state.lock:
+                tok = state.token
+            if not tok:
                 return True
             auth = self.headers.get("Authorization", "")
             xtok = self.headers.get("X-Token", "")
-            return auth == f"Bearer {state.token}" or xtok == state.token
+            return auth == f"Bearer {tok}" or xtok == tok
 
         def _send_json(self, code: int, obj: dict, allow_gzip: bool = False):
             raw = json.dumps(obj).encode("utf-8")
@@ -349,33 +2134,131 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_html(self, code: int, html: str):
+            raw = html.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _health_obj(self):
+            ts = _tunnel_stats()
+            return {
+                "ok": True,
+                **state.queue_summary(),
+                "completed_jobs": len(state.results),
+                "udp_tunnel_port": ts["udp_tunnel_port"],
+                "udp_packets_forwarded": ts["udp_packets_forwarded"],
+                "udp_packets_received": ts["udp_packets_received"],
+                "udp_packets_dropped": ts["udp_packets_dropped"],
+                "udp_packets_queued_initially": ts["udp_packets_queued_initially"],
+            }
+
         def do_GET(self):
             parsed = urlparse(self.path)
+            if parsed.path in ("/", "/ui"):
+                self._send_html(200, WEB_UI_HTML)
+                return
             if parsed.path == "/api/health":
-                self._send_json(200, {
-                    "ok": True,
-                    **state.queue_summary(),
-                    "completed_jobs": len(state.results),
-                    "udp_tunnel_port": tunnel.port if tunnel else None,
-                    "udp_packets_forwarded": tunnel.packets_forwarded if tunnel else 0,
-                    "udp_packets_received": tunnel.packets_received if tunnel else 0,
-                    "udp_packets_dropped": tunnel.packets_dropped if tunnel else 0,
-                    "udp_packets_queued_initially": tunnel.packets_queued if tunnel else 0,
-                })
+                self._send_json(200, self._health_obj())
                 return
             if not self._auth_ok():
                 self._send_json(401, {"error": "unauthorized"})
                 return
             if parsed.path == "/api/results":
-                self._send_json(200, {"results": state.results})
+                with state.lock:
+                    res_copy = dict(state.results)
+                self._send_json(200, {"results": res_copy})
+                return
+            if parsed.path == "/api/ui/state":
+                ts = _tunnel_stats()
+                cfg = state.config_snapshot(tunnel if isinstance(tunnel, TunnelManager) else None)
+                lan_ips = list_lan_ips(host_header=self.headers.get("Host", ""))
+                cfg["detected_lan_ips"] = lan_ips
+                cfg["detected_lan_ip"] = lan_ips[0]["ip"] if lan_ips else ""
+                if not isinstance(tunnel, TunnelManager):
+                    cfg["udp_host"] = ts["udp_host"]
+                    cfg["udp_port"] = ts["udp_port"]
+                    cfg["udp_running"] = ts["udp_running"]
+                health = self._health_obj()
+                health["udp_clients"] = ts["udp_clients"]
+                health["udp_sources"] = ts.get("udp_sources", [])
+                health["udp_pending_packets"] = ts.get("udp_pending_packets", 0)
+                health["stale_mappings_cleared"] = ts["stale_mappings_cleared"]
+                with state.lock:
+                    res_copy = dict(state.results)
+                    fdir = state.fixture_dir
+                    gdir = state.game_dir
+                self._send_json(200, {
+                    "config": cfg,
+                    "clients": state.list_clients(),
+                    "presets": _discover_presets(fdir),
+                    "maps": _discover_maps(fdir, gdir),
+                    "health": health,
+                    "results": res_copy,
+                    "last_match": state.last_match_snapshot(),
+                })
+                return
+            if parsed.path.startswith("/api/ui/download/") and parsed.path.endswith("/spawn.ini"):
+                job_id = parsed.path[len("/api/ui/download/"):-len("/spawn.ini")]
+                with state.lock:
+                    ini_text = state.win_downloads.get(job_id)
+                if ini_text is None:
+                    self._send_json(404, {"error": "download_not_found"})
+                    return
+                raw = ini_text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="spawn.ini"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if parsed.path == "/api/ui/preset":
+                qs = parse_qs(parsed.query)
+                req_path = (qs.get("path", [""])[0] or "").strip()
+                with state.lock:
+                    fdir = os.path.realpath(state.fixture_dir)
+                if not req_path or not fdir:
+                    self._send_json(400, {"error": "missing_path"})
+                    return
+                real = os.path.realpath(req_path)
+                try:
+                    common = os.path.commonpath([fdir, real])
+                except ValueError:
+                    common = ""
+                if common != fdir or not os.path.isfile(real) or not real.lower().endswith(".ini"):
+                    self._send_json(403, {"error": "preset_not_allowed"})
+                    return
+                try:
+                    with open(real, "r", encoding="utf-8", errors="replace") as f:
+                        content = f.read(256 * 1024)
+                except OSError as e:
+                    self._send_json(500, {"error": str(e)})
+                    return
+                self._send_json(200, {"path": real, "content": content})
                 return
             if parsed.path == "/api/launch":
                 qs = parse_qs(parsed.query)
                 timeout = min(max(float(qs.get("timeout", ["25"])[0]), 0.1), 60.0)
-                # Optional directed claim: only jobs enqueued with target == client_id.
-                # Without client_id the legacy untargeted FIFO queue is used.
-                client_id = (qs.get("client_id", [""])[0] or "").strip()
-                job = state.claim(client_id, timeout)
+                raw_target = (qs.get("target", [""])[0] or qs.get("client_id", [""])[0] or "").strip()
+                raw_name = (qs.get("name", [""])[0] or "").strip()
+                ua = (self.headers.get("User-Agent", "") or "").lower()
+                plat = (qs.get("platform", [""])[0] or "").strip().lower()
+                bink = (qs.get("binkw64", [""])[0] or "").strip().lower()
+                fmt = ""
+                if "powershell" in ua or plat in ("win", "windows") or bink in ("1", "true", "yes"):
+                    fmt = "uint32"
+                elif plat in ("ipad", "ios"):
+                    fmt = "dotted"
+                auto_cid = state.register_poll_start(raw_target, raw_name, self.client_address[0], fmt)
+                try:
+                    job = state.claim(raw_target, timeout, auto_client_id=auto_cid)
+                finally:
+                    state.register_poll_end(auto_cid)
                 if job is None:
                     self.send_response(204)
                     self.end_headers()
@@ -391,6 +2274,189 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
                 return
             clen = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(clen) if clen > 0 else b"{}"
+            if parsed.path == "/api/ui/start":
+                try:
+                    spec = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception as e:
+                    self._send_json(400, {"error": f"bad_json: {e}"})
+                    return
+                if not isinstance(spec, dict):
+                    self._send_json(400, {"error": "start body must be a JSON object"})
+                    return
+                map_override = str(spec.get("map_name") or "").strip()
+                cmd = str(spec.get("cmd") or "").strip() or None
+                if "slots" in spec:
+                    network_mode = str(spec.get("network_mode") or "tunnel").strip().lower()
+                    spec = dict(spec)
+                    if network_mode == "direct":
+                        spec["slots"] = state.resolve_direct_ips(spec.get("slots"), spec.get("direct_ips"))
+                    else:
+                        spec["slots"] = state.annotate_tunnel_formats(spec.get("slots"))
+                    try:
+                        entries, seed, game_id, n_humans, n_ais = build_room_spawn_inis(spec)
+                    except (TypeError, ValueError) as e:
+                        self._send_json(400, {"error": "invalid_room_settings", "detail": str(e)})
+                        return
+                    if n_humans >= 2 and hasattr(tunnel, "clear_sessions"):
+                        tunnel.clear_sessions()
+                    jobs_out = []
+                    for ent in entries:
+                        cid = ent["client_id"]
+                        tgt = None if (not cid or cid == "__default__") else cid
+                        try:
+                            job_id = state.enqueue_fixture_job(
+                                spawn_override=ent["spawn_ini"].encode("utf-8"),
+                                target=tgt,
+                                cmd=cmd,
+                                map_override=map_override,
+                            )
+                        except FixtureError as e:
+                            self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
+                            return
+                        state.save_win_download(job_id, ent["spawn_ini"])
+                        jobs_out.append({
+                            "job_id": job_id,
+                            "name": ent["name"],
+                            "target": tgt,
+                            "port": ent["port"],
+                            "spawn_ini": ent["spawn_ini"],
+                            "download_url": f"/api/ui/download/{job_id}/spawn.ini",
+                            "others": ent.get("others", []),
+                            "tunnel": ent.get("tunnel", ""),
+                            "tunnel_ip_format": ent.get("tunnel_ip_format", ""),
+                            "client_ip": ent.get("lan_ip", ""),
+                        })
+                    with state.lock:
+                        state.last_match = {
+                            "network_mode": network_mode if network_mode in ("tunnel", "direct") else "tunnel",
+                            "started_at": time.time(),
+                            "players": [
+                                {k: j[k] for k in ("name", "target", "port", "others", "tunnel", "client_ip",
+                                                   "tunnel_ip_format")}
+                                for j in jobs_out
+                            ],
+                        }
+                    print(f"[{time.strftime('%H:%M:%S')}] room start mode={network_mode} humans={n_humans}: " + "; ".join(
+                        f"{j['name']} port={j['port']} tunnel={j['tunnel'] or '-'} others="
+                        + ",".join(f"{o['ip']}:{o['port']}" for o in j["others"]) for j in jobs_out), flush=True)
+                    self._send_json(200, {
+                        "ok": True,
+                        "player_count": n_humans,
+                        "ai_count": n_ais,
+                        "seed": seed,
+                        "game_id": game_id,
+                        "jobs": jobs_out,
+                    })
+                    return
+                mode = str(spec.get("mode") or "1p").strip().lower()
+                target = str(spec.get("target") or "").strip() or None
+                if mode == "2p":
+                    try:
+                        ipad_ini, win_ini, seed, game_id = build_2p_spawn_inis(spec)
+                    except (TypeError, ValueError) as e:
+                        self._send_json(400, {"error": "invalid_match_settings", "detail": str(e)})
+                        return
+                    try:
+                        job_id = state.enqueue_fixture_job(
+                            spawn_override=ipad_ini.encode("utf-8"),
+                            target=target,
+                            cmd=cmd,
+                            map_override=map_override,
+                        )
+                    except FixtureError as e:
+                        self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
+                        return
+                    state.save_win_download(job_id, win_ini)
+                    self._send_json(200, {
+                        "ok": True,
+                        "mode": "2p",
+                        "job_id": job_id,
+                        "target": target,
+                        "seed": seed,
+                        "game_id": game_id,
+                        "spawn_ini": ipad_ini,
+                        "win_spawn_ini": win_ini,
+                        "win_download_url": f"/api/ui/download/{job_id}/spawn.ini",
+                    })
+                    return
+                try:
+                    ini_text = build_skirmish_spawn_ini(spec)
+                except (TypeError, ValueError) as e:
+                    self._send_json(400, {"error": "invalid_match_settings", "detail": str(e)})
+                    return
+                try:
+                    job_id = state.enqueue_fixture_job(
+                        spawn_override=ini_text.encode("utf-8"),
+                        target=target,
+                        cmd=cmd,
+                        map_override=map_override,
+                    )
+                except FixtureError as e:
+                    self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
+                    return
+                self._send_json(200, {"ok": True, "mode": "1p", "job_id": job_id, "target": target, "spawn_ini": ini_text})
+                return
+            if parsed.path == "/api/ui/config":
+                try:
+                    spec = json.loads(body.decode("utf-8"))
+                except Exception as e:
+                    self._send_json(400, {"error": f"bad_json: {e}"})
+                    return
+                if not isinstance(spec, dict):
+                    self._send_json(400, {"error": "config body must be a JSON object"})
+                    return
+                if "spawn_ini" in spec:
+                    si = str(spec["spawn_ini"] or "").strip()
+                    if si and not os.path.isfile(si):
+                        self._send_json(400, {"error": "invalid_spawn_ini",
+                                              "detail": f"spawn_ini file not found: {si}"})
+                        return
+                if ("udp_host" in spec or "udp_port" in spec) and isinstance(tunnel, TunnelManager):
+                    cur = tunnel.stats()
+                    new_host = str(spec.get("udp_host", cur["udp_host"]) or state.http_host).strip()
+                    try:
+                        new_port = int(spec.get("udp_port", cur["udp_port"]))
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"error": "invalid_udp_port"})
+                        return
+                    try:
+                        tunnel.reconfigure(new_host, new_port)
+                    except (ValueError, OSError) as e:
+                        self._send_json(400, {"error": "udp_reconfigure_failed", "detail": str(e)})
+                        return
+                with state.lock:
+                    if "game_dir" in spec:
+                        state.game_dir = str(spec["game_dir"] or "").strip()
+                    if "map_name" in spec:
+                        state.map_name = str(spec["map_name"] or "").strip()
+                    if "spawn_ini" in spec:
+                        state.spawn_ini = str(spec["spawn_ini"] or "").strip()
+                    if "fixture_dir" in spec:
+                        fdir = str(spec["fixture_dir"] or "").strip()
+                        if fdir:
+                            state.fixture_dir = fdir
+                    if "token" in spec:
+                        state.token = str(spec["token"] or "")
+                self._send_json(200, {
+                    "ok": True,
+                    "config": state.config_snapshot(tunnel if isinstance(tunnel, TunnelManager) else None),
+                })
+                return
+            if parsed.path == "/api/ui/clear":
+                try:
+                    spec = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception as e:
+                    self._send_json(400, {"error": f"bad_json: {e}"})
+                    return
+                if not isinstance(spec, dict):
+                    self._send_json(400, {"error": "clear body must be a JSON object"})
+                    return
+                if spec.get("queues"):
+                    state.clear_queues()
+                if spec.get("results"):
+                    state.clear_results()
+                self._send_json(200, {"ok": True, **state.queue_summary(), "completed_jobs": len(state.results)})
+                return
             if parsed.path == "/api/enqueue":
                 target = None
                 spawn_override = None
@@ -398,8 +2464,6 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
                 cmd = None
                 stripped = body.strip()
                 if stripped.startswith(b"{"):
-                    # JSON form: {"target": "...", "spawn_ini": "<text>" | "spawn_ini_b64": "...",
-                    #             "files": {"spawn.ini"|"mp.dat"|"spawner.xdp": "<base64>"}, "cmd": "..."}
                     try:
                         spec = json.loads(stripped.decode("utf-8")) if stripped != b"{}" else {}
                     except Exception as e:
@@ -416,7 +2480,6 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
                     file_overrides = spec.get("files") or None
                     cmd = spec.get("cmd") or None
                 elif body and body != b"{}":
-                    # Legacy form: raw spawn.ini bytes.
                     spawn_override = body
                 if target is not None and not isinstance(target, str):
                     self._send_json(400, {"error": "target must be a string"})
@@ -438,8 +2501,6 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
                 except Exception as e:
                     self._send_json(400, {"error": f"bad_json: {e}"})
                     return
-                # Canonical field is "stats_dmp" (docs/ARCHITECTURE.md, docker/http_bridge.py).
-                # The legacy "stats.dmp" key is still accepted, with a warning.
                 stats_field = None
                 if "stats_dmp" in data:
                     stats_b64 = data.get("stats_dmp") or ""
@@ -462,20 +2523,19 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
                     reason = "missing_or_empty_stats"
                 elif not ok:
                     reason = f"nonzero_rc:{rc}"
-                state.results[job_id] = {
-                    "rc": rc,
-                    "stats_len": len(stats_bytes),
-                    "stats_field": stats_field,
-                    "ok": ok,
-                    "reason": reason,
-                }
+                with state.lock:
+                    state.results[job_id] = {
+                        "rc": rc,
+                        "stats_len": len(stats_bytes),
+                        "stats_field": stats_field,
+                        "ok": ok,
+                        "reason": reason,
+                    }
                 if not ok:
                     print(f"[{time.strftime('%H:%M:%S')}] RESULT FAIL job_id={job_id} rc={rc} "
                           f"stats_len={len(stats_bytes)} reason={reason}", flush=True)
                 if job_id in state.done_events:
                     state.done_events[job_id].set()
-                # Transport succeeded (HTTP 200, same as the real bridge); the match
-                # outcome is recorded in state.results and exposed via /api/results.
                 self._send_json(200, {"ok": True, "job_id": job_id, "stats_len": len(stats_bytes),
                                       "result_ok": ok})
                 return
@@ -485,7 +2545,10 @@ def make_handler(state: LobbyState, tunnel: UDPTunnelRelay):
 
 
 def main():
-    ap = argparse.ArgumentParser(epilog="Mock lobby for local testing only; do not run on a publicly reachable machine.")
+    ap = argparse.ArgumentParser(
+        description="RA2Cloud local mock lobby (HTTP bridge + UDP tunnel + built-in Web UI). "
+                    "Runs with zero arguments using sensible local defaults.",
+        epilog="Mock lobby for local testing only; do not run on a publicly reachable machine.")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--http-port", type=int, default=16080)
     ap.add_argument("--udp-port", type=int, default=50000)
@@ -507,22 +2570,24 @@ def main():
     if args.spawn_ini and not os.path.isfile(args.spawn_ini):
         ap.error(f"--spawn-ini file not found: {args.spawn_ini}")
 
-    tunnel = UDPTunnelRelay(args.udp_host or args.host, args.udp_port) if args.udp_port > 0 else None
-    if tunnel:
-        tunnel.start()
+    udp_host = args.udp_host or args.host
+    tunnel = TunnelManager(udp_host, args.udp_port)
     state = LobbyState(args.token, args.fixture_dir, args.auto_enqueue, args.game_dir, args.map,
-                       args.spawn_ini)
+                       args.spawn_ini, http_host=args.host, http_port=args.http_port)
     srv = ThreadingHTTPServer((args.host, args.http_port), make_handler(state, tunnel))
-    print(f"Mock lobby listening on http://{args.host}:{args.http_port} "
-          f"(UDP tunnel: {args.udp_host or args.host}:{args.udp_port}; default spawn.ini: "
-          f"{args.spawn_ini or os.path.join(args.fixture_dir, 'spawn_2p_sample.ini')})", flush=True)
+    actual_port = srv.server_address[1]
+    state.http_port = actual_port
+    print(f"Mock lobby listening on http://{args.host}:{actual_port} "
+          f"(Web UI: http://{args.host}:{actual_port}/ ; "
+          f"UDP tunnel: {udp_host}:{tunnel.port if tunnel.port else 'disabled'}; "
+          f"default spawn.ini: {args.spawn_ini or os.path.join(args.fixture_dir, 'spawn_2p_sample.ini')})",
+          flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        if tunnel:
-            tunnel.stop()
+        tunnel.stop()
         srv.server_close()
 
 
