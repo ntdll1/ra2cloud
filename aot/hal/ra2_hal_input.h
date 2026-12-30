@@ -240,18 +240,39 @@ int32_t ra2_input_hud_mouse_button(uint8_t button, bool down);
 
 /* ---- Touch park ---------------------------------------------------------- */
 
-/* Optional, off by default. When enabled, after a touch gesture ends (all
- * fingers lifted, touch mode) the HAL queues a WM_MOUSEMOVE to (-1, -1),
- * outside the framebuffer, so hover highlights/tooltips from the last touch do
- * not stick. Until the game consumes that message, ra2_input_get_cursor_pos()
- * still reports the last touch position; afterwards it reports (-1, -1).
- * When the next touch begins, a WM_MOUSEMOVE to the new touch point is queued
- * first. A pending park is cancelled when the device switches to mouse (the
- * cursor then returns to the last touch position if it was already parked),
- * when SetCursorPos runs, or when parking is disabled. Thread-safe; the
- * setting survives ra2_input_init(). */
-void ra2_input_set_touch_park(bool enabled);
-bool ra2_input_get_touch_park(void);
+/* Minimum distance in game pixels between the park position and each of the
+ * four framebuffer edges, to avoid triggering the game's edge scrolling. */
+#define RA2_TOUCH_PARK_EDGE_MARGIN 16
+
+/* Pass for a coordinate that is not known. Enabling without coordinates
+ * leaves parking disabled. */
+#define RA2_TOUCH_PARK_UNSET INT32_MIN
+
+/* Optional, off by default, with no default position. Enable parking at the
+ * host-supplied game coordinates (game_x, game_y), which should be a neutral
+ * area such as a non-button part of the sidebar. The HAL has no built-in
+ * target. Coordinates are clamped to the framebuffer, at least
+ * RA2_TOUCH_PARK_EDGE_MARGIN pixels from every edge. If enabled is false or
+ * either coordinate is RA2_TOUCH_PARK_UNSET, parking is disabled.
+ *
+ * When enabled, after a touch gesture ends (all fingers lifted, touch mode)
+ * the HAL queues a WM_MOUSEMOVE to the park position, so hover
+ * highlights/tooltips from the last touch do not stick. Until the game
+ * consumes that message, ra2_input_get_cursor_pos() still reports the last
+ * touch position; afterwards it reports the park position. When the next
+ * touch begins, a WM_MOUSEMOVE to the new touch point is queued first. A
+ * pending park is cancelled when the device switches to mouse, when
+ * SetCursorPos runs, or when parking is disabled. If the mouse takes over
+ * after parking, the cursor silently returns to the last touch position so
+ * locked relative movement continues from there.
+ *
+ * Thread-safe; may be called before init. The setting survives
+ * ra2_input_init(). */
+void ra2_input_set_touch_park(bool enabled, int32_t game_x, int32_t game_y);
+/* Returns whether parking is enabled and writes the clamped game coordinates
+ * to x and y (either may be NULL). Writes RA2_TOUCH_PARK_UNSET when disabled.
+ * Before video initialization the coordinates are returned as given. */
+bool ra2_input_get_touch_park(int32_t *x, int32_t *y);
 
 #ifdef __cplusplus
 }

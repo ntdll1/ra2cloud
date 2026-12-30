@@ -1452,11 +1452,15 @@ static void test_ipad_hud_and_key_release(void) {
     ra2_video_shutdown();
 }
 
-/* Touch park: after a touch gesture the cursor is moved off-screen by a queued
+/* Arbitrary neutral test position; the HAL itself has no default target. */
+#define TEST_PARK_X 700
+#define TEST_PARK_Y 200
+
+/* Touch park: after a touch gesture the cursor is moved to the chosen point by a queued
  * WM_MOUSEMOVE, GetCursorPos keeps the touch point until that move is consumed,
  * the next touch restores the cursor first, and mouse activity cancels it. */
 static void park_setup(bool enabled) {
-    ra2_input_set_touch_park(enabled);
+    ra2_input_set_touch_park(enabled, TEST_PARK_X, TEST_PARK_Y);
     assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
     ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
     ra2_video_set_viewport(&vp);
@@ -1475,8 +1479,8 @@ static void test_touch_park(void) {
     int32_t cx = 0, cy = 0;
 
     /* Disabled by default: nothing queued after the tap. */
-    ra2_input_set_touch_park(false);
-    assert(!ra2_input_get_touch_park());
+    ra2_input_set_touch_park(false, TEST_PARK_X, TEST_PARK_Y);
+    assert(!ra2_input_get_touch_park(NULL, NULL));
     park_setup(false);
     park_tap(1u, 200.0f, 150.0f);
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
@@ -1488,19 +1492,19 @@ static void test_touch_park(void) {
 
     /* Enabled: park move queued; cursor stays at the touch until consumed. */
     park_setup(true);
-    assert(ra2_input_get_touch_park());
+    assert(ra2_input_get_touch_park(NULL, NULL));
     park_tap(1u, 200.0f, 150.0f);
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 200 && m.pt_y == 150);
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
     /* Peek does not consume. */
     assert(ra2_input_peek_message(&m, 0u, 0u, 0u) && m.msg == RA2_WM_MOUSEMOVE);
-    assert(m.pt_x == -1 && m.pt_y == -1);
+    assert(m.pt_x == TEST_PARK_X && m.pt_y == TEST_PARK_Y);
     ra2_input_get_cursor_pos(&cx, &cy);
     assert(cx == 200 && cy == 150);
-    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == -1 && m.pt_y == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == TEST_PARK_X && m.pt_y == TEST_PARK_Y);
     ra2_input_get_cursor_pos(&cx, &cy);
-    assert(cx == -1 && cy == -1);
+    assert(cx == TEST_PARK_X && cy == TEST_PARK_Y);
     assert(ra2_input_queue_count() == 0u);
 
     /* Next touch: move back to the new touch point before anything else. */
@@ -1511,12 +1515,12 @@ static void test_touch_park(void) {
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 300 && m.pt_y == 250);
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
-    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == TEST_PARK_X);
     assert(ra2_input_queue_count() == 0u);
 
     /* Next touch begins before the park move was consumed: park is dropped. */
     park_tap(3u, 100.0f, 100.0f);
-    drain_input_queue(); /* consume tap, leave park? no: drain consumes park too */
+    drain_input_queue(); /* consume the tap and its park move */
     park_tap(4u, 120.0f, 110.0f);
     /* Previous park was consumed by the drain: restore to the touch first. */
     assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 120 && m.pt_y == 110);
@@ -1554,7 +1558,7 @@ static void test_touch_park(void) {
     park_tap(1u, 200.0f, 150.0f);
     drain_input_queue();
     ra2_input_get_cursor_pos(&cx, &cy);
-    assert(cx == -1 && cy == -1);
+    assert(cx == TEST_PARK_X && cy == TEST_PARK_Y);
     ra2_input_set_pointer_locked(true);
     ra2_input_mouse_button_at_cursor(0u, true);
     ra2_input_get_cursor_pos(&cx, &cy);
@@ -1568,11 +1572,11 @@ static void test_touch_park(void) {
     park_setup(true);
     park_tap(1u, 200.0f, 150.0f);
     assert(ra2_input_queue_count() == 4u);
-    ra2_input_set_touch_park(false);
+    ra2_input_set_touch_park(false, TEST_PARK_X, TEST_PARK_Y);
     assert(ra2_input_queue_count() == 3u);
-    ra2_input_set_touch_park(true);
+    ra2_input_set_touch_park(true, TEST_PARK_X, TEST_PARK_Y);
     assert(ra2_input_init(10.0f, 450u) == 0);
-    assert(ra2_input_get_touch_park());
+    assert(ra2_input_get_touch_park(NULL, NULL));
     park_tap(1u, 200.0f, 150.0f);
     assert(ra2_input_queue_count() == 4u);
 
@@ -1583,9 +1587,109 @@ static void test_touch_park(void) {
     ra2_input_touch_event(&mv);
     touch_end(7u, 160.0f, 140.0f);
     while (ra2_input_queue_count() > 1u) assert(ra2_input_pop_message(&m));
-    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == -1 && m.pt_y == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == TEST_PARK_X && m.pt_y == TEST_PARK_Y);
 
-    ra2_input_set_touch_park(false);
+    /* Clamping and edge margin: four edges and four corners. */
+    park_setup(true);
+    {
+        const int32_t M = RA2_TOUCH_PARK_EDGE_MARGIN;
+        const int32_t R = 800 - 1 - M;
+        const int32_t B = 600 - 1 - M;
+        assert(M >= 16);
+        const int32_t cases[][4] = {
+            { 0,         300,      M,    300     }, /* left */
+            { 799,       300,      R,    300     }, /* right */
+            { 400,       0,        400,  M       }, /* top */
+            { 400,       599,      400,  B       }, /* bottom */
+            { 0,         0,        M,    M       }, /* top-left */
+            { 799,       0,        R,    M       }, /* top-right */
+            { 0,         599,      M,    B       }, /* bottom-left */
+            { 799,       599,      R,    B       }, /* bottom-right */
+            { -1,        -1,       M,    M       },
+            { INT32_MIN + 1, INT32_MAX, M, B     },
+            { INT32_MAX, INT32_MIN + 1, R, M     },
+            { M - 1,     M - 1,    M,    M       },
+            { M,         M,        M,    M       }, /* boundary: unchanged */
+            { R,         B,        R,    B       }, /* boundary: unchanged */
+            { R + 1,     B + 1,    R,    B       },
+            { TEST_PARK_X, TEST_PARK_Y, TEST_PARK_X, TEST_PARK_Y }
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            park_setup(true);
+            ra2_input_set_touch_park(true, cases[i][0], cases[i][1]);
+            int32_t px = 0, py = 0;
+            assert(ra2_input_get_touch_park(&px, &py));
+            assert(px == cases[i][2] && py == cases[i][3]);
+            park_tap(1u, 200.0f, 150.0f);
+            assert(ra2_input_queue_count() == 4u);
+            for (int k = 0; k < 3; ++k) assert(ra2_input_pop_message(&m));
+            assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+            assert(m.pt_x == cases[i][2] && m.pt_y == cases[i][3]);
+            assert(m.lparam == ra2_make_lparam(cases[i][2], cases[i][3]));
+            ra2_input_get_cursor_pos(&cx, &cy);
+            assert(cx == cases[i][2] && cy == cases[i][3]);
+        }
+    }
+
+    /* Resolution change re-clamps, including an already queued park move. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    assert(ra2_video_set_mode(640, 480, RA2_PIXFMT_RGB565) == 0);
+    {
+        int32_t px = 0, py = 0;
+        assert(ra2_input_get_touch_park(&px, &py));
+        assert(px == 640 - 1 - RA2_TOUCH_PARK_EDGE_MARGIN && py == TEST_PARK_Y);
+        assert(ra2_input_peek_message(&m, RA2_WM_MOUSEMOVE, RA2_WM_MOUSEMOVE, RA2_PM_REMOVE));
+        drain_input_queue();
+        ra2_input_get_cursor_pos(&cx, &cy);
+        assert(cx == px && cy == py);
+    }
+    assert(ra2_video_set_mode(800, 600, RA2_PIXFMT_RGB565) == 0);
+
+    /* Enabled without coordinates: treated as disabled, cancels pending park. */
+    {
+        const int32_t U = RA2_TOUCH_PARK_UNSET;
+        const int32_t missing[][2] = { { U, U }, { U, TEST_PARK_Y }, { TEST_PARK_X, U } };
+        for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
+            park_setup(true);
+            park_tap(1u, 200.0f, 150.0f);
+            assert(ra2_input_queue_count() == 4u);
+            ra2_input_set_touch_park(true, missing[i][0], missing[i][1]);
+            int32_t px = 0, py = 0;
+            assert(!ra2_input_get_touch_park(&px, &py));
+            assert(px == U && py == U);
+            assert(ra2_input_queue_count() == 3u);
+            drain_input_queue();
+            park_tap(2u, 200.0f, 150.0f);
+            assert(ra2_input_queue_count() == 3u);
+            drain_input_queue();
+            ra2_input_get_cursor_pos(&cx, &cy);
+            assert(cx == 200 && cy == 150);
+        }
+    }
+
+    /* Locked relative movement after parking starts at the last touch point. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    drain_input_queue();
+    ra2_input_set_pointer_locked(true);
+    ra2_input_mouse_move_relative(20.0f, 0.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx >= 218 && cx <= 222 && cy >= 148 && cy <= 152);
+    assert(ra2_input_queue_count() == 1u); /* only the mouse's own move */
+    drain_input_queue();
+    ra2_input_set_pointer_locked(false);
+
+    /* SetCursorPos cancels a pending park. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    ra2_input_set_cursor_pos(300, 300);
+    assert(ra2_input_queue_count() == 3u);
+    drain_input_queue();
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 300 && cy == 300);
+
+    ra2_input_set_touch_park(false, TEST_PARK_X, TEST_PARK_Y);
     ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
     ra2_input_shutdown();
     ra2_video_shutdown();

@@ -76,7 +76,8 @@ final class RA2EngineController {
         ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH)
         // Optional: move the cursor off the last touch point after each touch
         // gesture so hover highlights do not stick. Off by default.
-        // ra2_input_set_touch_park(true)
+        // TODO: 游戏坐标待 ra2-aot 实测（侧栏中非按钮的区域）
+        // ra2_input_set_touch_park(true, TODO_game_x, TODO_game_y)
         let rc = ra2_hal_init(&cfg)
         // Host fallback cursor: read the runtime cursor state when available.
         ra2_shell_install_cursor_provider()
