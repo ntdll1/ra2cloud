@@ -27,4 +27,4 @@ curl -X POST -H "Authorization: Bearer $RA2OL_API_TOKEN" \
   http://127.0.0.1:<port>/api/enqueue
 ```
 
-也可以启动时加 `--spawn-ini <path> --auto-enqueue`。更多说明见 [IPAD_LAN_CHECKLIST.md](../../../docs/IPAD_LAN_CHECKLIST.md#5-单人对-ai-测试mock-大厅)。
+也可以启动时加 `--spawn-ini <path> --auto-enqueue`。更多说明见 [env-setup.md](../../../docs/env-setup.md#5-单人对-ai-测试mock-大厅)。
