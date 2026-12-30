@@ -687,6 +687,123 @@ static void diag_trace_api(CPU *c, const char *sym) {
     }
 }
 
+/* US keyboard layout used by MapVirtualKeyA and ToAscii. */
+static const uint8_t g_kbd_vsc_to_vk[0x59] = {
+    0x00, 0x1b, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
+    0x37, 0x38, 0x39, 0x30, 0xbd, 0xbb, 0x08, 0x09,
+    0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49,
+    0x4f, 0x50, 0xdb, 0xdd, 0x0d, 0xa2, 0x41, 0x53,
+    0x44, 0x46, 0x47, 0x48, 0x4a, 0x4b, 0x4c, 0xba,
+    0xde, 0xc0, 0xa0, 0xdc, 0x5a, 0x58, 0x43, 0x56,
+    0x42, 0x4e, 0x4d, 0xbc, 0xbe, 0xbf, 0xa1, 0x6a,
+    0xa4, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74,
+    0x75, 0x76, 0x77, 0x78, 0x79, 0x90, 0x91, 0x24,
+    0x26, 0x21, 0x6d, 0x25, 0x0c, 0x27, 0x6b, 0x23,
+    0x28, 0x22, 0x2d, 0x2e, 0x2c, 0x00, 0xe2, 0x7a,
+    0x7b,
+};
+
+static const uint8_t g_kbd_e0_to_vk[][2] = {
+    { 0x1c, 0x0d }, { 0x1d, 0xa3 }, { 0x35, 0x6f }, { 0x37, 0x2c }, { 0x38, 0xa5 },
+    { 0x46, 0x03 }, { 0x47, 0x24 }, { 0x48, 0x26 }, { 0x49, 0x21 }, { 0x4b, 0x25 },
+    { 0x4d, 0x27 }, { 0x4f, 0x23 }, { 0x50, 0x28 }, { 0x51, 0x22 }, { 0x52, 0x2d },
+    { 0x53, 0x2e }, { 0x5b, 0x5b }, { 0x5c, 0x5c }, { 0x5d, 0x5d },
+};
+
+/* Returns the translated character, or -1 when the key has no translation. */
+static int kbd_vk_to_char(uint32_t vk, int shift, int ctrl, int caps) {
+    static const char digits_shift[] = ")!@#$%^&*(";
+    static const struct { uint8_t vk; char lo, hi; int8_t ctl; } oem[] = {
+        { 0xba, ';', ':', -1 }, { 0xbb, '=', '+', -1 }, { 0xbc, ',', '<', -1 },
+        { 0xbd, '-', '_', -1 }, { 0xbe, '.', '>', -1 }, { 0xbf, '/', '?', -1 },
+        { 0xc0, '`', '~', -1 }, { 0xdb, '[', '{', 0x1b }, { 0xdc, '\\', '|', 0x1c },
+        { 0xdd, ']', '}', 0x1d }, { 0xde, '\'', '"', -1 }, { 0xe2, '\\', '|', 0x1c },
+    };
+    if (vk >= 'A' && vk <= 'Z') {
+        if (ctrl) return (int)(vk - 'A' + 1u);
+        return (int)((shift != caps) ? vk : vk + 0x20u);
+    }
+    if (vk >= '0' && vk <= '9') {
+        if (ctrl) {
+            if (shift && vk == '2') return 0x00;
+            if (shift && vk == '6') return 0x1e;
+            return -1;
+        }
+        return shift ? digits_shift[vk - '0'] : (int)vk;
+    }
+    if (vk >= 0x60 && vk <= 0x69) return (shift || ctrl) ? -1 : (int)('0' + vk - 0x60u);
+    for (size_t i = 0; i < sizeof(oem) / sizeof(oem[0]); i++) {
+        if (oem[i].vk != vk) continue;
+        if (ctrl) {
+            if (shift) return vk == 0xbd ? 0x1f : -1;
+            return oem[i].ctl;
+        }
+        return shift ? oem[i].hi : oem[i].lo;
+    }
+    int lo, ctl = -1;
+    switch (vk) {
+    case 0x03: lo = 0x03; ctl = 0x03; break; /* VK_CANCEL */
+    case 0x08: lo = 0x08; ctl = 0x7f; break; /* VK_BACK */
+    case 0x09: lo = 0x09; break;             /* VK_TAB */
+    case 0x0d: lo = 0x0d; ctl = 0x0a; break; /* VK_RETURN */
+    case 0x1b: lo = 0x1b; ctl = 0x1b; break; /* VK_ESCAPE */
+    case 0x20: lo = 0x20; ctl = 0x20; break; /* VK_SPACE */
+    case 0x6a: lo = '*'; break;              /* VK_MULTIPLY */
+    case 0x6b: lo = '+'; break;              /* VK_ADD */
+    case 0x6d: lo = '-'; break;              /* VK_SUBTRACT */
+    case 0x6e: lo = '.'; break;              /* VK_DECIMAL */
+    case 0x6f: lo = '/'; break;              /* VK_DIVIDE */
+    default: return -1;
+    }
+    if (ctrl) return shift ? -1 : ctl;
+    return lo;
+}
+
+static uint32_t kbd_map_virtual_key(uint32_t code, uint32_t type) {
+    switch (type) {
+    case 0: /* MAPVK_VK_TO_VSC */
+    case 4: /* MAPVK_VK_TO_VSC_EX */ {
+        static const uint8_t numpad[10] = { 0x2d, 0x23, 0x28, 0x22, 0x25, 0x0c, 0x27, 0x24, 0x26, 0x21 };
+        if (code == 0 || code > 0xffu) return 0;
+        if (code == 0x10) code = 0xa0;
+        else if (code == 0x11) code = 0xa2;
+        else if (code == 0x12) code = 0xa4;
+        else if (code >= 0x60 && code <= 0x69) code = numpad[code - 0x60];
+        else if (code == 0x6e) code = 0x2e;
+        for (uint32_t i = 1; i < sizeof(g_kbd_vsc_to_vk); i++)
+            if (g_kbd_vsc_to_vk[i] == code) return i;
+        for (size_t i = 0; i < sizeof(g_kbd_e0_to_vk) / sizeof(g_kbd_e0_to_vk[0]); i++)
+            if (g_kbd_e0_to_vk[i][1] == code)
+                return type == 4 ? 0xe000u | g_kbd_e0_to_vk[i][0] : g_kbd_e0_to_vk[i][0];
+        if (code == 0x13 && type == 4) return 0xe11du; /* VK_PAUSE */
+        return 0;
+    }
+    case 1: /* MAPVK_VSC_TO_VK */
+    case 3: /* MAPVK_VSC_TO_VK_EX */ {
+        uint32_t vk = 0;
+        if (code < sizeof(g_kbd_vsc_to_vk)) vk = g_kbd_vsc_to_vk[code];
+        else if ((code & ~0xffu) == 0xe000u) {
+            for (size_t i = 0; i < sizeof(g_kbd_e0_to_vk) / sizeof(g_kbd_e0_to_vk[0]); i++)
+                if (g_kbd_e0_to_vk[i][0] == (code & 0xffu)) vk = g_kbd_e0_to_vk[i][1];
+        } else if (code == 0xe11du) vk = 0x13;
+        if (type == 1) {
+            if (vk == 0xa0 || vk == 0xa1) vk = 0x10;
+            else if (vk == 0xa2 || vk == 0xa3) vk = 0x11;
+            else if (vk == 0xa4 || vk == 0xa5) vk = 0x12;
+        }
+        return vk;
+    }
+    case 2: { /* MAPVK_VK_TO_CHAR */
+        if (code > 0xffu) return 0;
+        if (code >= 'A' && code <= 'Z') return code;
+        int ch = kbd_vk_to_char(code, 0, 0, 0);
+        return ch < 0 ? 0u : (uint32_t)ch;
+    }
+    default:
+        return 0;
+    }
+}
+
 static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
     c->iat_count++;
     if (ra2_log_mask & RA2_LOG_DIAG) diag_trace_api(c, sym);
@@ -2407,6 +2524,24 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "GetKeyState") == 0) {
             stdcall_ret(c, 1, (uint32_t)(uint16_t)ra2_input_get_key_state((uint8_t)arg(c, 1)));
+            return;
+        }
+        if (strcmp(sym, "MapVirtualKeyA") == 0) {
+            stdcall_ret(c, 2, kbd_map_virtual_key(arg(c, 1), arg(c, 2)));
+            return;
+        }
+        if (strcmp(sym, "ToAscii") == 0) {
+            uint32_t vk = arg(c, 1), sc = arg(c, 2), st = arg(c, 3), out = arg(c, 4);
+            int ch = -1;
+            if (st && out && vk <= 0xffu && !(sc & 0x8000u)) {
+                int shift = (mem_r8(c, st + 0x10u) & 0x80u) != 0;
+                int ctrl  = (mem_r8(c, st + 0x11u) & 0x80u) != 0;
+                int alt   = (mem_r8(c, st + 0x12u) & 0x80u) != 0;
+                int caps  = (mem_r8(c, st + 0x14u) & 0x01u) != 0;
+                if (!(ctrl && alt)) ch = kbd_vk_to_char(vk, shift, ctrl, caps);
+            }
+            if (ch >= 0) mem_w16(c, out, (uint16_t)ch);
+            stdcall_ret(c, 5, ch >= 0 ? 1u : 0u);
             return;
         }
         if (strcmp(sym, "MessageBoxA") == 0) {
