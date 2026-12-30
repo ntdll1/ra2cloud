@@ -821,6 +821,152 @@ static void test_input_pointer_lock_single_source(void) {
     ra2_video_shutdown();
 }
 
+/* HUD modes (F-Atk, F-Move, Waypt, RMB) hold modifiers across clicks, apply to
+ * both touch and mouse (locked and unlocked), and release cleanly on toggle-off
+ * or app deactivation. Also verifies H/ESC/TAB/L/K key delivery and top-right
+ * menu corner clicks. */
+static void test_input_hud_modes_and_keys(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+
+    ra2_win32_msg_t m;
+
+    /* 1) Sticky Force-Attack holds VK_CONTROL across frames for touch and mouse. */
+    ra2_input_set_mode(RA2_INPUT_MODE_FORCE_ATTACK, true);
+    assert((ra2_input_get_async_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.wparam == RA2_VK_CONTROL);
+    assert(ra2_input_queue_count() == 0);
+
+    /* Touch tap while sticky F-Atk stays active: Ctrl remains held after tap. */
+    ra2_input_touch_event(&(ra2_touch_event_t){ 1, RA2_TOUCH_BEGAN, 200.0f, 150.0f, 10 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 1, RA2_TOUCH_ENDED, 200.0f, 150.0f, 40 });
+    assert(ra2_input_get_mode() == RA2_INPUT_MODE_FORCE_ATTACK);
+    assert((ra2_input_get_async_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && (m.wparam & RA2_MK_CONTROL));
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP && (m.wparam & RA2_MK_CONTROL));
+    assert(ra2_input_queue_count() == 0);
+
+    /* Mouse click while sticky F-Atk stays active. */
+    ra2_input_mouse_button(0, true, 210.0f, 160.0f);
+    ra2_input_mouse_button(0, false, 210.0f, 160.0f);
+    assert((ra2_input_get_async_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && (m.wparam & RA2_MK_CONTROL));
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP && (m.wparam & RA2_MK_CONTROL));
+
+    /* Switching directly to Force-Move releases VK_CONTROL and presses VK_MENU. */
+    ra2_input_set_mode(RA2_INPUT_MODE_FORCE_MOVE, true);
+    assert((ra2_input_get_async_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) == 0);
+    assert((ra2_input_get_async_key_state(RA2_VK_MENU) & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP && m.wparam == RA2_VK_CONTROL);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.wparam == RA2_VK_MENU);
+
+    /* 2) Sticky Waypoint holds 'Z' across multiple clicks, releasing 'Z' on toggle-off. */
+    ra2_input_set_mode(RA2_INPUT_MODE_WAYPOINT, true);
+    assert((ra2_input_get_async_key_state(RA2_VK_MENU) & (int16_t)0x8000) == 0);
+    assert((ra2_input_get_async_key_state((uint8_t)'Z') & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP && m.wparam == RA2_VK_MENU);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.wparam == (uint32_t)'Z');
+
+    for (int i = 0; i < 3; ++i) {
+        float x = 100.0f + (float)i * 80.0f;
+        ra2_input_touch_event(&(ra2_touch_event_t){ (uint64_t)(10 + i), RA2_TOUCH_BEGAN, x, 200.0f, (uint32_t)(100 + i * 50) });
+        ra2_input_touch_event(&(ra2_touch_event_t){ (uint64_t)(10 + i), RA2_TOUCH_ENDED, x, 200.0f, (uint32_t)(120 + i * 50) });
+        assert((ra2_input_get_async_key_state((uint8_t)'Z') & (int16_t)0x8000) != 0);
+        assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+        assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+        assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    }
+    ra2_input_set_mode(RA2_INPUT_MODE_NORMAL, false);
+    assert((ra2_input_get_async_key_state((uint8_t)'Z') & (int16_t)0x8000) == 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP && m.wparam == (uint32_t)'Z');
+    assert(ra2_input_queue_count() == 0);
+
+    /* 3) RMB mode remaps touch tap, touch drag, unlocked mouse LMB, and locked mouse LMB. */
+    ra2_input_set_mode(RA2_INPUT_MODE_RIGHT_CLICK, true);
+    ra2_input_touch_event(&(ra2_touch_event_t){ 30, RA2_TOUCH_BEGAN, 300.0f, 300.0f, 300 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 30, RA2_TOUCH_ENDED, 300.0f, 300.0f, 320 });
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP);
+
+    /* Touch drag in RMB mode holds right button (not left). */
+    ra2_input_touch_event(&(ra2_touch_event_t){ 31, RA2_TOUCH_BEGAN, 300.0f, 300.0f, 350 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 31, RA2_TOUCH_MOVED, 360.0f, 300.0f, 370 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 31, RA2_TOUCH_ENDED, 380.0f, 300.0f, 390 });
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && (m.wparam & RA2_MK_RBUTTON));
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && (m.wparam & RA2_MK_RBUTTON));
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP);
+
+    /* Unlocked mouse LMB -> RMB; turning mode off mid-click still releases RMB cleanly. */
+    ra2_input_mouse_button(0, true, 410.0f, 220.0f);
+    ra2_input_set_mode(RA2_INPUT_MODE_NORMAL, false);
+    ra2_input_mouse_button(0, false, 410.0f, 220.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONDOWN && m.pt_x == 410 && m.pt_y == 220);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP && m.pt_x == 410 && m.pt_y == 220);
+    assert((ra2_input_get_async_key_state(RA2_VK_RBUTTON) & (int16_t)0x8000) == 0);
+
+    /* Locked mouse LMB -> RMB (at cursor) + non-sticky auto-revert. */
+    ra2_input_set_pointer_locked(true);
+    ra2_input_set_cursor_pos(760, 20);
+    ra2_input_set_mode(RA2_INPUT_MODE_RIGHT_CLICK, false);
+    ra2_input_mouse_button_at_cursor(0, true);
+    ra2_input_mouse_button_at_cursor(0, false);
+    assert(ra2_input_get_mode() == RA2_INPUT_MODE_NORMAL);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONDOWN && m.pt_x == 760 && m.pt_y == 20);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP && m.pt_x == 760 && m.pt_y == 20);
+
+    /* 4) Top-right menu corner click delivers both down and up (locked mouse and touch). */
+    ra2_input_mouse_button_at_cursor(0, true);
+    ra2_input_mouse_button_at_cursor(0, false);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && m.pt_x == 760 && m.pt_y == 20);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP && m.pt_x == 760 && m.pt_y == 20);
+    ra2_input_set_pointer_locked(false);
+    ra2_input_touch_event(&(ra2_touch_event_t){ 40, RA2_TOUCH_BEGAN, 780.0f, 18.0f, 500 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 40, RA2_TOUCH_ENDED, 780.0f, 18.0f, 530 });
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 780 && m.pt_y == 18);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && m.pt_x == 780 && m.pt_y == 18);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP && m.pt_x == 780 && m.pt_y == 18);
+
+    /* 5) App deactivation releases held HUD mode modifier and resets mode. */
+    ra2_input_set_mode(RA2_INPUT_MODE_WAYPOINT, true);
+    drain_input_queue();
+    ra2_input_set_app_active(false);
+    assert(ra2_input_get_mode() == RA2_INPUT_MODE_NORMAL);
+    assert((ra2_input_get_async_key_state((uint8_t)'Z') & (int16_t)0x8000) == 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP && m.wparam == (uint32_t)'Z');
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_ACTIVATEAPP && m.wparam == 0u);
+    assert(ra2_input_queue_count() == 0);
+
+    /* 6) Keyboard H, ESC, TAB, L (Sell), K (Repair) all deliver down/char/up cleanly. */
+    static const struct { uint8_t vk; uint32_t ch; } keys[] = {
+        { (uint8_t)'H',  (uint32_t)'h' },
+        { RA2_VK_ESCAPE, 0x1Bu         },
+        { RA2_VK_TAB,    (uint32_t)'\t' },
+        { (uint8_t)'L',  (uint32_t)'l' },
+        { (uint8_t)'K',  (uint32_t)'k' },
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        ra2_input_key_event(keys[i].vk, true, keys[i].ch);
+        assert((ra2_input_get_async_key_state(keys[i].vk) & (int16_t)0x8000) != 0);
+        assert((ra2_input_get_key_state(keys[i].vk) & (int16_t)0x8000) != 0);
+        ra2_input_key_event(keys[i].vk, false, 0u);
+        assert((ra2_input_get_async_key_state(keys[i].vk) & (int16_t)0x8000) == 0);
+        assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.wparam == keys[i].vk);
+        assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_CHAR    && m.wparam == keys[i].ch);
+        assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP   && m.wparam == keys[i].vk);
+        assert(ra2_input_queue_count() == 0);
+    }
+
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -830,6 +976,7 @@ int main(void) {
     RUN_TEST(test_audio_one_shot_and_transport);
     RUN_TEST(test_input_touch_keyboard_and_peek);
     RUN_TEST(test_input_pointer_lock_single_source);
+    RUN_TEST(test_input_hud_modes_and_keys);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;

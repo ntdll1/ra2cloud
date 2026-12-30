@@ -14,7 +14,7 @@ make -C ra2-ipad/runtime ctx-test-aarch64
 python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-run
 ```
 
-- HAL 单测共 8 项，通过时输出 `ALL 8 HAL TESTS PASSED`。`ipad` 的 `test` 还包含 `bridge-check`（编译 `ra2_bridge_client.c`）。`9e0dd38` 上 `test` 与 `cross-test` 各 8 项全过。
+- HAL 单测共 10 项，通过时输出 `ALL 10 HAL TESTS PASSED`。`ipad` 的 `test` 还包含 `bridge-check`（编译 `ra2_bridge_client.c`）。当前 `wip/hal-fixes` 上 `ipad` 与 `linux_frontend` 的 `test` / `cross-test` 均全过。
 - `ctx-test` 通过时输出 `ALL CTX TESTS PASSED coroutines=3 rounds=6 checks=27`。
 - 上下文切换约定：SysV AMD64 入口 `rsp % 16 == 8`；AAPCS64 入口 `sp % 16 == 0`。x86_64 测试校验 rbx、rbp、r12–r15（XMM 是调用者保存，不校验）；aarch64 校验 x19–x28 和 d8–d15。
 - `ra2_ctx_aarch64.S` 保存 x19–x29、lr、sp、d8–d15，不碰 x18；Darwin 符号带下划线前缀。只在 Linux aarch64 + qemu 上测过，Apple 模拟器或真机上**未验证**。
@@ -131,9 +131,17 @@ job 超时 180 分钟。
 - 右上角 Options 触摸无反应：日志中没有 y<110 的输入，推测被 iPadOS 顶边系统手势拦截。已加 `preferredScreenEdgesDeferringSystemGestures=.all`。
 - 早先一局日志中没有任何鼠标事件进入 HAL。
 
+2026-12-30 真机反馈与 `wip/hal-fixes` 修复状态：
+- 已在真机确认正常：鼠标方向、左右键点击、按住拖动框选、不触发顶/底系统手势与通知栏、Repair（`K`）按钮、键盘 `QWERKLXZFPTD` 与 `Ctrl`。
+- `Sell` 按钮：原发 `X`（散开），已改为发 `L`（出售）；Swift 真机编译与手测**未验证**。
+- 左侧模式按钮（`F-Atk` / `F-Move` / `RMB` / `Waypt`）：原实现仅对触摸生效，且在单次加锁调用内立即按下又松开修饰键（`Ctrl`/`Alt`/`Z`），游戏轮询按键或排空消息队列后已看不到按住状态，且 `Waypt` 无法跨多次点击保持 `Z`。现已改为 `ra2_input_set_mode` 激活期间持续按住对应修饰键、切出或 App 失活时释放；`RMB` 与修饰键模式同时作用于触摸点击/拖动和鼠标左键（锁定/未锁定）；iPad HUD 改为开关式高亮按钮。HAL 单测（x86_64/aarch64）已通过，Swift 真机**未验证**。
+- `TAB` 键宿主侧焦点遍历：iPadOS 15+ `UIFocusSystem` 可能在按 `Tab` 时遍历左侧 HUD `UIButton`。已将 HUD 按钮改为不可聚焦（`RA2HUDButton.canBecomeFocused = false`）并在游戏画面拦截 `shouldUpdateFocus(in:)`；真机是否消除卡顿**未验证**（若游戏内 `TAB` 触发弹窗重试也可能导致瞬时卡顿，需 runtime 侧确认）。
+- 右上角菜单按钮与 `ESC` / `TAB` / `H`：宿主与 HAL 路径均完整投递 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 及对应 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP`（已补 HAL 单测）。右上角菜单已有按下动画与音效说明点击已到达游戏；`win32_shim.c` 中 `FindResourceA`/`DialogBoxParamA` 返回 0 且缺少弹窗 API，推测为右上角菜单与 `ESC`/`TAB` 菜单不弹出的 runtime 原因（**未验证**，交 `ra2-aot` 确认）。`H`（`0x48`）与已正常工作的字母键路径完全一致，真机无反应原因待查日志与 `keyboardmd.ini`（**未验证**）。
+- 宿主默认 `RA2_LOG` 设置在 `ra2-ipad/ipad/app/Sources/App/RA2HostLog.swift:42`（`stats,video,file,thread,input,diag`）。`diag` 记录对话框桩、DirectSound 生命周期和调度间隔，需要运行时提交 `344000f`；旧运行时会忽略该类别。
+
 待真机验证（新包均未上真机）：
-1. 指针锁定 `locked=true`，GCMouse 方向正确，左右键有效，系统指针隐藏，移到屏幕边缘不拉出系统面板。
-2. 右上角 Options 触摸。
+1. `Sell`（`L`）与 `F-Atk` / `F-Move` / `RMB` / `Waypt`（含多点路径）开关高亮与触屏/鼠标操作。
+2. `TAB` 按下后宿主侧是否不再卡顿；右上角菜单、`ESC`、`TAB`、`H` 待 runtime 侧确认后复测。
 3. `logic_fps` 数值。
 4. 双指按住拖动滚屏（`fd63704`）。
 5. 回大厅再开一局：第二局进入战场，内存不持续增长。
