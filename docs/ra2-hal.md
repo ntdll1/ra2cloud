@@ -34,6 +34,45 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 
 结算上报：`reportDone` 把返回 0 和 -2（无 `stats.dmp` 但已 HTTP 200 上报）都视为成功；网络失败（-1）按 1s / 2s / 4s 重试 3 次。
 
+## 结算页不退出（P1）
+
+### 根因一：定时器导致消息队列无法清空
+
+- 结算页 `0x108` 的静态控件 `0x695` 有一个定时器。该定时器触发的重绘耗时超过定时器间隔，消息队列始终清不空，游戏卡在 `0x5d4d50` → `0x610ca0` 的消息循环。
+- 修复（`ff116d8`）：每次清空消息队列时，每个定时器最多触发一次。
+- 单测：`test_ra2_score_dismiss`。旧代码在嵌套消息泵里会达到循环上限。
+
+### 根因二：ShowCursor 常量桩导致死循环
+
+- 结算页关闭后，退出路径 `fn_007b9930`（`0x7b9a33`）执行 `while (ShowCursor(FALSE) >= 0)`。原来的桩恒返回 0，导致死循环（`eip=0x7b9a37`）。
+- 修复（`05c1c33`）：在 `ra2-ipad/runtime/win32_shim.c` 维护显示计数，初值为 0，`win32_init` 时清零。非零参数加一，零参数减一，返回新计数。
+- `ShowCursor` 不由 `win32_dialog.c` 处理，会回落到 `win32_shim.c`。
+- 单测：`test_ra2_showcursor`。
+
+### 实测（2026-12-30，UTC+8）
+
+| 提交 | 运行 | 结果 |
+| --- | --- | --- |
+| `9fc6978`（基线） | `base-run2` | 卡在结算页消息循环 |
+| `3b12fc0` | `p1-run2` | 通过结算页，卡在 `ShowCursor`（gdb 确认） |
+| `05c1c33` | `p1-run3` | Wine 对 x86_64，双方 exit=0，0-OOS，判 PASS；`ShowCursor` 共调用 7 次 |
+
+`05c1c33` 只实测了一局；aarch64 **未实测**。
+
+### P2：结算页表格缺字
+
+- `3b12fc0`：父窗口没有 `WS_CLIPCHILDREN` 时，`InvalidateRect` 会把失效区域传到与之相交的可见子控件。
+- 基线截图中，表格 4 行和右侧按钮都没有文字。修复后的截图尚未拿到，**未验证**。
+
+### 其他可疑常量桩
+
+以下只做了静态检查，是否会引起问题**未验证**：
+
+- `GlobalUnlock` 恒返回 1（`win32_shim.c:1498`）。
+- `GetActiveWindow` 恒返回 `0x00060001`。
+- `IsWindowVisible` / `IsWindowEnabled` 对未登记窗口返回 1。
+- `SelectObject` 恒返回同一个对象。
+
 ## 资产
 
 默认构建不把游戏资产和 baked 打进 App。`Info.plist` 开启了 `UIFileSharingEnabled` 和 `LSSupportsOpeningDocumentsInPlace`。
