@@ -1,5 +1,11 @@
 # RA2Cloud 交接入口
 
+## 封版（2026-12-30 13:21 UTC+8）
+
+应用户要求在 13:21 封版。本版代码为 `wip/integration`（含本节文档提交）；IPA 由 CI [52683922074](https://github.com/ntdll1/ra2cloud/actions/runs/52683922074) 基于 `777778e` 构建。之后的提交只涉及文档、CI 的 XcodeGen 安装方式（`352db46`，CI 上未验证）和回归工具（`wip/qa-regress`），没有改运行时或 HAL 代码。合入 main 需用户同意。
+
+**移到下个版本**（未完成或未验证，不在本版）：`wip/hal-dialog-r`（缺游戏内滑块实测）、`wip/hal-stubs`（Win32 stub 补齐）、`wip/aot-present`（合并 present）、GameSpeed/难度标定、step2 分析、Tailscale、PAT 轮换。
+
 ## 最新进展（2026-12-30 13:17 UTC+8，代码基线 `wip/integration` = `777778e`）
 
 `wip/integration` **未合入 main**，不含旧 `wip/aot` 的 step2。以下 13:17 之前的各节是历史记录，冲突时以本节为准。
@@ -33,7 +39,7 @@
 | 分支 | 内容 | 状态 |
 | --- | --- | --- |
 | `wip/hal-dialog-r`（`9ff22f6`） | 控件类名、滑块和 `GetKeyNameTextA`，取代已删除的 `wip/hal-dialog` | `lib-test` 通过；待游戏内滑块测试后合入 |
-| `wip/qa-regress`（`82a102f`） | 回归脚本和校准工具 | 待合入 |
+| `wip/qa-regress`（`82a102f`） | 回归脚本和校准工具 | 封版时已合入 `wip/integration` |
 | `wip/aot`（`5d39d07`） | 旧分支，含 step2 | 冻结，不合入，仅供参考 |
 
 已删除合并过或被取代的分支：`cursor/*` 四个分支，以及 `wip/aot-build`、`wip/aot-fixes`、`wip/env`、`wip/ios`、`wip/lobby-fixes`、`wip/net`、`wip/qa-tests`、`wip/hal-fixes`、`wip/qa`、`wip/hal-dialog`、`wip/hal-score`。
