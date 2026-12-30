@@ -369,6 +369,33 @@ jobs:
           (cd "$RA2_BAKED_DIR" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json)
           if [ -s "${GAME_DIR}/gamemd-spawn.exe" ]; then shasum -a 256 "$GAME_DIR/gamemd-spawn.exe" "$GAME_DIR/HTEsport.dll"; fi
 
+      - name: Compute xcframework archive cache key (full mode)
+        if: ${{ inputs.mode == 'full' }}
+        id: xcfkey
+        run: |
+          set -euo pipefail
+          {
+            echo "lift_key=${{ steps.liftkey.outputs.key }}"
+            echo "slices=ios-arm64"
+            echo "deployment_target=16.0"
+            echo "sdk=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "clang=$(xcrun --sdk iphoneos clang --version | head -n 1)"
+            echo "softfloat=$(git -C "$RUNNER_TEMP/softfloat-3e" rev-parse HEAD)"
+            for f in ra2-ipad/runtime/cpu_state.h ra2-ipad/runtime/mem.h ra2-ipad/runtime/x87_fpu.h ra2-ipad/ipad/scripts/build_xcframework.sh; do
+              echo "$f=$(git hash-object "$f")"
+            done
+          } > "$RUNNER_TEMP/xcf_key.txt"
+          cat "$RUNNER_TEMP/xcf_key.txt"
+          echo "key=ra2-xcf-v1-$(shasum -a 256 "$RUNNER_TEMP/xcf_key.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore xcframework archive cache (full mode)
+        if: ${{ inputs.mode == 'full' }}
+        id: xcf-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/xcf-cache
+          key: ${{ steps.xcfkey.outputs.key }}
+
       - name: Build RA2AOT.xcframework
         run: |
           set -euo pipefail
@@ -376,11 +403,21 @@ jobs:
           export RA2_BUILD_JOBS="$(sysctl -n hw.ncpu)"
           if [ "${{ inputs.mode }}" = "stub" ]; then
             export RA2_USE_LIFTED_STUB=1
+            export RA2_XCFRAMEWORK_SLICES="ios-arm64,ios-arm64-simulator"
           else
             export RA2_LIFTED_DIR="$RUNNER_TEMP/lifted"
             export RA2_BAKED_DIR="$RUNNER_TEMP/baked"
+            export RA2_XCFRAMEWORK_SLICES="ios-arm64"
+            export RA2_XCFRAMEWORK_CACHE_DIR="$RUNNER_TEMP/xcf-cache"
           fi
           bash ra2-ipad/ipad/scripts/build_xcframework.sh
+
+      - name: Save xcframework archive cache (full mode)
+        if: ${{ inputs.mode == 'full' && steps.xcf-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/xcf-cache
+          key: ${{ steps.xcfkey.outputs.key }}
 
       - name: Generate Xcode project
         working-directory: ra2-ipad/ipad/app
@@ -388,6 +425,7 @@ jobs:
           xcodegen generate
 
       - name: Build for iOS Simulator (unsigned, arm64 slice)
+        if: ${{ inputs.mode == 'stub' }}
         run: |
           xcodebuild \
             -project ra2-ipad/ipad/app/RA2iPad.xcodeproj \
