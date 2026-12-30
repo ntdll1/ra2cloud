@@ -109,7 +109,7 @@ x86_64 AOT 在 box 上的复现没有结论，aarch64 未跑。当时框选成�
   - 不弹栈的 `ficom` 执行后，`st(0)` 被替换成比较用的整数。
   - 游戏里是否执行到这些指令、是否就是灰熊不开炮的原因，**未验证**。
 - 此前运行时没有实现 Win32 对话框：`FindResourceA`/`LoadResource`/`LockResource` 和 `DialogBoxParamA` 固定返回 0，`CreateDialog*ParamA` 未实现，子窗口、`Get/SetWindowLongA`、`SetTimer` 都是桩。反汇编确认游戏在 `0x622650` 统一创建对话框，`FindResourceA` 返回 0 就放弃；局内菜单（模板 181，`0x4f10e0`）、外交菜单（115，`0x6586d0`）和结算页（264，`0x5c9720`）都经过这里。结算页先画背景再创建对话框，与“一闪而过”吻合。
-- `runtime/win32_dialog.c`（`26cac40`、`651753e`）实现了 `.rsrc` 读取（`FindResourceA` 只放行对话框资源）、非模态对话框、子窗口、子类化、消息分发、重绘、定时器和勾选框，已加入 `build_xcframework.sh`。`RA2_AUTO_DISMISS_SCORE=1`（`e51ed49`，默认关闭）自动向结算页发 `WM_COMMAND 0x6d1`。真实游戏和 iOS 编译**未验证**。调用细节见 [ra2-dialogs.md](ra2-dialogs.md)。未完成的审查修复在 `wip/hal-fixes` 的 `91b1097`。
+- `runtime/win32_dialog.c`（`26cac40`、`651753e`）实现了 `.rsrc` 读取（`FindResourceA` 只放行对话框资源）、非模态对话框、子窗口、子类化、消息分发、重绘、定时器和勾选框，已加入 `build_xcframework.sh`。`RA2_AUTO_DISMISS_SCORE=1`（`e51ed49`，默认关闭）只认模板 264，在 `ShowWindow` 时自动发 `WM_COMMAND 0x6d1`（lParam 为按钮句柄）。真实游戏和 iOS 编译**未验证**。调用细节见 [ra2-dialogs.md](ra2-dialogs.md)。未完成的审查修复在 `wip/hal-fixes` 的 `91b1097`。
 - 弹道求解函数 `0x48a9d0` 在 `0x48aa4e` 有一条 `fxch st(2)`，由开火路径 `0x6fed21` 经 `0x48a8d0` 调用。按旧的错误翻译模拟，高度差不大于 0 时判别式为负、求解失败。游戏内效果**未验证**。
 - DirectSound：游戏的音频通道都用约 1 秒的循环环形缓冲（4 块，每块约 240 ms），由音频线程 `0x4095b0` 补数据并在播完时停止。销毁通道（`0x402550`）前会先停止，换格式重建缓冲（`0x402720` → `0x40a340`）只在未播放时进行，所以“释放后继续播放”不太像是重复播放的原因。
   - 音频线程只在主线程让出时运行，而主线程只在消息泵、Sleep/Wait、`SwitchToThread` 和 present 处让出。主线程长时间不让出时，环形缓冲会重播旧数据。

@@ -143,6 +143,9 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 - 单人局 `GameSpeed=0` **不限帧**：Wine 下 AFPS 424–777，游戏快好几倍。之前以为的“约 30 秒倒计时自动结算”其实是一方被推平或获胜。
 - `GameSpeed=1`：Wine 下 AFPS 47，节奏正常。
 - GameSpeed 2、3、4 对应的 AFPS **未实测**（按 YR 惯例约 30、20、15 fps）。
+- 标定脚本 `ra2-ipad/tools/calib/calib.py`（`gen|speed|diff|all`，AOT 加 `--engine aot-x86_64 --runner <路径>`）基于 `run_solo.py`，只读游戏内存取帧数和 AI 属性。`scenarios/` 含 GameSpeed=0 的 `_fast` 变体。AOT 下读取内存**未验证**。
+  - 按代码 GameSpeed N 每帧 N×16 ms，1 到 4 档上限约 62.5、31.3、20.8、15.6 帧。Wine 试跑 1 档 62.5、2 档 28.3（当时机器有负载），正式测速和默认档待定。
+  - Wine 试跑确认难度编号与 fixture 标注一致：0 最难（AI 护甲 1.2、开火间隔 0.8、开局资金约 5 万），2 最简单（护甲 0.8、开火间隔 1.2）。
 - Wine 下灰熊会开炮（GameSpeed=1，Ctrl+点地面强制开火）。真机上敌我灰熊都不开炮，是 AOT 侧的问题，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮未解决)。
 - fixture 的 `spawn.ini` 写了 `sss=True`，Wine 下会把结算页入口 `0x5c9720` 改成直接返回；该补丁不在 baked 镜像里。Wine 对照结算页要加 `--set sss=False`。
 - 单人测试用 `ra2-ipad/tools/run_solo.py`（Wine 和 x86_64 AOT）。`ra2-ipad/fixtures/solo/*.actions` 是停工前留下的灰熊、H 键和结算场景草稿，结论**未验证**。

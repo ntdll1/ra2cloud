@@ -11,7 +11,7 @@
 | --- | --- | --- | --- |
 | 灰熊不开火 | `lift_c.py` 把 `fxch st(i)` 都翻成 `st(1)`，弹道求解用到 `fxch st(2)`；同时修了 `ficom`。需重新 lift | `1db6801` | 单测 |
 | 结束时语音、音效重复 | 单机结束时主线程忙等音频，音频线程得不到运行；改为每 5 ms 让出。另修 DirectSound 缓冲泄漏 | `7fae539`、`8b33b26` | 双架构单测 |
-| 右上角菜单、ESC、TAB 无效，结算页一闪而过 | 运行时缺少 Win32 对话框。新增 `runtime/win32_dialog.c` | `26cac40`、`651753e` | x86_64 `lib-test` |
+| 右上角菜单、ESC、TAB 无效，结算页一闪而过 | 运行时缺少 Win32 对话框。新增 `runtime/win32_dialog.c` | `26cac40`、`651753e` | 双架构 `lib-test`（`2dd4c9a`） |
 | Sell 变成散开 | 原发 X，改为 L | `44485e1` | 未验证 |
 | F-Atk、F-Move、RMB、Waypt 无效 | 修饰键按下即松开且鼠标不看模式；改为开关式持续按住。Waypt 再点一次才执行 | `e3e62af` | HAL 单测 |
 | TAB 卡顿 | 关闭 HUD 按钮的 UIKit 焦点，是否有效未知 | `2abf376` | 未验证 |
@@ -19,10 +19,11 @@
 | 整数除零静默卡死 | 记录 `[DIV0]` 日志并以致命错误结束 | `103b32a` | 单测 |
 | 结算重复上报、旧 `stats.dmp` | 桥接按 `job_id` 去重；领新任务时删旧文件；对局期间不轮询 | `767ca70`、`3d8fc9f`、`3918d20` | 桥接测试 |
 | 桥接退出偶发崩溃 | 退出前停止处理线程写日志 | `1ed479e` | 连跑 100 次通过 |
+| GameSpeed 与难度标定 | 标定脚本 `tools/calib/calib.py`；难度编号与标注一致，正式测速未做 | 见本文档提交 | Wine 试跑 |
 | 握手期间不响应停止 | 只加了复现脚本 `tools/test_handshake_stop.py`，未修复 | `ec5182c` | 仅模拟 runner |
 
 另有诊断日志 `RA2_LOG=diag`（`344000f`），iPad 宿主默认开启（`e4f30fe`）；回归自动退出结算页（`e51ed49`、`71df6c5`）。
-`wip/hal-fixes` 上的 `91b1097` 是停工时未完成、未测试的对话框审查修复，**没有并入** `wip/integration`。
+`wip/hal-fixes` 上的 `91b1097` 是停工时未完成、未测试的对话框审查修复，**没有并入** `wip/integration`。静态审查指出的风险：按钮只凭松开就触发、复选框多发一次通知、叠加对话框时输入落到下层、无界面回归可能卡在联机报错框上（均未验证）。
 
 当时的开发机只恢复了工具链、Wine 10.0、`/workspace/HTRA2Game`、baked 和 SoftFloat；修复版 lift 在 `lift_missing.py` 阶段中止，没有可用的 runner。
 
