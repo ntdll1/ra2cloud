@@ -137,7 +137,7 @@ job 超时 180 分钟。
 - 左侧模式按钮（`F-Atk` / `F-Move` / `RMB` / `Waypt`）：原实现仅对触摸生效，且在单次加锁调用内立即按下又松开修饰键（`Ctrl`/`Alt`/`Z`），游戏轮询按键或排空消息队列后已看不到按住状态，且 `Waypt` 无法跨多次点击保持 `Z`。现已改为 `ra2_input_set_mode` 激活期间持续按住对应修饰键、切出或 App 失活时释放；`RMB` 与修饰键模式同时作用于触摸点击/拖动和鼠标左键（锁定/未锁定）；iPad HUD 改为开关式高亮按钮。HAL 单测（x86_64/aarch64）已通过，Swift 真机**未验证**。
 - `TAB` 键宿主侧焦点遍历：iPadOS 15+ `UIFocusSystem` 可能在按 `Tab` 时遍历左侧 HUD `UIButton`。已将 HUD 按钮改为不可聚焦（`RA2HUDButton.canBecomeFocused = false`）并在游戏画面拦截 `shouldUpdateFocus(in:)`；真机是否消除卡顿**未验证**（若游戏内 `TAB` 触发弹窗重试也可能导致瞬时卡顿，需 runtime 侧确认）。
 - 右上角菜单按钮与 `ESC` / `TAB` / `H`：宿主与 HAL 路径均完整投递 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 及对应 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP`（已补 HAL 单测）。右上角菜单已有按下动画与音效说明点击已到达游戏；`win32_shim.c` 中 `FindResourceA`/`DialogBoxParamA` 返回 0 且缺少弹窗 API，推测为右上角菜单与 `ESC`/`TAB` 菜单不弹出的 runtime 原因（**未验证**，交 `ra2-aot` 确认）。`H`（`0x48`）与已正常工作的字母键路径完全一致，真机无反应原因待查日志与 `keyboardmd.ini`（**未验证**）。
-- 宿主默认 `RA2_LOG` 设置在 `ra2-ipad/ipad/app/Sources/App/RA2HostLog.swift:42`（`stats,video,file,thread,input`，未含 `com`）。
+- 宿主默认 `RA2_LOG` 设置在 `ra2-ipad/ipad/app/Sources/App/RA2HostLog.swift:42`（`stats,video,file,thread,input,diag`）。`diag` 记录对话框桩、DirectSound 生命周期和调度间隔，需要运行时提交 `344000f`；旧运行时会忽略该类别。
 
 待真机验证（新包均未上真机）：
 1. `Sell`（`L`）与 `F-Atk` / `F-Move` / `RMB` / `Waypt`（含多点路径）开关高亮与触屏/鼠标操作。
