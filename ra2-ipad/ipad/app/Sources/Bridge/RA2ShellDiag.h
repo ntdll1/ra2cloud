@@ -14,6 +14,7 @@ typedef struct {
     uint64_t avail_mem;
     uint64_t resident;
     uint64_t phys_footprint;
+    double   cpu_percent;
 } ra2_shell_diag_t;
 
 /* Frame-time statistics from the game's present calls (ms between presents). */
