@@ -397,6 +397,19 @@ static uint32_t create_dds_obj(CPU *c, uint32_t w, uint32_t h, uint32_t bpp, int
     return 0;
 }
 
+static void diag_dsb(CPU *c, const char *ev, uint32_t idx, uint32_t val) {
+    if (!(ra2_log_mask & RA2_LOG_DIAG) || idx >= MAX_DSB_OBJS) return;
+    dsb_obj_t *b = &g_dsb_objs[idx];
+    uint32_t pc = 0, wc = 0, st = 0;
+    if (b->used && b->hal_handle >= 0) {
+        ra2_audio_get_position(b->hal_handle, &pc, &wc);
+        st = ra2_audio_get_status(b->hal_handle);
+    }
+    fprintf(stderr, "[diag] t=%u frame=%u tid=0x%x DS %s buf=%u val=0x%x bytes=%u pos=%u status=0x%x ret=0x%08x\n",
+            (unsigned)ra2_hal_time_ms(), (unsigned)mem_r32(c, 0x00A8ED84u), (unsigned)ra2_thread_current_tid(),
+            ev, (unsigned)idx, (unsigned)val, (unsigned)b->buffer_bytes, (unsigned)pc, (unsigned)st, (unsigned)arg(c, 0));
+}
+
 void com_hle_call(CPU *c, uint32_t thunk_va) {
     uint32_t mid = (thunk_va - COM_THUNK_BASE) >> 2;
     uint32_t self = arg(c, 1);
@@ -419,6 +432,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
     if (mid == M_UNK_RELEASE) {
         uint32_t rc = (self && mem_r32(c, self + 12u) > 0) ? mem_r32(c, self + 12u) - 1u : 0u;
         if (self) mem_w32(c, self + 12u, rc);
+        if (self && mem_r32(c, self + 4u) == COM_TYPE_DSBUF) diag_dsb(c, "Release", obj_idx, rc);
         stdcall_ret(c, 1, rc);
         return;
     }
@@ -777,6 +791,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
                     b->hal_handle = is_prim ? -1 : ra2_audio_create_buffer(&ad);
                     b->shadow_va = win32_guest_alloc(c, ad.buffer_bytes, 1);
                     uint32_t obj_va = make_com_obj(c, g_vtbl_dsb, COM_TYPE_DSBUF, i);
+                    diag_dsb(c, "Create", i, flags);
                     if (out_pp) mem_w32(c, out_pp, obj_va);
                     stdcall_ret(c, 4, 0u);
                     return;
@@ -798,7 +813,9 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
             stdcall_ret(c, 2, 0u); return;
         }
         case M_DS_COMPACT: stdcall_ret(c, 1, 0u); return;
-        default: stdcall_ret(c, 2, 0u); return;
+        default:
+            RA2_LOG(RA2_LOG_DIAG, "[diag] t=%u DS stub method mid=%u ret=0x%08x\n", (unsigned)ra2_hal_time_ms(), (unsigned)mid, (unsigned)arg(c, 0));
+            stdcall_ret(c, 2, 0u); return;
         }
     }
 
@@ -838,16 +855,19 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
         case M_DSB_PLAY: {
             uint32_t flags = arg(c, 4);
             RA2_LOG(RA2_LOG_COM, "[DS] Play buf=%u hal=%d flags=0x%x bytes=%u status=0x%x\n", obj_idx, b ? b->hal_handle : -1, flags, b ? b->buffer_bytes : 0u, (b && b->hal_handle >= 0) ? ra2_audio_get_status(b->hal_handle) : 0u);
+            diag_dsb(c, "Play", obj_idx, flags);
             if (b && b->hal_handle >= 0) ra2_audio_play(b->hal_handle, flags);
             stdcall_ret(c, 4, 0u); return;
         }
         case M_DSB_STOP:
             RA2_LOG(RA2_LOG_COM, "[DS] Stop buf=%u hal=%d status=0x%x\n", obj_idx, b ? b->hal_handle : -1, (b && b->hal_handle >= 0) ? ra2_audio_get_status(b->hal_handle) : 0u);
+            diag_dsb(c, "Stop", obj_idx, 0u);
             if (b && b->hal_handle >= 0) ra2_audio_stop(b->hal_handle);
             stdcall_ret(c, 1, 0u); return;
         case M_DSB_RESTORE:
             stdcall_ret(c, 1, 0u); return;
         case M_DSB_SET_CUR_POS:
+            diag_dsb(c, "SetPos", obj_idx, arg(c, 2));
             if (b && b->hal_handle >= 0) ra2_audio_set_position(b->hal_handle, arg(c, 2));
             stdcall_ret(c, 2, 0u); return;
         case M_DSB_GET_CUR_POS: {
@@ -885,8 +905,10 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
         case M_DSB_SET_FORMAT:
             stdcall_ret(c, 2, 0u); return;
         case M_DSB_GET_FORMAT:
+            diag_dsb(c, "GetFormatStub", obj_idx, 0u);
             stdcall_ret(c, 4, 0u); return;
         default:
+            diag_dsb(c, "StubMethod", obj_idx, mid);
             stdcall_ret(c, 2, 0u); return;
         }
     }
