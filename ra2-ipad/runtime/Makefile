@@ -121,6 +121,9 @@ lib-test: softfloat
 	gcc $(LIB_TEST_CF) tests/test_ra2_score_dismiss.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_score_dismiss
 	gcc $(LIB_TEST_CF) tests/test_ra2_dialog_invalidate.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dialog_invalidate
 	gcc $(LIB_TEST_CF) tests/test_ra2_showcursor.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_showcursor
+	gcc $(LIB_TEST_CF) tests/test_ra2_foreground.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_foreground
+	gcc $(LIB_TEST_CF) tests/test_ra2_named_mutex.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_named_mutex
+	gcc $(LIB_TEST_CF) tests/test_ra2_wfmo_unknown.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_wfmo_unknown
 	gcc $(LIB_TEST_CF) tests/test_ra2_dsound.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dsound
 	gcc $(LIB_TEST_CF) tests/test_ra2_audio_wait.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_audio_wait
 	$(LIB_TEST_DIR)/test_ra2_stop_poll
@@ -134,6 +137,9 @@ lib-test: softfloat
 	$(LIB_TEST_DIR)/test_ra2_score_dismiss
 	$(LIB_TEST_DIR)/test_ra2_dialog_invalidate
 	$(LIB_TEST_DIR)/test_ra2_showcursor
+	$(LIB_TEST_DIR)/test_ra2_foreground
+	$(LIB_TEST_DIR)/test_ra2_named_mutex
+	$(LIB_TEST_DIR)/test_ra2_wfmo_unknown
 	gcc $(LIB_TEST_CF) tests/test_ra2_div_zero.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_div_zero
 	$(LIB_TEST_DIR)/test_ra2_div_zero
 	gcc $(LIB_TEST_CF) tests/test_ra2_keyboard.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_keyboard
@@ -152,6 +158,9 @@ lib-test-aarch64:
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_score_dismiss_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_dialog_invalidate_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_showcursor_a64
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_foreground_a64
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_named_mutex_a64
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_wfmo_unknown_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_div_zero_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_keyboard_a64
 
@@ -168,6 +177,9 @@ lib-test-a64-build:
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_score_dismiss.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_score_dismiss_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_dialog_invalidate.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dialog_invalidate_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_showcursor.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_showcursor_a64
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_foreground.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_foreground_a64
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_named_mutex.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_named_mutex_a64
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_wfmo_unknown.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_wfmo_unknown_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_div_zero.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_div_zero_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_keyboard.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_keyboard_a64
 
