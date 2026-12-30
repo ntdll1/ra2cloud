@@ -1,14 +1,14 @@
 {
-  "comment": "Game pixels at 1024x768. null = not calibrated yet; such clicks are skipped.",
+  "comment": "Game pixels at 1024x768, calibrated under Wine. null = not calibrated yet; such clicks are skipped.",
   "points": {
-    "wake_mouse": [918, 30],
+    "wake_mouse": [940, 100],
     "abort": [935, 338],
     "abort_quit": [935, 238],
-    "abort_back": null,
-    "resume": null,
-    "options_button": null,
-    "diplomacy_button": null,
-    "diplomacy_return": null,
-    "score_continue": null
+    "abort_back": [938, 713],
+    "resume": [938, 713],
+    "options_button": [970, 29],
+    "diplomacy_button": [905, 29],
+    "diplomacy_return": [938, 713],
+    "score_continue": [830, 640]
   }
 }

@@ -1,20 +1,20 @@
-# H 键: center on base, scroll away with held arrows, press H, and compare
-# h_initial / before_h / after_h. A second round holds H for 0.2 s.
+# H 键: center on base, scroll away with held arrows, press H, and compare the camera
+# position at h_initial / before_h / after_h. A second round holds H for 0.2 s.
 0       wait_for frame 120 90
 +2      screenshot match_start
 +0.5    key h
 +1      screenshot h_initial
-+0.5    keydown Left
-+2      keyup Left
-+0.2    keydown Up
-+1.5    keyup Up
++0.5    keydown Right
++1.5    keyup Right
++0.2    keydown Down
++1      keyup Down
 +1      screenshot before_h
 +0.5    key h
 +1.5    screenshot after_h
-+0.5    keydown Right
-+2      keyup Right
-+0.2    keydown Down
-+1.5    keyup Down
++0.5    keydown Left
++1.5    keyup Left
++0.2    keydown Up
++1      keyup Up
 +1      screenshot before_h2
 +0.5    keydown h
 +0.2    keyup h

@@ -75,6 +75,10 @@ G_SIG_VA, G_SIG = 0x8332E8, b"GameSpeed\0"
 DIALOGS = {0xB5: "ingame_menu", 0xBBA: "ingame_menu_mp", 0xFF: "ingame_menu_ff", 0xB6: "abort_confirm",
            0x73: "diplomacy", 0x108: "score"}
 SCORE_DIALOG = 0x108
+# YR 1.001 object layout, checked under Wine.
+G_TACTICAL, TACTICAL_POS = 0x887324, 0xB0
+G_BULLETS, G_UNITS, G_PLAYER = 0xA8ED40, 0x8B4108, 0xA83D4C
+BULLET_TYPE, BULLET_OWNER, UNIT_TYPE, TECHNO_OWNER, TYPE_ID = 0xAC, 0xB0, 0x6C4, 0x21C, 0x24
 
 
 def log(msg):
@@ -204,10 +208,28 @@ class GuestMem:
             for i in range(depth):
                 hwnd = int.from_bytes(raw[8 * i:8 * i + 4], "little")
                 did = int.from_bytes(raw[8 * i + 4:8 * i + 8], "little")
-                dlgs.append({"id": did, "name": DIALOGS.get(did, f"0x{did:x}"), "hwnd": hwnd})
+                if did or hwnd:
+                    dlgs.append({"id": did, "name": DIALOGS.get(did, f"0x{did:x}"), "hwnd": hwnd})
         return {"frame": self.u32(G_FRAME), "active": self.read(G_ACTIVE, 1)[0], "menu": self.u32(G_MENU),
                 "mode": self.u32(G_MODE), "skip_score": self.read(G_SKIP_SCORE, 1)[0],
                 "depth": depth, "dialogs": dlgs}
+
+    def camera(self):
+        tac = self.u32(G_TACTICAL)
+        if not tac:
+            return None
+        b = self.read(tac + TACTICAL_POS, 8)
+        return [int.from_bytes(b[:4], "little", signed=True), int.from_bytes(b[4:], "little", signed=True)]
+
+    def vector(self, va, cap=512):
+        items, n = self.u32(va + 4), self.u32(va + 0x10)
+        if not items or not n or n > cap:
+            return []
+        raw = self.read(items, 4 * n)
+        return [int.from_bytes(raw[i:i + 4], "little") for i in range(0, 4 * n, 4)]
+
+    def type_id(self, t):
+        return self.read(t + TYPE_ID, 24).split(b"\0")[0].decode("latin-1")
 
 
 class XCapture:
@@ -308,6 +330,9 @@ class Solo:
         self.layout = {}
         self.skipped = []
         self.waits = []
+        self.shots_seen = {}
+        self.live_bullets = set()
+        self.fire_log = []
 
     # ---- timeline
     def ev(self, kind, **kw):
@@ -887,7 +912,43 @@ class Solo:
     # ---- guest probe
     def brief_state(self):
         g = self.gstate
-        return {"frame": g["frame"], "menu": g["menu"], "dialogs": [d["name"] for d in g["dialogs"]]}
+        out = {"frame": g["frame"], "menu": g["menu"], "dialogs": [d["name"] for d in g["dialogs"]]}
+        if self.mem is not None and g["active"]:
+            try:
+                out["camera"] = self.mem.camera()
+            except OSError:
+                pass
+        if self.shots_seen:
+            out["fire"] = dict(self.shots_seen)
+        return out
+
+    def track_fire(self):
+        """Count new projectiles by owner unit type, e.g. MTNK/Cannon/mine."""
+        m = self.mem
+        if m is None or not self.gstate or not self.gstate["active"]:
+            return
+        try:
+            cur = set(m.vector(G_BULLETS))
+            new = cur - self.live_bullets
+            self.live_bullets = cur
+            if not new:
+                return
+            units = set(m.vector(G_UNITS, 4096))
+            me = m.u32(G_PLAYER)
+            for b in new:
+                try:
+                    owner = m.u32(b + BULLET_OWNER)
+                    if owner not in units:
+                        continue
+                    key = f"{m.type_id(m.u32(owner + UNIT_TYPE))}/{m.type_id(m.u32(b + BULLET_TYPE))}/" \
+                          f"{'mine' if m.u32(owner + TECHNO_OWNER) == me else 'other'}"
+                except OSError:
+                    continue
+                self.shots_seen[key] = self.shots_seen.get(key, 0) + 1
+                self.fire_log.append({"t": round(time.monotonic() - self.game_start_mono, 2),
+                                      "frame": m.u32(G_FRAME), "kind": key})
+        except OSError:
+            pass
 
     def probe(self, force=False):
         if not self.a.probe or not self.game or self.exit_code is not None:
@@ -1005,6 +1066,15 @@ class Solo:
         udir = os.path.join(self.work, "user")
         if a.engine != "wine":
             os.makedirs(udir, exist_ok=True)
+        if a.no_music:
+            ini = rm.ci_find(gdir, "ra2md.ini")
+            if ini and not os.path.islink(ini):
+                txt = Path(ini).read_bytes()
+                txt = re.sub(rb"(?im)^(\s*ScoreVolume\s*=)[^\r\n]*", rb"\g<1>0.000000", txt)
+                txt = re.sub(rb"(?im)^(\s*InGameMusic\s*=)[^\r\n]*", rb"\g<1>no", txt)
+                Path(ini).write_bytes(txt)
+                if a.engine != "wine":
+                    Path(udir, os.path.basename(ini)).write_bytes(txt)
         self.game_dir = gdir
         self.out_dirs = [gdir] if a.engine == "wine" else [udir, gdir]
         spawn = Path(a.ini).read_bytes().decode("latin-1")
@@ -1078,6 +1148,8 @@ class Solo:
                 if self.handle_live(line) == "stop":
                     stop_live = True
             self.probe()
+            if a.probe_fire and self.exit_code is None:
+                self.track_fire()
             while idx < len(sched) and sched[idx]["at"] + shift <= now:
                 act = sched[idx]
                 if act["name"] == "wait_for":
@@ -1170,7 +1242,7 @@ class Solo:
                     time.monotonic() - self.stats_mono >= a.stop_after_stats:
                 outcome = "stats_then_grace"
                 break
-            time.sleep(0.02 if self.burst_active else 0.1)
+            time.sleep(0.02 if self.burst_active or a.probe_fire else 0.1)
         s["outcome"] = outcome
         s["actions_done"] = idx
         self.monitor()
@@ -1265,6 +1337,9 @@ class Solo:
         if a.probe:
             s["probe"] = {"attached": self.gstate is not None, "changes": self.probe_log,
                           "dialogs_seen": sorted({d["name"] for c in self.probe_log for d in c["dialogs"]})}
+            if a.probe_fire:
+                s["probe"]["fire"] = self.shots_seen
+                s["probe"]["fire_log"] = self.fire_log[:2000]
         s["burst"] = {"fps": a.burst_fps, "ring_seconds": a.ring_seconds, "kept": len(self.burst),
                       "pruned": self.burst_pruned, "dir": "burst"}
         s["last_nonblack_frame"] = self.last_nonblack
@@ -1410,7 +1485,13 @@ def main():
     ap.add_argument("--record", action="store_true", help="record audio output to audio.wav")
     ap.add_argument("--audio", choices=("auto", "pulse", "disk"), default="auto",
                     help="auto = PulseAudio private null sink for both engines, SDL disk driver fallback for AOT")
+    ap.add_argument("--probe-fire", action="store_true",
+                    help="with --probe, count projectiles fired by vehicles")
+    ap.add_argument("--no-music", action="store_true",
+                    help="turn off music in the private RA2MD.INI so sound effects are easier to hear")
     a = ap.parse_args()
+    if a.probe_fire:
+        a.probe = True
     return Solo(a).run()
 
 
