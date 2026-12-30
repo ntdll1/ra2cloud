@@ -28,6 +28,11 @@ uint32_t ra2_thread_exit_code(uint32_t h, int *found);
 int ra2_kobj_close(uint32_t h);
 uint32_t ra2_kobj_create_event(int manual_reset, int initial);
 uint32_t ra2_kobj_create_mutex(int initial_owner);
+/* Named mutexes. open returns 0 if no live mutex has that name. create sets
+ * *existed = 1 and returns a new handle to the existing mutex when the name
+ * is already taken. NULL/empty name = unnamed. */
+uint32_t ra2_kobj_open_mutex(const char *name);
+uint32_t ra2_kobj_create_mutex_named(int initial_owner, const char *name, int *existed);
 uint32_t ra2_kobj_create_semaphore(int initial, int maximum);
 int ra2_kobj_set_event(uint32_t h);
 int ra2_kobj_reset_event(uint32_t h);
