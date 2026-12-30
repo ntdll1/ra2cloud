@@ -98,6 +98,22 @@ setsid nohup sh ra2-ipad/tools/regress_0oos.sh [x86_64_runner] [aarch64_runner] 
 
 `stats_identical=false` 正常：两端各记自己视角的统计。
 
+### 可配置的 0-OOS 回归入口
+
+仓库外的 `/workspace/ra2-qa-work/regress.sh` 丢失后，新增 `ra2-ipad/tools/regress.sh`（Bash 入口）和 `ra2-ipad/tools/regress.py`。默认运行与上面相同的两局，保留原有 `regress_0oos.sh`。
+
+```bash
+bash ra2-ipad/tools/regress.sh --dry-run
+bash ra2-ipad/tools/regress.sh --help
+setsid nohup bash ra2-ipad/tools/regress.sh [x86_64_runner] [aarch64_runner] > /tmp/regress.log 2>&1 &
+```
+
+- 默认结算等待 60 秒：结算页 30 秒（`--score-wait`）+ 退场动画 5 秒（`--exit-animation-wait`）+ 余量 25 秒（`--settle-margin`）。两端都退出时提前结束。
+- `--settle-grace` 覆盖两局的总等待时间；`--wine-settle-grace`、`--aot-settle-grace` 分别覆盖单局。
+- `--wine-repeat`、`--aot-repeat` 可增加重复次数，默认各 1 次。运行期间用文件锁防止本脚本并发运行，但仍需开跑前向团队报备并独占 CPU。
+- 工作目录不能在仓库内，也不会覆盖已有的同名对局结果。
+- 仅做了语法检查、`--help` 和 dry-run；真实对局及 60 秒默认值**未验证**。结算页自动关闭后运行时卡住，单靠延长等待不一定能解决。
+
 ## 同一大厅连续多局
 
 ```bash
