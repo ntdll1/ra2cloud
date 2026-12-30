@@ -667,8 +667,27 @@ static void fill_find_data_w(CPU *c, uint32_t out_va, const char *dir_path, cons
     for (uint32_t i = 0; i < 259u && name[i]; i++) mem_w16(c, out_va + 44u + 2u * i, (uint8_t)name[i]);
 }
 
+/* RA2_LOG=diag: stubbed resource/dialog entry points and process exit. */
+static void diag_trace_api(CPU *c, const char *sym) {
+    static const char *const names[] = {
+        "FindResourceA", "DialogBoxParamA", "DialogBoxIndirectParamA", "CreateDialogParamA",
+        "CreateDialogIndirectParamA", "EndDialog", "DestroyWindow", "ExitProcess",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(sym, names[i]) == 0) {
+            fprintf(stderr, "[diag] t=%u frame=%u %s ret=0x%08x a1=0x%08x a2=0x%08x a3=0x%08x a4=0x%08x stack=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+                    (unsigned)ra2_hal_time_ms(), (unsigned)mem_r32(c, 0x00A8ED84u), sym, (unsigned)arg(c, 0),
+                    (unsigned)arg(c, 1), (unsigned)arg(c, 2), (unsigned)arg(c, 3), (unsigned)arg(c, 4),
+                    (unsigned)arg(c, 5), (unsigned)arg(c, 6), (unsigned)arg(c, 7), (unsigned)arg(c, 8),
+                    (unsigned)arg(c, 9), (unsigned)arg(c, 10), (unsigned)arg(c, 11), (unsigned)arg(c, 12));
+            return;
+        }
+    }
+}
+
 static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
     c->iat_count++;
+    if (ra2_log_mask & RA2_LOG_DIAG) diag_trace_api(c, sym);
     if (ra2_log_mask & (RA2_LOG_STATS | RA2_LOG_IAT)) record_api(dll, sym);
     if (ra2_trace_iat) {
         fprintf(stderr, "[IAT #%llu] %s!%s (ret=0x%08x, a1=0x%08x, a2=0x%08x, a3=0x%08x)\n",
