@@ -90,16 +90,22 @@ static int write_bgra_ppm(const char *path, const uint8_t *bgra, uint32_t w, uin
     return 0;
 }
 
-static int frame_is_nonblack(const ra2_frame_view_t *fv, uint64_t *out_nonblack_px) {
+static int frame_is_nonblack(const ra2_frame_view_t *fv, uint64_t *out_nonblack_px, int need_exact_count) {
     uint64_t nb = 0;
     for (uint32_t y = 0; y < fv->height; y += 2) {
         const uint8_t *row = fv->bgra_pixels + (size_t)y * fv->pitch;
         for (uint32_t x = 0; x < fv->width; x += 2) {
-            if ((row[x * 4 + 0] | row[x * 4 + 1] | row[x * 4 + 2]) != 0) nb++;
+            if ((row[x * 4 + 0] | row[x * 4 + 1] | row[x * 4 + 2]) != 0) {
+                nb++;
+                if (!need_exact_count && nb > 100u) {
+                    if (out_nonblack_px) *out_nonblack_px = nb;
+                    return 1;
+                }
+            }
         }
     }
     if (out_nonblack_px) *out_nonblack_px = nb;
-    return nb > 100;
+    return nb > 100u;
 }
 
 /* Library present hook: frame accounting, dumping, then the host callback
@@ -109,8 +115,12 @@ static int frame_is_nonblack(const ra2_frame_view_t *fv, uint64_t *out_nonblack_
 static void on_video_present(const ra2_frame_view_t *fv, void *user_data) {
     (void)user_data;
     ra2_host_frames_presented++;
+    int log_this = (ra2_log_mask & RA2_LOG_VIDEO) &&
+                   (ra2_host_frames_presented <= 10 || (ra2_host_frames_presented % 10 == 0));
     uint64_t nb = 0;
-    int nonblack = frame_is_nonblack(fv, &nb);
+    int nonblack = (ra2_host_frames_nonblack > 0 && !log_this)
+                 ? 1
+                 : frame_is_nonblack(fv, &nb, log_this);
     if (nonblack) {
         ra2_host_frames_nonblack++;
         ra2_host_last_nonblack_seq = fv->frame_seq;
@@ -294,6 +304,7 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
     ra2_halt_jmp_valid = 0;
     g_running = 0;
 
+    com_hle_flush_present_noyield(&cpu);
     ra2_host_dump_final_frame_if_needed();
     RA2_LOG(RA2_LOG_STATS, "[VIDEO] Summary: presented=%llu nonblack=%llu last_nonblack_seq=%llu\n",
             (unsigned long long)ra2_host_frames_presented,

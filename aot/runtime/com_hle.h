@@ -6,6 +6,8 @@
 void com_hle_init(CPU *c);
 void com_hle_shutdown(void);
 void com_hle_call(CPU *c, uint32_t thunk_va);
+void com_hle_flush_present(CPU *c);
+void com_hle_flush_present_noyield(CPU *c);
 void com_hle_print_stats(void);
 
 /* Factory functions returning guest 32-bit COM object pointer (0 on failure) */
