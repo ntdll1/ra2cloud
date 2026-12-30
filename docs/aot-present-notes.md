@@ -22,6 +22,6 @@
 - iPad 真机实测帧率收益：**未验证**（预期同样减少约一半 `present_dds_to_hal` 整帧拷贝、RGB565→BGRA 转换与 `frame_is_nonblack` 扫描）。
 
 ## 回归验证
-- 双架构 `lib-test` & `lib-test-aarch64`：见提交记录。
+- 双架构 `lib-test` & `lib-test-aarch64`：PASS。
 - 双架构 `--smoke`（x86_64 + qemu-aarch64，链接真实 `/workspace/ra2-build/lifted`）：PASS。
-- 双架构 0-OOS 回归（`regress_0oos.sh`）：见提交/群同步记录。
+- 双架构 0-OOS 回归（`regress_0oos.sh`）：**PASS**（`wine_vs_x86` 47.6s `udp=382/382/drop0` `OOSY=0`；`x86_vs_a64` 282.0s `udp=587/587/drop0` `OOSY=0`，目录 `/workspace/ra2-build/logs/p5-aot-present-oos`）。
