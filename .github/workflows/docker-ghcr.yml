@@ -2,12 +2,7 @@ name: Build and push Docker image to GHCR
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  workflow_run:
-    workflows: ["Build and push Wine base image to GHCR"]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       proxy:
