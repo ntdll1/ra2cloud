@@ -1,0 +1,16 @@
+# Wine/AOT reference: end the skirmish via ESC menu -> 放弃任务 (Abort mission) -> 退出,
+# then capture the end sequence / score screen. Run with --record --burst-fps 8.
+# NOTE: start positions/camera differ between runs, but the ESC menu is screen-fixed.
+20      screenshot match_start
+25      key Escape
++1.5    screenshot esc_menu
++0.5    click 935 338
++1.5    screenshot confirm_quit
++0.5    click 935 238
++0.5    screenshot quit_a
++0.5    screenshot quit_b
++0.5    screenshot quit_c
++1      screenshot quit_d
++2      screenshot quit_e
++3      screenshot quit_f
++5      screenshot quit_g

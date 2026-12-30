@@ -1,0 +1,14 @@
+# Wine/AOT reference: H key centers the camera on the base.
+# Independent of spawn position: do NOT click the MCV (start camera differs per run).
+# Single arrow taps barely move the camera; hold the arrows instead.
+# Compare before_h (scrolled into shroud) vs after_h (base centered).
+20      screenshot match_start
+22      key h
++1      screenshot h_initial
++0.5    keydown Left
++2      keyup Left
++0.2    keydown Up
++1.5    keyup Up
++1      screenshot before_h
++0.5    key h
++1.5    screenshot after_h
