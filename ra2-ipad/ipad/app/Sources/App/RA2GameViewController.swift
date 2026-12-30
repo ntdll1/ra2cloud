@@ -4,7 +4,7 @@ import UIKit
 ///  - RA2MetalView (framebuffer presentation)
 ///  - RA2TouchInputView (multi-touch + external keyboard/mouse)
 ///  - Compact HUD overlay for RA2 tactical modes (Force-Attack, Force-Move,
-///    Waypoint, Right-Click, Sell, Repair, Home) + bridge status badge.
+///    Home, Waypoint, Sell, Repair) + bridge status badge.
 private final class RA2HUDButton: UIButton {
     override var canBecomeFocused: Bool { false }
 }
@@ -276,11 +276,10 @@ final class RA2GameViewController: UIViewController {
         let buttons: [(String, Selector, ra2_input_mode_t?)] = [
             ("F-Atk",  #selector(tapForceAttack),    RA2_INPUT_MODE_FORCE_ATTACK),
             ("F-Move", #selector(tapForceMove),      RA2_INPUT_MODE_FORCE_MOVE),
-            ("RMB",    #selector(tapRightClickMode), RA2_INPUT_MODE_RIGHT_CLICK),
+            ("Home",   #selector(tapHome),           nil),
             ("Waypt",  #selector(tapWaypoint),       RA2_INPUT_MODE_WAYPOINT),
             ("Sell",   #selector(tapSell),           nil),
             ("Repair", #selector(tapRepair),         nil),
-            ("Home",   #selector(tapHome),           nil),
             ("Bridge", #selector(tapBridgeSettings), nil)
         ]
         for (title, action, mode) in buttons {
@@ -333,7 +332,6 @@ final class RA2GameViewController: UIViewController {
 
     @objc private func tapForceAttack()    { toggleInputMode(RA2_INPUT_MODE_FORCE_ATTACK) }
     @objc private func tapForceMove()      { toggleInputMode(RA2_INPUT_MODE_FORCE_MOVE) }
-    @objc private func tapRightClickMode() { toggleInputMode(RA2_INPUT_MODE_RIGHT_CLICK) }
     @objc private func tapWaypoint()       { toggleInputMode(RA2_INPUT_MODE_WAYPOINT) }
 
     @objc private func tapSell() {
