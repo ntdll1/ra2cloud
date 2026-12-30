@@ -1452,6 +1452,44 @@ static void test_ipad_hud_and_key_release(void) {
     ra2_video_shutdown();
 }
 
+/* Reverse registration: with no provider the host cursor is hidden; once the
+ * runtime registers one, it is visible in mouse mode when win32_visible. */
+static bool reg_provider(ra2_cursor_display_state_t *out) {
+    out->idc = RA2_IDC_ARROW;
+    out->game_x = 400;
+    out->game_y = 300;
+    out->show_count = 0;
+    out->win32_visible = true;
+    return true;
+}
+
+static void test_cursor_provider_registration(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    ra2_input_set_cursor_state_provider(NULL);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_host_cursor_overlay_t o;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+
+    ra2_input_set_cursor_state_provider(reg_provider);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.visible && o.game_x == 400 && o.game_y == 300);
+
+    /* Registration survives HAL re-init. */
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.visible);
+
+    ra2_input_set_cursor_state_provider(NULL);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -1465,6 +1503,7 @@ int main(void) {
     RUN_TEST(test_input_last_device);
     RUN_TEST(test_menu_coordinates_and_host_cursor);
     RUN_TEST(test_ipad_hud_and_key_release);
+    RUN_TEST(test_cursor_provider_registration);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;
