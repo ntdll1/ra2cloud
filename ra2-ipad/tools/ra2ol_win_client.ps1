@@ -117,7 +117,97 @@ function Send-DoneReport {
     }
 }
 
+function Show-SpawnIniNetwork {
+    param([string]$Path, [string]$Stage)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Write-Warning "[ra2ol-win] spawn.ini not found ($Stage): $Path"
+        return
+    }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    $crlf = ([regex]::Matches($text, "`r`n")).Count
+    $lf = ([regex]::Matches($text, "`n")).Count
+    Write-Host "[ra2ol-win] spawn.ini ($Stage): $Path size=$($bytes.Length)B bom=$bom crlf=$crlf lf=$lf mtime=$((Get-Item -LiteralPath $Path).LastWriteTime.ToString('HH:mm:ss'))"
+    $section = ""
+    foreach ($line in ($text -split "`n")) {
+        $t = $line.Trim()
+        if ($t.StartsWith("[") -and $t.EndsWith("]")) { $section = $t; continue }
+        if ($section -eq "[Tunnel]" -or $section -like "`[Other*") {
+            if ($t) { Write-Host "[ra2ol-win]   $section $t" }
+        } elseif ($section -eq "[Settings]" -and ($t -like "Port=*" -or $t -like "Name=*" -or $t -like "Protocol=*")) {
+            Write-Host "[ra2ol-win]   $section $t"
+        }
+    }
+    if ($text -notmatch "(?im)^\s*\[Tunnel\]") {
+        Write-Host "[ra2ol-win]   (no [Tunnel] section: LAN direct mode, or spawn.ini was not produced by the lobby)"
+    }
+}
+
+function Show-NetworkAdapters {
+    try {
+        $addrs = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object { $_.OperationalStatus -eq 'Up' }
+        foreach ($nic in $addrs) {
+            $ips = @($nic.GetIPProperties().UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.Address.ToString() })
+            if ($ips.Count -gt 0) {
+                Write-Host "[ra2ol-win] NIC '$($nic.Name)' ($($nic.NetworkInterfaceType)): $($ips -join ', ')"
+            }
+        }
+    } catch {
+        Write-Warning "[ra2ol-win] Could not list network adapters: $($_.Exception.Message)"
+    }
+    try {
+        $routes = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction Stop | Sort-Object RouteMetric
+        foreach ($r in $routes) {
+            Write-Host "[ra2ol-win] Default route via $($r.NextHop) if=$($r.InterfaceAlias) metric=$($r.RouteMetric)"
+        }
+    } catch {
+        # Get-NetRoute is unavailable on older PowerShell; adapter list above is enough.
+    }
+}
+
+function Test-TunnelUdp {
+    param([string]$Path)
+    # Sends one CnCNet tunnel keepalive-style datagram (src_id=0, dst_id=0) to the
+    # [Tunnel] endpoint in spawn.ini and waits briefly for any reply. Diagnostic only.
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $text = [IO.File]::ReadAllText($Path)
+    $m = [regex]::Match($text, "(?ims)^\s*\[Tunnel\]\s*$(.*?)(?=^\s*\[|\z)")
+    if (-not $m.Success) {
+        Write-Host "[ra2ol-win] UDP probe skipped: spawn.ini has no [Tunnel] section"
+        return
+    }
+    $ipm = [regex]::Match($m.Groups[1].Value, "(?im)^\s*Ip\s*=\s*(\S+)")
+    $pm = [regex]::Match($m.Groups[1].Value, "(?im)^\s*Port\s*=\s*(\d+)")
+    if (-not $ipm.Success -or -not $pm.Success) {
+        Write-Warning "[ra2ol-win] UDP probe skipped: [Tunnel] Ip/Port missing"
+        return
+    }
+    $tip = $ipm.Groups[1].Value
+    $tport = [int]$pm.Groups[1].Value
+    $udp = $null
+    try {
+        $udp = New-Object System.Net.Sockets.UdpClient
+        $udp.Client.ReceiveTimeout = 1500
+        $payload = [byte[]](0, 0, 0, 0)
+        [void]$udp.Send($payload, $payload.Length, $tip, $tport)
+        $remote = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+        try {
+            [void]$udp.Receive([ref]$remote)
+            Write-Host "[ra2ol-win] UDP probe to tunnel ${tip}:${tport}: sent, reply received from $remote"
+        } catch {
+            Write-Host "[ra2ol-win] UDP probe to tunnel ${tip}:${tport}: sent (relay does not reply to probes; check the lobby UDP relay panel: 'all UDP sources' should list this PC)"
+        }
+    } catch {
+        Write-Warning "[ra2ol-win] UDP probe to tunnel ${tip}:${tport} failed: $($_.Exception.Message)"
+    } finally {
+        if ($udp) { $udp.Close() }
+    }
+}
+
 Write-Host "[ra2ol-win] Server=$Server Target=$Target Name=$Name GameDir=$GameDir"
+Show-NetworkAdapters
 Write-Host "[ra2ol-win] Waiting for match from lobby... (Ctrl+C to quit)"
 
 while ($true) {
@@ -189,6 +279,9 @@ while ($true) {
         }
     }
     Write-Host "[ra2ol-win] Wrote $written file(s) to $GameDir ($($sizes -join ', '))"
+    $spawnPath = Join-Path $GameDir "spawn.ini"
+    Show-SpawnIniNetwork -Path $spawnPath -Stage "after write"
+    Test-TunnelUdp -Path $spawnPath
 
     $cmdLine = Decode-Base64Cmd -CmdField ([string]$job.cmd)
     $parts = Split-CommandLine -CmdLine $cmdLine
@@ -220,6 +313,7 @@ while ($true) {
         if ($elapsedSec -lt 2.0) {
             Write-Warning "[ra2ol-win] Game exited in ${elapsedSec}s (<2s)! Check for leftover gamemd-spawn.exe mutex, invalid mp.dat/spawner.xdp, or spawn.ini errors."
         }
+        Show-SpawnIniNetwork -Path (Join-Path $GameDir "spawn.ini") -Stage "after game exit"
         Start-Sleep -Milliseconds 500
     } catch {
         Write-Warning "[ra2ol-win] Failed to launch game: $($_.Exception.Message)"

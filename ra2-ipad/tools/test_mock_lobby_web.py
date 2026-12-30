@@ -392,6 +392,67 @@ class MockLobbyWebTest(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertNotIn(secret, raw.decode("utf-8"))
 
+    def test_direct_mode_and_relay_diagnostics(self):
+        """LAN direct mode writes peer IPs without [Tunnel]; UI exposes live relay stats."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mlh_direct", HARNESS)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        base_slots = [
+            {"kind": "human", "client_id": "ipad@192.168.1.57", "name": "iPad", "side": 1, "color": 1,
+             "lan_ip": "192.168.1.57"},
+            {"kind": "human", "client_id": "win-PC", "name": "Win", "side": 6, "color": 5,
+             "lan_ip": "192.168.1.37"},
+        ]
+        entries, _, _, nh, _ = mod.build_room_spawn_inis({
+            "slots": base_slots, "network_mode": "direct", "tunnel_ip": ""})
+        self.assertEqual(nh, 2)
+        a, b = entries[0]["spawn_ini"], entries[1]["spawn_ini"]
+        self.assertNotIn("[Tunnel]", a)
+        self.assertNotIn("[Tunnel]", b)
+        self.assertIn("[Other1]\r\nName=Win\r\n", a)
+        self.assertIn("Ip=192.168.1.37\r\nPort=28582", a)
+        self.assertIn("Ip=192.168.1.57\r\nPort=28581", b)
+        self.assertIn("Port=28581\r\n", a.split("[Other1]")[0])
+        self.assertTrue(a.endswith("\r\n"))
+        tun, _, _, _, _ = mod.build_room_spawn_inis({
+            "slots": base_slots, "tunnel_ip": "192.168.1.190", "tunnel_port": 50000})
+        self.assertIn("[Tunnel]\r\nIp=192.168.1.190\r\nPort=50000", tun[0]["spawn_ini"])
+        self.assertIn("Ip=0.0.0.0\r\nPort=28582", tun[0]["spawn_ini"])
+        bad = [dict(base_slots[0]), dict(base_slots[1], lan_ip="")]
+        with self.assertRaises(ValueError):
+            mod.build_room_spawn_inis({"slots": bad, "network_mode": "direct"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_game = os.path.join(tmp, "game")
+            os.makedirs(fake_game)
+            with open(os.path.join(fake_game, "mp.dat"), "wb") as f:
+                f.write(b"FAKE-MAP" * 10)
+            with open(os.path.join(fake_game, "spawner.xdp"), "wb") as f:
+                f.write(b"FAKE-SPAWNER" * 8)
+            hport = free_port()
+            proc = self._spawn([
+                "--host", "127.0.0.1", "--http-port", str(hport), "--udp-host", "127.0.0.1",
+                "--udp-port", str(free_port(socket.SOCK_DGRAM)), "--fixture-dir", os.path.join(tmp, "fx"),
+                "--game-dir", fake_game,
+            ])
+            try:
+                base = f"http://127.0.0.1:{hport}"
+                wait_health(base, proc)
+                code, _, html = http_req(f"{base}/")
+                self.assertEqual(code, 200)
+                html = html.decode("utf-8")
+                self.assertIn('id="relayPanel"', html)
+                self.assertIn('id="fNetMode"', html)
+                self.assertLess(html.index('id="relayPanel"'), html.index('<details id="advDetails">'))
+                code, _, raw = http_req(f"{base}/api/ui/state")
+                st = json.loads(raw)
+                self.assertIn("udp_sources", st["health"])
+                self.assertIsNone(st["last_match"])
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

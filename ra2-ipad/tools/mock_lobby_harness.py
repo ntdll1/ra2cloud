@@ -193,6 +193,14 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div class="net-box">
+          <div class="sub">联机方式（2+ 真人生效）</div>
+          <div class="field">
+            <label for="fNetMode">网络模式</label>
+            <select id="fNetMode" onchange="onNetModeChange()">
+              <option value="tunnel" selected>UDP 中继（默认，写 [Tunnel]，[OtherN] Ip=0.0.0.0）</option>
+              <option value="direct">局域网直连（无 [Tunnel]，[OtherN] Ip=对方真实局域网 IP）</option>
+            </select>
+          </div>
           <div class="sub">联机中继（2+ 真人写入 <code>[Tunnel]</code>，禁止默认 127.0.0.1）</div>
           <div class="field">
             <label for="fTunnelIpSelect">检测到的本机网卡 IP</label>
@@ -208,6 +216,10 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
               <input id="fTunnelPort" type="number" min="1" max="65535" value="50000">
             </div>
           </div>
+          <div id="directBox" style="display:none; margin-top:8px">
+            <div class="sub">直连模式：默认使用各客户端轮询 <code>/api/launch</code> 时的来源 IP；可在下方手填覆盖。要求各客户端 UDP 游戏端口（28581 起）互相可达，Windows 防火墙需放行 gamemd-spawn.exe。</div>
+            <div id="directIpRows"></div>
+          </div>
         </div>
 
         <div class="actions">
@@ -218,6 +230,40 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         <div id="dlList" class="dl-list"></div>
       </div>
     </div>
+  </div>
+
+  <div class="panel" id="relayPanel">
+    <div class="panel-title">UDP 中继实时统计（每 2 秒自动刷新）</div>
+    <div class="status-line" id="relaySummary">
+      <span>监听：<strong id="rlBind">-</strong></span>
+      <span>收 rx：<strong id="rlRx">0</strong></span>
+      <span>转 fwd：<strong id="rlFwd">0</strong></span>
+      <span>排队 queued：<strong id="rlQueued">0</strong></span>
+      <span>丢 drop：<strong id="rlDrop">0</strong></span>
+      <span>待发队列：<strong id="rlPending">0</strong></span>
+    </div>
+    <div class="row2" style="margin-top:8px">
+      <div>
+        <div class="sub" style="font-size:12px;color:#333">已注册隧道客户端 src_id -&gt; ip:port</div>
+        <table class="mini">
+          <thead><tr><th>src_id</th><th>hex</th><th>来源 ip:port</th><th>收包数</th><th>最近</th></tr></thead>
+          <tbody id="relayClients"><tr><td colspan="5">尚无客户端向中继发过 UDP 包</td></tr></tbody>
+        </table>
+      </div>
+      <div>
+        <div class="sub" style="font-size:12px;color:#333">所有 UDP 来源（含未注册）</div>
+        <table class="mini">
+          <thead><tr><th>来源 ip:port</th><th>包数</th><th>最近 src_id</th><th>最近</th></tr></thead>
+          <tbody id="relaySources"><tr><td colspan="4">尚无 UDP 包</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="hint-box" id="relayDiag">等待对局开始。</div>
+    <div class="panel-title" style="margin-top:10px">最近一次开局下发的 spawn.ini 网络字段</div>
+    <table class="mini">
+      <thead><tr><th>玩家</th><th>target</th><th>模式</th><th>Port</th><th>[OtherN]</th><th>[Tunnel]</th><th>客户端来源 IP</th></tr></thead>
+      <tbody id="lastMatchTable"><tr><td colspan="7">尚未开局</td></tr></tbody>
+    </table>
   </div>
 
   <details id="advDetails">
@@ -487,6 +533,8 @@ function renderState(st) {
   $("stQueue").textContent = String(qTotal);
   $("stUdp").textContent = st.config.udp_running ? (":" + st.config.udp_port) : "关闭";
   $("stDone").textContent = String(st.health.completed_jobs || 0);
+  renderRelay(st);
+  if ($("fNetMode").value === "direct") renderDirectRows();
 
   const lanIp = st.config.detected_lan_ip || "<LAN_IP>";
   const srvUrl = `http://${lanIp}:${st.config.http_port}`;
@@ -567,6 +615,107 @@ async function refreshState() {
   }
 }
 
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+}
+
+function onNetModeChange() {
+  const direct = $("fNetMode").value === "direct";
+  $("directBox").style.display = direct ? "block" : "none";
+  if (direct) renderDirectRows();
+}
+
+function renderDirectRows() {
+  const box = $("directIpRows");
+  const prev = {};
+  for (const inp of box.querySelectorAll("input[data-cid]")) prev[inp.getAttribute("data-cid")] = inp.value;
+  box.innerHTML = "";
+  const humans = [];
+  for (let i = 0; i < 8; i++) {
+    const role = $("slotRole_" + i) ? $("slotRole_" + i).value : "empty";
+    if (role.startsWith("client:")) humans.push(role.slice(7));
+  }
+  if (!humans.length) {
+    box.innerHTML = '<div class="sub">当前没有真人槽位</div>';
+    return;
+  }
+  for (const cid of humans) {
+    const c = latestClients.find(x => x.client_id === cid);
+    const row = document.createElement("div");
+    row.className = "field";
+    const label = document.createElement("label");
+    label.textContent = `${c ? c.name : cid}（${cid}）直连 IP，检测到来源：${c ? c.ip : "未知"}`;
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.setAttribute("data-cid", cid);
+    inp.placeholder = c ? c.ip : "例如 192.168.1.37";
+    if (prev[cid]) inp.value = prev[cid];
+    row.appendChild(label);
+    row.appendChild(inp);
+    box.appendChild(row);
+  }
+}
+
+function renderRelay(st) {
+  const h = st.health || {};
+  const cfg = st.config || {};
+  $("rlBind").textContent = cfg.udp_running ? `${cfg.udp_host || "0.0.0.0"}:${h.udp_tunnel_port || cfg.udp_port}` : "关闭";
+  $("rlRx").textContent = String(h.udp_packets_received || 0);
+  $("rlFwd").textContent = String(h.udp_packets_forwarded || 0);
+  $("rlQueued").textContent = String(h.udp_packets_queued_initially || 0);
+  $("rlDrop").textContent = String(h.udp_packets_dropped || 0);
+  $("rlPending").textContent = String(h.udp_pending_packets || 0);
+  const clients = h.udp_clients || [];
+  const ct = $("relayClients");
+  ct.innerHTML = clients.length ? "" : '<tr><td colspan="5">尚无客户端向中继发过 UDP 包</td></tr>';
+  for (const c of clients) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="mono">${esc(c.id)}</td><td class="mono">${esc(c.hex)}</td><td class="mono">${esc(c.addr)}</td><td>${esc(c.packets == null ? "-" : c.packets)}</td><td>${c.last_seen_ago == null ? "-" : esc(c.last_seen_ago) + "s 前"}</td>`;
+    ct.appendChild(tr);
+  }
+  const sources = h.udp_sources || [];
+  const so = $("relaySources");
+  so.innerHTML = sources.length ? "" : '<tr><td colspan="4">尚无 UDP 包</td></tr>';
+  for (const s of sources) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="mono">${esc(s.addr)}</td><td>${esc(s.packets)}</td><td class="mono">${esc(s.last_src_id)}</td><td>${esc(s.last_seen_ago)}s 前</td>`;
+    so.appendChild(tr);
+  }
+  const lm = st.last_match;
+  const diag = $("relayDiag");
+  const rx = h.udp_packets_received || 0, fwd = h.udp_packets_forwarded || 0;
+  if (lm && lm.network_mode === "direct") {
+    diag.textContent = "最近一局为局域网直连模式：游戏 UDP 不经过中继，中继计数不代表直连是否连通。";
+  } else if (lm && lm.network_mode === "tunnel" && (lm.players || []).length >= 2) {
+    const seenIds = new Set(clients.map(c => Number(c.id)));
+    const missing = (lm.players || []).filter(p => !seenIds.has(Number(p.port)));
+    if (missing.length) {
+      diag.textContent = "中继尚未收到这些玩家的 UDP 包：" + missing.map(p => `${p.name} (Port ${p.port}, target ${p.target || "公共队列"})`).join("；") +
+        `。rx=${rx} fwd=${fwd}。请在该玩家机器上检查 spawn.ini 是否含 [Tunnel] 且 Ip 指向本大厅、Windows 防火墙/安全软件是否拦截 gamemd-spawn.exe 的 UDP 出站。`;
+    } else if (rx > 0 && fwd === 0) {
+      diag.textContent = `所有玩家都已向中继发过包，但 fwd=0（rx=${rx}）。请检查 src_id/dst_id 是否与 spawn.ini 的 Port 一致。`;
+    } else {
+      diag.textContent = `所有玩家均已注册到中继，rx=${rx} fwd=${fwd}。`;
+    }
+  } else if (rx > 0 && fwd === 0) {
+    diag.textContent = `中继收到 ${rx} 个包但转发 0 个：只有一端在向中继发 UDP，或对端尚未注册。`;
+  } else {
+    diag.textContent = "等待对局开始。";
+  }
+  const tb = $("lastMatchTable");
+  if (!lm || !(lm.players || []).length) {
+    tb.innerHTML = '<tr><td colspan="7">尚未开局</td></tr>';
+  } else {
+    tb.innerHTML = "";
+    for (const p of lm.players) {
+      const tr = document.createElement("tr");
+      const others = (p.others || []).map(o => `${o.name} Ip=${o.ip} Port=${o.port}`).join("；");
+      tr.innerHTML = `<td>${esc(p.name)}</td><td class="mono">${esc(p.target || "公共队列")}</td><td>${esc(lm.network_mode)}</td><td class="mono">${esc(p.port)}</td><td class="mono">${esc(others)}</td><td class="mono">${esc(p.tunnel || "（无）")}</td><td class="mono">${esc(p.client_ip || "-")}</td>`;
+      tb.appendChild(tr);
+    }
+  }
+}
+
 function onTunnelIpSelect() {
   const v = $("fTunnelIpSelect").value.trim();
   if (v) $("fTunnelIp").value = v;
@@ -589,7 +738,16 @@ async function startMatch() {
       crates: $("fCrates").checked,
       tunnel_ip: $("fTunnelIp").value.trim(),
       tunnel_port: parseInt($("fTunnelPort").value || "50000", 10),
+      network_mode: $("fNetMode").value || "tunnel",
     };
+    if (payload.network_mode === "direct") {
+      const overrides = {};
+      for (const inp of $("directIpRows").querySelectorAll("input[data-cid]")) {
+        const v = inp.value.trim();
+        if (v) overrides[inp.getAttribute("data-cid")] = v;
+      }
+      payload.direct_ips = overrides;
+    }
     const res = await api("/api/ui/start", "POST", payload);
     const summary = res.jobs.map(j => `${j.name} -> ${j.target || "公共队列"} (${j.job_id})`).join("；");
     setMsg("startMsg", `已入队 ${res.jobs.length} 份任务（Seed=${res.seed}）：${summary}`, false);
@@ -1048,6 +1206,10 @@ class UDPTunnelRelay(threading.Thread):
         self.pending_ttl = 15.0
         self.packets_queued = 0
         self.stale_mappings_cleared = 0
+        # Diagnostics: per registered id and per source address packet counters.
+        self.client_packets = {}
+        self.client_last_seen = {}
+        self.sources = {}
 
     @staticmethod
     def _bound_udp_ports():
@@ -1076,6 +1238,9 @@ class UDPTunnelRelay(threading.Thread):
     def clear_sessions(self):
         self.clients.clear()
         self.pending.clear()
+        self.client_packets.clear()
+        self.client_last_seen.clear()
+        self.sources.clear()
 
     def _drop_stale_target(self, dst_id):
         target = self.clients.get(dst_id)
@@ -1099,12 +1264,21 @@ class UDPTunnelRelay(threading.Thread):
             except OSError:
                 break
             self.packets_received += 1
+            now_rx = time.time()
+            skey = f"{addr[0]}:{addr[1]}"
+            srec = self.sources.setdefault(skey, {"packets": 0, "last_src_id": None, "last_seen": now_rx})
+            srec["packets"] += 1
+            srec["last_seen"] = now_rx
             if len(data) < 4:
                 self.packets_dropped += 1
+                srec["last_src_id"] = "short"
                 continue
             src_id, dst_id = struct.unpack("!HH", data[:4])
+            srec["last_src_id"] = src_id
             if src_id != 0:
                 self.clients[src_id] = addr
+                self.client_packets[src_id] = self.client_packets.get(src_id, 0) + 1
+                self.client_last_seen[src_id] = now_rx
             action = "drop_unknown_dst"
             if dst_id == 0:
                 action = "keepalive"
@@ -1220,11 +1394,22 @@ class TunnelManager:
                     "udp_packets_queued_initially": 0,
                     "stale_mappings_cleared": 0,
                     "udp_clients": [],
+                    "udp_sources": [],
+                    "udp_pending_packets": 0,
                 }
+            now = time.time()
             clients = [
-                {"id": cid, "hex": f"0x{cid:04x}", "addr": f"{addr[0]}:{addr[1]}"}
+                {"id": cid, "hex": f"0x{cid:04x}", "addr": f"{addr[0]}:{addr[1]}",
+                 "packets": r.client_packets.get(cid, 0),
+                 "last_seen_ago": round(max(0.0, now - r.client_last_seen.get(cid, now)), 1)}
                 for cid, addr in sorted(r.clients.items())
             ]
+            sources = [
+                {"addr": k, "packets": v["packets"], "last_src_id": v["last_src_id"],
+                 "last_seen_ago": round(max(0.0, now - v["last_seen"]), 1)}
+                for k, v in sorted(r.sources.items(), key=lambda kv: -kv[1]["packets"])
+            ]
+            pending_now = sum(len(q) for q in r.pending.values())
             return {
                 "udp_running": True,
                 "udp_host": r.host,
@@ -1236,6 +1421,8 @@ class TunnelManager:
                 "udp_packets_queued_initially": r.packets_queued,
                 "stale_mappings_cleared": r.stale_mappings_cleared,
                 "udp_clients": clients,
+                "udp_sources": sources,
+                "udp_pending_packets": pending_now,
             }
 
     def stop(self):
@@ -1357,7 +1544,10 @@ def build_room_spawn_inis(spec: dict):
 
     tunnel_ip = str(spec.get("tunnel_ip") or "").strip()
     tunnel_port = int(spec.get("tunnel_port", 50000))
-    if n_humans >= 2:
+    network_mode = str(spec.get("network_mode") or "tunnel").strip().lower()
+    if network_mode not in ("tunnel", "direct"):
+        raise ValueError("network_mode 必须是 tunnel 或 direct")
+    if n_humans >= 2 and network_mode == "tunnel":
         if not tunnel_ip:
             raise ValueError("多人联机必须填写局域网 [Tunnel] IP")
         if tunnel_port < 1 or tunnel_port > 65535:
@@ -1383,6 +1573,7 @@ def build_room_spawn_inis(spec: dict):
             "pos": pos_val,
             "team": int(h.get("team", 0) or 0),
             "port": BASE_PORT + idx,
+            "lan_ip": str(h.get("lan_ip") or "").strip(),
         })
 
     norm_ais = []
@@ -1396,6 +1587,19 @@ def build_room_spawn_inis(spec: dict):
             "pos": pos_val,
             "team": int(a.get("team", 0) or 0),
         })
+
+    direct = network_mode == "direct" and n_humans >= 2
+    if direct:
+        for h in norm_humans:
+            ip = h["lan_ip"]
+            try:
+                ok = ipaddress.IPv4Address(ip) is not None
+            except ValueError:
+                ok = False
+            if not ok or ip in ("0.0.0.0",):
+                raise ValueError(
+                    f"直连模式缺少玩家 {h['name']}（{h['client_id']}）的有效局域网 IPv4，"
+                    "请确认该客户端已轮询大厅，或手动填写其局域网 IP")
 
     entries = []
     for my_idx, me in enumerate(norm_humans):
@@ -1456,7 +1660,7 @@ def build_room_spawn_inis(spec: dict):
                 f"Side={oh['side']}",
                 "IsSpectator=False",
                 f"Color={oh['color']}",
-                "Ip=0.0.0.0",
+                f"Ip={oh['lan_ip'] if direct else '0.0.0.0'}",
                 f"Port={oh['port']}",
             ]
 
@@ -1488,7 +1692,7 @@ def build_room_spawn_inis(spec: dict):
         for hidx, house in enumerate(ordered_houses):
             lines.append(f"Multi{hidx + 1}={house['pos']}")
 
-        if n_humans >= 2:
+        if n_humans >= 2 and not direct:
             lines += [
                 "",
                 "[Tunnel]",
@@ -1501,6 +1705,12 @@ def build_room_spawn_inis(spec: dict):
             "name": me["name"],
             "port": me["port"],
             "spawn_ini": "\r\n".join(lines) + "\r\n",
+            "lan_ip": me["lan_ip"],
+            "others": [
+                {"name": oh["name"], "ip": oh["lan_ip"] if direct else "0.0.0.0", "port": oh["port"]}
+                for oh in others
+            ],
+            "tunnel": "" if (direct or n_humans < 2) else f"{tunnel_ip}:{tunnel_port}",
         })
 
     return entries, seed, game_id, n_humans, n_ais
@@ -1529,6 +1739,7 @@ class LobbyState:
         self.results = {}
         self.done_events = {}
         self.win_downloads = {}  # job_id -> spawn.ini text (bounded)
+        self.last_match = None  # network summary of the latest room start (diagnostics)
         self.clients = {}
         self._next_player_num = 1
         self.lock = threading.Lock()
@@ -1688,6 +1899,39 @@ class LobbyState:
                 rec["active_polls"] = max(0, rec["active_polls"] - 1)
                 rec["last_seen"] = now
 
+    def resolve_direct_ips(self, slots, overrides):
+        """Fill each human slot's lan_ip for direct mode: explicit slot lan_ip, then
+        direct_ips override keyed by client_id, then the source IP recorded from
+        that client's /api/launch polling."""
+        if not isinstance(slots, list):
+            return slots
+        overrides = overrides if isinstance(overrides, dict) else {}
+        with self.lock:
+            known = {cid: rec.get("ip", "") for cid, rec in self.clients.items()}
+            default_ids = [cid for cid, rec in self.clients.items() if rec.get("is_default_queue")]
+        out = []
+        for sl in slots:
+            if not isinstance(sl, dict) or str(sl.get("kind") or "").strip().lower() != "human":
+                out.append(sl)
+                continue
+            sl = dict(sl)
+            cid = str(sl.get("client_id") or "__default__").strip()
+            ip = str(sl.get("lan_ip") or "").strip() or str(overrides.get(cid) or "").strip()
+            if not ip:
+                if cid == "__default__":
+                    ip = known.get(default_ids[0], "") if len(default_ids) == 1 else ""
+                else:
+                    ip = known.get(cid, "")
+            if ip.startswith("::ffff:"):
+                ip = ip[7:]
+            sl["lan_ip"] = ip
+            out.append(sl)
+        return out
+
+    def last_match_snapshot(self):
+        with self.lock:
+            return dict(self.last_match) if self.last_match else None
+
     def list_clients(self):
         now = time.time()
         with self.lock:
@@ -1788,6 +2032,8 @@ def make_handler(state: LobbyState, tunnel):
                 "udp_packets_queued_initially": 0,
                 "stale_mappings_cleared": 0,
                 "udp_clients": [],
+                "udp_sources": [],
+                "udp_pending_packets": 0,
             }
         return {
             "udp_running": True,
@@ -1882,6 +2128,8 @@ def make_handler(state: LobbyState, tunnel):
                     cfg["udp_running"] = ts["udp_running"]
                 health = self._health_obj()
                 health["udp_clients"] = ts["udp_clients"]
+                health["udp_sources"] = ts.get("udp_sources", [])
+                health["udp_pending_packets"] = ts.get("udp_pending_packets", 0)
                 health["stale_mappings_cleared"] = ts["stale_mappings_cleared"]
                 with state.lock:
                     res_copy = dict(state.results)
@@ -1894,6 +2142,7 @@ def make_handler(state: LobbyState, tunnel):
                     "maps": _discover_maps(fdir, gdir),
                     "health": health,
                     "results": res_copy,
+                    "last_match": state.last_match_snapshot(),
                 })
                 return
             if parsed.path.startswith("/api/ui/download/") and parsed.path.endswith("/spawn.ini"):
@@ -1973,6 +2222,10 @@ def make_handler(state: LobbyState, tunnel):
                 map_override = str(spec.get("map_name") or "").strip()
                 cmd = str(spec.get("cmd") or "").strip() or None
                 if "slots" in spec:
+                    network_mode = str(spec.get("network_mode") or "tunnel").strip().lower()
+                    if network_mode == "direct":
+                        spec = dict(spec)
+                        spec["slots"] = state.resolve_direct_ips(spec.get("slots"), spec.get("direct_ips"))
                     try:
                         entries, seed, game_id, n_humans, n_ais = build_room_spawn_inis(spec)
                     except (TypeError, ValueError) as e:
@@ -2002,7 +2255,22 @@ def make_handler(state: LobbyState, tunnel):
                             "port": ent["port"],
                             "spawn_ini": ent["spawn_ini"],
                             "download_url": f"/api/ui/download/{job_id}/spawn.ini",
+                            "others": ent.get("others", []),
+                            "tunnel": ent.get("tunnel", ""),
+                            "client_ip": ent.get("lan_ip", ""),
                         })
+                    with state.lock:
+                        state.last_match = {
+                            "network_mode": network_mode if network_mode in ("tunnel", "direct") else "tunnel",
+                            "started_at": time.time(),
+                            "players": [
+                                {k: j[k] for k in ("name", "target", "port", "others", "tunnel", "client_ip")}
+                                for j in jobs_out
+                            ],
+                        }
+                    print(f"[{time.strftime('%H:%M:%S')}] room start mode={network_mode} humans={n_humans}: " + "; ".join(
+                        f"{j['name']} port={j['port']} tunnel={j['tunnel'] or '-'} others="
+                        + ",".join(f"{o['ip']}:{o['port']}" for o in j["others"]) for j in jobs_out), flush=True)
                     self._send_json(200, {
                         "ok": True,
                         "player_count": n_humans,
