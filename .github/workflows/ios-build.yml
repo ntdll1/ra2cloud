@@ -4,7 +4,8 @@ on:
   push:
     branches: [main]
     paths:
-      - 'ra2-ipad/**'
+      - 'aot/**'
+      - 'targets/ipad/**'
       - '.github/workflows/ios-build.yml'
   workflow_dispatch:
     inputs:
@@ -137,13 +138,13 @@ jobs:
             echo "htesport_md5=$RA2_HTESPORT_MD5"
             echo "capstone=$RA2_CAPSTONE_VERSION"
             for f in bake_image.py pe_utils.py discover_cfg.py lift_c.py lift_imm.py lift_missing.py; do
-              echo "$f=$(git hash-object "ra2-ipad/tools/$f")"
+              echo "$f=$(git hash-object "aot/tools/$f")"
             done
           } > "$RUNNER_TEMP/lift_key.txt"
           cat "$RUNNER_TEMP/lift_key.txt"
           echo "key=ra2-lifted-v2-$(shasum -a 256 "$RUNNER_TEMP/lift_key.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
-      # baked + lifted are pure functions of the pinned game binary and ra2-ipad/tools; cache them
+      # baked + lifted are pure functions of the pinned game binary and aot/tools; cache them
       # in this repository's private Actions cache (never committed, never uploaded as an artifact).
       - name: Restore baked/lifted cache (full mode)
         if: ${{ env.BUILD_MODE == 'full' }}
@@ -312,7 +313,7 @@ jobs:
         if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
         run: |
           mkdir -p "$RA2_BAKED_DIR" "$RA2_LIFTED_DIR"
-          "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/bake_image.py --game-dir "$GAME_DIR" --out-dir "$RA2_BAKED_DIR"
+          "$RUNNER_TEMP/venv/bin/python3" aot/tools/bake_image.py --game-dir "$GAME_DIR" --out-dir "$RA2_BAKED_DIR"
 
       # Seed: a pre-lifted tarball in a private draft release, used only if its SEED_KEY.txt equals lift_key.txt
       # (plus base_commit, which is informational). Saves the ~25-45 min single-threaded lift_imm/lift_missing.
@@ -347,22 +348,22 @@ jobs:
       - name: Discover CFG (full mode)
         if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
-          "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/discover_cfg.py
+          "$RUNNER_TEMP/venv/bin/python3" aot/tools/discover_cfg.py
 
       - name: Lift to C - lift_c (full mode)
         if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
-          "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_c.py
+          "$RUNNER_TEMP/venv/bin/python3" aot/tools/lift_c.py
 
       - name: Lift to C - lift_imm (full mode)
         if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
-          "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_imm.py
+          "$RUNNER_TEMP/venv/bin/python3" aot/tools/lift_imm.py
 
       - name: Lift to C - lift_missing (full mode)
         if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
-          "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_missing.py
+          "$RUNNER_TEMP/venv/bin/python3" aot/tools/lift_missing.py
 
       - name: Save baked/lifted cache (full mode)
         if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
@@ -392,7 +393,7 @@ jobs:
             echo "sdk=$(xcrun --sdk iphoneos --show-sdk-version)"
             echo "clang=$(xcrun --sdk iphoneos clang --version | head -n 1)"
             echo "softfloat=$(git -C "$RUNNER_TEMP/softfloat-3e" rev-parse HEAD)"
-            for f in ra2-ipad/runtime/cpu_state.h ra2-ipad/runtime/mem.h ra2-ipad/runtime/x87_fpu.h ra2-ipad/ipad/scripts/build_xcframework.sh; do
+            for f in aot/runtime/cpu_state.h aot/runtime/mem.h aot/runtime/x87_fpu.h targets/ipad/scripts/build_xcframework.sh; do
               echo "$f=$(git hash-object "$f")"
             done
           } > "$RUNNER_TEMP/xcf_key.txt"
@@ -421,7 +422,7 @@ jobs:
             export RA2_XCFRAMEWORK_SLICES="ios-arm64"
             export RA2_XCFRAMEWORK_CACHE_DIR="$RUNNER_TEMP/xcf-cache"
           fi
-          bash ra2-ipad/ipad/scripts/build_xcframework.sh
+          bash targets/ipad/scripts/build_xcframework.sh
 
       - name: Save xcframework archive cache (full mode)
         if: ${{ env.BUILD_MODE == 'full' && steps.xcf-cache.outputs.cache-hit != 'true' }}
@@ -431,7 +432,7 @@ jobs:
           key: ${{ steps.xcfkey.outputs.key }}
 
       - name: Generate Xcode project
-        working-directory: ra2-ipad/ipad/app
+        working-directory: targets/ipad/app
         run: |
           xcodegen generate
 
@@ -439,7 +440,7 @@ jobs:
         if: ${{ env.BUILD_MODE == 'stub' }}
         run: |
           xcodebuild \
-            -project ra2-ipad/ipad/app/RA2iPad.xcodeproj \
+            -project targets/ipad/app/RA2iPad.xcodeproj \
             -scheme RA2iPad \
             -configuration Release \
             -sdk iphonesimulator \
@@ -457,7 +458,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild \
-            -project ra2-ipad/ipad/app/RA2iPad.xcodeproj \
+            -project targets/ipad/app/RA2iPad.xcodeproj \
             -scheme RA2iPad \
             -configuration Release \
             -sdk iphoneos \
@@ -481,11 +482,11 @@ jobs:
           cp -R "$APP_PATH" "$PKG_DIR/Payload/RA2iPad.app"
           # Ad-hoc sign with RA2iPad.entitlements so TrollStore preserves extended-virtual-addressing
           codesign --force --sign - \
-            --entitlements ra2-ipad/ipad/app/RA2iPad.entitlements \
+            --entitlements targets/ipad/app/RA2iPad.entitlements \
             "$PKG_DIR/Payload/RA2iPad.app"
           codesign -d --entitlements :- "$PKG_DIR/Payload/RA2iPad.app"
           (cd "$PKG_DIR" && zip -qry "$ART_DIR/RA2iPad-unsigned.ipa" Payload)
-          cp ra2-ipad/ipad/app/RA2iPad.entitlements "$ART_DIR/RA2iPad.entitlements"
+          cp targets/ipad/app/RA2iPad.entitlements "$ART_DIR/RA2iPad.entitlements"
           if [ "${{ env.BUILD_MODE }}" = "full" ]; then
             # manifest.json only (sizes + SHA-256); baked binaries are game-derived and never uploaded
             cp "$RUNNER_TEMP/baked/manifest.json" "$ART_DIR/baked-manifest.json"

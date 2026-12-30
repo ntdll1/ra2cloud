@@ -1,0 +1,7 @@
+*.o
+*.a
+*.log
+*.ppm
+*.dmp
+tests/test_hal
+aarch64/
