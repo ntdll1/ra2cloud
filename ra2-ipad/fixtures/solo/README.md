@@ -29,4 +29,15 @@ python3 ra2-ipad/tools/run_solo_suite.py analyze <work-dir>
 
 旧脚本 `h_center_base_held.actions` 和 `match_end_abort.actions` 曾在 Wine 下跑通，保留作参考。`h_center_base.actions`、`grizzly_ai_attack.actions`、`score_screen_sss_false.actions`、`score_screen_natural_sss_false.actions` 是旧草稿。
 
-状态：按钮坐标和内存探针已在 Wine 标定会话中确认；六个场景的完整套件运行和 AOT 运行**未验证**。
+## Wine 对照结果（2026-12-30）
+
+| 场景 | 结果 |
+| --- | --- |
+| `ingame_menu` | 通过，菜单和放弃确认按预期打开、关闭 |
+| `diplomacy_menu` | 通过，Tab 和右上角按钮都能打开，继续按钮能关闭 |
+| `score_screen` | 通过，约 20–40 秒自然结束，结算页停留 10 秒以上，点继续后退出 |
+| `grizzly_fire` | 通过，强制开火阶段约 40 发 MTNK 炮弹；AI 阶段是否交火不固定，只作参考 |
+| `end_audio` | 已录到结束音效，主要声音在 `stats.dmp` 出现前约 5 秒内，1 秒重复比例为 0 |
+| `h_key` | 通过，两次按 H 后镜头都回到原坐标 |
+
+AOT 运行**未验证**。

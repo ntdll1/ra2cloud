@@ -49,6 +49,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import wave
 from pathlib import Path
@@ -922,11 +923,27 @@ class Solo:
             out["fire"] = dict(self.shots_seen)
         return out
 
-    def track_fire(self):
+    def fire_thread(self):
+        """Sample projectiles off the main loop, which blocks on screenshots and input."""
+        m = None
+        while not self.fire_stop.is_set() and self.game.poll() is None:
+            if m is None:
+                try:
+                    m = GuestMem(self.game.pid, self.a.engine != "wine")
+                except OSError:
+                    self.fire_stop.wait(1.0)
+                    continue
+            try:
+                if m.read(G_ACTIVE, 1)[0]:
+                    self.track_fire(m)
+            except OSError:
+                pass
+            self.fire_stop.wait(0.01)
+        if m is not None:
+            m.close()
+
+    def track_fire(self, m):
         """Count new projectiles by owner unit type, e.g. MTNK/Cannon/mine."""
-        m = self.mem
-        if m is None or not self.gstate or not self.gstate["active"]:
-            return
         try:
             cur = set(m.vector(G_BULLETS))
             new = cur - self.live_bullets
@@ -1124,6 +1141,10 @@ class Solo:
         self.game = self.start("game", cmd, cwd=gdir, env=env, logname="game.log")
         self.game_start_mono = time.monotonic()
         self.ev("process_start", pid=self.game.pid, engine=a.engine, cmd=cmd)
+        if a.probe_fire:
+            self.fire_stop = threading.Event()
+            self.fire_t = threading.Thread(target=self.fire_thread, daemon=True)
+            self.fire_t.start()
         Path(self.work, "run_solo.pid").write_text(str(os.getpid()))
         self.open_fifo()
         Path(self.work, "control.json").write_text(json.dumps({
@@ -1148,8 +1169,6 @@ class Solo:
                 if self.handle_live(line) == "stop":
                     stop_live = True
             self.probe()
-            if a.probe_fire and self.exit_code is None:
-                self.track_fire()
             while idx < len(sched) and sched[idx]["at"] + shift <= now:
                 act = sched[idx]
                 if act["name"] == "wait_for":
@@ -1242,7 +1261,7 @@ class Solo:
                     time.monotonic() - self.stats_mono >= a.stop_after_stats:
                 outcome = "stats_then_grace"
                 break
-            time.sleep(0.02 if self.burst_active or a.probe_fire else 0.1)
+            time.sleep(0.02 if self.burst_active else 0.1)
         s["outcome"] = outcome
         s["actions_done"] = idx
         self.monitor()
@@ -1298,6 +1317,9 @@ class Solo:
         if self.game and self.exit_code is None and self.game.poll() is not None:
             self.exit_code = self.game.poll()
             self.ev("process_exit", exit_code=self.exit_code, killed_by_runner=True)
+        if getattr(self, "fire_t", None):
+            self.fire_stop.set()
+            self.fire_t.join(5)
         if self.xcap is not None:
             self.xcap.close()
             self.xcap = None
