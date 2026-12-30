@@ -196,11 +196,28 @@ static void dump_bytes(const CPU *c, uint32_t va) {
             c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
 }
 
+void ra2_divide_by_zero(CPU *c, const char *op) {
+    /* Lifted code does not track the exact instruction; eip is the last
+     * dispatched entry or return address. */
+    fprintf(stderr, "[DIV0] integer divide by zero in %s: last eip=0x%08x tid=0x%x\n",
+            op, c->eip, ra2_thread_current_tid());
+    fprintf(stderr, "  regs: eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x\n",
+            c->eax, c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
+    ra2_halt_fatal_error(c, RA2_STATUS_INT_DIVIDE_BY_ZERO, "integer divide by zero");
+}
+
+/* Lifted libraries compiled before ra2_divide_by_zero existed only set the
+ * halt flag. Turn that into the same fatal error at the next runtime entry. */
+static void ra2_check_halted(CPU *c) {
+    if (c->exit_code == RA2_STATUS_INT_DIVIDE_BY_ZERO && ra2_halt_jmp_valid)
+        ra2_divide_by_zero(c, "prebuilt lifted code");
+}
+
 static void ra2_dispatch_loop(CPU *c, uint32_t target_va, int is_jmp) {
     for (;;) {
         /* Bypass htesport.dll SSE2 cosmetic FPS counter (pusha; call 0x1001dbf0; popa) */
         if (target_va == 0x1001dbf0u) { c->eip = pop32(c); return; }
-        if (c->halted) return;
+        if (c->halted) { ra2_check_halted(c); return; }
         c->call_count++;
 
         /* Synthetic IAT stub (from indirect call/jmp via cached [iat_slot]) */
@@ -238,6 +255,7 @@ static void ra2_dispatch_loop(CPU *c, uint32_t target_va, int is_jmp) {
         c->has_tail = 0u;
         fn(c);
         if (!c->has_tail || c->halted) {
+            if (c->halted) ra2_check_halted(c);
             return;
         }
         target_va = c->tail_va;
@@ -255,7 +273,7 @@ void ra2_dispatch_jmp(CPU *c, uint32_t target_va) {
 }
 
 void ra2_call_iat(CPU *c, uint32_t iat_slot_va) {
-    if (c->halted) return;
+    if (c->halted) { ra2_check_halted(c); return; }
     win32_call_iat_slot(c, iat_slot_va);
 }
 

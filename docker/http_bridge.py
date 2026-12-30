@@ -35,6 +35,10 @@ CLIENT_IO_TIMEOUT = 30          # idle / stalled client socket, seconds
 REDIS_CONNECT_TIMEOUT = 5
 REDIS_SOCKET_TIMEOUT = 65       # must exceed the maximum /api/launch BLPOP (55 s)
 SHUTDOWN_GRACE = 2.0
+SHUTDOWN_DRAIN = 0.5
+DONE_TTL = 600                  # lifetime of ra2ol:done:<job_id> in Redis
+DONE_DEDUP_TTL = 3600           # how long a delivered job_id is remembered
+DONE_DEDUP_MAX = 4096
 
 _secrets = set()
 _secrets_lock = threading.Lock()
@@ -63,8 +67,26 @@ def ts() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+_log_lock = threading.Lock()
+_log_closed = False
+
+
 def log(msg: str) -> None:
-    print(f"[http_bridge {ts()}] {redact(msg)}", flush=True)
+    line = f"[http_bridge {ts()}] {redact(msg)}"
+    with _log_lock:
+        if not _log_closed:
+            print(line, flush=True)
+
+
+def close_log() -> None:
+    """Stop logging before interpreter exit.
+
+    Handler threads are daemons. If one is writing to stdout while the
+    interpreter finalizes, CPython aborts with _enter_buffered_busy.
+    """
+    global _log_closed
+    with _log_lock:
+        _log_closed = True
 
 
 def parse_shim_payload(raw_bytes: bytes) -> dict:
@@ -111,10 +133,42 @@ class BridgeServer(ThreadingHTTPServer):
         self.redis_pool = redis_pool
         self.queue_name = queue_name
         self.api_token = api_token
+        self._done_lock = threading.Lock()
+        self._done_stripes = [threading.Lock() for _ in range(32)]
+        self._done_seen = {}  # job_id -> (monotonic time, rc), oldest first
         super().__init__(addr, BridgeHandler)
 
     def get_redis(self) -> redis.Redis:
         return redis.Redis(connection_pool=self.redis_pool, decode_responses=False)
+
+    def deliver_done(self, job_id: str, payload: bytes, rc: int):
+        """Forward the first result for job_id to Redis.
+
+        Returns None when this result was delivered, or the rc of the earlier
+        result when job_id was already delivered (e.g. a client retry after a
+        lost response). A failed RPUSH is not remembered, so a retry delivers.
+        """
+        done_key = f"ra2ol:done:{job_id}"
+        with self._done_stripes[hash(job_id) % len(self._done_stripes)]:
+            with self._done_lock:
+                now = time.monotonic()
+                while self._done_seen:
+                    oldest = next(iter(self._done_seen))
+                    if now - self._done_seen[oldest][0] < DONE_DEDUP_TTL:
+                        break
+                    del self._done_seen[oldest]
+                seen = self._done_seen.get(job_id)
+            if seen is not None:
+                return seen[1]
+            r = self.get_redis()
+            r.rpush(done_key, payload)
+            # Remember before EXPIRE: the result is already in Redis.
+            with self._done_lock:
+                self._done_seen[job_id] = (time.monotonic(), rc)
+                while len(self._done_seen) > DONE_DEDUP_MAX:
+                    del self._done_seen[next(iter(self._done_seen))]
+            r.expire(done_key, DONE_TTL)
+            return None
 
     def process_request(self, request, client_address):
         with self._conn_lock:
@@ -443,13 +497,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
             except UnicodeEncodeError:
                 self._send_json(400, {"error": "invalid stats_dmp"})
                 return
-            done_key = f"ra2ol:done:{job_id}"
             try:
-                r = self.server.get_redis()
-                r.rpush(done_key, done_payload)
-                r.expire(done_key, 600)
+                first_rc = self.server.deliver_done(job_id, done_payload, rc)
             except Exception as e:
                 self._send_json(503, {"error": f"redis error: {redact(e)}"})
+                return
+            if first_rc is not None:
+                # 200 so that a retrying client stops; the first result stands.
+                log(f"duplicate /api/done ignored job_id={job_id} rc={rc} kept_rc={first_rc}")
+                self._send_json(200, {"ok": True, "job_id": job_id, "rc": first_rc, "duplicate": True})
                 return
             log(f"completed job_id={job_id} rc={rc} stats_b64_len={len(stats_b64)}")
             self._send_json(200, {"ok": True, "job_id": job_id, "rc": rc})
@@ -507,6 +563,7 @@ def main():
         server.server_close()
         server.close_connections()
         pool.disconnect()
+        close_log()
 
 
 if __name__ == "__main__":

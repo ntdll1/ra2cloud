@@ -7,6 +7,7 @@ Redis server or the redis package is needed. Checks:
   - legacy "stats.dmp" is still forwarded, with a warning in the log
   - "stats_dmp" wins when both are present
   - empty / missing stats still returns 200 (lobby contract) but logs a warning
+  - a repeated report for one job_id is acknowledged but forwarded only once
   - auth is enforced when a token is configured
 
 usage: python3 docker/test_http_bridge_done.py
@@ -126,6 +127,56 @@ class DoneFieldTest(unittest.TestCase):
             self.assertEqual(resp["rc"], body["rc"])
             self.assertEqual(self.done_lines(job), [f"rc={body['rc']}"])
         self.assertEqual(self.log.getvalue().count("without stats.dmp content"), 2)
+
+    def test_duplicate_report_forwarded_once(self):
+        first = base64.b64encode(b"first").decode()
+        st, resp = self.post("job-dup", {"rc": 0, "stats_dmp": first})
+        self.assertEqual((st, resp), (200, {"ok": True, "job_id": "job-dup", "rc": 0}))
+        self.assertEqual(self.done_lines("job-dup"), ["rc=0", f"stats.dmp={first}"])
+        self.fake.lists["ra2ol:done:job-dup"].clear()  # the lobby shim consumed it
+        st, resp = self.post("job-dup", {"rc": 7, "stats_dmp": "QQ=="})
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"ok": True, "job_id": "job-dup", "rc": 0, "duplicate": True})
+        self.assertEqual(self.fake.lists["ra2ol:done:job-dup"], [])
+        self.assertEqual(self.log.getvalue().count("completed job_id=job-dup"), 1)
+        self.assertIn("duplicate /api/done ignored job_id=job-dup", self.log.getvalue())
+        st, resp = self.post("job-dup-2", {"rc": 0, "stats_dmp": first})
+        self.assertEqual(st, 200)
+        self.assertNotIn("duplicate", resp)
+        self.done_lines("job-dup-2")
+
+    def test_concurrent_duplicates_forwarded_once(self):
+        results = []
+        with redirect_stdout(self.log):
+            threads = [threading.Thread(target=lambda: results.append(
+                self.srv.deliver_done("job-par", b"rc=0\n", 0))) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+        self.assertEqual(results.count(None), 1)
+        self.assertEqual(results.count(0), 7)
+        self.done_lines("job-par")
+
+    def test_retry_after_redis_failure(self):
+        def broken(*a):
+            raise RuntimeError("redis down")
+        rpush, expire = self.fake.rpush, self.fake.expire
+        self.fake.rpush = broken
+        self.assertEqual(self.post("job-r1", {"rc": 0, "stats_dmp": "QQ=="})[0], 503)
+        self.fake.rpush = rpush
+        st, resp = self.post("job-r1", {"rc": 0, "stats_dmp": "QQ=="})
+        self.assertEqual(st, 200)
+        self.assertNotIn("duplicate", resp)
+        self.done_lines("job-r1")
+        # RPUSH succeeded but EXPIRE failed: the retry must not push again.
+        self.fake.expire = broken
+        self.assertEqual(self.post("job-r2", {"rc": 0, "stats_dmp": "QQ=="})[0], 503)
+        self.fake.expire = expire
+        st, resp = self.post("job-r2", {"rc": 0, "stats_dmp": "QQ=="})
+        self.assertEqual(st, 200)
+        self.assertTrue(resp.get("duplicate"))
+        self.done_lines("job-r2")
 
     def test_bad_job_id_rejected(self):
         st, _ = self.post("bad%20id", {"rc": 0, "stats_dmp": "QQ=="})
