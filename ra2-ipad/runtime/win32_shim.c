@@ -808,6 +808,40 @@ static uint32_t kbd_map_virtual_key(uint32_t code, uint32_t type) {
     }
 }
 
+static const char *kbd_key_name(uint32_t lparam, char one[2]) {
+    static const struct { uint16_t sc; const char *name; } names[] = {
+        { 0x01, "Esc" }, { 0x0e, "Backspace" }, { 0x0f, "Tab" }, { 0x1c, "Enter" },
+        { 0x1d, "Ctrl" }, { 0x2a, "Shift" }, { 0x36, "Right Shift" }, { 0x37, "Num *" },
+        { 0x38, "Alt" }, { 0x39, "Space" }, { 0x3a, "Caps Lock" },
+        { 0x3b, "F1" }, { 0x3c, "F2" }, { 0x3d, "F3" }, { 0x3e, "F4" }, { 0x3f, "F5" },
+        { 0x40, "F6" }, { 0x41, "F7" }, { 0x42, "F8" }, { 0x43, "F9" }, { 0x44, "F10" },
+        { 0x45, "Pause" }, { 0x46, "Scroll Lock" },
+        { 0x47, "Num 7" }, { 0x48, "Num 8" }, { 0x49, "Num 9" }, { 0x4a, "Num -" },
+        { 0x4b, "Num 4" }, { 0x4c, "Num 5" }, { 0x4d, "Num 6" }, { 0x4e, "Num +" },
+        { 0x4f, "Num 1" }, { 0x50, "Num 2" }, { 0x51, "Num 3" }, { 0x52, "Num 0" },
+        { 0x53, "Num Del" }, { 0x54, "Sys Req" }, { 0x57, "F11" }, { 0x58, "F12" },
+        { 0x11c, "Num Enter" }, { 0x11d, "Right Ctrl" }, { 0x135, "Num /" },
+        { 0x137, "Prnt Scrn" }, { 0x138, "Right Alt" }, { 0x145, "Num Lock" },
+        { 0x146, "Break" }, { 0x147, "Home" }, { 0x148, "Up" }, { 0x149, "Page Up" },
+        { 0x14b, "Left" }, { 0x14d, "Right" }, { 0x14f, "End" }, { 0x150, "Down" },
+        { 0x151, "Page Down" }, { 0x152, "Insert" }, { 0x153, "Delete" },
+        { 0x15b, "Left Windows" }, { 0x15c, "Right Windows" }, { 0x15d, "Application" },
+    };
+    uint32_t sc = (lparam >> 16) & 0x1ffu;
+    if (lparam & 0x02000000u) { /* don't care about left/right */
+        if (sc == 0x36) sc = 0x2a;
+        else if (sc == 0x11d) sc = 0x1d;
+        else if (sc == 0x138) sc = 0x38;
+    }
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (names[i].sc == sc) return names[i].name;
+    uint32_t ch = kbd_map_virtual_key(kbd_map_virtual_key(sc & 0xffu, 1), 2);
+    if (ch < 0x20u) return "";
+    one[0] = (char)ch;
+    one[1] = 0;
+    return one;
+}
+
 static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
     /* Guest busy waits and long loading stretches may only poll timers or do
      * file I/O without reaching a yield point. Observe a stop request here
@@ -2580,6 +2614,23 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 5, ch >= 0 ? 1u : 0u);
             return;
         }
+        if (strcmp(sym, "GetKeyNameTextA") == 0) {
+            uint32_t lp = arg(c, 1), buf = arg(c, 2);
+            int32_t size = (int32_t)arg(c, 3);
+            uint32_t len = 0;
+            if (buf) {
+                char one[2];
+                const char *name = kbd_key_name(lp, one);
+                if (size > 0) {
+                    len = (uint32_t)strlen(name);
+                    if (len > (uint32_t)size - 1u) len = (uint32_t)size - 1u;
+                    memcpy(c->mem + buf, name, len);
+                }
+                mem_w8(c, buf + len, 0);
+            }
+            stdcall_ret(c, 3, len);
+            return;
+        }
         if (strcmp(sym, "MessageBoxA") == 0) {
             uint32_t txt = arg(c, 2), cap = arg(c, 3);
             fprintf(stderr, "[MessageBoxA] %s: %s\n",
@@ -2806,6 +2857,26 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "GetBkMode") == 0)      { stdcall_ret(c, 1, g_gdi_bkmode); return; }
         if (strcmp(sym, "SetTextColor") == 0)   { uint32_t prev = g_gdi_textcolor; g_gdi_textcolor = arg(c, 2); stdcall_ret(c, 2, prev); return; }
         if (strcmp(sym, "GetTextColor") == 0)   { stdcall_ret(c, 1, g_gdi_textcolor); return; }
+        if (strcmp(sym, "CreateSolidBrush") == 0) {
+            static uint32_t g_gdi_brush_seq = 0x00080010u;
+            stdcall_ret(c, 1, g_gdi_brush_seq++);
+            return;
+        }
+        if (strcmp(sym, "DeleteObject") == 0)   { stdcall_ret(c, 1, 1u); return; }
+        if (strcmp(sym, "GetTextMetricsA") == 0) {
+            uint32_t tm_va = arg(c, 2);
+            if (tm_va) {
+                memset(c->mem + tm_va, 0, 56);
+                mem_w32(c, tm_va + 0u,  16u); /* tmHeight */
+                mem_w32(c, tm_va + 4u,  13u); /* tmAscent */
+                mem_w32(c, tm_va + 8u,   3u); /* tmDescent */
+                mem_w32(c, tm_va + 20u,  8u); /* tmAveCharWidth */
+                mem_w32(c, tm_va + 24u, 16u); /* tmMaxCharWidth */
+                mem_w32(c, tm_va + 28u, 400u); /* tmWeight */
+            }
+            stdcall_ret(c, 2, 1u);
+            return;
+        }
     }
     if (strcasecmp(dll, "WSOCK32.dll") == 0 || strcasecmp(dll, "WS2_32.dll") == 0) {
         if (strcmp(sym, "ord#115") == 0 || strcmp(sym, "WSAStartup") == 0) {
