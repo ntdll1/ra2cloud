@@ -28,6 +28,7 @@ import json
 import os
 import queue
 import random
+import re
 import socket
 import struct
 import threading
@@ -39,759 +40,621 @@ from urllib.parse import parse_qs, urlparse
 FIXTURE_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures"))
 OFFICIAL_MAP_DIRS = ("/workspace/ra2-dl/ht/x_all/RA2/Map/Official",)
 
-WEB_UI_HTML = """<!doctype html>
+WEB_UI_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RA2Cloud Mock Lobby</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RA2Cloud 局域网大厅</title>
 <style>
-  * { box-sizing: border-box; border-radius: 0; }
+  * { box-sizing: border-box; border-radius: 0 !important; }
   body {
     margin: 0;
-    padding: 16px;
     background: #f5f5f5;
-    color: #222222;
-    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #111111;
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   }
-  .wrap {
-    max-width: 760px;
-    margin: 0 auto;
+  .wrap { max-width: 1080px; margin: 16px auto; padding: 0 12px; }
+  .bar {
     background: #ffffff;
     border: 1px solid #cccccc;
-    padding: 18px 20px;
-  }
-  .top {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-    padding-bottom: 10px;
-    margin-bottom: 14px;
-    border-bottom: 1px solid #dddddd;
-  }
-  h1 { margin: 0; font-size: 18px; font-weight: 600; }
-  .status-line { font-size: 12px; color: #555555; }
-  .status-line strong { color: #111111; }
-  .status-ok { color: #166534; font-weight: 600; }
-  .status-err { color: #991b1b; font-weight: 600; }
-
-  .auth-bar {
-    display: none;
-    margin-bottom: 12px;
-    padding: 8px 10px;
-    background: #fafafa;
-    border: 1px solid #cccccc;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    font-size: 13px;
-  }
-  .auth-bar.show { display: flex; }
-  .auth-bar input { width: 220px; }
-
-  .mode-bar {
-    display: flex;
-    gap: 0;
-    margin-bottom: 14px;
-    border: 1px solid #bbbbbb;
-    width: fit-content;
-    background: #f5f5f5;
-  }
-  .mode-bar label {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 7px 14px;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    border-right: 1px solid #bbbbbb;
-    background: #f5f5f5;
-    color: #333333;
-  }
-  .mode-bar label:last-child { border-right: 0; }
-  .mode-bar label.active {
-    background: #222222;
-    color: #ffffff;
-  }
-  .mode-bar input[type="radio"] { margin: 0; }
-
-  .form-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px 16px;
-  }
-  .form-grid .full { grid-column: 1 / -1; }
-  .hidden { display: none !important; }
-  @media (max-width: 560px) {
-    .form-grid { grid-template-columns: 1fr; }
-  }
-  label.field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 13px;
-    color: #333333;
-  }
-  input[type="text"], input[type="number"], input[type="password"], select, textarea {
-    width: 100%;
-    padding: 6px 8px;
-    border: 1px solid #bbbbbb;
-    background: #ffffff;
-    color: #222222;
-    font: inherit;
-  }
-  input:focus, select:focus, textarea:focus {
-    outline: 1px solid #333333;
-    border-color: #333333;
-  }
-  textarea {
-    min-height: 150px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 12px;
-    resize: vertical;
-  }
-  .checks {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 18px;
-    padding: 6px 0 2px;
-  }
-  .checks label {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 13px;
-    cursor: pointer;
-  }
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    margin-top: 14px;
-    padding-top: 12px;
-    border-top: 1px solid #e5e5e5;
-  }
-  .win-box {
-    display: none;
-    margin-top: 12px;
-    padding: 10px 12px;
-    background: #fafafa;
-    border: 1px solid #cccccc;
-    gap: 8px;
-    flex-direction: column;
-  }
-  .win-box.show { display: flex; }
-  button {
-    padding: 7px 16px;
-    border: 1px solid #222222;
-    background: #222222;
-    color: #ffffff;
-    font: inherit;
-    font-weight: 500;
-    cursor: pointer;
-  }
-  button:hover { background: #444444; border-color: #444444; }
-  button.sec {
-    background: #f5f5f5;
-    color: #222222;
-    border: 1px solid #bbbbbb;
-  }
-  button.sec:hover { background: #e8e8e8; }
-  .msg { font-size: 13px; color: #555555; }
-  .msg.ok { color: #166534; }
-  .msg.err { color: #991b1b; }
-  .hint { font-size: 12px; color: #666666; }
-
-  details {
-    margin-top: 16px;
-    border: 1px solid #cccccc;
-    background: #fafafa;
-  }
-  summary {
     padding: 8px 12px;
-    cursor: pointer;
-    font-size: 13px;
-    font-weight: 600;
-    color: #333333;
-    background: #efefef;
-    border-bottom: 1px solid transparent;
-    user-select: none;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
   }
-  details[open] summary { border-bottom-color: #cccccc; }
-  .adv-body { padding: 12px; display: flex; flex-direction: column; gap: 14px; }
-  .adv-section { padding-top: 10px; border-top: 1px solid #e0e0e0; }
-  .adv-section:first-child { padding-top: 0; border-top: 0; }
-  .adv-title { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: #222222; }
-  .inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; background: #ffffff; }
-  th, td { text-align: left; padding: 6px 8px; border: 1px solid #dddddd; }
-  th { background: #f0f0f0; color: #333333; font-weight: 600; }
+  .bar h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .status-line { font-size: 12px; color: #333333; display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+  .layout { display: grid; grid-template-columns: 1fr 290px; gap: 10px; align-items: start; }
+  @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } }
+  .panel { background: #ffffff; border: 1px solid #cccccc; padding: 12px; margin-bottom: 10px; }
+  .panel-title { font-size: 13px; font-weight: 600; margin: 0 0 8px 0; padding-bottom: 5px; border-bottom: 1px solid #e0e0e0; }
+  table.slots { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.slots th, table.slots td { border: 1px solid #d8d8d8; padding: 4px 5px; text-align: left; }
+  table.slots th { background: #f0f0f0; font-weight: 600; color: #222222; }
+  table.slots tr.empty-row { background: #fafafa; color: #777777; }
+  table.slots select { width: 100%; padding: 3px 4px; border: 1px solid #bbbbbb; background: #ffffff; color: #111111; font: inherit; }
+  table.slots tr.empty-row select { color: #777777; background: #f8f8f8; }
+  .field { margin-bottom: 8px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: #222222; margin-bottom: 3px; }
+  .field input[type="text"], .field input[type="number"], .field input[type="password"], .field select, textarea {
+    width: 100%;
+    padding: 4px 6px;
+    border: 1px solid #bbbbbb;
+    background: #ffffff;
+    color: #111111;
+    font: inherit;
+  }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .checks { display: flex; gap: 14px; flex-wrap: wrap; margin: 8px 0; }
+  .checks label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
+  .net-box { border: 1px solid #d0d0d0; background: #f9f9f9; padding: 8px; margin: 8px 0; }
+  .net-box .sub { font-size: 11px; color: #555555; margin-bottom: 6px; }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  button, a.btn {
+    display: inline-block;
+    padding: 6px 12px;
+    border: 1px solid #888888;
+    background: #efefef;
+    color: #111111;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  button:hover, a.btn:hover { background: #e2e2e2; }
+  button.primary { background: #222222; color: #ffffff; border-color: #222222; }
+  button.primary:hover { background: #000000; }
+  .msg { font-size: 12px; margin-top: 8px; min-height: 16px; }
+  .msg.ok { color: #1b5e20; }
+  .msg.err { color: #b71c1c; }
+  .hint-box { border: 1px solid #d8d8d8; background: #fafafa; padding: 8px 10px; font-size: 12px; color: #333333; margin-top: 10px; }
+  .hint-box code { background: #eeeeee; padding: 1px 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+  .dl-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  details { background: #ffffff; border: 1px solid #cccccc; padding: 8px 12px; }
+  details summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+  .adv-body { margin-top: 10px; border-top: 1px solid #e0e0e0; padding-top: 10px; }
+  table.mini { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+  table.mini th, table.mini td { border: 1px solid #dddddd; padding: 4px 6px; text-align: left; }
+  table.mini th { background: #f0f0f0; }
+  textarea { min-height: 130px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #efefef; padding: 1px 4px; }
+  .tag-on { color: #1b5e20; font-weight: 600; }
+  .tag-off { color: #777777; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="top">
-    <h1>RA2Cloud Mock Lobby</h1>
+  <div class="bar">
+    <h1>RA2Cloud 局域网大厅</h1>
     <div class="status-line">
-      <span id="statusText" class="status-ok">连接中...</span>
-      &nbsp;|&nbsp; 队列 <strong id="stQueued">0</strong>
-      &nbsp;|&nbsp; 已完成 <strong id="stDone">0</strong>
-      &nbsp;|&nbsp; <a href="#" id="lnkRefresh" style="color:#333333">刷新</a>
+      <span>在线客户端：<strong id="stOnline">0</strong></span>
+      <span>待领任务：<strong id="stQueue">0</strong></span>
+      <span>UDP 中继：<strong id="stUdp">-</strong></span>
+      <span>已完成：<strong id="stDone">0</strong></span>
+      <button type="button" onclick="refreshState()">刷新</button>
     </div>
   </div>
 
-  <div id="authBar" class="auth-bar">
-    <span>需要 API Token：</span>
-    <input type="password" id="authToken" placeholder="输入 Token">
-    <button type="button" class="sec" id="btnSaveToken">确认</button>
-  </div>
-
-  <div class="mode-bar" role="radiogroup" aria-label="对局模式">
-    <label id="lblMode1p" class="active"><input type="radio" name="gmMode" value="1p" checked> 单人对电脑（1P vs AI）</label>
-    <label id="lblMode2p"><input type="radio" name="gmMode" value="2p"> 双人联机（iPad vs Win）</label>
-  </div>
-
-  <div class="form-grid">
-    <label class="field full">地图
-      <select id="gmMap">
-        <option value="">默认地图（游戏目录 / Fixture 中的 mp.dat）</option>
-      </select>
-    </label>
-
-    <label class="field only-1p">人数（玩家 + 电脑）
-      <select id="gmTotalPlayers">
-        <option value="2" selected>2 人（1 玩家 + 1 电脑）</option>
-        <option value="3">3 人（1 玩家 + 2 电脑）</option>
-        <option value="4">4 人（1 玩家 + 3 电脑）</option>
-        <option value="5">5 人（1 玩家 + 4 电脑）</option>
-        <option value="6">6 人（1 玩家 + 5 电脑）</option>
-        <option value="7">7 人（1 玩家 + 6 电脑）</option>
-        <option value="8">8 人（1 玩家 + 7 电脑）</option>
-      </select>
-    </label>
-
-    <label class="field only-2p hidden">电脑数量（可选 AI）
-      <select id="gm2pAiCount">
-        <option value="0" selected>0（纯 1v1：iPad vs Win）</option>
-        <option value="1">1 个电脑</option>
-        <option value="2">2 个电脑</option>
-        <option value="3">3 个电脑</option>
-        <option value="4">4 个电脑</option>
-        <option value="5">5 个电脑</option>
-        <option value="6">6 个电脑</option>
-      </select>
-    </label>
-
-    <label class="field">电脑难度
-      <select id="gmDifficulty">
-        <option value="2">简单</option>
-        <option value="1" selected>中等</option>
-        <option value="0">冷酷（最难）</option>
-      </select>
-    </label>
-
-    <label class="field"><span id="lblP1Side">国家</span>
-      <select id="gmSide">
-        <option value="0">美国</option>
-        <option value="1" selected>韩国</option>
-        <option value="2">法国</option>
-        <option value="3">德国</option>
-        <option value="4">英国</option>
-        <option value="5">利比亚</option>
-        <option value="6">伊拉克</option>
-        <option value="7">古巴</option>
-        <option value="8">苏俄</option>
-        <option value="9">尤里</option>
-      </select>
-    </label>
-
-    <label class="field"><span id="lblP1Color">颜色</span>
-      <select id="gmColor">
-        <option value="0">黄色</option>
-        <option value="1" selected>红色</option>
-        <option value="2">蓝色</option>
-        <option value="3">绿色</option>
-        <option value="4">橙色</option>
-        <option value="5">浅蓝</option>
-        <option value="6">紫色</option>
-        <option value="7">粉色</option>
-      </select>
-    </label>
-
-    <label class="field only-2p hidden">Player2（Win）国家
-      <select id="gmP2Side">
-        <option value="0">美国</option>
-        <option value="1">韩国</option>
-        <option value="2">法国</option>
-        <option value="3">德国</option>
-        <option value="4">英国</option>
-        <option value="5">利比亚</option>
-        <option value="6" selected>伊拉克</option>
-        <option value="7">古巴</option>
-        <option value="8">苏俄</option>
-        <option value="9">尤里</option>
-      </select>
-    </label>
-
-    <label class="field only-2p hidden">Player2（Win）颜色
-      <select id="gmP2Color">
-        <option value="0">黄色</option>
-        <option value="1">红色</option>
-        <option value="2">蓝色</option>
-        <option value="3">绿色</option>
-        <option value="4">橙色</option>
-        <option value="5" selected>浅蓝</option>
-        <option value="6">紫色</option>
-        <option value="7">粉色</option>
-      </select>
-    </label>
-
-    <label class="field only-2p hidden">局域网 [Tunnel] IP
-      <input type="text" id="gmTunnelIp" placeholder="请填写本机局域网 IP（如 192.168.x.x）">
-    </label>
-
-    <label class="field only-2p hidden">UDP 中继端口
-      <input type="number" id="gmTunnelPort" min="1" max="65535" value="50000">
-    </label>
-
-    <label class="field">初始部队
-      <input type="number" id="gmUnitCount" min="0" max="50" value="10">
-    </label>
-
-    <label class="field">初始金钱
-      <input type="number" id="gmCredits" min="0" max="1000000" step="1000" value="10000">
-    </label>
-
-    <label class="field">游戏速度
-      <select id="gmSpeed">
-        <option value="0">0 - 极速（不限帧）</option>
-        <option value="1" selected>1 - 最快</option>
-        <option value="2">2 - 较快</option>
-        <option value="3">3 - 正常</option>
-        <option value="4">4 - 较慢</option>
-      </select>
-    </label>
-
-    <div class="field">
-      <span style="font-size:13px;color:#333333">对局选项</span>
-      <div class="checks">
-        <label><input type="checkbox" id="gmSuperweapons" checked> 超级武器</label>
-        <label><input type="checkbox" id="gmCrates" checked> 升级工具箱</label>
+  <div class="layout">
+    <div>
+      <div class="panel">
+        <div class="panel-title">房间槽位（1 ~ 8）</div>
+        <table class="slots">
+          <thead>
+            <tr>
+              <th style="width:28px">#</th>
+              <th>玩家 / 电脑</th>
+              <th style="width:86px">国家</th>
+              <th style="width:76px">颜色</th>
+              <th style="width:68px">位置</th>
+              <th style="width:68px">队伍</th>
+            </tr>
+          </thead>
+          <tbody id="slotBody"></tbody>
+        </table>
+        <div class="hint-box">
+          <div><strong>接入方式（零改 iPad 客户端）：</strong></div>
+          <div>1. iPad 端填大厅地址 <code id="hintUrl">http://&lt;LAN_IP&gt;:16080</code>，轮询 <code>/api/launch</code> 即自动注册为在线玩家。</div>
+          <div>2. Windows 端将 <code>ra2ol_win_client.ps1</code> 放到 <code>HTRA2Game</code> 目录运行：<code id="hintPs1">powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server http://&lt;LAN_IP&gt;:16080</code></div>
+        </div>
       </div>
     </div>
-  </div>
 
-  <div class="actions">
-    <button type="button" id="btnStart">开始游戏（入队）</button>
-    <button type="button" class="sec" id="btnClearQueue">清空队列</button>
-    <span id="mainMsg" class="msg"></span>
-  </div>
+    <div>
+      <div class="panel">
+        <div class="panel-title">对局设置</div>
+        <div class="field">
+          <label for="fMap">地图</label>
+          <select id="fMap"></select>
+        </div>
+        <div class="row2">
+          <div class="field">
+            <label for="fUnits">初始部队</label>
+            <input id="fUnits" type="number" min="0" max="10" value="10">
+          </div>
+          <div class="field">
+            <label for="fCredits">初始金钱</label>
+            <input id="fCredits" type="number" min="0" max="100000" step="1000" value="10000">
+          </div>
+        </div>
+        <div class="field">
+          <label for="fSpeed">游戏速度</label>
+          <select id="fSpeed"></select>
+        </div>
+        <div class="checks">
+          <label><input id="fSw" type="checkbox" checked> 超级武器</label>
+          <label><input id="fCrates" type="checkbox" checked> 升级工具箱</label>
+        </div>
 
-  <div id="winBox" class="win-box">
-    <div class="inline">
-      <button type="button" id="btnDownloadWin">下载 Windows 份 spawn.ini</button>
-      <span id="winJobMeta" class="hint mono"></span>
+        <div class="net-box">
+          <div class="sub">联机中继（2+ 真人写入 <code>[Tunnel]</code>，禁止默认 127.0.0.1）</div>
+          <div class="row2">
+            <div class="field" style="margin-bottom:0">
+              <label for="fTunnelIp">局域网 IP</label>
+              <input id="fTunnelIp" type="text" placeholder="例如 192.168.1.10">
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <label for="fTunnelPort">UDP 中继端口</label>
+              <input id="fTunnelPort" type="number" min="1" max="65535" value="50000">
+            </div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" class="primary" onclick="startMatch()">开始游戏</button>
+          <button type="button" onclick="clearQueues()">清空队列</button>
+        </div>
+        <div id="startMsg" class="msg"></div>
+        <div id="dlList" class="dl-list"></div>
+      </div>
     </div>
-    <div class="hint">放到 Windows 的 <code>HTRA2Game</code> 目录后运行 <code>gamemd-spawn.exe -SPAWN</code>。</div>
   </div>
 
   <details id="advDetails">
-    <summary>高级设置（服务端参数 / 原始 spawn.ini / 结算记录）</summary>
+    <summary>高级设置（在线客户端、服务器路径、UDP/Token、原始 spawn.ini）</summary>
     <div class="adv-body">
-      <div class="adv-section">
-        <p class="adv-title">服务状态与 UDP 中继</p>
-        <div id="advStatus" class="hint mono">-</div>
+      <div class="panel-title">在线客户端列表</div>
+      <table class="mini">
+        <thead><tr><th>ID</th><th>名称</th><th>路由键 (target)</th><th>类型</th><th>来源 IP</th><th>状态</th></tr></thead>
+        <tbody id="clientTable"><tr><td colspan="6">暂无轮询客户端</td></tr></tbody>
+      </table>
+
+      <div class="panel-title" style="margin-top:12px">服务器参数</div>
+      <div class="row2">
+        <div class="field"><label>游戏目录 (--game-dir)</label><input id="cfgGameDir" type="text"></div>
+        <div class="field"><label>预设目录 (--fixture-dir)</label><input id="cfgFixtureDir" type="text"></div>
+      </div>
+      <div class="row2">
+        <div class="field"><label>UDP 监听地址</label><input id="cfgUdpHost" type="text"></div>
+        <div class="field"><label>UDP 中继端口（0 关闭）</label><input id="cfgUdpPort" type="number" min="0" max="65535"></div>
+      </div>
+      <div class="row2">
+        <div class="field"><label>服务端 Token（留空不变）</label><input id="cfgToken" type="password" placeholder="设置新 Token"></div>
+        <div class="field"><label>请求 Bearer Token（本页）</label><input id="uiBearer" type="password" placeholder="若服务端已设 Token"></div>
+      </div>
+      <div class="actions" style="margin-top:4px">
+        <button type="button" onclick="saveConfig()">保存服务器设置</button>
+        <button type="button" onclick="clearToken()">清除 Token</button>
+        <span id="cfgMsg" class="msg" style="margin:0"></span>
       </div>
 
-      <div class="adv-section">
-        <p class="adv-title">服务端底层参数（默认自动即可）</p>
-        <div class="form-grid">
-          <label class="field">游戏目录 (--game-dir)
-            <input type="text" id="cfgGameDir">
-          </label>
-          <label class="field">Fixture 目录 (--fixture-dir)
-            <input type="text" id="cfgFixtureDir">
-          </label>
-          <label class="field">默认地图路径 (--map)
-            <input type="text" id="cfgMap" placeholder="留空自动使用 mp.dat">
-          </label>
-          <label class="field">默认 spawn.ini (--spawn-ini)
-            <input type="text" id="cfgSpawnIni" placeholder="留空使用默认 fixture">
-          </label>
-          <label class="field">UDP 监听地址 (--udp-host)
-            <input type="text" id="cfgUdpHost" placeholder="127.0.0.1 或 0.0.0.0">
-          </label>
-          <label class="field">UDP 端口 (--udp-port，0=关闭)
-            <input type="number" id="cfgUdpPort" min="0" max="65535">
-          </label>
-          <label class="field">API Token (--token，留空不变)
-            <input type="password" id="cfgNewToken" placeholder="留空保持当前设置">
-          </label>
-          <div class="field" style="justify-content:flex-end">
-            <label style="display:inline-flex;align-items:center;gap:6px;padding-top:18px;font-size:13px">
-              <input type="checkbox" id="cfgClearToken"> 清空 Token（免鉴权）
-            </label>
-          </div>
-        </div>
-        <div class="inline" style="margin-top:10px">
-          <button type="button" class="sec" id="btnSaveCfg">保存服务端参数</button>
-          <span id="cfgMsg" class="msg"></span>
-        </div>
+      <div class="panel-title" style="margin-top:12px">手动原始 spawn.ini 入队</div>
+      <div class="row2">
+        <div class="field"><label>加载预设</label><select id="presetSelect" onchange="loadPreset()"></select></div>
+        <div class="field"><label>目标 target（留空进公共队列）</label><input id="rawTarget" type="text" placeholder="例如 ipad@192.168.1.20 或 win-PC"></div>
+      </div>
+      <textarea id="rawIni" placeholder="[Settings]&#10;..."></textarea>
+      <div class="actions" style="margin-top:6px">
+        <button type="button" onclick="enqueueRaw()">原始 INI 入队</button>
+        <span id="rawMsg" class="msg" style="margin:0"></span>
       </div>
 
-      <div class="adv-section">
-        <p class="adv-title">定向投递与原始 spawn.ini</p>
-        <div class="form-grid">
-          <label class="field">定向目标 target（可选）
-            <input type="text" id="enqTarget" placeholder="留空进入 FIFO 队列">
-          </label>
-          <label class="field">启动命令 cmd
-            <input type="text" id="enqCmd" value="gamemd-spawn.exe -SPAWN">
-          </label>
-          <label class="field full">从预设载入原始 spawn.ini
-            <div class="inline">
-              <select id="selPresetLoad" style="flex:1"><option value="">-- 选择预设文件 --</option></select>
-              <button type="button" class="sec" id="btnLoadPreset">载入</button>
-            </div>
-          </label>
-          <label class="field full">自定义原始 spawn.ini（仅点“按原始文本入队”时生效）
-            <textarea id="enqSpawnIni" placeholder="留空使用服务端默认 spawn.ini"></textarea>
-          </label>
-        </div>
-        <div class="inline" style="margin-top:8px">
-          <button type="button" class="sec" id="btnEnqueueRaw">按原始文本入队</button>
-          <span id="rawMsg" class="msg"></span>
-        </div>
-      </div>
-
-      <div class="adv-section">
-        <div class="inline" style="justify-content:space-between;margin-bottom:6px">
-          <p class="adv-title" style="margin:0">结算记录 (/api/results)</p>
-          <button type="button" class="sec" id="btnClearResults">清空记录</button>
-        </div>
-        <div style="overflow-x:auto">
-          <table>
-            <thead>
-              <tr><th>job_id</th><th>状态</th><th>rc</th><th>stats_len</th><th>stats_field</th><th>reason</th></tr>
-            </thead>
-            <tbody id="resultsBody">
-              <tr><td colspan="6" style="color:#666666">暂无记录</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <div class="panel-title" style="margin-top:12px">最近完成记录（/api/done）</div>
+      <table class="mini">
+        <thead><tr><th>Job ID</th><th>RC</th><th>stats.dmp</th><th>结果</th></tr></thead>
+        <tbody id="doneTable"><tr><td colspan="4">暂无记录</td></tr></tbody>
+      </table>
     </div>
   </details>
 </div>
 
 <script>
-const $ = id => document.getElementById(id);
-let configDirty = false;
-let tunnelEdited = false;
-let lastWinIni = "";
+const $ = (id) => document.getElementById(id);
+let initialized = false;
+let latestClients = [];
 
-function getToken() { return sessionStorage.getItem("ra2_mock_token") || ""; }
-function setToken(v) { sessionStorage.setItem("ra2_mock_token", v); }
-function currentMode() {
-  const el = document.querySelector('input[name="gmMode"]:checked');
-  return el ? el.value : "1p";
+const SIDES = [
+  [0,"随机"],[1,"美国"],[2,"韩国"],[3,"法国"],[4,"德国"],[5,"英国"],
+  [6,"利比亚"],[7,"伊拉克"],[8,"苏俄"],[9,"古巴"],[10,"尤里"]
+];
+const COLORS = [
+  [0,"黄色"],[1,"红色"],[2,"蓝色"],[3,"绿色"],[4,"橙色"],[5,"天蓝"],[6,"紫色"],[7,"粉色"]
+];
+const DIFFS = [[2,"简单电脑 (2)"],[1,"中等电脑 (1)"],[0,"冷酷电脑 (0)"]];
+const SPEEDS = [
+  [2,"2 - 标准 (31fps)"],[1,"1 - 极快 (62fps)"],[3,"3 - 偏慢 (21fps)"],[4,"4 - 慢速 (16fps)"],[0,"0 - 不限帧 (_fast)"]
+];
+const SLOT_DEFAULTS = [
+  { role: "client:__default__", side: 1, color: 1, pos: "", team: 0 },
+  { role: "ai:1",               side: 8, color: 2, pos: "", team: 0 },
+  { role: "empty",              side: 2, color: 0, pos: "", team: 0 },
+  { role: "empty",              side: 3, color: 3, pos: "", team: 0 },
+  { role: "empty",              side: 4, color: 4, pos: "", team: 0 },
+  { role: "empty",              side: 5, color: 5, pos: "", team: 0 },
+  { role: "empty",              side: 6, color: 6, pos: "", team: 0 },
+  { role: "empty",              side: 7, color: 7, pos: "", team: 0 },
+];
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const tok = $("uiBearer").value.trim();
+  if (tok) h["Authorization"] = "Bearer " + tok;
+  return h;
 }
 
-function syncModeUI() {
-  const m = currentMode();
-  $("lblMode1p").classList.toggle("active", m === "1p");
-  $("lblMode2p").classList.toggle("active", m === "2p");
-  for (const el of document.querySelectorAll(".only-1p")) el.classList.toggle("hidden", m !== "1p");
-  for (const el of document.querySelectorAll(".only-2p")) el.classList.toggle("hidden", m !== "2p");
-  $("lblP1Side").textContent = m === "2p" ? "Player1（iPad）国家" : "国家";
-  $("lblP1Color").textContent = m === "2p" ? "Player1（iPad）颜色" : "颜色";
-  if (m !== "2p") $("winBox").classList.remove("show");
-}
-
-async function api(path, opts = {}) {
-  const headers = Object.assign({}, opts.headers || {});
-  const tok = getToken();
-  if (tok) headers["Authorization"] = "Bearer " + tok;
-  const res = await fetch(path, Object.assign({}, opts, { headers }));
+async function api(path, method, body) {
+  const opts = { method: method || "GET", headers: authHeaders() };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const text = await resp.text();
   let data = null;
-  try { data = await res.json(); } catch (_) {}
-  return { status: res.status, ok: res.ok, data };
+  try { data = JSON.parse(text); } catch (_) { data = { raw: text }; }
+  if (!resp.ok) throw new Error((data && (data.detail || data.error)) || ("HTTP " + resp.status));
+  return data;
 }
 
-function setMsg(el, text, cls) {
-  el.textContent = text || "";
-  el.className = "msg" + (cls ? " " + cls : "");
+function setMsg(id, text, isErr) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = "msg " + (isErr ? "err" : "ok");
 }
 
-function fillSelect(sel, items, placeholder, keepVal) {
-  const prev = keepVal !== undefined ? keepVal : sel.value;
+function fillSelect(sel, items, keepValue) {
+  const prev = keepValue ? sel.value : null;
   sel.innerHTML = "";
-  const o0 = document.createElement("option");
-  o0.value = "";
-  o0.textContent = placeholder;
-  sel.appendChild(o0);
-  for (const it of items || []) {
+  for (const [val, label] of items) {
     const o = document.createElement("option");
-    o.value = it.path;
-    o.textContent = it.label;
+    o.value = String(val);
+    o.textContent = label;
     sel.appendChild(o);
   }
-  if (prev) sel.value = prev;
-}
-
-function renderState(s) {
-  const c = s.config;
-  const h = s.health;
-  $("statusText").textContent = c.has_token ? "运行中（已鉴权）" : "运行中";
-  $("statusText").className = "status-ok";
-
-  const tEntries = Object.entries(h.queued_targeted || {});
-  const totalQ = (h.queued_jobs || 0) + tEntries.reduce((a, [, v]) => a + v, 0);
-  $("stQueued").textContent = String(totalQ);
-  $("stDone").textContent = String(h.completed_jobs || 0);
-
-  const clients = h.udp_clients || [];
-  $("advStatus").textContent =
-    `HTTP http://${c.host}:${c.http_port} | ` +
-    `UDP ${c.udp_running ? c.udp_host + ":" + c.udp_port : "关闭"} | ` +
-    `包(收/转/队/丢)=${h.udp_packets_received}/${h.udp_packets_forwarded}/${h.udp_packets_queued_initially}/${h.udp_packets_dropped} | ` +
-    `客户端=${clients.length}` +
-    (tEntries.length ? ` | 定向=${tEntries.map(([k, v]) => k + ":" + v).join(",")}` : "");
-
-  fillSelect($("gmMap"), s.maps, "默认地图（游戏目录 / Fixture 中的 mp.dat）", $("gmMap").value || c.map_name || "");
-  fillSelect($("selPresetLoad"), s.presets, "-- 选择预设文件 --");
-
-  if (!tunnelEdited) {
-    if (!$("gmTunnelIp").value && c.detected_lan_ip) $("gmTunnelIp").value = c.detected_lan_ip;
-    if (c.udp_port > 0) $("gmTunnelPort").value = String(c.udp_port);
-  }
-
-  if (!configDirty) {
-    $("cfgGameDir").value = c.game_dir || "";
-    $("cfgFixtureDir").value = c.fixture_dir || "";
-    $("cfgMap").value = c.map_name || "";
-    $("cfgSpawnIni").value = c.spawn_ini || "";
-    $("cfgUdpHost").value = c.udp_host || "";
-    $("cfgUdpPort").value = String(c.udp_port ?? 0);
-  }
-
-  const tbody = $("resultsBody");
-  const rows = Object.entries(s.results || {});
-  if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="6" style="color:#666666">暂无记录</td></tr>';
-  } else {
-    tbody.innerHTML = "";
-    for (const [jid, r] of rows.reverse()) {
-      const tr = document.createElement("tr");
-      tr.innerHTML = '<td class="mono"></td><td></td><td class="mono"></td><td class="mono"></td><td class="mono"></td><td></td>';
-      tr.cells[0].textContent = jid;
-      tr.cells[1].textContent = r.ok ? "PASS" : "FAIL";
-      tr.cells[1].className = r.ok ? "status-ok" : "status-err";
-      tr.cells[2].textContent = String(r.rc ?? "");
-      tr.cells[3].textContent = String(r.stats_len ?? 0);
-      tr.cells[4].textContent = r.stats_field || "-";
-      tr.cells[5].textContent = r.reason || "-";
-      tbody.appendChild(tr);
-    }
+  if (prev !== null && Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
   }
 }
 
-async function refresh() {
-  try {
-    const r = await api("/api/ui/state");
-    if (r.status === 401) {
-      $("statusText").textContent = "需要 Token";
-      $("statusText").className = "status-err";
-      $("authBar").classList.add("show");
-      return;
-    }
-    if (!r.ok || !r.data) {
-      $("statusText").textContent = "异常 HTTP " + r.status;
-      $("statusText").className = "status-err";
-      return;
-    }
-    renderState(r.data);
-  } catch (_) {
-    $("statusText").textContent = "连接断开";
-    $("statusText").className = "status-err";
+function buildRoleOptions(sel, clients, keepValue) {
+  const prev = keepValue ? sel.value : null;
+  sel.innerHTML = "";
+  const oEmpty = document.createElement("option");
+  oEmpty.value = "empty";
+  oEmpty.textContent = "空";
+  sel.appendChild(oEmpty);
+
+  const gClients = document.createElement("optgroup");
+  gClients.label = "真人 / 在线客户端";
+  for (const c of clients) {
+    if (!c.online && prev !== "client:" + c.client_id) continue;
+    const o = document.createElement("option");
+    o.value = "client:" + c.client_id;
+    o.textContent = `${c.player_id} · ${c.name}${c.online ? "" : " (离线)"}`;
+    gClients.appendChild(o);
+  }
+  const oDef = document.createElement("option");
+  oDef.value = "client:__default__";
+  oDef.textContent = "默认真人（公共队列）";
+  gClients.appendChild(oDef);
+  sel.appendChild(gClients);
+
+  const gAi = document.createElement("optgroup");
+  gAi.label = "电脑 AI";
+  for (const [dval, dlabel] of DIFFS) {
+    const o = document.createElement("option");
+    o.value = "ai:" + dval;
+    o.textContent = dlabel;
+    gAi.appendChild(o);
+  }
+  sel.appendChild(gAi);
+
+  if (prev !== null && Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
   }
 }
 
-for (const el of document.querySelectorAll('input[name="gmMode"]')) {
-  el.addEventListener("change", syncModeUI);
-}
-for (const id of ["gmTunnelIp", "gmTunnelPort"]) {
-  $(id).addEventListener("input", () => { tunnelEdited = true; });
-}
-for (const id of ["cfgGameDir", "cfgFixtureDir", "cfgMap", "cfgSpawnIni", "cfgUdpHost", "cfgUdpPort", "cfgNewToken", "cfgClearToken"]) {
-  $(id).addEventListener("input", () => { configDirty = true; });
-}
+function initSlots(clients) {
+  const tbody = $("slotBody");
+  tbody.innerHTML = "";
+  const posOpts = [["", "随机"], ...Array.from({length: 8}, (_, i) => [String(i), "位置 " + (i + 1)])];
+  const teamOpts = [[0, "无"], [1, "A 队"], [2, "B 队"], [3, "C 队"], [4, "D 队"]];
 
-$("lnkRefresh").addEventListener("click", e => { e.preventDefault(); configDirty = false; refresh(); });
-$("btnSaveToken").addEventListener("click", () => {
-  setToken($("authToken").value.trim());
-  $("authBar").classList.remove("show");
-  refresh();
-});
+  for (let i = 0; i < 8; i++) {
+    const def = SLOT_DEFAULTS[i];
+    const tr = document.createElement("tr");
+    tr.id = "slotRow_" + i;
 
-$("btnStart").addEventListener("click", async () => {
-  const mode = currentMode();
-  setMsg($("mainMsg"), "正在生成开局并入队...");
-  const payload = {
-    mode,
-    map_name: $("gmMap").value,
-    difficulty: Number($("gmDifficulty").value),
-    side: Number($("gmSide").value),
-    color: Number($("gmColor").value),
-    unit_count: Number($("gmUnitCount").value || 0),
-    credits: Number($("gmCredits").value || 10000),
-    game_speed: Number($("gmSpeed").value),
-    superweapons: $("gmSuperweapons").checked,
-    crates: $("gmCrates").checked,
-    target: $("enqTarget").value.trim(),
-    cmd: $("enqCmd").value.trim(),
-  };
-  if (mode === "1p") {
-    payload.total_players = Number($("gmTotalPlayers").value || 2);
-  } else {
-    payload.ai_players = Number($("gm2pAiCount").value || 0);
-    payload.p2_side = Number($("gmP2Side").value);
-    payload.p2_color = Number($("gmP2Color").value);
-    payload.tunnel_ip = $("gmTunnelIp").value.trim();
-    payload.tunnel_port = Number($("gmTunnelPort").value || 0);
-  }
-  const r = await api("/api/ui/start", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (r.ok && r.data) {
-    if (r.data.spawn_ini) $("enqSpawnIni").value = r.data.spawn_ini;
-    if (mode === "2p" && r.data.win_spawn_ini) {
-      lastWinIni = r.data.win_spawn_ini;
-      $("winJobMeta").textContent = `job_id=${r.data.job_id}（iPad 份已入队，Seed=${r.data.seed}）`;
-      $("winBox").classList.add("show");
-      setMsg($("mainMsg"), `iPad 份已入队：${r.data.job_id}，请下载 Windows 份`, "ok");
+    const tdIdx = document.createElement("td");
+    tdIdx.textContent = String(i + 1);
+    tr.appendChild(tdIdx);
+
+    const tdRole = document.createElement("td");
+    const sRole = document.createElement("select");
+    sRole.id = "slotRole_" + i;
+    buildRoleOptions(sRole, clients, false);
+    if (i === 0 && clients.some(c => c.online)) {
+      sRole.value = "client:" + clients.find(c => c.online).client_id;
     } else {
-      $("winBox").classList.remove("show");
-      setMsg($("mainMsg"), `已入队：${r.data.job_id}` + (r.data.target ? `（target=${r.data.target}）` : ""), "ok");
+      sRole.value = def.role;
     }
-    refresh();
-  } else {
-    setMsg($("mainMsg"), (r.data && (r.data.detail || r.data.error)) || ("入队失败 HTTP " + r.status), "err");
+    sRole.onchange = () => updateRowStyle(i);
+    tdRole.appendChild(sRole);
+    tr.appendChild(tdRole);
+
+    const tdSide = document.createElement("td");
+    const sSide = document.createElement("select");
+    sSide.id = "slotSide_" + i;
+    fillSelect(sSide, SIDES, false);
+    sSide.value = String(def.side);
+    tdSide.appendChild(sSide);
+    tr.appendChild(tdSide);
+
+    const tdColor = document.createElement("td");
+    const sColor = document.createElement("select");
+    sColor.id = "slotColor_" + i;
+    fillSelect(sColor, COLORS, false);
+    sColor.value = String(def.color);
+    tdColor.appendChild(sColor);
+    tr.appendChild(tdColor);
+
+    const tdPos = document.createElement("td");
+    const sPos = document.createElement("select");
+    sPos.id = "slotPos_" + i;
+    fillSelect(sPos, posOpts, false);
+    sPos.value = def.pos;
+    tdPos.appendChild(sPos);
+    tr.appendChild(tdPos);
+
+    const tdTeam = document.createElement("td");
+    const sTeam = document.createElement("select");
+    sTeam.id = "slotTeam_" + i;
+    fillSelect(sTeam, teamOpts, false);
+    sTeam.value = String(def.team);
+    tdTeam.appendChild(sTeam);
+    tr.appendChild(tdTeam);
+
+    tbody.appendChild(tr);
+    updateRowStyle(i);
   }
-});
+}
 
-$("btnDownloadWin").addEventListener("click", () => {
-  if (!lastWinIni) return;
-  const blob = new Blob([lastWinIni], { type: "text/plain;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "spawn.ini";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
+function updateRowStyle(i) {
+  const tr = $("slotRow_" + i);
+  const role = $("slotRole_" + i).value;
+  const isEmpty = role === "empty";
+  tr.className = isEmpty ? "empty-row" : "";
+  for (const k of ["slotSide_", "slotColor_", "slotPos_", "slotTeam_"]) {
+    $(k + i).disabled = isEmpty;
+  }
+}
 
-$("btnClearQueue").addEventListener("click", async () => {
-  const r = await api("/api/ui/clear", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ queues: true }),
-  });
-  setMsg($("mainMsg"), r.ok ? "队列已清空" : "清空失败", r.ok ? "ok" : "err");
-  refresh();
-});
-
-$("btnSaveCfg").addEventListener("click", async () => {
-  setMsg($("cfgMsg"), "保存中...");
-  const payload = {
-    game_dir: $("cfgGameDir").value.trim(),
-    fixture_dir: $("cfgFixtureDir").value.trim(),
-    map_name: $("cfgMap").value.trim(),
-    spawn_ini: $("cfgSpawnIni").value.trim(),
-    udp_host: $("cfgUdpHost").value.trim(),
-    udp_port: Number($("cfgUdpPort").value || 0),
-  };
-  const newTok = $("cfgNewToken").value;
-  if ($("cfgClearToken").checked) payload.token = "";
-  else if (newTok) payload.token = newTok;
-
-  const r = await api("/api/ui/config", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (r.ok) {
-    if ("token" in payload) {
-      setToken(payload.token);
-      $("authToken").value = payload.token;
-      $("cfgNewToken").value = "";
-      $("cfgClearToken").checked = false;
+function collectSlots() {
+  const out = [];
+  for (let i = 0; i < 8; i++) {
+    const role = $("slotRole_" + i).value;
+    if (role === "empty") continue;
+    const base = {
+      slot: i + 1,
+      side: parseInt($("slotSide_" + i).value, 10),
+      color: parseInt($("slotColor_" + i).value, 10),
+      pos: $("slotPos_" + i).value,
+      team: parseInt($("slotTeam_" + i).value, 10),
+    };
+    if (role.startsWith("client:")) {
+      const cid = role.slice(7);
+      const found = latestClients.find(c => c.client_id === cid);
+      out.push(Object.assign(base, {
+        kind: "human",
+        client_id: cid,
+        name: found ? found.name : `Player${i + 1}`,
+      }));
+    } else if (role.startsWith("ai:")) {
+      out.push(Object.assign(base, {
+        kind: "ai",
+        difficulty: parseInt(role.slice(3), 10),
+      }));
     }
-    configDirty = false;
-    setMsg($("cfgMsg"), "服务端参数已生效", "ok");
-    refresh();
-  } else {
-    setMsg($("cfgMsg"), (r.data && (r.data.detail || r.data.error)) || ("保存失败 HTTP " + r.status), "err");
   }
-});
+  return out;
+}
 
-$("btnLoadPreset").addEventListener("click", async () => {
-  const p = $("selPresetLoad").value;
+function renderState(st) {
+  latestClients = st.clients || [];
+  const onlineCount = latestClients.filter(c => c.online).length;
+  const qTotal = st.health.queued_jobs + Object.values(st.health.queued_targeted || {}).reduce((a, b) => a + b, 0);
+  $("stOnline").textContent = String(onlineCount);
+  $("stQueue").textContent = String(qTotal);
+  $("stUdp").textContent = st.config.udp_running ? (":" + st.config.udp_port) : "关闭";
+  $("stDone").textContent = String(st.health.completed_jobs || 0);
+
+  const lanIp = st.config.detected_lan_ip || "<LAN_IP>";
+  const srvUrl = `http://${lanIp}:${st.config.http_port}`;
+  $("hintUrl").textContent = srvUrl;
+  $("hintPs1").textContent = `powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server ${srvUrl}`;
+
+  if (!initialized) {
+    fillSelect($("fSpeed"), SPEEDS, false);
+    $("fSpeed").value = "2";
+    initSlots(latestClients);
+    if (st.config.detected_lan_ip && !$("fTunnelIp").value.trim()) {
+      $("fTunnelIp").value = st.config.detected_lan_ip;
+    }
+    if (st.config.udp_port) $("fTunnelPort").value = String(st.config.udp_port);
+    $("cfgGameDir").value = st.config.game_dir || "";
+    $("cfgFixtureDir").value = st.config.fixture_dir || "";
+    $("cfgUdpHost").value = st.config.udp_host || "";
+    $("cfgUdpPort").value = String(st.config.udp_port || 0);
+    initialized = true;
+  } else {
+    for (let i = 0; i < 8; i++) {
+      buildRoleOptions($("slotRole_" + i), latestClients, true);
+    }
+  }
+
+  const maps = st.maps || [];
+  const mapItems = maps.length ? maps.map(m => [m.path || m.name || m, m.label || m.name || m]) : [["", "mp.dat (默认)"]];
+  fillSelect($("fMap"), mapItems, true);
+
+  const presets = st.presets || [];
+  const presetItems = [["", "选择预设..."]].concat(presets.map(p => [p.path, p.name]));
+  fillSelect($("presetSelect"), presetItems, true);
+
+  const ct = $("clientTable");
+  if (!latestClients.length) {
+    ct.innerHTML = '<tr><td colspan="6">暂无轮询客户端</td></tr>';
+  } else {
+    ct.innerHTML = "";
+    for (const c of latestClients) {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        `<td class="mono">${c.player_id}</td>` +
+        `<td>${c.name}</td>` +
+        `<td class="mono">${c.client_id}</td>` +
+        `<td>${c.kind}</td>` +
+        `<td class="mono">${c.ip}</td>` +
+        `<td class="${c.online ? "tag-on" : "tag-off"}">${c.online ? "在线" : ("离线 " + c.last_seen_ago + "s")}</td>`;
+      ct.appendChild(tr);
+    }
+  }
+
+  const dt = $("doneTable");
+  const resEntries = Object.entries(st.results || {});
+  if (!resEntries.length) {
+    dt.innerHTML = '<tr><td colspan="4">暂无记录</td></tr>';
+  } else {
+    dt.innerHTML = "";
+    for (const [jid, r] of resEntries.slice(-20).reverse()) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="mono">${jid}</td><td>${r.rc}</td><td>${r.stats_len} B</td><td>${r.ok ? "OK" : (r.reason || "FAIL")}</td>`;
+      dt.appendChild(tr);
+    }
+  }
+}
+
+async function refreshState() {
+  try {
+    const st = await api("/api/ui/state");
+    renderState(st);
+  } catch (e) {
+    setMsg("startMsg", "读取状态失败: " + e.message, true);
+  }
+}
+
+async function startMatch() {
+  try {
+    const payload = {
+      slots: collectSlots(),
+      map_name: $("fMap").value,
+      unit_count: parseInt($("fUnits").value, 10),
+      credits: parseInt($("fCredits").value, 10),
+      game_speed: parseInt($("fSpeed").value, 10),
+      superweapons: $("fSw").checked,
+      crates: $("fCrates").checked,
+      tunnel_ip: $("fTunnelIp").value.trim(),
+      tunnel_port: parseInt($("fTunnelPort").value || "50000", 10),
+    };
+    const res = await api("/api/ui/start", "POST", payload);
+    const summary = res.jobs.map(j => `${j.name} -> ${j.target || "公共队列"} (${j.job_id})`).join("；");
+    setMsg("startMsg", `已入队 ${res.jobs.length} 份任务（Seed=${res.seed}）：${summary}`, false);
+    const dl = $("dlList");
+    dl.innerHTML = "";
+    for (const j of res.jobs) {
+      const a = document.createElement("a");
+      a.className = "btn";
+      a.href = j.download_url;
+      a.download = "spawn.ini";
+      a.textContent = `下载 ${j.name} 的 spawn.ini (Port ${j.port})`;
+      dl.appendChild(a);
+    }
+    await refreshState();
+  } catch (e) {
+    setMsg("startMsg", "启动失败: " + e.message, true);
+  }
+}
+
+async function clearQueues() {
+  try {
+    await api("/api/ui/clear", "POST", { queues: true });
+    setMsg("startMsg", "队列已清空", false);
+    await refreshState();
+  } catch (e) {
+    setMsg("startMsg", "清空失败: " + e.message, true);
+  }
+}
+
+async function saveConfig() {
+  try {
+    const body = {
+      game_dir: $("cfgGameDir").value.trim(),
+      fixture_dir: $("cfgFixtureDir").value.trim(),
+      udp_host: $("cfgUdpHost").value.trim(),
+      udp_port: parseInt($("cfgUdpPort").value || "0", 10),
+    };
+    const nt = $("cfgToken").value;
+    if (nt) body.token = nt;
+    const st = await api("/api/ui/config", "POST", body);
+    if (nt) { $("uiBearer").value = nt; $("cfgToken").value = ""; }
+    renderState(st);
+    setMsg("cfgMsg", "设置已生效", false);
+  } catch (e) {
+    setMsg("cfgMsg", "保存失败: " + e.message, true);
+  }
+}
+
+async function clearToken() {
+  try {
+    const st = await api("/api/ui/config", "POST", { token: "" });
+    $("uiBearer").value = "";
+    $("cfgToken").value = "";
+    renderState(st);
+    setMsg("cfgMsg", "Token 已清除", false);
+  } catch (e) {
+    setMsg("cfgMsg", "清除失败: " + e.message, true);
+  }
+}
+
+async function loadPreset() {
+  const p = $("presetSelect").value;
   if (!p) return;
-  const r = await api("/api/ui/preset?path=" + encodeURIComponent(p));
-  if (r.ok && r.data) {
-    $("enqSpawnIni").value = r.data.content || "";
-    setMsg($("rawMsg"), "已载入预设", "ok");
-  } else {
-    setMsg($("rawMsg"), (r.data && r.data.error) || "载入失败", "err");
+  try {
+    const res = await api("/api/ui/preset?path=" + encodeURIComponent(p));
+    $("rawIni").value = res.content;
+    setMsg("rawMsg", "已加载预设", false);
+  } catch (e) {
+    setMsg("rawMsg", "加载失败: " + e.message, true);
   }
-});
+}
 
-$("btnEnqueueRaw").addEventListener("click", async () => {
-  setMsg($("rawMsg"), "入队中...");
-  const payload = {};
-  const target = $("enqTarget").value.trim();
-  const cmd = $("enqCmd").value.trim();
-  const ini = $("enqSpawnIni").value;
-  if (target) payload.target = target;
-  if (cmd) payload.cmd = cmd;
-  if (ini.trim()) payload.spawn_ini = ini;
-  const r = await api("/api/enqueue", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (r.ok && r.data) {
-    setMsg($("rawMsg"), `已按原始文本入队：${r.data.job_id}`, "ok");
-    refresh();
-  } else {
-    setMsg($("rawMsg"), (r.data && (r.data.detail || r.data.error)) || ("入队失败 HTTP " + r.status), "err");
+async function enqueueRaw() {
+  try {
+    const body = { spawn_ini: $("rawIni").value, map_name: $("fMap").value };
+    const t = $("rawTarget").value.trim();
+    if (t) body.target = t;
+    const res = await api("/api/enqueue", "POST", body);
+    setMsg("rawMsg", "已入队: " + res.job_id, false);
+    await refreshState();
+  } catch (e) {
+    setMsg("rawMsg", "入队失败: " + e.message, true);
   }
-});
+}
 
-$("btnClearResults").addEventListener("click", async () => {
-  await api("/api/ui/clear", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ results: true }),
-  });
-  refresh();
-});
-
-$("authToken").value = getToken();
-syncModeUI();
-refresh();
-setInterval(refresh, 3000);
+refreshState();
+setInterval(refreshState, 2000);
 </script>
 </body>
 </html>
@@ -1289,6 +1152,205 @@ def _discover_maps(fixture_dir: str, game_dir: str):
     return out[:200]
 
 
+
+ALLY_KEYS = (
+    "HouseAllyOne",
+    "HouseAllyTwo",
+    "HouseAllyThree",
+    "HouseAllyFour",
+    "HouseAllyFive",
+    "HouseAllySix",
+    "HouseAllySeven",
+)
+BASE_PORT = 28581
+CLIENT_ONLINE_TTL = 35.0
+
+
+def _sanitize_player_name(name, fallback):
+    s = re.sub(r"[\r\n=;\[\]]+", "", str(name or "")).strip()
+    return (s or fallback)[:24]
+
+
+def build_room_spawn_inis(spec: dict):
+    """Build CnCNet / HTPlatform spawn.ini text for every human player in the 8-slot room."""
+    slots = spec.get("slots")
+    if not isinstance(slots, list) or not slots:
+        raise ValueError("slots must be a non-empty list")
+
+    humans, ais = [], []
+    seen_clients = set()
+    for s in slots:
+        if not isinstance(s, dict):
+            continue
+        kind = str(s.get("kind") or "").strip().lower()
+        if kind == "human":
+            cid = str(s.get("client_id") or "__default__").strip()
+            if cid and cid != "__default__":
+                if cid in seen_clients:
+                    raise ValueError(f"客户端 {cid} 不能重复占用多个槽位")
+                seen_clients.add(cid)
+            humans.append(s)
+        elif kind == "ai":
+            ais.append(s)
+
+    n_humans = len(humans)
+    n_ais = len(ais)
+    if n_humans < 1:
+        raise ValueError("至少需要 1 个真人玩家槽位")
+    if n_humans + n_ais > 8:
+        raise ValueError("房间总人数（真人 + 电脑）不能超过 8")
+
+    tunnel_ip = str(spec.get("tunnel_ip") or "").strip()
+    tunnel_port = int(spec.get("tunnel_port", 50000))
+    if n_humans >= 2:
+        if not tunnel_ip:
+            raise ValueError("多人联机必须填写局域网 [Tunnel] IP")
+        if tunnel_port < 1 or tunnel_port > 65535:
+            raise ValueError("UDP 中继端口必须在 1-65535 之间")
+
+    seed = int(spec["seed"]) if spec.get("seed") is not None else random.randint(10000, 999999)
+    game_id = int(spec["game_id"]) if spec.get("game_id") is not None else random.randint(10000000, 99999999)
+    unit_count = max(0, min(10, int(spec.get("unit_count", 10))))
+    credits = max(0, min(100000, int(spec.get("credits", 10000))))
+    game_speed = max(0, min(6, int(spec.get("game_speed", 2))))
+    sw = "True" if bool(spec.get("superweapons", True)) else "False"
+    cr = "True" if bool(spec.get("crates", True)) else "False"
+
+    norm_humans = []
+    for idx, h in enumerate(humans):
+        pos_raw = h.get("pos", "")
+        pos_val = "" if pos_raw in (None, "", -1, "random") else str(int(pos_raw))
+        norm_humans.append({
+            "client_id": str(h.get("client_id") or "__default__").strip(),
+            "name": _sanitize_player_name(h.get("name"), f"Player{idx + 1}"),
+            "side": int(h.get("side", 1)),
+            "color": int(h.get("color", idx % 8)),
+            "pos": pos_val,
+            "team": int(h.get("team", 0) or 0),
+            "port": BASE_PORT + idx,
+        })
+
+    norm_ais = []
+    for idx, a in enumerate(ais):
+        pos_raw = a.get("pos", "")
+        pos_val = "" if pos_raw in (None, "", -1, "random") else str(int(pos_raw))
+        norm_ais.append({
+            "difficulty": max(0, min(2, int(a.get("difficulty", 1)))),
+            "side": int(a.get("side", 0)),
+            "color": int(a.get("color", (n_humans + idx) % 8)),
+            "pos": pos_val,
+            "team": int(a.get("team", 0) or 0),
+        })
+
+    entries = []
+    for my_idx, me in enumerate(norm_humans):
+        others = [h for j, h in enumerate(norm_humans) if j != my_idx]
+        ordered_houses = [me] + others + norm_ais
+
+        lines = [
+            "[Settings]",
+            f"Name={me['name']}",
+            "Scenario=mp.dat",
+            f"PlayerCount={n_humans}",
+            f"Side={me['side']}",
+            "IsSpectator=False",
+            f"Color={me['color']}",
+            f"AIPlayers={n_ais}",
+            f"Seed={seed}",
+            "Ra2Mode=False",
+            "ShortGame=False",
+            f"Crates={cr}",
+            "BuildOffAlly=True",
+            f"Superweapons={sw}",
+            "MCVRedeploy=True",
+            "MultiEngineer=False",
+            "BridgeDestroy=True",
+            "AlliesAllowed=True",
+            f"Credits={credits}",
+            f"UnitCount={unit_count}",
+            f"GameSpeed={game_speed}",
+            "GameMode=1",
+            "Bases=Yes",
+            "FogOfWar=No",
+            "SidebarHack=Yes",
+            "AttackNeutralUnits=Yes",
+            "ConnTimeout=600",
+            "ReconnectTimeout=400",
+            "disable_reconn=True",
+            "clicks=10",
+            "quick_match=False",
+            "fix_bug=False",
+            "AST=False",
+            f"GameID={game_id}",
+            "UU=63443",
+            "block_t=false",
+            "sss=True",
+            "ss=True",
+            "Protocol=1",
+            "DisableChat=False",
+            f"Port={me['port']}",
+            "game_version=0",
+            "ally_repair=false",
+        ]
+
+        for oidx, oh in enumerate(others, start=1):
+            lines += [
+                "",
+                f"[Other{oidx}]",
+                f"Name={oh['name']}",
+                f"Side={oh['side']}",
+                "IsSpectator=False",
+                f"Color={oh['color']}",
+                "Ip=0.0.0.0",
+                f"Port={oh['port']}",
+            ]
+
+        if n_ais > 0:
+            lines += ["", "[HouseHandicaps]"]
+            for aidx, ai in enumerate(norm_ais):
+                lines.append(f"Multi{n_humans + 1 + aidx}={ai['difficulty']}")
+            lines += ["", "[HouseCountries]"]
+            for aidx, ai in enumerate(norm_ais):
+                lines.append(f"Multi{n_humans + 1 + aidx}={ai['side']}")
+            lines += ["", "[HouseColors]"]
+            for aidx, ai in enumerate(norm_ais):
+                lines.append(f"Multi{n_humans + 1 + aidx}={ai['color']}")
+
+        for hidx, house in enumerate(ordered_houses):
+            team = house["team"]
+            if team <= 0:
+                continue
+            ally_indices = [
+                oidx for oidx, other in enumerate(ordered_houses)
+                if oidx != hidx and other["team"] == team
+            ]
+            if ally_indices:
+                lines += ["", f"[Multi{hidx + 1}_Alliances]"]
+                for k, aindex in enumerate(ally_indices[:len(ALLY_KEYS)]):
+                    lines.append(f"{ALLY_KEYS[k]}={aindex}")
+
+        lines += ["", "[SpawnLocations]"]
+        for hidx, house in enumerate(ordered_houses):
+            lines.append(f"Multi{hidx + 1}={house['pos']}")
+
+        if n_humans >= 2:
+            lines += [
+                "",
+                "[Tunnel]",
+                f"Ip={tunnel_ip}",
+                f"Port={tunnel_port}",
+            ]
+
+        entries.append({
+            "client_id": me["client_id"],
+            "name": me["name"],
+            "port": me["port"],
+            "spawn_ini": "\r\n".join(lines) + "\r\n",
+        })
+
+    return entries, seed, game_id, n_humans, n_ais
+
+
 class FixtureError(Exception):
     pass
 
@@ -1311,7 +1373,9 @@ class LobbyState:
         self.cond = threading.Condition()
         self.results = {}
         self.done_events = {}
-        self.win_downloads = {}  # job_id -> win spawn.ini text (bounded)
+        self.win_downloads = {}  # job_id -> spawn.ini text (bounded)
+        self.clients = {}
+        self._next_player_num = 1
         self.lock = threading.Lock()
         if auto_enqueue:
             try:
@@ -1419,15 +1483,83 @@ class LobbyState:
                 oldest = next(iter(self.win_downloads))
                 del self.win_downloads[oldest]
 
-    def claim(self, client_id: str, timeout: float):
+    def register_poll_start(self, raw_target: str, raw_name: str, client_ip: str):
+        now = time.time()
+        with self.lock:
+            if raw_target:
+                cid = raw_target
+                is_default = False
+                kind = "windows" if cid.lower().startswith("win") else "client"
+                default_name = raw_name or cid
+            else:
+                cid = f"ipad@{client_ip}"
+                is_default = True
+                kind = "ipad"
+                default_name = raw_name or f"iPad ({client_ip})"
+            rec = self.clients.get(cid)
+            if rec is None:
+                pid = f"P{self._next_player_num}"
+                self._next_player_num += 1
+                rec = {
+                    "client_id": cid,
+                    "player_id": pid,
+                    "name": default_name,
+                    "ip": client_ip,
+                    "kind": kind,
+                    "is_default_queue": is_default,
+                    "active_polls": 0,
+                    "last_seen": now,
+                }
+                self.clients[cid] = rec
+            else:
+                if raw_name:
+                    rec["name"] = raw_name
+                rec["ip"] = client_ip
+                rec["last_seen"] = now
+            rec["active_polls"] += 1
+            return cid
+
+    def register_poll_end(self, client_id: str):
+        now = time.time()
+        with self.lock:
+            rec = self.clients.get(client_id)
+            if rec is not None:
+                rec["active_polls"] = max(0, rec["active_polls"] - 1)
+                rec["last_seen"] = now
+
+    def list_clients(self):
+        now = time.time()
+        with self.lock:
+            out = []
+            for cid, rec in self.clients.items():
+                online = rec["active_polls"] > 0 or (now - rec["last_seen"]) < CLIENT_ONLINE_TTL
+                out.append({
+                    "client_id": cid,
+                    "player_id": rec["player_id"],
+                    "name": rec["name"],
+                    "ip": rec["ip"],
+                    "kind": rec["kind"],
+                    "is_default_queue": rec["is_default_queue"],
+                    "online": online,
+                    "active_polls": rec["active_polls"],
+                    "last_seen_ago": round(max(0.0, now - rec["last_seen"]), 1),
+                })
+            out.sort(key=lambda r: (not r["online"], r["player_id"]))
+            return out
+
+    def claim(self, raw_target: str, timeout: float, auto_client_id: str = ""):
         deadline = time.time() + timeout
         with self.cond:
             while True:
-                if client_id:
-                    q = self.targeted.get(client_id)
+                if raw_target:
+                    q = self.targeted.get(raw_target)
                     if q:
                         return q.pop(0)
                 else:
+                    if auto_client_id:
+                        q = self.targeted.get(auto_client_id)
+                        if q:
+                            return q.pop(0)
                     try:
                         return self.jobs.get_nowait()
                     except queue.Empty:
@@ -1593,6 +1725,7 @@ def make_handler(state: LobbyState, tunnel):
                     gdir = state.game_dir
                 self._send_json(200, {
                     "config": cfg,
+                    "clients": state.list_clients(),
                     "presets": _discover_presets(fdir),
                     "maps": _discover_maps(fdir, gdir),
                     "health": health,
@@ -1642,8 +1775,13 @@ def make_handler(state: LobbyState, tunnel):
             if parsed.path == "/api/launch":
                 qs = parse_qs(parsed.query)
                 timeout = min(max(float(qs.get("timeout", ["25"])[0]), 0.1), 60.0)
-                client_id = (qs.get("client_id", [""])[0] or "").strip()
-                job = state.claim(client_id, timeout)
+                raw_target = (qs.get("target", [""])[0] or qs.get("client_id", [""])[0] or "").strip()
+                raw_name = (qs.get("name", [""])[0] or "").strip()
+                auto_cid = state.register_poll_start(raw_target, raw_name, self.client_address[0])
+                try:
+                    job = state.claim(raw_target, timeout, auto_client_id=auto_cid)
+                finally:
+                    state.register_poll_end(auto_cid)
                 if job is None:
                     self.send_response(204)
                     self.end_headers()
@@ -1668,10 +1806,48 @@ def make_handler(state: LobbyState, tunnel):
                 if not isinstance(spec, dict):
                     self._send_json(400, {"error": "start body must be a JSON object"})
                     return
-                mode = str(spec.get("mode") or "1p").strip().lower()
                 map_override = str(spec.get("map_name") or "").strip()
-                target = str(spec.get("target") or "").strip() or None
                 cmd = str(spec.get("cmd") or "").strip() or None
+                if "slots" in spec:
+                    try:
+                        entries, seed, game_id, n_humans, n_ais = build_room_spawn_inis(spec)
+                    except (TypeError, ValueError) as e:
+                        self._send_json(400, {"error": "invalid_room_settings", "detail": str(e)})
+                        return
+                    jobs_out = []
+                    for ent in entries:
+                        cid = ent["client_id"]
+                        tgt = None if (not cid or cid == "__default__") else cid
+                        try:
+                            job_id = state.enqueue_fixture_job(
+                                spawn_override=ent["spawn_ini"].encode("utf-8"),
+                                target=tgt,
+                                cmd=cmd,
+                                map_override=map_override,
+                            )
+                        except FixtureError as e:
+                            self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
+                            return
+                        state.save_win_download(job_id, ent["spawn_ini"])
+                        jobs_out.append({
+                            "job_id": job_id,
+                            "name": ent["name"],
+                            "target": tgt,
+                            "port": ent["port"],
+                            "spawn_ini": ent["spawn_ini"],
+                            "download_url": f"/api/ui/download/{job_id}/spawn.ini",
+                        })
+                    self._send_json(200, {
+                        "ok": True,
+                        "player_count": n_humans,
+                        "ai_count": n_ais,
+                        "seed": seed,
+                        "game_id": game_id,
+                        "jobs": jobs_out,
+                    })
+                    return
+                mode = str(spec.get("mode") or "1p").strip().lower()
+                target = str(spec.get("target") or "").strip() or None
                 if mode == "2p":
                     try:
                         ipad_ini, win_ini, seed, game_id = build_2p_spawn_inis(spec)
