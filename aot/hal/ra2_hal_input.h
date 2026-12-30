@@ -142,6 +142,32 @@ void ra2_input_mouse_move_relative(float dx, float dy);
 /* Button event at the current HAL cursor (no coordinate change). */
 void ra2_input_mouse_button_at_cursor(uint8_t button, bool down);
 
+/* Last input device ("pointer mode"). Thread-safe: readers are lock-free atomics
+ * and may be called from any thread (including the AOT thread). Writers run
+ * under the input lock. The generation increases by 1 on every device change,
+ * so the runtime can detect switches by comparing generations.
+ *
+ * Switches to MOUSE: a non-zero relative mouse delta while pointer-locked, an
+ * absolute mouse move / hover whose position changed, a mouse button press,
+ * a non-zero wheel. Switches to TOUCH: a finger press (RA2_TOUCH_BEGAN).
+ * Does not switch: button releases, zero motion, absolute mouse positions
+ * ignored while locked, relative deltas ignored while unlocked, pointer lock
+ * changes, SetCursorPos, keyboard, app activation.
+ *
+ * Default when the host never calls ra2_input_set_default_device(): MOUSE.
+ * The iPad host sets TOUCH. ra2_input_init() (also via ra2_hal_init) restores
+ * the last device to the default and resets the generation to 0. */
+typedef enum {
+    RA2_INPUT_DEVICE_TOUCH = 0,
+    RA2_INPUT_DEVICE_MOUSE = 1
+} ra2_input_device_t;
+
+ra2_input_device_t ra2_input_get_last_device(void);
+uint32_t           ra2_input_get_device_generation(void);
+/* Sets the platform default and applies it immediately (before or after init).
+ * Values other than TOUCH/MOUSE are ignored. */
+void               ra2_input_set_default_device(ra2_input_device_t dev);
+
 #ifdef __cplusplus
 }
 #endif

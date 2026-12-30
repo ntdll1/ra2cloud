@@ -314,6 +314,9 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         let pt = recognizer.location(in: self)
         diag("hover.state\(recognizer.state.rawValue)", "src=hover pt=(\(Int(pt.x)),\(Int(pt.y))) locked=\(pointerLocked)")
         if pointerLocked { return }
+        // Late hover ended/cancelled (e.g. after a finger press) is not mouse
+        // activity and must not switch the last input device back to mouse.
+        if recognizer.state == .ended || recognizer.state == .cancelled { return }
         hoverPoint = pt
         ra2_input_mouse_move(Float(pt.x), Float(pt.y))
     }

@@ -72,6 +72,8 @@ final class RA2EngineController {
         cfg.video_width = width
         cfg.video_height = height
         cfg.video_format = RA2_PIXFMT_RGB565
+        // iPad starts in touch mode; mouse/trackpad activity switches to mouse.
+        ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH)
         let rc = ra2_hal_init(&cfg)
         RA2HostLog.log("ra2_hal_init(\(width)x\(height) RGB565) rc=\(rc)")
         guard rc == 0 else {
