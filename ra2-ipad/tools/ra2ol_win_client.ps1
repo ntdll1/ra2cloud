@@ -117,6 +117,60 @@ function Send-DoneReport {
     }
 }
 
+function Convert-TunnelIpForBinkw64 {
+    param([string]$Path, [string]$GameDir)
+    # Windows HTPlatform Binkw64.dll parses [Tunnel] Ip= as a big-endian decimal uint32
+    # and rewrites spawn.ini in place (192.168.1.190 -> 0.0.0.192). Pre-convert a dotted
+    # [Tunnel] Ip= to that decimal form. Pure digits are left unchanged (idempotent).
+    # Only the [Tunnel] section is touched; [OtherN] Ip= is never modified.
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $bink = Join-Path $GameDir "Binkw64.dll"
+    if (-not (Test-Path -LiteralPath $bink -PathType Leaf)) {
+        Write-Host "[ra2ol-win] Binkw64.dll not found in $GameDir; [Tunnel] Ip= left unchanged"
+        return
+    }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $text = $latin1.GetString($bytes)
+    $lines = $text -split "(?<=`n)"
+    $inTunnel = $false
+    $changed = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $body = $line.TrimEnd("`r", "`n")
+        $eol = $line.Substring($body.Length)
+        $t = $body.Trim()
+        if ($t.StartsWith("[") -and $t.EndsWith("]")) {
+            $inTunnel = ($t -ieq "[Tunnel]")
+            continue
+        }
+        if (-not $inTunnel) { continue }
+        $m = [regex]::Match($body, '^(\s*Ip\s*=\s*)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(\s*)$', 'IgnoreCase')
+        if (-not $m.Success) { continue }
+        $oct = @()
+        $ok = $true
+        for ($k = 2; $k -le 5; $k++) {
+            $v = [int]$m.Groups[$k].Value
+            if ($v -gt 255) { $ok = $false }
+            $oct += $v
+        }
+        if (-not $ok) {
+            Write-Warning "[ra2ol-win] [Tunnel] Ip=$($m.Groups[2].Value).$($m.Groups[3].Value).$($m.Groups[4].Value).$($m.Groups[5].Value) is not a valid IPv4; left unchanged"
+            continue
+        }
+        $u = ([uint64]$oct[0] * 16777216) + ([uint64]$oct[1] * 65536) + ([uint64]$oct[2] * 256) + [uint64]$oct[3]
+        $before = "$($oct[0]).$($oct[1]).$($oct[2]).$($oct[3])"
+        $lines[$i] = $m.Groups[1].Value + $u.ToString([Globalization.CultureInfo]::InvariantCulture) + $m.Groups[6].Value + $eol
+        $changed = $true
+        Write-Host "[ra2ol-win] [Tunnel] Ip=$before -> Ip=$u (big-endian uint32 for Binkw64.dll)"
+    }
+    if ($changed) {
+        [IO.File]::WriteAllBytes($Path, $latin1.GetBytes(($lines -join "")))
+    } else {
+        Write-Host "[ra2ol-win] [Tunnel] Ip= needs no uint32 conversion (already numeric, absent, or not dotted IPv4)"
+    }
+}
+
 function Show-SpawnIniNetwork {
     param([string]$Path, [string]$Stage)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -213,7 +267,7 @@ Write-Host "[ra2ol-win] Waiting for match from lobby... (Ctrl+C to quit)"
 while ($true) {
     $encTarget = [Uri]::EscapeDataString($Target)
     $encName = [Uri]::EscapeDataString($Name)
-    $pollUrl = "$Server/api/launch?target=$encTarget&name=$encName&timeout=$PollTimeout"
+    $pollUrl = "$Server/api/launch?target=$encTarget&name=$encName&timeout=$PollTimeout&platform=win"
 
     $resp = $null
     try {
@@ -281,6 +335,8 @@ while ($true) {
     Write-Host "[ra2ol-win] Wrote $written file(s) to $GameDir ($($sizes -join ', '))"
     $spawnPath = Join-Path $GameDir "spawn.ini"
     Show-SpawnIniNetwork -Path $spawnPath -Stage "after write"
+    Convert-TunnelIpForBinkw64 -Path $spawnPath -GameDir $GameDir
+    Show-SpawnIniNetwork -Path $spawnPath -Stage "before launch"
     Test-TunnelUdp -Path $spawnPath
 
     $cmdLine = Decode-Base64Cmd -CmdField ([string]$job.cmd)

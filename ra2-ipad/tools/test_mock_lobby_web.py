@@ -247,10 +247,12 @@ class MockLobbyWebTest(unittest.TestCase):
                 "[HouseHandicaps]\r\nMulti3=2\r\nMulti4=0",
                 "[HouseCountries]\r\nMulti3=3\r\nMulti4=7",
                 "[HouseColors]\r\nMulti3=3\r\nMulti4=4",
-                f"[Tunnel]\r\nIp=192.168.1.50\r\nPort={uport}",
             ):
                 self.assertIn(shared, ipad_ini)
                 self.assertIn(shared, win_ini)
+            # iPad keeps the dotted [Tunnel] Ip; Windows (kind windows) gets big-endian uint32 for Binkw64
+            self.assertIn(f"[Tunnel]\r\nIp=192.168.1.50\r\nPort={uport}", ipad_ini)
+            self.assertIn(f"[Tunnel]\r\nIp=3232235826\r\nPort={uport}", win_ini)
 
             # Swapped local/other ports, names, spawn positions, and team alliances
             self.assertIn("Name=iPadHost\r\n", ipad_ini)
@@ -452,6 +454,79 @@ class MockLobbyWebTest(unittest.TestCase):
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
+
+
+    def test_windows_binkw64_tunnel_ip_uint32(self):
+        """Windows clients get [Tunnel] Ip= as big-endian decimal uint32; iPad keeps dotted quad."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_game = os.path.join(tmp, "game")
+            os.makedirs(fake_game)
+            with open(os.path.join(fake_game, "mp.dat"), "wb") as f:
+                f.write(b"FAKE-MAP" * 10)
+            with open(os.path.join(fake_game, "spawner.xdp"), "wb") as f:
+                f.write(b"FAKE-SPAWNER" * 8)
+            hport = free_port()
+            proc = self._spawn([
+                "--host", "127.0.0.1", "--http-port", str(hport), "--udp-host", "127.0.0.1",
+                "--udp-port", str(free_port(socket.SOCK_DGRAM)), "--fixture-dir", os.path.join(tmp, "fx"),
+                "--game-dir", fake_game,
+            ])
+            base = f"http://127.0.0.1:{hport}"
+            wait_health(base, proc)
+            ps_ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0) WindowsPowerShell/5.1.19041.1"}
+            cases = [
+                ("tunnel", "target=win-PC-a1&name=WinA&timeout=6", ps_ua,
+                 "target=pc2&name=WinB&timeout=6&platform=win"),
+            ]
+            for mode in ("tunnel", "direct"):
+                results = {}
+
+                def poll(key, query, headers):
+                    results[key] = http_req(f"{base}/api/launch?{query}", headers=headers, timeout=15)
+
+                threads = [
+                    threading.Thread(target=poll, args=("ipad", "timeout=6", None)),
+                    threading.Thread(target=poll, args=("winua", "target=win-PC-a1&name=WinA&timeout=6", ps_ua)),
+                    threading.Thread(target=poll, args=("winplat", "target=pc2&name=WinB&timeout=6&platform=win", None)),
+                ]
+                for t in threads:
+                    t.start()
+                time.sleep(0.8)
+                st = json.loads(http_req(f"{base}/api/ui/state")[2])
+                ipad = [c["client_id"] for c in st["clients"] if c["kind"] == "ipad"][0]
+                slots = [
+                    {"kind": "human", "client_id": "win-PC-a1", "name": "WinA", "side": 1, "color": 1},
+                    {"kind": "human", "client_id": "pc2", "name": "WinB", "side": 2, "color": 2},
+                    {"kind": "human", "client_id": ipad, "name": "iPadX", "side": 6, "color": 5},
+                ]
+                code, _, raw = http_req(f"{base}/api/ui/start", "POST", {
+                    "slots": slots, "network_mode": mode,
+                    "tunnel_ip": "192.168.1.190", "tunnel_port": 50000,
+                })
+                self.assertEqual(code, 200, raw)
+                for t in threads:
+                    t.join(timeout=15)
+                inis = {}
+                for key, (c, _, body) in results.items():
+                    self.assertEqual(c, 200, key)
+                    inis[key] = base64.b64decode(json.loads(body)["files"]["spawn.ini"]).decode("utf-8")
+                if mode == "tunnel":
+                    for key in ("winua", "winplat"):
+                        self.assertIn("[Tunnel]\r\nIp=3232235966\r\nPort=50000", inis[key])
+                        self.assertIn("Ip=0.0.0.0\r\n", inis[key])
+                        self.assertNotIn("Ip=192.168.1.190", inis[key])
+                    self.assertIn("[Tunnel]\r\nIp=192.168.1.190\r\nPort=50000", inis["ipad"])
+                    self.assertIn("Ip=0.0.0.0\r\n", inis["ipad"])
+                    self.assertNotIn("3232235966", inis["ipad"])
+                    lm = json.loads(http_req(f"{base}/api/ui/state")[2])["last_match"]
+                    fmts = {p["name"]: (p["tunnel"], p["tunnel_ip_format"]) for p in lm["players"]}
+                    self.assertEqual(fmts["WinA"], ("3232235966:50000", "uint32"))
+                    self.assertEqual(fmts["iPadX"], ("192.168.1.190:50000", "dotted"))
+                else:
+                    for key, ini in inis.items():
+                        self.assertNotIn("[Tunnel]", ini, key)
+                        self.assertNotIn("3232235966", ini, key)
+                        self.assertIn("Ip=127.0.0.1\r\n", ini, key)
 
 
 if __name__ == "__main__":

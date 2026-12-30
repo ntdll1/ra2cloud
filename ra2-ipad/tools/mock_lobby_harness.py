@@ -710,7 +710,7 @@ function renderRelay(st) {
     for (const p of lm.players) {
       const tr = document.createElement("tr");
       const others = (p.others || []).map(o => `${o.name} Ip=${o.ip} Port=${o.port}`).join("；");
-      tr.innerHTML = `<td>${esc(p.name)}</td><td class="mono">${esc(p.target || "公共队列")}</td><td>${esc(lm.network_mode)}</td><td class="mono">${esc(p.port)}</td><td class="mono">${esc(others)}</td><td class="mono">${esc(p.tunnel || "（无）")}</td><td class="mono">${esc(p.client_ip || "-")}</td>`;
+      tr.innerHTML = `<td>${esc(p.name)}</td><td class="mono">${esc(p.target || "公共队列")}</td><td>${esc(lm.network_mode)}</td><td class="mono">${esc(p.port)}</td><td class="mono">${esc(others)}</td><td class="mono">${esc(p.tunnel || "（无）")}${p.tunnel_ip_format === "uint32" ? " (uint32 for Binkw64)" : ""}</td><td class="mono">${esc(p.client_ip || "-")}</td>`;
       tb.appendChild(tr);
     }
   }
@@ -1511,6 +1511,20 @@ def _sanitize_player_name(name, fallback):
     return (s or fallback)[:16]
 
 
+def _tunnel_ip_to_uint32(ip: str):
+    """Dotted IPv4 -> big-endian decimal uint32 string (192.168.1.190 -> 3232235966).
+
+    The Windows HTPlatform Binkw64.dll parses [Tunnel] Ip= as a big-endian decimal
+    uint32 and rewrites spawn.ini in place, so a dotted value such as
+    192.168.1.190 becomes 0.0.0.192. Giving it the decimal uint32 makes it rewrite
+    the value back to the dotted address. Returns None if ip is not dotted IPv4.
+    """
+    try:
+        return str(int(ipaddress.IPv4Address(str(ip).strip())))
+    except ValueError:
+        return None
+
+
 def build_room_spawn_inis(spec: dict):
     """Build CnCNet / HTPlatform spawn.ini text for every human player in the 8-slot room."""
     slots = spec.get("slots")
@@ -1574,6 +1588,7 @@ def build_room_spawn_inis(spec: dict):
             "team": int(h.get("team", 0) or 0),
             "port": BASE_PORT + idx,
             "lan_ip": str(h.get("lan_ip") or "").strip(),
+            "tunnel_ip_format": str(h.get("tunnel_ip_format") or "dotted").strip().lower(),
         })
 
     norm_ais = []
@@ -1692,11 +1707,18 @@ def build_room_spawn_inis(spec: dict):
         for hidx, house in enumerate(ordered_houses):
             lines.append(f"Multi{hidx + 1}={house['pos']}")
 
+        tunnel_ip_written = tunnel_ip
+        tunnel_fmt = "dotted"
         if n_humans >= 2 and not direct:
+            if me["tunnel_ip_format"] == "uint32":
+                converted = _tunnel_ip_to_uint32(tunnel_ip)
+                if converted is not None:
+                    tunnel_ip_written = converted
+                    tunnel_fmt = "uint32"
             lines += [
                 "",
                 "[Tunnel]",
-                f"Ip={tunnel_ip}",
+                f"Ip={tunnel_ip_written}",
                 f"Port={tunnel_port}",
             ]
 
@@ -1710,7 +1732,8 @@ def build_room_spawn_inis(spec: dict):
                 {"name": oh["name"], "ip": oh["lan_ip"] if direct else "0.0.0.0", "port": oh["port"]}
                 for oh in others
             ],
-            "tunnel": "" if (direct or n_humans < 2) else f"{tunnel_ip}:{tunnel_port}",
+            "tunnel": "" if (direct or n_humans < 2) else f"{tunnel_ip_written}:{tunnel_port}",
+            "tunnel_ip_format": "" if (direct or n_humans < 2) else tunnel_fmt,
         })
 
     return entries, seed, game_id, n_humans, n_ais
@@ -1855,7 +1878,8 @@ class LobbyState:
                 oldest = next(iter(self.win_downloads))
                 del self.win_downloads[oldest]
 
-    def register_poll_start(self, raw_target: str, raw_name: str, client_ip: str):
+    def register_poll_start(self, raw_target: str, raw_name: str, client_ip: str,
+                            tunnel_ip_format: str = ""):
         now = time.time()
         with self.lock:
             if raw_target:
@@ -1889,6 +1913,10 @@ class LobbyState:
                 rec["ip"] = client_ip
                 rec["last_seen"] = now
             rec["active_polls"] += 1
+            if tunnel_ip_format:
+                rec["tunnel_ip_format"] = tunnel_ip_format
+            elif "tunnel_ip_format" not in rec:
+                rec["tunnel_ip_format"] = "uint32" if kind == "windows" else "dotted"
             return cid
 
     def register_poll_end(self, client_id: str):
@@ -1925,6 +1953,34 @@ class LobbyState:
             if ip.startswith("::ffff:"):
                 ip = ip[7:]
             sl["lan_ip"] = ip
+            out.append(sl)
+        return out
+
+    def annotate_tunnel_formats(self, slots):
+        """Mark Windows clients (kind windows, PowerShell UA, platform=win) so their
+        [Tunnel] Ip= is written as a big-endian decimal uint32."""
+        if not isinstance(slots, list):
+            return slots
+        with self.lock:
+            fmts = {cid: rec.get("tunnel_ip_format") or ("uint32" if rec.get("kind") == "windows" else "dotted")
+                    for cid, rec in self.clients.items()}
+            kinds = {cid: rec.get("kind") for cid, rec in self.clients.items()}
+            default_ids = [cid for cid, rec in self.clients.items() if rec.get("is_default_queue")]
+        out = []
+        for sl in slots:
+            if not isinstance(sl, dict) or str(sl.get("kind") or "").strip().lower() != "human":
+                out.append(sl)
+                continue
+            sl = dict(sl)
+            cid = str(sl.get("client_id") or "__default__").strip()
+            if cid == "__default__":
+                key = default_ids[0] if len(default_ids) == 1 else ""
+            else:
+                key = cid
+            fmt = fmts.get(key, "")
+            if kinds.get(key) == "windows" or cid.lower().startswith("win"):
+                fmt = "uint32"
+            sl["tunnel_ip_format"] = fmt or "dotted"
             out.append(sl)
         return out
 
@@ -2190,7 +2246,15 @@ def make_handler(state: LobbyState, tunnel):
                 timeout = min(max(float(qs.get("timeout", ["25"])[0]), 0.1), 60.0)
                 raw_target = (qs.get("target", [""])[0] or qs.get("client_id", [""])[0] or "").strip()
                 raw_name = (qs.get("name", [""])[0] or "").strip()
-                auto_cid = state.register_poll_start(raw_target, raw_name, self.client_address[0])
+                ua = (self.headers.get("User-Agent", "") or "").lower()
+                plat = (qs.get("platform", [""])[0] or "").strip().lower()
+                bink = (qs.get("binkw64", [""])[0] or "").strip().lower()
+                fmt = ""
+                if "powershell" in ua or plat in ("win", "windows") or bink in ("1", "true", "yes"):
+                    fmt = "uint32"
+                elif plat in ("ipad", "ios"):
+                    fmt = "dotted"
+                auto_cid = state.register_poll_start(raw_target, raw_name, self.client_address[0], fmt)
                 try:
                     job = state.claim(raw_target, timeout, auto_client_id=auto_cid)
                 finally:
@@ -2223,9 +2287,11 @@ def make_handler(state: LobbyState, tunnel):
                 cmd = str(spec.get("cmd") or "").strip() or None
                 if "slots" in spec:
                     network_mode = str(spec.get("network_mode") or "tunnel").strip().lower()
+                    spec = dict(spec)
                     if network_mode == "direct":
-                        spec = dict(spec)
                         spec["slots"] = state.resolve_direct_ips(spec.get("slots"), spec.get("direct_ips"))
+                    else:
+                        spec["slots"] = state.annotate_tunnel_formats(spec.get("slots"))
                     try:
                         entries, seed, game_id, n_humans, n_ais = build_room_spawn_inis(spec)
                     except (TypeError, ValueError) as e:
@@ -2257,6 +2323,7 @@ def make_handler(state: LobbyState, tunnel):
                             "download_url": f"/api/ui/download/{job_id}/spawn.ini",
                             "others": ent.get("others", []),
                             "tunnel": ent.get("tunnel", ""),
+                            "tunnel_ip_format": ent.get("tunnel_ip_format", ""),
                             "client_ip": ent.get("lan_ip", ""),
                         })
                     with state.lock:
@@ -2264,7 +2331,8 @@ def make_handler(state: LobbyState, tunnel):
                             "network_mode": network_mode if network_mode in ("tunnel", "direct") else "tunnel",
                             "started_at": time.time(),
                             "players": [
-                                {k: j[k] for k in ("name", "target", "port", "others", "tunnel", "client_ip")}
+                                {k: j[k] for k in ("name", "target", "port", "others", "tunnel", "client_ip",
+                                                   "tunnel_ip_format")}
                                 for j in jobs_out
                             ],
                         }
