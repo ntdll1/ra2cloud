@@ -4,7 +4,9 @@
 
 应用户要求在 13:21 封版。本版代码为 `wip/integration`（含本节文档提交）；IPA 由 CI [52683922074](https://github.com/ntdll1/ra2cloud/actions/runs/52683922074) 基于 `777778e` 构建。之后的提交只涉及文档、CI 的 XcodeGen 安装方式（`352db46`，CI 上未验证）和回归工具（`wip/qa-regress`），没有改运行时或 HAL 代码。合入 main 需用户同意。
 
-**移到下个版本**（未完成或未验证，不在本版）：`wip/hal-dialog-r`（缺游戏内滑块实测）、`wip/hal-stubs`（Win32 stub 补齐）、`wip/aot-present`（合并 present）、GameSpeed/难度标定、step2 分析、Tailscale、PAT 轮换。
+**单人场景套件本版未跑完**：13:16 开跑后被并行的 lift 内存补测打断，只跑到 ingame_menu 一部分，其余 5 个场景未验证（灰熊开火已由用户真机确认）。下个版本第一件事是在本基线上完整跑一遍。
+
+**移到下个版本**（未完成或未验证，不在本版）：`wip/hal-dialog-r`（缺游戏内滑块实测）、`wip/hal-stubs`（`9c21ccc`，Win32 stub 补齐，双架构 lib-test 通过，实局未验证）、合并 present（`wip/aot-present` 未建，只做了调查）、GameSpeed/难度标定、step2 分析、Tailscale、PAT 轮换。
 
 ## 最新进展（2026-12-30 13:17 UTC+8，代码基线 `wip/integration` = `777778e`）
 
