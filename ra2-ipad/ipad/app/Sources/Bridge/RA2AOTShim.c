@@ -42,6 +42,31 @@ void ra2_shell_diag_note_draw(int32_t presented, int32_t uploaded) {
     if (uploaded) atomic_fetch_add_explicit(&g_metal_uploads, 1, memory_order_relaxed);
 }
 
+static double sample_cpu_percent(void) {
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+        return -1.0;
+    }
+    double total = 0.0;
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        thread_basic_info_data_t info;
+        mach_msg_type_number_t info_count = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(threads[i], THREAD_BASIC_INFO,
+                        (thread_info_t)&info, &info_count) == KERN_SUCCESS) {
+            if (!(info.flags & TH_FLAGS_IDLE)) {
+                total += (double)info.cpu_usage / (double)TH_USAGE_SCALE * 100.0;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    if (threads && count > 0) {
+        vm_deallocate(mach_task_self(), (vm_address_t)threads,
+                      (vm_size_t)count * sizeof(thread_act_t));
+    }
+    return total;
+}
+
 void ra2_shell_diag_snapshot(ra2_shell_diag_t *out) {
     if (!out) return;
     out->aot_presented = ra2_host_frames_presented;
@@ -58,6 +83,7 @@ void ra2_shell_diag_snapshot(ra2_shell_diag_t *out) {
         out->resident = vm.resident_size;
         out->phys_footprint = vm.phys_footprint;
     }
+    out->cpu_percent = sample_cpu_percent();
 }
 
 static FILE *g_host_log;
