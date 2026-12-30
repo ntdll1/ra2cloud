@@ -65,10 +65,39 @@ jobs:
 
       - name: Install XcodeGen
         env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+        shell: bash
         run: |
-          brew install xcodegen
+          set -euo pipefail
+          use_preinstalled=false
+          if command -v xcodegen >/dev/null 2>&1; then
+            installed="$(xcodegen --version 2>/dev/null || true)"
+            # The project spec uses standard XcodeGen 2 options; accept stable 2.x releases.
+            if [[ "$installed" =~ ^Version:\ 2\.[0-9]+\.[0-9]+$ ]]; then
+              use_preinstalled=true
+            fi
+          fi
+
+          if [ "$use_preinstalled" = true ]; then
+            echo "Using preinstalled XcodeGen: $(command -v xcodegen)"
+          else
+            dest="$RUNNER_TEMP/xcodegen-$XCODEGEN_VERSION"
+            archive="$RUNNER_TEMP/xcodegen-$XCODEGEN_VERSION.zip"
+            mkdir -p "$dest"
+            curl --fail --silent --show-error --location --retry 3 \
+              --proto '=https' --proto-redir '=https' \
+              --output "$archive" \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+            if ! printf '%s  %s\n' "$XCODEGEN_SHA256" "$archive" | shasum -a 256 -c -; then
+              echo "::error::XcodeGen checksum verification failed"
+              exit 1
+            fi
+            unzip -oq "$archive" -d "$dest"
+            echo "$dest/xcodegen/bin" >> "$GITHUB_PATH"
+            export PATH="$dest/xcodegen/bin:$PATH"
+            rm -f "$archive"
+          fi
           xcodegen --version
 
       - name: Clone Berkeley SoftFloat 3e (outside repository)
