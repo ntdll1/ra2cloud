@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* Unit test for Win32 PE .rsrc resource lookup and modeless dialog/child-window APIs. */
 #include "cpu_state.h"
 #include "mem.h"
@@ -305,6 +306,115 @@ int main(void) {
     assert(!win32_dialog_is_managed_hwnd(hdlg));
     assert(!win32_dialog_is_managed_hwnd(hbtn));
     assert(g_destroy_calls >= 1);
+
+    /* 7) Handoff hardening: non-RT_DIALOG FindResourceA, secondary RegisterClassA,
+     *    GWL_HWNDPARENT, ShowWindow->WM_PAINT, Invalidate/GetUpdate/ValidateRect,
+     *    BS_AUTOCHECKBOX toggle + WM_COMMAND lParam==hbtn, SetTimer/KillTimer */
+    {
+        uint32_t a_nondlg[3] = { BASE_VA, 181u, 16u /* RT_VERSION */ };
+        assert(call_k32(&cpu, "FindResourceA", 3, a_nondlg) == 0u);
+
+        uint32_t wc_va = SCRATCH_VA + 0x100u, nm_va = SCRATCH_VA + 0x140u;
+        strcpy((char *)(mem + nm_va), "ComboDropWin");
+        mem_w32(&cpu, wc_va + 4u, 0x0060D500u);
+        mem_w32(&cpu, wc_va + 36u, nm_va);
+        push32(&cpu, wc_va);
+        push32(&cpu, 0x11111111u);
+        assert(win32_dialog_handle_user32(&cpu, "RegisterClassA", 0x00501000u));
+        assert(cpu.eax >= 0xC002u);
+
+        uint32_t a_cdlg2[5] = { BASE_VA, tmpl, 0x00060001u, DLGPROC_VA, 0u };
+        uint32_t h2 = call_u32(&cpu, "CreateDialogIndirectParamA", 5, a_cdlg2);
+        assert(h2 != 0u);
+        uint32_t a_gdi2[2] = { h2, 1670u };
+        uint32_t hb2 = call_u32(&cpu, "GetDlgItem", 2, a_gdi2);
+        assert(hb2 != 0u);
+        uint32_t a_par[2] = { hb2, (uint32_t)(-8) /* GWL_HWNDPARENT */ };
+        assert(call_u32(&cpu, "GetWindowLongA", 2, a_par) == h2);
+
+        uint32_t a_sw2[2] = { h2, 1u };
+        call_u32(&cpu, "ShowWindow", 2, a_sw2);
+        uint32_t sh = 0, sm = 0, sw = 0, sl = 0;
+        assert(win32_dialog_poll_synthetic_msg(h2, 0u, 0u, true, &sh, &sm, &sw, &sl));
+        assert(sh == h2 && sm == 0x000Fu /* WM_PAINT */);
+
+        uint32_t inv_a[3] = { h2, 0u, 1u };
+        call_u32(&cpu, "InvalidateRect", 3, inv_a);
+        uint32_t ur_a[3] = { h2, SCRATCH_VA + 0x200u, 0u };
+        assert(call_u32(&cpu, "GetUpdateRect", 3, ur_a) == 1u);
+        uint32_t val_a[2] = { h2, 0u };
+        call_u32(&cpu, "ValidateRect", 2, val_a);
+        assert(call_u32(&cpu, "GetUpdateRect", 3, ur_a) == 0u);
+
+        /* BS_AUTOCHECKBOX click toggles check state & sets lParam == button hwnd */
+        uint32_t ga[2] = { hb2, (uint32_t)(-16) };
+        uint32_t sty = call_u32(&cpu, "GetWindowLongA", 2, ga);
+        uint32_t sa[3] = { hb2, (uint32_t)(-16), (sty & ~0x0Fu) | 0x03u };
+        call_u32(&cpu, "SetWindowLongA", 3, sa);
+        uint32_t gca[4] = { hb2, 0x00F0u /* BM_GETCHECK */, 0u, 0u };
+        assert(call_u32(&cpu, "SendMessageA", 4, gca) == 0u);
+
+        uint32_t rva = SCRATCH_VA + 0x240u;
+        uint32_t gra[2] = { hb2, rva };
+        call_u32(&cpu, "GetWindowRect", 2, gra);
+        int32_t bx = ((int32_t)mem_r32(&cpu, rva) + (int32_t)mem_r32(&cpu, rva + 8u)) / 2;
+        int32_t by = ((int32_t)mem_r32(&cpu, rva + 4u) + (int32_t)mem_r32(&cpu, rva + 12u)) / 2;
+        uint32_t mva = SCRATCH_VA + 0x280u;
+        mem_w32(&cpu, mva + 0u, 0x00060001u);
+        mem_w32(&cpu, mva + 4u, 0x0202u /* WM_LBUTTONUP */);
+        mem_w32(&cpu, mva + 8u, 0u);
+        mem_w32(&cpu, mva + 12u, ((uint32_t)(uint16_t)bx) | (((uint32_t)(uint16_t)by) << 16));
+        mem_w32(&cpu, mva + 20u, (uint32_t)bx);
+        mem_w32(&cpu, mva + 24u, (uint32_t)by);
+        g_last_cmd_wp = 0u; g_last_cmd_lp = 0u;
+        uint32_t ida[2] = { h2, mva };
+        assert(call_u32(&cpu, "IsDialogMessageA", 2, ida) == 1u);
+        assert(g_last_cmd_wp == 1670u && g_last_cmd_lp == hb2);
+        assert(call_u32(&cpu, "SendMessageA", 4, gca) == 1u);
+
+        uint32_t sta[4] = { h2, 7u, 250u, 0u };
+        assert(call_u32(&cpu, "SetTimer", 4, sta) == 7u);
+        uint32_t kta[2] = { h2, 7u };
+        assert(call_u32(&cpu, "KillTimer", 2, kta) == 1u);
+        assert(call_u32(&cpu, "KillTimer", 2, kta) == 0u);
+
+        call_u32(&cpu, "DestroyWindow", 1, &h2);
+    }
+
+    /* 8) Opt-in RA2_AUTO_DISMISS_SCORE=1 on score dialog (id 264 / 0x108) */
+    {
+        uint32_t lp_va = SCRATCH_VA + 0x300u;
+        mem_w16(&cpu, lp_va, 264u);
+        mem_w32(&cpu, lp_va + 4u, 0u);
+        uint32_t fr_a[3] = { BASE_VA, 264u, 5u };
+        uint32_t hr264 = call_k32(&cpu, "FindResourceA", 3, fr_a);
+        assert(hr264 != 0u);
+        uint32_t lr_a[2] = { BASE_VA, hr264 };
+        uint32_t hd264 = call_k32(&cpu, "LoadResource", 2, lr_a);
+        uint32_t tmpl264 = call_k32(&cpu, "LockResource", 1, &hd264);
+
+        /* Default off: ShowWindow must NOT emit WM_COMMAND 0x6d1 */
+        unsetenv("RA2_AUTO_DISMISS_SCORE");
+        g_cmd_calls = 0; g_last_cmd_wp = 0; g_last_cmd_lp = 0;
+        uint32_t cd_a[5] = { BASE_VA, tmpl264, 0x00060001u, DLGPROC_VA, lp_va };
+        uint32_t hs1 = call_u32(&cpu, "CreateDialogIndirectParamA", 5, cd_a);
+        assert(hs1 != 0u);
+        uint32_t sw_a[2] = { hs1, 1u };
+        call_u32(&cpu, "ShowWindow", 2, sw_a);
+        assert(g_cmd_calls == 0);
+        call_u32(&cpu, "DestroyWindow", 1, &hs1);
+
+        /* Opt-in RA2_AUTO_DISMISS_SCORE=1: ShowWindow dispatches WM_COMMAND(0x6d1, btn) */
+        setenv("RA2_AUTO_DISMISS_SCORE", "1", 1);
+        g_cmd_calls = 0; g_last_cmd_wp = 0; g_last_cmd_lp = 0;
+        uint32_t hs2 = call_u32(&cpu, "CreateDialogIndirectParamA", 5, cd_a);
+        assert(hs2 != 0u);
+        uint32_t sw2[2] = { hs2, 1u };
+        call_u32(&cpu, "ShowWindow", 2, sw2);
+        assert(g_cmd_calls == 1 && g_last_cmd_wp == 0x6d1u && g_last_cmd_lp != 0u);
+        unsetenv("RA2_AUTO_DISMISS_SCORE");
+        call_u32(&cpu, "DestroyWindow", 1, &hs2);
+    }
 
     free(mem);
     printf("DIALOG TEST PASSED\n");

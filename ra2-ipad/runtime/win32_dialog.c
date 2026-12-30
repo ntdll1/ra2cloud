@@ -8,6 +8,7 @@
 
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -193,6 +194,7 @@ static ra2_win_t *alloc_win(void) {
             g_wins[i].used    = true;
             g_wins[i].enabled = true;
             g_wins[i].hwnd    = g_next_hwnd++;
+            g_active_win_count++;
             return &g_wins[i];
         }
     }
@@ -701,11 +703,40 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         ra2_win_t *w = find_win(hwnd);
         if (!w) return false; /* Main window handled by win32_shim.c */
         bool prev = w->visible;
-        w->visible = (cmd != 0u);
-        if (w->visible) w->style |= W32_WS_VISIBLE;
-        else w->style &= ~W32_WS_VISIBLE;
+        bool show = (cmd != 0u);
+        uint32_t tmpl_id = w->template_id;
+        bool is_dlg = w->is_dialog;
+        w->visible = show;
+        if (show) {
+            w->style |= W32_WS_VISIBLE;
+            g_active_hwnd = hwnd;
+            mark_win_dirty(w, NULL);
+            for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                if (g_wins[i].used && g_wins[i].parent == hwnd && g_wins[i].visible) {
+                    mark_win_dirty(&g_wins[i], NULL);
+                }
+            }
+        } else {
+            w->style &= ~W32_WS_VISIBLE;
+            w->dirty = false;
+        }
         d_stdcall_ret(c, 2, prev ? 1u : 0u);
-        win32_dialog_dispatch_msg(c, hwnd, W32_WM_SHOWWINDOW, w->visible ? 1u : 0u, 0u);
+        win32_dialog_dispatch_msg(c, hwnd, W32_WM_SHOWWINDOW, show ? 1u : 0u, 0u);
+        if (show && is_dlg && tmpl_id == 0x108u /* 264: Multiplayer Score Screen */) {
+            const char *auto_dismiss = getenv("RA2_AUTO_DISMISS_SCORE");
+            if (auto_dismiss && auto_dismiss[0] == '1' && auto_dismiss[1] == '\0') {
+                uint32_t cont_hwnd = 0u;
+                for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                    if (g_wins[i].used && g_wins[i].parent == hwnd && g_wins[i].ctrl_id == 0x6d1u) {
+                        cont_hwnd = g_wins[i].hwnd;
+                        break;
+                    }
+                }
+                RA2_LOG(RA2_LOG_DIAG, "[DIAG] RA2_AUTO_DISMISS_SCORE=1: dismissing score dialog 0x%x (ctrl 0x6d1 hwnd=0x%x)\n",
+                        hwnd, cont_hwnd);
+                win32_dialog_dispatch_msg(c, hwnd, W32_WM_COMMAND, 0x6d1u, cont_hwnd);
+            }
+        }
         return true;
     }
     if (strcmp(sym, "EnumChildWindows") == 0) {
