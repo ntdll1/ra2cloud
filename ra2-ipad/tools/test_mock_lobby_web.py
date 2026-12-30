@@ -267,6 +267,7 @@ class MockLobbyWebTest(unittest.TestCase):
 
             # 3. 1P vs 3 AI (skirmish mode: no [Tunnel], no [Other1])
             code, _, raw = http_req(f"{base}/api/ui/start", "POST", {
+                "map_name": map_a,
                 "slots": [
                     {"kind": "human", "client_id": "__default__", "name": "Solo", "side": 1, "color": 1},
                     {"kind": "ai", "difficulty": 2, "side": 2, "color": 2},
@@ -289,6 +290,7 @@ class MockLobbyWebTest(unittest.TestCase):
 
             # 4. 3P LAN (verifies [Other1] + [Other2] and 28581/28582/28583)
             code, _, raw = http_req(f"{base}/api/ui/start", "POST", {
+                "map_name": map_a,
                 "slots": [
                     {"kind": "human", "client_id": "p1", "name": "A", "side": 1, "color": 1},
                     {"kind": "human", "client_id": "p2", "name": "B", "side": 2, "color": 2},
