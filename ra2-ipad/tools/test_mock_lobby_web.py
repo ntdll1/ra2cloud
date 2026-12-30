@@ -103,7 +103,8 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("text/html", hdrs.get("Content-Type", ""))
         html = raw.decode("utf-8")
-        self.assertIn("RA2Cloud 局域网大厅", html)
+        self.assertIn("<title>RA2 局域网大厅</title>", html)
+        self.assertIn("<h1>RA2 局域网大厅</h1>", html)
         self.assertIsNone(re.search(r'<script[^>]+src=["\']https?://', html, re.I))
         self.assertIsNone(re.search(r'<link[^>]+href=["\']https?://', html, re.I))
         self.assertIn("border-radius: 0", html)
@@ -191,6 +192,7 @@ class MockLobbyWebTest(unittest.TestCase):
                     {"kind": "human", "client_id": "win-PC1-a1b2", "side": 1, "color": 1},
                     {"kind": "human", "client_id": "win-PC1-a1b2", "side": 8, "color": 2},
                 ],
+                "network_mode": "tunnel",
                 "tunnel_ip": "192.168.1.50",
             })
             self.assertEqual(code, 400)
@@ -200,6 +202,7 @@ class MockLobbyWebTest(unittest.TestCase):
                     {"kind": "human", "client_id": "ipad@127.0.0.1", "side": 1, "color": 1},
                     {"kind": "human", "client_id": "win-PC1-a1b2", "side": 8, "color": 2},
                 ],
+                "network_mode": "tunnel",
                 "tunnel_ip": "",
             })
             self.assertEqual(code, 400)
@@ -218,6 +221,7 @@ class MockLobbyWebTest(unittest.TestCase):
                 "game_speed": 2,
                 "superweapons": True,
                 "crates": False,
+                "network_mode": "tunnel",
                 "tunnel_ip": "192.168.1.50",
                 "tunnel_port": uport,
             })
@@ -308,6 +312,7 @@ class MockLobbyWebTest(unittest.TestCase):
                     {"kind": "human", "client_id": "p2", "name": "B", "side": 2, "color": 2},
                     {"kind": "human", "client_id": "p3", "name": "C", "side": 8, "color": 3},
                 ],
+                "network_mode": "tunnel",
                 "tunnel_ip": "192.168.1.50",
                 "tunnel_port": uport,
             })
@@ -420,7 +425,7 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertIn("Port=28581\r\n", a.split("[Other1]")[0])
         self.assertTrue(a.endswith("\r\n"))
         tun, _, _, _, _ = mod.build_room_spawn_inis({
-            "slots": base_slots, "tunnel_ip": "192.168.1.190", "tunnel_port": 50000})
+            "slots": base_slots, "network_mode": "tunnel", "tunnel_ip": "192.168.1.190", "tunnel_port": 50000})
         self.assertIn("[Tunnel]\r\nIp=192.168.1.190\r\nPort=50000", tun[0]["spawn_ini"])
         self.assertIn("Ip=0.0.0.0\r\nPort=28582", tun[0]["spawn_ini"])
         bad = [dict(base_slots[0]), dict(base_slots[1], lan_ip="")]
@@ -448,7 +453,8 @@ class MockLobbyWebTest(unittest.TestCase):
                 html = html.decode("utf-8")
                 self.assertIn('id="relayPanel"', html)
                 self.assertIn('id="fNetMode"', html)
-                self.assertLess(html.index('id="relayPanel"'), html.index('<details id="advDetails">'))
+                self.assertGreater(html.index('id="relayPanel"'), html.index('<details id="advDetails">'))
+                self.assertLess(html.index('id="relayPanel"'), html.index('</details>'))
                 code, _, raw = http_req(f"{base}/api/ui/state")
                 st = json.loads(raw)
                 self.assertIn("udp_sources", st["health"])
@@ -576,7 +582,9 @@ function makePage(initialClients, storage) {
     get(id).value = value ? value[1] : "";
     get(id).checked = /\bchecked\b/.test(tag);
   }
-  get("fNetMode").value = "tunnel";
+  const modeSelect = input.html.match(/<select id="fNetMode"[^>]*>([\s\S]*?)<\/select>/)[1];
+  const selectedMode = modeSelect.match(/<option value="([^"]+)" selected>/);
+  get("fNetMode").value = selectedMode ? selectedMode[1] : "";
 
   const context = {
     console, Set, Map, Array, Object, String, Number, JSON, Error, parseInt,
@@ -815,6 +823,7 @@ class MockLobbyPolishTest(unittest.TestCase):
                     {"kind": "human", "client_id": targets[1], "name": "Two"},
                     {"kind": "ai", "difficulty": 2},
                 ],
+                "network_mode": "tunnel",
                 "tunnel_ip": "192.168.1.50",
             }
             body.update(extra)
@@ -906,7 +915,11 @@ class MockLobbyPolishTest(unittest.TestCase):
         mod = self.module()
         for name, toggled in (("defaults", False), ("toggled", True)):
             payload = dict(out[name])
+            self.assertEqual(payload["network_mode"], "direct")
             payload["tunnel_ip"] = "192.168.1.50"
+            for i, slot in enumerate(payload["slots"]):
+                if slot["kind"] == "human":
+                    slot["lan_ip"] = f"192.168.1.{60 + i}"
             entries, _, _, _, _ = mod.build_room_spawn_inis(payload)
             for entry in entries:
                 raw_ini = entry["spawn_ini"].encode("utf-8")
@@ -982,6 +995,113 @@ class MockLobbyPolishTest(unittest.TestCase):
         self.assertFalse([m for m in st["maps"] if m["label"].startswith("[game]")])
 
 
+
+    def test_slim_player_facing_ui_and_default_direct(self):
+        from html.parser import HTMLParser
+
+        game = self.make_game()
+        base = self.start_server(["--game-dir", game, "--udp-host", "127.0.0.1"])
+        code, _, raw = http_req(base + "/")
+        self.assertEqual(code, 200)
+        html = raw.decode("utf-8")
+
+        self.assertIn("<title>RA2 局域网大厅</title>", html)
+        self.assertIn("<h1>RA2 局域网大厅</h1>", html)
+        self.assertIsNone(re.search(r"mock", html, re.I))
+        self.assertNotIn("零改 iPad 客户端", html)
+        self.assertIn("如何加入游戏", html)
+
+        # The Web status bar has no leading whitespace before its status text.
+        bar = re.search(r'<div class="bar">([\s\S]*?)<div class="layout">', html).group(1)
+        self.assertIsNone(re.search(r'(?:>|\n)[^\S\n]+Polling', bar))
+        self.assertIsNone(re.search(r'(?:&nbsp;|\s)+Polling', html))
+        self.assertIn("<span>在线玩家：", bar)
+
+        # "Polling Bridge" itself is displayed by the iPad client's top-left status label.
+        swift = os.path.join(HERE, "..", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
+        with open(swift, "r", encoding="utf-8") as f:
+            swift_text = f.read()
+        self.assertIn("self?.statusLabel.text = text.trimmingCharacters(in: .whitespacesAndNewlines)", swift_text)
+        self.assertIn('statusLabel.text = "Initializing..."', swift_text)
+        self.assertIsNone(re.search(r'statusLabel\.text\s*=\s*"\s+', swift_text))
+
+        class Scan(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack = []
+                self.elements = []
+                self.outside_text = []
+
+            def handle_starttag(self, tag, attrs):
+                d = dict(attrs)
+                inside = any(t == "details" and a.get("id") == "advDetails" for t, a in self.stack)
+                self.elements.append((tag, d, inside))
+                if tag not in ("meta", "input", "br", "link", "img", "hr"):
+                    self.stack.append((tag, d))
+
+            def handle_endtag(self, tag):
+                if self.stack and self.stack[-1][0] == tag:
+                    self.stack.pop()
+
+            def handle_data(self, data):
+                inside = any(t == "details" and a.get("id") == "advDetails" for t, a in self.stack)
+                hidden = any(t in ("script", "style") for t, _ in self.stack)
+                if not inside and not hidden:
+                    self.outside_text.append(data)
+
+        scan = Scan()
+        scan.feed(html)
+        details = [d for t, d, _ in scan.elements if t == "details" and d.get("id") == "advDetails"]
+        self.assertEqual(len(details), 1)
+        self.assertNotIn("open", details[0])
+        for eid in ("networkSettings", "fNetMode", "fTunnelIpSelect", "fTunnelIp",
+                    "cfgUdpHost", "cfgUdpPort", "directIpRows", "relayPanel"):
+            found = [(d, inside) for _, d, inside in scan.elements if d.get("id") == eid]
+            self.assertEqual(len(found), 1, eid)
+            self.assertTrue(found[0][1], eid)
+        self.assertNotIn('id="fTunnelPort"', html)
+        self.assertNotIn('id="stUdp"', html)
+        self.assertIn('<option value="direct" selected>', html)
+        outside = "".join(scan.outside_text)
+        for text in ("网络模式", "局域网 IP", "UDP 中继", "UDP 监听"):
+            self.assertNotIn(text, outside)
+
+        for text in ("手动原始 spawn.ini 入队", 'id="rawIni"', 'id="rawTarget"',
+                     'id="presetSelect"', "enqueueRaw", "loadPreset"):
+            self.assertNotIn(text, html)
+
+        # The automated enqueue endpoint remains available.
+        ini = "[Settings]\r\nName=Auto\r\n"
+        queued = self.request_json(base, "/api/enqueue", {"spawn_ini": ini, "target": "auto-player"})
+        self.assertTrue(queued["ok"])
+        self.assertRegex(queued["job_id"], r"^match-[0-9a-f]{10}$")
+        delivered = self.request_json(base, "/api/launch?timeout=1&target=auto-player")
+        self.assertEqual(delivered["job_id"], queued["job_id"])
+        self.assertEqual(base64.b64decode(delivered["files"]["spawn.ini"]).decode("utf-8"), ini)
+
+        # Register two players, whose source IPs are used by the default direct mode.
+        for target in ("direct-a", "direct-b"):
+            code, _, _ = http_req(base + f"/api/launch?timeout=0.1&target={target}")
+            self.assertEqual(code, 204)
+        slots = [
+            {"kind": "human", "client_id": "direct-a", "name": "A"},
+            {"kind": "human", "client_id": "direct-b", "name": "B"},
+        ]
+        default = self.request_json(base, "/api/ui/start", {"slots": slots})
+        self.assertEqual(len(default["jobs"]), 2)
+        for job in default["jobs"]:
+            self.assertTrue(job["job_id"].startswith("match-"))
+            self.assertNotIn("[Tunnel]", job["spawn_ini"])
+            self.assertIn("Ip=127.0.0.1\r\n", job["spawn_ini"].split("[Other1]", 1)[1])
+        self.assertEqual(self.request_json(base, "/api/ui/state")["last_match"]["network_mode"], "direct")
+
+        tunnel = self.request_json(base, "/api/ui/start", {
+            "slots": slots, "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.190", "tunnel_port": 50000,
+        })
+        for job in tunnel["jobs"]:
+            self.assertIn("[Tunnel]\r\n", job["spawn_ini"])
+        self.assertEqual(self.request_json(base, "/api/ui/state")["last_match"]["network_mode"], "tunnel")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

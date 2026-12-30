@@ -65,7 +65,7 @@ final class RA2GameViewController: UIViewController {
         setupHUDOverlay()
 
         engineController.onStatusUpdate = { [weak self] text in
-            self?.statusLabel.text = "  \(text)  "
+            self?.statusLabel.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         setupAssetPanel()
         engineController.onAssetProblems = { [weak self] problems in
@@ -274,7 +274,7 @@ final class RA2GameViewController: UIViewController {
         statusLabel.backgroundColor = UIColor.black.withAlphaComponent(0.6)
         statusLabel.layer.cornerRadius = 6
         statusLabel.clipsToBounds = true
-        statusLabel.text = "  Initializing...  "
+        statusLabel.text = "Initializing..."
         view.addSubview(statusLabel)
 
         perfLabel.translatesAutoresizingMaskIntoConstraints = false
