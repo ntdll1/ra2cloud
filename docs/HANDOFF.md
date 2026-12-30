@@ -1,6 +1,74 @@
 # RA2Cloud 交接入口
 
-## 本轮进展（2026-12-30，`wip/integration`）
+## 本轮进展（2026-12-30 09:30–11:22 UTC+8，`wip/integration` = `e5666c8`）
+
+本轮在 11:22（UTC+8）按用户要求停止，所有对局、回归和编译进程已结束。代码在 `wip/integration`（`e5666c8`），**未合入 main**，不含 step2。iOS full 未出包，**所有结论都没有在 iPad 真机上验证**。
+
+### 已合入 `wip/integration`
+
+| 提交 | 内容 | 验证 |
+| --- | --- | --- |
+| `a605b0a` | 整理并完成 `wip/hal-fixes` 的 `91b1097`：对话框审查修复，嵌套 guest 调用不再覆盖 USER32 返回值 | 双架构 `lib-test`；AOT 实局见下表 |
+| `afa3537`（合并 `7f709de`） | 实现 `MapVirtualKeyA`、`ToAscii`（联机按键路径 `0x54f450` 会调用，原来未实现会致命退出） | 双架构完整 `lib-test` |
+| `c529c01`、`a3f8078`、`cbe4df1`（合并 `b4b84a6`、`e5666c8`） | 单人场景套件 `ra2-ipad/tools/run_solo_suite.py`：ingame_menu、diplomacy_menu、score_screen、grizzly_fire、end_audio、h_key，含游戏内探针。Wine 对照结果写在 `ra2-ipad/fixtures/solo/README.md` | Wine 下六个场景全过 |
+
+iOS stub CI：[52655053586](https://github.com/ntdll1/ra2cloud/actions/runs/52655053586)（`8b911a5`）、[52657620164](https://github.com/ntdll1/ra2cloud/actions/runs/52657620164)（`afa3537`）都成功。只验证编译。
+
+### 已推送、未合入的分支
+
+| 分支 | 提交 | 内容 | 状态 |
+| --- | --- | --- | --- |
+| `wip/hal-dialog` | `5b12a65` | 控件类名按系统注册大小写返回（`msctls_trackbar32`、`msctls_hotkey32`），补滑块默认范围 0–100（游戏滑块过程 `0x61d950` 用范围做除数），实现 `GetKeyNameTextA` | 对话框、键盘单测双架构通过；完整 `lib-test` 未跑，游戏内未验证。键盘设置界面的列表框、下拉框仍不存条目 |
+| `wip/qa` | `9f484ed` | 握手期间不响应停止：每次 Win32 IAT 调用和每 256 次分发检查停止标志，SIGALRM 只设原子标志 | x86_64 `lib-test` 通过；`test_handshake_stop.py` 未用真实 runner 跑 |
+| `wip/aot-build` | `744ee4d` | `grizzly_fire` 场景点击后保持 Ctrl 1 秒再松开 | 离线检查通过，未实跑 |
+
+### 环境与 runner
+
+- 按 `docs/env-setup.md` 重建：工具链、Wine 10.0、`/workspace/HTRA2Game`（md5 匹配）、baked（sha256 匹配）、`prefix-test2`。
+- 修复版 lifter 重新 lift：discover_cfg 12 s，lift_c 89 s，lift_imm 1344 s（12 轮，新增 8108 根，分发表 40910 项），lift_missing 356 s。lift_imm 只在每轮结束时写分片、结束才打汇总，期间几分钟不写文件属正常，RSS 峰值约 6 GB。
+- runner 基于 `7f709de`：`/workspace/ra2-build/bin/{x86_64,aarch64}/ra2_aot_runner`，均未链接 `lifted_stub`，各含 26764 个 lifted 函数。双架构 smoke 和 `cpu-speed-test` 通过。一键脚本 `/workspace/ra2-build/aot-jobs/build.sh`（仓库外）。
+
+### AOT x86_64 实局结果（单人，`run_solo_suite.py --engine aot-x86_64`）
+
+| 场景 | 结果 |
+| --- | --- |
+| 局内菜单 | 通过：打开、放弃确认、继续游戏、按钮再开再关 |
+| 外交菜单 | 通过：打开、停留、关闭、按钮再开再关 |
+| H 键回基地 | 通过：两次都回到基地坐标。原问题在 x86_64 上未复现，iPad 真机未验证 |
+| 灰熊开火 | 首次 0 发（Wine 41 发）。调试复测 13 发 MTNK 炮弹，和游戏开火函数 `0x6fdd50` 的 13 次调用对应，弹道求解 `0x48a9d0` 26 次全部成功，说明 fxch 修复后能开火。首次失败推测是测试时序：点击后约 65 ms 就松开 Ctrl，游戏用 `GetAsyncKeyState` 读 Ctrl 时已松开，变成移动（未验证）。`744ee4d` 待复测 |
+| 结束音效 | 按波形指标正常：结束前后 1 秒重复比例 0（Wine 也是 0），之后完全静音，无缓冲残留。没有人工试听 |
+| 结算页 | 能出现，但**表格文字缺失**，只有标题和继续按钮。静态推测：入场动画后运行时 `InvalidateRect` 只标记对话框本身，没有 `WS_CLIPCHILDREN` 时应一并标记子控件（未验证）。套件等待 450 s 超时，停留与点击继续退出未验证。加长等待的复测方案在 `/workspace/ra2-hal-work/score-retest/`（仓库外，已 dry-run） |
+
+注意：套件在 `checks` 有 false 时仍把 `ok` 记为 true，要看 `checks`，待修。
+
+### 0-OOS 回归（`e5666c8` 套件，`7f709de` runner）：**FAIL**
+
+| 对局 | 结果 |
+| --- | --- |
+| Wine 对 x86_64 | 双方 OOSY=0，0 丢包，`/api/done` 200；x86_64 端**没有退出** |
+| x86_64 对 aarch64 | 双方 OOSY=0，0 丢包，`/api/done` 200；aarch64 正常退出，x86_64 端**没有退出** |
+
+同步没问题，失败只在退出。`RA2_AUTO_DISMISS_SCORE=1` 在结算页 `ShowWindow` 时发出了 `WM_COMMAND 0x6d1`，但结算页没有销毁，进程停在消息循环 `0x5d4d50`。aarch64 端收到同样的自动“继续”后能正常 `ExitProcess(0)`。以下线索都未验证：
+- x86_64 端结算页出现约 0.5 s 后，消息循环计数 `0xaa0430` 不再增长，帧数不变，主线程卡在某次消息处理内部。被杀时调用栈：`0x5d4d50` → `win32_dialog_dispatch_msg` → `0x610ca0`（游戏统一子类化过程）→ `0x4baf40` → present。
+- 自动关闭在 `ShowWindow` 内同步发 `WM_COMMAND`。此时 `0x60d380` 已用 `SetWindowLongA(8)` 写好完成标志指针，DlgProc `0x5c9b10` 收到 `0x6d1` 应置标志并经 `0x622720` 销毁；销毁前 `0x608070` 播放退场动画，最多等 5 s 让 `[+0xbe]` 清零。
+- 待查：`WM_COMMAND` 是否经 `0x610ca0` 转发到了 DlgProc（对话框本身也被 `0x60f9a0` 子类化）；退场动画是否因 `InvalidateRect` 不连带子控件或定时器而卡住；harness 的 settle-grace 是否短于结算页加退场动画。建议先在 `lib-test` 里模拟“`ShowWindow` 时同步发 `0x6d1`”，再用 gdb 附加卡住的 x86_64 进程看位置。
+日志 `/workspace/ra2-build/logs/regress-1230-1040/`（仓库外）。成员进度记录在 `/workspace/ra2-team/{ra2-aot,ra2-hal,ra2-qa}.md`（仓库外）。
+
+### 其他发现
+
+- Linux 前端 AOT 约 31.5 帧/秒，同一场景 Wine 约 40 s 结束，AOT 约 340 s。推测是 SDL2 前端 `SDL_RENDERER_PRESENTVSYNC` 加上每逻辑帧多次 present 造成限帧，iPad 宿主不走这条路径。可用 `SDL_RENDER_VSYNC=0` 验证，未验证。
+- 联机网络回环需要 `lo` 上有 `0.0.0.127/32`，本轮已补（机器重建后要重加）。
+
+### 接下来（按优先级）
+
+1. 修结算页自动关闭后不退出，重跑 0-OOS 回归（`/workspace/ra2-qa-work/regress.sh`，独占 CPU）。
+2. 修结算页表格文字缺失（`InvalidateRect` 子控件），用加长等待方案复测停留与继续退出。
+3. 用 `744ee4d` 复测灰熊开火。
+4. 合入 `5b12a65`（跑完整 `lib-test` 并实测游戏控制界面滑块）和 `9f484ed`（真实 runner 跑 `test_handshake_stop.py`）。
+5. iOS full 出包：`gh workflow run ios-build.yml --ref wip/integration -f mode=full -f runner=macos-15-intel`。lift key 已变，预计不命中缓存。核对 IPA sha256、baked sha256、`extended-virtual-addressing`、包内无游戏资产。然后真机复测上表各项和上上轮表中的未验证项。
+6. 验证 Linux 前端限帧；GameSpeed/难度标定、性能、Tailscale（需用户批准）、令牌轮换。
+
+## 上上轮（2026-12-30 09:25 停止，`8b911a5`）
 
 本轮工作在 09:25（UTC+8）按用户要求停止。代码在 `wip/integration`，**未合入 main**。基线是 `3e3d4bc`（锁定指针光标闪烁修复）加 `1dad97f`（`run_solo.py`），不含 step2。
 **本轮所有修复都没有在 AOT 真实对局、0-OOS 回归、iOS CI 或真机上验证**，Swift 也未编译。
@@ -27,7 +95,7 @@
 
 当时的开发机只恢复了工具链、Wine 10.0、`/workspace/HTRA2Game`、baked 和 SoftFloat；修复版 lift 在 `lift_missing.py` 阶段中止，`/workspace/ra2-build/lifted` 是半成品，不能直接编译，没有可用的 runner。
 
-### 接下来（按优先级）
+### 当时的待办（按优先级）
 
 1. 用修复版 lifter 重新生成并编译 lifted，出 x86_64 和 aarch64 runner。
 2. 整理并合入 `91b1097`，在真实对局中验证对话框（局内菜单、外交菜单、结算页）。

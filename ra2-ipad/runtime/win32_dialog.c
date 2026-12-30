@@ -35,18 +35,22 @@
 #define W32_WM_PAINT              0x000Fu
 #define W32_WM_ERASEBKGND         0x0014u
 #define W32_WM_SHOWWINDOW         0x0018u
+#define W32_WM_NCDESTROY          0x0082u
 #define W32_WM_NCHITTEST          0x0084u
+#define W32_WM_CAPTURECHANGED     0x0215u
 #define W32_WM_TIMER              0x0113u
 #define W32_WM_CTLCOLORMSGBOX     0x0132u
 #define W32_WM_CTLCOLORSTATIC     0x0138u
 #define W32_HTCLIENT              1u
 #define W32_BS_AUTOCHECKBOX       0x03u
+#define W32_BS_TYPEMASK           0x0Fu
 #define W32_WM_KEYDOWN            0x0100u
 #define W32_WM_INITDIALOG         0x0110u
 #define W32_WM_COMMAND            0x0111u
 #define W32_WM_MOUSEMOVE          0x0200u
 #define W32_WM_LBUTTONDOWN        0x0201u
 #define W32_WM_LBUTTONUP          0x0202u
+#define W32_WM_LBUTTONDBLCLK      0x0203u
 #define W32_WM_RBUTTONDOWN        0x0204u
 #define W32_WM_RBUTTONUP          0x0205u
 #define W32_BM_GETCHECK           0x00F0u
@@ -85,8 +89,11 @@ typedef struct {
     bool     is_dialog;
     bool     visible;
     bool     enabled;
+    bool     destroying;
     bool     dirty;
+    bool     paint_queued;
     int32_t  inv_l, inv_t, inv_r, inv_b;
+    uint32_t z_order;
     uint32_t template_id;
     uint32_t hwnd;
     uint32_t parent;
@@ -126,17 +133,29 @@ static uint32_t        g_active_win_count = 0u;
 static ra2_timer_t     g_timers[RA2_MAX_TIMERS];
 static uint32_t        g_active_timer_count = 0u;
 static ra2_reg_class_t g_classes[RA2_MAX_CLASSES];
-static uint32_t        g_next_hwnd    = RA2_DLG_HWND_BASE;
-static uint32_t        g_focus_hwnd   = RA2_MAIN_HWND;
-static uint32_t        g_capture_hwnd = 0u;
-static uint32_t        g_active_hwnd  = RA2_MAIN_HWND;
+static uint32_t        g_next_hwnd        = RA2_DLG_HWND_BASE;
+static uint32_t        g_next_z           = 1u;
+static uint32_t        g_focus_hwnd       = RA2_MAIN_HWND;
+static uint32_t        g_capture_hwnd     = 0u; /* game-owned SetCapture */
+static uint32_t        g_btn_capture_hwnd = 0u; /* default button proc internal capture */
+static uint32_t        g_pressed_btn_hwnd = 0u; /* button that received WM_LBUTTONDOWN in def_window_proc */
+static uint32_t        g_active_hwnd      = RA2_MAIN_HWND;
+static uint32_t        g_click_hwnd       = 0u; /* button currently inside a left-button click sequence */
+static bool            g_click_notified   = false; /* guest already sent WM_COMMAND for g_click_hwnd */
+static bool            g_in_def_notify    = false;
 
 /* Local stdcall argument/return helpers (matching win32_shim.c) */
 static inline uint32_t d_arg(CPU *c, int n) {
     return mem_r32(c, c->esp + (uint32_t)n * 4u);
 }
 
+/* Return value of the USER32 call in progress; nested guest calls clobber eax. */
+static uint32_t g_ret_val = 0u;
+static bool     g_ret_set = false;
+
 static inline void d_stdcall_ret(CPU *c, int nargs, uint32_t retval) {
+    g_ret_val = retval;
+    g_ret_set = true;
     uint32_t ret_eip = mem_r32(c, c->esp);
     c->esp += (uint32_t)(nargs + 1) * 4u;
     c->eax = retval;
@@ -173,10 +192,16 @@ void win32_dialog_reset(void) {
     memset(g_classes, 0, sizeof(g_classes));
     g_active_win_count   = 0u;
     g_active_timer_count = 0u;
-    g_next_hwnd    = RA2_DLG_HWND_BASE;
-    g_focus_hwnd   = RA2_MAIN_HWND;
-    g_capture_hwnd = 0u;
-    g_active_hwnd  = RA2_MAIN_HWND;
+    g_next_hwnd        = RA2_DLG_HWND_BASE;
+    g_next_z           = 1u;
+    g_focus_hwnd       = RA2_MAIN_HWND;
+    g_capture_hwnd     = 0u;
+    g_btn_capture_hwnd = 0u;
+    g_pressed_btn_hwnd = 0u;
+    g_active_hwnd      = RA2_MAIN_HWND;
+    g_click_hwnd       = 0u;
+    g_click_notified   = false;
+    g_in_def_notify    = false;
 }
 
 static ra2_win_t *find_win(uint32_t hwnd) {
@@ -203,6 +228,34 @@ static ra2_win_t *alloc_win(void) {
 
 bool win32_dialog_is_managed_hwnd(uint32_t hwnd) {
     return find_win(hwnd) != NULL;
+}
+
+bool win32_dialog_is_dead_hwnd(uint32_t hwnd) {
+    return hwnd >= RA2_DLG_HWND_BASE && hwnd < g_next_hwnd && find_win(hwnd) == NULL;
+}
+
+static bool is_check_style(uint32_t style) {
+    switch (style & W32_BS_TYPEMASK) {
+        case 0x02u: case 0x03u: case 0x04u: case 0x05u: case 0x06u: case 0x09u: return true;
+        default: return false;
+    }
+}
+
+/* Remember that the guest notified the parent about the control being clicked. */
+void win32_dialog_note_command(uint32_t target, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (msg != W32_WM_COMMAND || !g_click_hwnd || g_in_def_notify) return;
+    ra2_win_t *ctl = find_win(g_click_hwnd);
+    if (!ctl || target != ctl->parent) return;
+    if (lp == ctl->hwnd || (lp == 0u && (wp & 0xFFFFu) == (ctl->ctrl_id & 0xFFFFu))) {
+        g_click_notified = true;
+    }
+}
+
+static void clear_button_press(void) {
+    g_pressed_btn_hwnd = 0u;
+    g_btn_capture_hwnd = 0u;
+    g_click_hwnd       = 0u;
+    g_click_notified   = false;
 }
 
 /* ---- PE .rsrc Resource Lookup ------------------------------------------- */
@@ -264,7 +317,7 @@ static uint32_t pe_find_resource(CPU *c, uint32_t hmodule, uint32_t lp_name, uin
     return leaf; /* VA of IMAGE_RESOURCE_DATA_ENTRY */
 }
 
-bool win32_dialog_handle_kernel32(CPU *c, const char *sym) {
+static bool handle_kernel32_impl(CPU *c, const char *sym) {
     if (strcmp(sym, "FindResourceA") == 0) {
         uint32_t hmod = d_arg(c, 1), name = d_arg(c, 2), type = d_arg(c, 3);
         uint32_t hrsrc = pe_find_resource(c, hmod, name, type);
@@ -290,6 +343,15 @@ bool win32_dialog_handle_kernel32(CPU *c, const char *sym) {
         return true;
     }
     return false;
+}
+
+bool win32_dialog_handle_kernel32(CPU *c, const char *sym) {
+    uint32_t outer = g_ret_val;
+    bool outer_set = g_ret_set;
+    bool handled = handle_kernel32_impl(c, sym);
+    g_ret_val = outer;
+    g_ret_set = outer_set;
+    return handled;
 }
 
 /* ---- DLGTEMPLATE / DLGTEMPLATEEX Parser --------------------------------- */
@@ -362,19 +424,45 @@ static uint32_t def_window_proc(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp,
     if (msg == W32_BM_GETCHECK) return w->check_state;
     if (msg == W32_BM_SETCHECK) { w->check_state = wp; return 0u; }
 
-    /* Default Button click -> toggle BS_AUTOCHECKBOX & notify parent dialog with WM_COMMAND(BN_CLICKED=0, lParam=hwnd) */
-    if (msg == W32_WM_LBUTTONUP && strcmp(w->class_name, "Button") == 0 && w->parent) {
-        int32_t lx = (int16_t)(lp & 0xFFFFu);
-        int32_t ly = (int16_t)((lp >> 16) & 0xFFFFu);
-        if (lx >= 0 && lx < w->w && ly >= 0 && ly < w->h) {
-            if ((w->style & 0x0Fu) == W32_BS_AUTOCHECKBOX) {
-                w->check_state = (w->check_state == 0u) ? 1u : 0u;
-            }
-            ra2_win_t *p = find_win(w->parent);
-            if (p && p->is_dialog) {
-                return win32_dialog_dispatch_msg(c, p->hwnd, W32_WM_COMMAND, w->ctrl_id & 0xFFFFu, w->hwnd);
+    if (msg == W32_WM_CAPTURECHANGED) {
+        if (g_pressed_btn_hwnd == w->hwnd) g_pressed_btn_hwnd = 0u;
+        if (g_btn_capture_hwnd == w->hwnd) g_btn_capture_hwnd = 0u;
+        return 0u;
+    }
+
+    /* Default Button press -> record pressed button & acquire internal capture unless game holds capture */
+    if ((msg == W32_WM_LBUTTONDOWN || msg == W32_WM_LBUTTONDBLCLK) &&
+        strcasecmp(w->class_name, "Button") == 0 && w->enabled) {
+        g_pressed_btn_hwnd = w->hwnd;
+        g_btn_capture_hwnd = (g_capture_hwnd == 0u) ? w->hwnd : 0u;
+        return 0u;
+    }
+
+    /* Default Button release -> fire WM_COMMAND only if this exact button was pressed in def_window_proc
+     * and pointer is still inside it. */
+    if (msg == W32_WM_LBUTTONUP && strcasecmp(w->class_name, "Button") == 0 && w->parent) {
+        bool was_pressed = (g_pressed_btn_hwnd == w->hwnd);
+        if (was_pressed) g_pressed_btn_hwnd = 0u;
+        if (g_btn_capture_hwnd == w->hwnd) g_btn_capture_hwnd = 0u;
+        /* Game checkbox proc 0x6163a0 notifies on press; do not notify a second time. */
+        bool guest_notified = (g_click_hwnd == w->hwnd && g_click_notified && is_check_style(w->style));
+        if (was_pressed && w->enabled && !guest_notified) {
+            int32_t lx = (int16_t)(lp & 0xFFFFu);
+            int32_t ly = (int16_t)((lp >> 16) & 0xFFFFu);
+            if (lx >= 0 && lx < w->w && ly >= 0 && ly < w->h) {
+                if ((w->style & W32_BS_TYPEMASK) == W32_BS_AUTOCHECKBOX) {
+                    w->check_state = (w->check_state == 0u) ? 1u : 0u;
+                }
+                ra2_win_t *p = find_win(w->parent);
+                if (p && p->is_dialog) {
+                    g_in_def_notify = true;
+                    uint32_t r = win32_dialog_dispatch_msg(c, p->hwnd, W32_WM_COMMAND, w->ctrl_id & 0xFFFFu, w->hwnd);
+                    g_in_def_notify = false;
+                    return r;
+                }
             }
         }
+        return 0u;
     }
     return 0u;
 }
@@ -396,7 +484,20 @@ static uint32_t call_wndproc_or_sentinel(CPU *c, uint32_t proc_va, ra2_win_t *w,
 uint32_t win32_dialog_dispatch_msg(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     ra2_win_t *w = find_win(hwnd);
     if (!w) return 0u;
-    return call_wndproc_or_sentinel(c, w->wndproc, w, msg, wp, lp);
+    if (msg == W32_WM_COMMAND) win32_dialog_note_command(hwnd, msg, wp, lp);
+    if ((msg == W32_WM_LBUTTONDOWN || msg == W32_WM_LBUTTONDBLCLK) &&
+        strcasecmp(w->class_name, "Button") == 0 && g_click_hwnd != hwnd) {
+        g_click_hwnd     = hwnd;
+        g_click_notified = false;
+    }
+    uint32_t r = call_wndproc_or_sentinel(c, w->wndproc, w, msg, wp, lp);
+    if (msg == W32_WM_LBUTTONUP && g_click_hwnd == hwnd) {
+        g_click_hwnd     = 0u;
+        g_click_notified = false;
+        if (g_pressed_btn_hwnd == hwnd) g_pressed_btn_hwnd = 0u;
+        if (g_btn_capture_hwnd == hwnd) g_btn_capture_hwnd = 0u;
+    }
+    return r;
 }
 
 static uint32_t create_dialog_from_template(CPU *c, uint32_t tmpl_va, uint32_t parent_hwnd,
@@ -455,6 +556,7 @@ static uint32_t create_dialog_from_template(CPU *c, uint32_t tmpl_va, uint32_t p
     dlg->h         = dlu_to_px_y(cy);
     if (dlg->w < 1) dlg->w = 1;
     if (dlg->h < 1) dlg->h = 1;
+    dlg->z_order     = g_next_z++;
     dlg->template_id = known_tmpl_id ? known_tmpl_id : (lparam_init ? (uint32_t)mem_r16(c, lparam_init) : 0u);
     dlg->dlgproc   = dlgproc_va;
     dlg->wndproc   = RA2_DEF_DLGPROC_SENTINEL;
@@ -522,29 +624,63 @@ static uint32_t create_dialog_from_template(CPU *c, uint32_t tmpl_va, uint32_t p
     return h_dlg;
 }
 
-static void destroy_win_recursive(CPU *c, uint32_t hwnd) {
+static void send_wm_destroy_preorder(CPU *c, uint32_t hwnd) {
     ra2_win_t *w = find_win(hwnd);
-    if (!w) return;
-    /* Destroy children first */
+    if (!w || w->destroying) return;
+    w->destroying = true;
+    win32_dialog_dispatch_msg(c, hwnd, W32_WM_DESTROY, 0u, 0u);
+    uint32_t children[RA2_MAX_WINS];
+    uint32_t n = 0u;
     for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
-        if (g_wins[i].used && g_wins[i].parent == hwnd) {
-            destroy_win_recursive(c, g_wins[i].hwnd);
+        if (g_wins[i].used && g_wins[i].parent == hwnd && !g_wins[i].destroying) {
+            children[n++] = g_wins[i].hwnd;
         }
     }
+    for (uint32_t i = 0; i < n; ++i) {
+        send_wm_destroy_preorder(c, children[i]);
+    }
+}
+
+static void send_wm_ncdestroy_postorder(CPU *c, uint32_t hwnd) {
+    ra2_win_t *self = find_win(hwnd);
+    if (!self) return;
+    if (!self->destroying) send_wm_destroy_preorder(c, hwnd); /* child created during WM_DESTROY */
+    uint32_t children[RA2_MAX_WINS];
+    uint32_t n = 0u;
+    for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+        if (g_wins[i].used && g_wins[i].parent == hwnd) {
+            children[n++] = g_wins[i].hwnd;
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        send_wm_ncdestroy_postorder(c, children[i]);
+    }
+    ra2_win_t *w = find_win(hwnd);
+    if (!w) return;
+    win32_dialog_dispatch_msg(c, hwnd, W32_WM_NCDESTROY, 0u, 0u);
     w = find_win(hwnd);
     if (!w) return;
-    win32_dialog_dispatch_msg(c, hwnd, W32_WM_DESTROY, 0u, 0u);
     for (uint32_t ti = 0; ti < RA2_MAX_TIMERS; ++ti) {
         if (g_timers[ti].used && g_timers[ti].hwnd == hwnd) {
             g_timers[ti].used = false;
             if (g_active_timer_count > 0u) g_active_timer_count--;
         }
     }
-    if (g_focus_hwnd == hwnd)   g_focus_hwnd   = RA2_MAIN_HWND;
-    if (g_capture_hwnd == hwnd) g_capture_hwnd = 0u;
-    if (g_active_hwnd == hwnd)  g_active_hwnd  = RA2_MAIN_HWND;
+    if (g_focus_hwnd == hwnd)       g_focus_hwnd       = RA2_MAIN_HWND;
+    if (g_capture_hwnd == hwnd)     g_capture_hwnd     = 0u;
+    if (g_btn_capture_hwnd == hwnd) g_btn_capture_hwnd = 0u;
+    if (g_pressed_btn_hwnd == hwnd) g_pressed_btn_hwnd = 0u;
+    if (g_click_hwnd == hwnd)       { g_click_hwnd = 0u; g_click_notified = false; }
+    if (g_active_hwnd == hwnd)      g_active_hwnd      = RA2_MAIN_HWND;
     w->used = false;
     if (g_active_win_count > 0u) g_active_win_count--;
+}
+
+static void destroy_win_recursive(CPU *c, uint32_t hwnd) {
+    ra2_win_t *w = find_win(hwnd);
+    if (!w || w->destroying) return;
+    send_wm_destroy_preorder(c, hwnd);
+    send_wm_ncdestroy_postorder(c, hwnd);
 }
 
 static ra2_win_t *hit_test_child(uint32_t parent_hwnd, int32_t sx, int32_t sy, bool skip_disabled) {
@@ -563,6 +699,7 @@ static ra2_win_t *hit_test_child(uint32_t parent_hwnd, int32_t sx, int32_t sy, b
 static void mark_win_dirty(ra2_win_t *w, const int32_t *rect4) {
     if (!w) return;
     w->dirty = true;
+    w->paint_queued = true;
     if (rect4) {
         w->inv_l = rect4[0]; w->inv_t = rect4[1];
         w->inv_r = rect4[2]; w->inv_b = rect4[3];
@@ -612,22 +749,48 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
         ((fmin == 0u && fmax == 0u) || (W32_WM_PAINT >= fmin && W32_WM_PAINT <= fmax))) {
         for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
             ra2_win_t *w = &g_wins[i];
-            if (!w->used || !w->visible || !w->dirty) continue;
+            if (!w->used || !w->visible || !w->dirty || !w->paint_queued) continue;
             if (hwnd_filter && w->hwnd != hwnd_filter) continue;
             if (out_hwnd) *out_hwnd = w->hwnd;
             if (out_msg)  *out_msg  = W32_WM_PAINT;
             if (out_wp)   *out_wp   = 0u;
             if (out_lp)   *out_lp   = 0u;
-            if (remove)   w->dirty  = false;
+            if (remove)   w->paint_queued = false; /* Keep w->dirty until ValidateRect */
             return true;
         }
     }
     return false;
 }
 
+static uint32_t topmost_visible_dialog(void) {
+    uint32_t best_hwnd = 0u;
+    uint32_t best_z    = 0u;
+    for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+        ra2_win_t *w = &g_wins[i];
+        if (!w->used || !w->is_dialog || !w->visible || !w->enabled || w->destroying) continue;
+        if (best_hwnd == 0u || w->z_order >= best_z) {
+            best_hwnd = w->hwnd;
+            best_z    = w->z_order;
+        }
+    }
+    return best_hwnd;
+}
+
+/* True when hwnd belongs to some dialog other than dlg. */
+static bool in_other_dialog(uint32_t hwnd, uint32_t dlg) {
+    for (uint32_t depth = 0; depth < 16u; ++depth) {
+        if (hwnd == dlg) return false;
+        ra2_win_t *w = find_win(hwnd);
+        if (!w) return false;
+        if (w->is_dialog) return true;
+        hwnd = w->parent;
+    }
+    return false;
+}
+
 /* ---- USER32 Dispatch ---------------------------------------------------- */
 
-bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_va) {
+static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va) {
     if (strcmp(sym, "RegisterClassA") == 0 && main_wndproc_va != 0u) {
         uint32_t wc_va = d_arg(c, 1);
         uint32_t atom = 0xC002u;
@@ -653,7 +816,7 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
     if (strcmp(sym, "CreateDialogIndirectParamA") == 0) {
         uint32_t tmpl = d_arg(c, 2), parent = d_arg(c, 3), proc = d_arg(c, 4), lp = d_arg(c, 5);
         d_stdcall_ret(c, 5, 0u);
-        c->eax = create_dialog_from_template(c, tmpl, parent, proc, lp, 0u);
+        g_ret_val = create_dialog_from_template(c, tmpl, parent, proc, lp, 0u);
         return true;
     }
     if (strcmp(sym, "CreateDialogParamA") == 0) {
@@ -661,7 +824,7 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         uint32_t hrsrc = pe_find_resource(c, hinst, name, 5u /* RT_DIALOG */);
         uint32_t tmpl  = hrsrc ? ((hinst ? hinst : 0x00400000u) + mem_r32(c, hrsrc)) : 0u;
         d_stdcall_ret(c, 5, 0u);
-        c->eax = create_dialog_from_template(c, tmpl, parent, proc, lp, (name < 0x10000u) ? name : 0u);
+        g_ret_val = create_dialog_from_template(c, tmpl, parent, proc, lp, (name < 0x10000u) ? name : 0u);
         return true;
     }
     if (strcmp(sym, "CreateWindowExA") == 0) {
@@ -709,6 +872,7 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         w->visible = show;
         if (show) {
             w->style |= W32_WS_VISIBLE;
+            if (is_dlg && !prev) w->z_order = g_next_z++;
             g_active_hwnd = hwnd;
             mark_win_dirty(w, NULL);
             for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
@@ -719,22 +883,31 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         } else {
             w->style &= ~W32_WS_VISIBLE;
             w->dirty = false;
+            w->paint_queued = false;
         }
         d_stdcall_ret(c, 2, prev ? 1u : 0u);
         win32_dialog_dispatch_msg(c, hwnd, W32_WM_SHOWWINDOW, show ? 1u : 0u, 0u);
-        if (show && is_dlg && tmpl_id == 0x108u /* 264: Multiplayer Score Screen */) {
+        if (show && is_dlg) {
             const char *auto_dismiss = getenv("RA2_AUTO_DISMISS_SCORE");
             if (auto_dismiss && auto_dismiss[0] == '1' && auto_dismiss[1] == '\0') {
-                uint32_t cont_hwnd = 0u;
-                for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
-                    if (g_wins[i].used && g_wins[i].parent == hwnd && g_wins[i].ctrl_id == 0x6d1u) {
-                        cont_hwnd = g_wins[i].hwnd;
-                        break;
-                    }
+                uint32_t dismiss_ctrl = 0u;
+                if (tmpl_id == 0x108u /* 264: Multiplayer Score Screen */) {
+                    dismiss_ctrl = 0x6d1u; /* GUI:Continue */
+                } else if (tmpl_id == 0xCEu || tmpl_id == 0x120u || tmpl_id == 0x121u) {
+                    dismiss_ctrl = 0x5AEu; /* 0x5d3490 generic message box OK */
                 }
-                RA2_LOG(RA2_LOG_DIAG, "[DIAG] RA2_AUTO_DISMISS_SCORE=1: dismissing score dialog 0x%x (ctrl 0x6d1 hwnd=0x%x)\n",
-                        hwnd, cont_hwnd);
-                win32_dialog_dispatch_msg(c, hwnd, W32_WM_COMMAND, 0x6d1u, cont_hwnd);
+                if (dismiss_ctrl) {
+                    uint32_t btn_hwnd = 0u;
+                    for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                        if (g_wins[i].used && g_wins[i].parent == hwnd && g_wins[i].ctrl_id == dismiss_ctrl) {
+                            btn_hwnd = g_wins[i].hwnd;
+                            break;
+                        }
+                    }
+                    RA2_LOG(RA2_LOG_DIAG, "[DIAG] RA2_AUTO_DISMISS_SCORE=1: auto-dismissing dialog tmpl=0x%x hwnd=0x%x (ctrl 0x%x btn=0x%x)\n",
+                            tmpl_id, hwnd, dismiss_ctrl, btn_hwnd);
+                    win32_dialog_dispatch_msg(c, hwnd, W32_WM_COMMAND, dismiss_ctrl, btn_hwnd);
+                }
             }
         }
         return true;
@@ -945,7 +1118,10 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
                 w->w = (int32_t)d_arg(c, 5);
                 w->h = (int32_t)d_arg(c, 6);
             }
-            if (flags & W32_SWP_SHOWWINDOW) { w->visible = true;  w->style |=  W32_WS_VISIBLE; }
+            if (flags & W32_SWP_SHOWWINDOW) {
+                if (w->is_dialog && !w->visible) w->z_order = g_next_z++;
+                w->visible = true;  w->style |=  W32_WS_VISIBLE;
+            }
             if (flags & W32_SWP_HIDEWINDOW) { w->visible = false; w->style &= ~W32_WS_VISIBLE; }
         }
         d_stdcall_ret(c, 7, 1u);
@@ -1001,6 +1177,7 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
     if (strcmp(sym, "SetCapture") == 0) {
         uint32_t prev = g_capture_hwnd;
         g_capture_hwnd = d_arg(c, 1);
+        g_btn_capture_hwnd = 0u;
         d_stdcall_ret(c, 1, prev);
         return true;
     }
@@ -1010,12 +1187,17 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
     }
     if (strcmp(sym, "ReleaseCapture") == 0) {
         g_capture_hwnd = 0u;
+        g_btn_capture_hwnd = 0u;
         d_stdcall_ret(c, 0, 1u);
         return true;
     }
     if (strcmp(sym, "SetForegroundWindow") == 0 || strcmp(sym, "BringWindowToTop") == 0) {
         uint32_t hwnd = d_arg(c, 1);
-        if (hwnd) g_active_hwnd = hwnd;
+        if (hwnd) {
+            g_active_hwnd = hwnd;
+            ra2_win_t *fw = find_win(hwnd);
+            if (fw && fw->is_dialog) fw->z_order = g_next_z++;
+        }
         d_stdcall_ret(c, 1, 1u);
         return true;
     }
@@ -1040,12 +1222,15 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
     if (strcmp(sym, "WindowFromPoint") == 0) {
         int32_t sx = (int32_t)d_arg(c, 1), sy = (int32_t)d_arg(c, 2);
         uint32_t res = RA2_MAIN_HWND;
-        for (int i = (int)RA2_MAX_WINS - 1; i >= 0; --i) {
-            if (g_wins[i].used && g_wins[i].is_dialog && g_wins[i].visible) {
-                ra2_win_t *hit = hit_test_child(g_wins[i].hwnd, sx, sy, false);
-                res = hit ? hit->hwnd : g_wins[i].hwnd;
-                break;
-            }
+        ra2_win_t *top = NULL;
+        for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+            ra2_win_t *d = &g_wins[i];
+            if (!d->used || !d->is_dialog || !d->visible || d->destroying) continue;
+            if (!top || d->z_order >= top->z_order) top = d;
+        }
+        if (top) {
+            ra2_win_t *hit = hit_test_child(top->hwnd, sx, sy, false);
+            res = hit ? hit->hwnd : top->hwnd;
         }
         d_stdcall_ret(c, 2, res);
         return true;
@@ -1053,9 +1238,16 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
     if (strcmp(sym, "SendMessageA") == 0 || strcmp(sym, "SendMessageW") == 0) {
         uint32_t hwnd = d_arg(c, 1), msg = d_arg(c, 2), wp = d_arg(c, 3), lp = d_arg(c, 4);
         ra2_win_t *w = find_win(hwnd);
-        if (!w) return false; /* Main window handled by win32_shim.c */
+        if (!w) {
+            if (win32_dialog_is_dead_hwnd(hwnd)) {
+                /* Destroyed dialog/child HWND: drop rather than routing to main wndproc */
+                d_stdcall_ret(c, 4, 0u);
+                return true;
+            }
+            return false; /* Main window handled by win32_shim.c */
+        }
         d_stdcall_ret(c, 4, 0u);
-        c->eax = win32_dialog_dispatch_msg(c, hwnd, msg, wp, lp);
+        g_ret_val = win32_dialog_dispatch_msg(c, hwnd, msg, wp, lp);
         return true;
     }
     if (strcmp(sym, "SendDlgItemMessageA") == 0) {
@@ -1068,21 +1260,21 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
             }
         }
         d_stdcall_ret(c, 5, 0u);
-        if (child) c->eax = win32_dialog_dispatch_msg(c, child, msg, wp, lp);
+        if (child) g_ret_val = win32_dialog_dispatch_msg(c, child, msg, wp, lp);
         return true;
     }
     if (strcmp(sym, "CallWindowProcA") == 0) {
         uint32_t proc = d_arg(c, 1), hwnd = d_arg(c, 2), msg = d_arg(c, 3), wp = d_arg(c, 4), lp = d_arg(c, 5);
         d_stdcall_ret(c, 5, 0u);
         ra2_win_t *w = find_win(hwnd);
-        c->eax = call_wndproc_or_sentinel(c, proc, w, msg, wp, lp);
+        g_ret_val = call_wndproc_or_sentinel(c, proc, w, msg, wp, lp);
         return true;
     }
     if (strcmp(sym, "DefWindowProcA") == 0) {
         uint32_t hwnd = d_arg(c, 1), msg = d_arg(c, 2), wp = d_arg(c, 3), lp = d_arg(c, 4);
         ra2_win_t *w = find_win(hwnd);
         d_stdcall_ret(c, 4, 0u);
-        if (w) c->eax = def_window_proc(c, w, msg, wp, lp);
+        if (w) g_ret_val = def_window_proc(c, w, msg, wp, lp);
         return true;
     }
     if (strcmp(sym, "InvalidateRect") == 0) {
@@ -1107,7 +1299,7 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
     }
     if (strcmp(sym, "ValidateRect") == 0) {
         ra2_win_t *w = find_win(d_arg(c, 1));
-        if (w) w->dirty = false;
+        if (w) { w->dirty = false; w->paint_queued = false; }
         d_stdcall_ret(c, 2, 1u);
         return true;
     }
@@ -1115,11 +1307,18 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         uint32_t hwnd = d_arg(c, 1), r_va = d_arg(c, 2), berase = d_arg(c, 3);
         ra2_win_t *w = find_win(hwnd);
         uint32_t has = (w && w->dirty) ? 1u : 0u;
-        if (has && r_va) {
-            mem_w32(c, r_va,      (uint32_t)w->inv_l);
-            mem_w32(c, r_va + 4u, (uint32_t)w->inv_t);
-            mem_w32(c, r_va + 8u, (uint32_t)w->inv_r);
-            mem_w32(c, r_va + 12u,(uint32_t)w->inv_b);
+        if (r_va) {
+            if (has) {
+                mem_w32(c, r_va,      (uint32_t)w->inv_l);
+                mem_w32(c, r_va + 4u, (uint32_t)w->inv_t);
+                mem_w32(c, r_va + 8u, (uint32_t)w->inv_r);
+                mem_w32(c, r_va + 12u,(uint32_t)w->inv_b);
+            } else {
+                mem_w32(c, r_va,      0u);
+                mem_w32(c, r_va + 4u, 0u);
+                mem_w32(c, r_va + 8u, 0u);
+                mem_w32(c, r_va + 12u,0u);
+            }
         }
         d_stdcall_ret(c, 3, has);
         if (has && berase) win32_dialog_dispatch_msg(c, hwnd, W32_WM_ERASEBKGND, 0u, 0u);
@@ -1131,9 +1330,11 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
         if (!w) return false; /* Main window handled by win32_shim.c */
         d_stdcall_ret(c, 1, 1u);
         if (w->visible && w->dirty) {
-            w->dirty = false;
+            w->paint_queued = false;
             win32_dialog_dispatch_msg(c, hwnd, W32_WM_ERASEBKGND, 0u, 0u);
             win32_dialog_dispatch_msg(c, hwnd, W32_WM_PAINT, 0u, 0u);
+            ra2_win_t *w2 = find_win(hwnd);
+            if (w2 && !w2->paint_queued) w2->dirty = false;
         }
         return true;
     }
@@ -1210,7 +1411,7 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
     if (strcmp(sym, "IsDialogMessageA") == 0) {
         uint32_t hdlg = d_arg(c, 1), msg_va = d_arg(c, 2);
         ra2_win_t *dlg = find_win(hdlg);
-        if (!dlg || !dlg->visible || !msg_va) {
+        if (!dlg || !dlg->visible || dlg->destroying || !msg_va || hdlg != topmost_visible_dialog()) {
             d_stdcall_ret(c, 2, 0u);
             return true;
         }
@@ -1227,22 +1428,46 @@ bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_v
             return true;
         }
         if (msg >= W32_WM_MOUSEMOVE && msg <= W32_WM_RBUTTONUP) {
-            ra2_win_t *target = g_capture_hwnd ? find_win(g_capture_hwnd) : hit_test_child(hdlg, ptx, pty, true);
+            if (msg == W32_WM_LBUTTONDOWN || msg == W32_WM_LBUTTONDBLCLK) clear_button_press();
+            uint32_t cap = g_capture_hwnd ? g_capture_hwnd : g_btn_capture_hwnd;
+            ra2_win_t *target = NULL;
+            if (cap) {
+                target = find_win(cap);
+                if (target && in_other_dialog(cap, hdlg)) {
+                    /* Capture held by a window of another dialog: keep input on the top dialog. */
+                    target = hit_test_child(hdlg, ptx, pty, true);
+                }
+            } else {
+                target = hit_test_child(hdlg, ptx, pty, true);
+            }
             if (!target) target = dlg;
             int32_t lx = ptx - target->x;
             int32_t ly = pty - target->y;
             uint32_t child_lp = ((uint32_t)(uint16_t)(int16_t)lx) | (((uint32_t)(uint16_t)(int16_t)ly) << 16);
             d_stdcall_ret(c, 2, 1u);
             win32_dialog_dispatch_msg(c, target->hwnd, msg, wp, child_lp);
+            if (msg == W32_WM_LBUTTONUP) clear_button_press();
             return true;
         }
         if (msg == W32_WM_KEYDOWN && find_win(g_focus_hwnd)) {
+            uint32_t focus = in_other_dialog(g_focus_hwnd, hdlg) ? hdlg : g_focus_hwnd;
             d_stdcall_ret(c, 2, 1u);
-            win32_dialog_dispatch_msg(c, g_focus_hwnd, msg, wp, lp);
+            win32_dialog_dispatch_msg(c, focus, msg, wp, lp);
             return true;
         }
         d_stdcall_ret(c, 2, 0u);
         return true;
     }
     return false;
+}
+
+bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_va) {
+    uint32_t outer = g_ret_val;
+    bool outer_set = g_ret_set;
+    g_ret_set = false;
+    bool handled = handle_user32_impl(c, sym, main_wndproc_va);
+    if (handled && g_ret_set) c->eax = g_ret_val;
+    g_ret_val = outer;
+    g_ret_set = outer_set;
+    return handled;
 }
