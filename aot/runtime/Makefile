@@ -155,6 +155,7 @@ lib-test: softfloat
 	$(LIB_TEST_DIR)/test_ra2_keyboard
 
 lib-test-aarch64:
+	$(MAKE) ARCH=aarch64 softfloat
 	$(MAKE) ARCH=aarch64 SF_LIB=../third_party/softfloat-3e/build/Linux-AArch64-GCC/softfloat.a lib-test-a64-build
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_stop_poll_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_run_a64
