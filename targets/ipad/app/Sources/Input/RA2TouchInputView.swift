@@ -30,6 +30,8 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     /// Called with the HUD rect index when a locked left-button press lands on a
     /// HUD button (the press and its release are swallowed by the HAL).
     var onHUDButtonActivated: ((Int) -> Void)?
+    /// Called before forwarding finger touches, to follow game resolution changes.
+    var onBeforeTouch: (() -> Void)?
 
     override var canBecomeFirstResponder: Bool { true }
 
@@ -214,6 +216,7 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     // MARK: - Direct Multi-Touch -> ra2_input_touch_event
 
     private func dispatchTouches(_ touches: Set<UITouch>, phase: ra2_touch_phase_t) {
+        onBeforeTouch?()
         let nowMs = ra2_hal_time_ms()
         for touch in touches {
             let pt = touch.location(in: self)

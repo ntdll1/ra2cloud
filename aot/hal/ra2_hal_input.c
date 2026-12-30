@@ -774,6 +774,14 @@ ra2_two_finger_mode_t ra2_input_get_two_finger_mode(void) {
 
 /* ---- Touch park ---------------------------------------------------------- */
 
+bool ra2_input_touch_park_default_for(uint32_t game_w, uint32_t game_h, int32_t *x, int32_t *y) {
+    bool ok = game_w >= 800u && game_w <= (uint32_t)INT32_MAX && game_h >= 600u;
+    if (x) *x = ok ? (int32_t)(game_w - 89u) : RA2_TOUCH_PARK_UNSET;
+    if (y) *y = ok ? 121 : RA2_TOUCH_PARK_UNSET;
+    return ok;
+}
+
+
 void ra2_input_set_touch_park(bool enabled, int32_t game_x, int32_t game_y) {
     bool on = enabled && game_x != RA2_TOUCH_PARK_UNSET && game_y != RA2_TOUCH_PARK_UNSET;
     bool locked = false;

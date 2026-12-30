@@ -1768,6 +1768,50 @@ static void test_cursor_provider_registration(void) {
     ra2_video_shutdown();
 }
 
+static void test_touch_park_default_for(void) {
+    const uint32_t sizes[][2] = {
+        { 1024u, 768u },   /* Wine baseline */
+        { 800u,  600u },   /* minimum */
+        { 1280u, 720u },
+        { 1920u, 1080u },
+        { 800u,  1024u },
+        { 1600u, 600u }
+    };
+    const int32_t want_x[] = { 935, 711, 1191, 1831, 711, 1511 };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        int32_t x = 0, y = 0;
+        assert(ra2_input_touch_park_default_for(sizes[i][0], sizes[i][1], &x, &y));
+        assert(x == want_x[i] && y == 121);
+    }
+    assert(ra2_input_touch_park_default_for(1024u, 768u, NULL, NULL));
+
+    const uint32_t small[][2] = {
+        { 0u, 0u }, { 640u, 480u }, { 799u, 600u }, { 800u, 599u },
+        { 799u, 768u }, { 1024u, 599u }, { UINT32_MAX, 768u }
+    };
+    for (size_t i = 0; i < sizeof(small) / sizeof(small[0]); ++i) {
+        int32_t x = 0, y = 0;
+        assert(!ra2_input_touch_park_default_for(small[i][0], small[i][1], &x, &y));
+        assert(x == RA2_TOUCH_PARK_UNSET && y == RA2_TOUCH_PARK_UNSET);
+    }
+    assert(!ra2_input_touch_park_default_for(640u, 480u, NULL, NULL));
+
+    /* The suggested point is usable as a park target without being clamped. */
+    park_setup(false);
+    assert(ra2_video_set_mode(1024u, 768u, RA2_PIXFMT_RGB565) == 0);
+    int32_t x = 0, y = 0;
+    assert(ra2_input_touch_park_default_for(1024u, 768u, &x, &y));
+    ra2_input_set_touch_park(true, x, y);
+    int32_t px = 0, py = 0;
+    assert(ra2_input_get_touch_park(&px, &py));
+    assert(px == 935 && py == 121);
+
+    ra2_input_set_touch_park(false, RA2_TOUCH_PARK_UNSET, RA2_TOUCH_PARK_UNSET);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -1784,6 +1828,7 @@ int main(void) {
     RUN_TEST(test_input_message_time);
     RUN_TEST(test_cursor_provider_registration);
     RUN_TEST(test_touch_park);
+    RUN_TEST(test_touch_park_default_for);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;
