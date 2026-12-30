@@ -2825,6 +2825,26 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "GetBkMode") == 0)      { stdcall_ret(c, 1, g_gdi_bkmode); return; }
         if (strcmp(sym, "SetTextColor") == 0)   { uint32_t prev = g_gdi_textcolor; g_gdi_textcolor = arg(c, 2); stdcall_ret(c, 2, prev); return; }
         if (strcmp(sym, "GetTextColor") == 0)   { stdcall_ret(c, 1, g_gdi_textcolor); return; }
+        if (strcmp(sym, "CreateSolidBrush") == 0) {
+            static uint32_t g_gdi_brush_seq = 0x00080010u;
+            stdcall_ret(c, 1, g_gdi_brush_seq++);
+            return;
+        }
+        if (strcmp(sym, "DeleteObject") == 0)   { stdcall_ret(c, 1, 1u); return; }
+        if (strcmp(sym, "GetTextMetricsA") == 0) {
+            uint32_t tm_va = arg(c, 2);
+            if (tm_va) {
+                memset(c->mem + tm_va, 0, 56);
+                mem_w32(c, tm_va + 0u,  16u); /* tmHeight */
+                mem_w32(c, tm_va + 4u,  13u); /* tmAscent */
+                mem_w32(c, tm_va + 8u,   3u); /* tmDescent */
+                mem_w32(c, tm_va + 20u,  8u); /* tmAveCharWidth */
+                mem_w32(c, tm_va + 24u, 16u); /* tmMaxCharWidth */
+                mem_w32(c, tm_va + 28u, 400u); /* tmWeight */
+            }
+            stdcall_ret(c, 2, 1u);
+            return;
+        }
     }
     if (strcasecmp(dll, "WSOCK32.dll") == 0 || strcasecmp(dll, "WS2_32.dll") == 0) {
         if (strcmp(sym, "ord#115") == 0 || strcmp(sym, "WSAStartup") == 0) {

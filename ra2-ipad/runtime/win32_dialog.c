@@ -141,6 +141,7 @@ typedef struct {
     int32_t        item_height;
     int32_t        sel_height;
     int32_t        dropped_width;
+    int32_t        drop_height;
     uint32_t       top_index;
     bool           dropped;
     bool           extended_ui;
@@ -550,6 +551,27 @@ static ra2_cb_state_t *cb_ensure(ra2_win_t *w) {
     return cb;
 }
 
+static bool cb_is_dropdown(const ra2_win_t *w) {
+    if (!w || strcasecmp(w->class_name, "ComboBox") != 0) return false;
+    uint32_t kind = w->style & 0x3u;
+    return kind == 0x2u || kind == 0x3u; /* CBS_DROPDOWN / CBS_DROPDOWNLIST */
+}
+
+static void cb_apply_height(ra2_win_t *w, int32_t requested_h) {
+    if (!cb_is_dropdown(w)) {
+        w->h = requested_h;
+        return;
+    }
+    int32_t closed_h = (w->cb ? w->cb->sel_height : RA2_CB_DEFAULT_ITEM_H) + 6;
+    if (requested_h > closed_h) {
+        ra2_cb_state_t *cb = cb_ensure(w);
+        if (cb) cb->drop_height = requested_h;
+        w->h = closed_h;
+    } else {
+        w->h = requested_h;
+    }
+}
+
 static bool cb_reserve(ra2_cb_state_t *cb, uint32_t need) {
     if (need > RA2_CB_MAX_ITEMS) return false;
     if (need <= cb->cap) return true;
@@ -755,10 +777,11 @@ static bool combobox_msg(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp, uint32
         return true;
     case W32_CB_GETDROPPEDCONTROLRECT:
         if (lp) {
+            int32_t dh = (cb && cb->drop_height > w->h) ? cb->drop_height : w->h;
             mem_w32(c, lp +  0u, (uint32_t)w->x);
             mem_w32(c, lp +  4u, (uint32_t)w->y);
             mem_w32(c, lp +  8u, (uint32_t)(w->x + w->w));
-            mem_w32(c, lp + 12u, (uint32_t)(w->y + w->h));
+            mem_w32(c, lp + 12u, (uint32_t)(w->y + dh));
         }
         *ret = 1u;
         return true;
@@ -767,8 +790,12 @@ static bool combobox_msg(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp, uint32
         if (h <= 0) { *ret = W32_CB_ERR; return true; }
         cb = cb_ensure(w);
         if (!cb) { *ret = W32_CB_ERR; return true; }
-        if ((int32_t)wp == -1) cb->sel_height = h;
-        else cb->item_height = h;
+        if ((int32_t)wp == -1) {
+            cb->sel_height = h;
+            if (cb_is_dropdown(w)) w->h = h + 6;
+        } else {
+            cb->item_height = h;
+        }
         *ret = 0u;
         return true;
     }
@@ -1026,9 +1053,9 @@ static uint32_t create_dialog_from_template(CPU *c, uint32_t tmpl_va, uint32_t p
         ctl->x        = dlg->x + dlu_to_px_x(ix);
         ctl->y        = dlg->y + dlu_to_px_y(iy);
         ctl->w        = dlu_to_px_x(icx);
-        ctl->h        = dlu_to_px_y(icy);
         if (cls_ord) atom_to_class(cls_ord, ctl->class_name, sizeof(ctl->class_name));
         else set_class_name(ctl, icls);
+        cb_apply_height(ctl, dlu_to_px_y(icy));
         snprintf(ctl->text, sizeof(ctl->text), "%s", itxt);
         ctl->wndproc  = (strcasecmp(ctl->class_name, "Button") == 0)
                       ? RA2_DEF_BTNPROC_SENTINEL : RA2_DEF_CTLPROC_SENTINEL;
@@ -1098,11 +1125,16 @@ static void send_wm_ncdestroy_postorder(CPU *c, uint32_t hwnd) {
     if (g_active_win_count > 0u) g_active_win_count--;
 }
 
+static void invalidate_under_popup(const ra2_win_t *pop);
+
 static void destroy_win_recursive(CPU *c, uint32_t hwnd) {
     ra2_win_t *w = find_win(hwnd);
     if (!w || w->destroying) return;
+    ra2_win_t snap = *w;
+    bool was_vis_popup = snap.is_popup && snap.visible;
     send_wm_destroy_preorder(c, hwnd);
     send_wm_ncdestroy_postorder(c, hwnd);
+    if (was_vis_popup) invalidate_under_popup(&snap);
 }
 
 static ra2_win_t *hit_test_child(uint32_t parent_hwnd, int32_t sx, int32_t sy, bool skip_disabled) {
@@ -1145,6 +1177,20 @@ static void mark_win_dirty(ra2_win_t *w, const int32_t *rect4) {
     } else {
         w->inv_l = 0; w->inv_t = 0;
         w->inv_r = w->w; w->inv_b = w->h;
+    }
+}
+
+static void invalidate_under_popup(const ra2_win_t *pop) {
+    if (!pop || !pop->is_popup) return;
+    int32_t pl = pop->x, pt = pop->y, pr = pop->x + pop->w, pb = pop->y + pop->h;
+    for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+        ra2_win_t *w = &g_wins[i];
+        if (!w->used || !w->visible || w->destroying || w == pop) continue;
+        if (w->is_dialog || w->parent != 0u) {
+            int32_t wl = w->x, wt = w->y, wr = w->x + w->w, wb = w->y + w->h;
+            if (pr <= wl || pl >= wr || pb <= wt || pt >= wb) continue;
+            mark_win_dirty(w, NULL);
+        }
     }
 }
 
@@ -1310,6 +1356,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             if (w->visible) w->z_order = g_next_z++;
         }
         set_class_name(w, cls_name);
+        cb_apply_height(w, rh);
         if (txt_va) snprintf(w->text, sizeof(w->text), "%s", (const char *)(c->mem + txt_va));
         if (reg_wp) w->wndproc = reg_wp;
         else w->wndproc = (strcmp(w->class_name, "Button") == 0)
@@ -1370,6 +1417,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             w->style &= ~W32_WS_VISIBLE;
             w->dirty = false;
             w->paint_queued = false;
+            if (prev && w->is_popup) invalidate_under_popup(w);
         }
         d_stdcall_ret(c, 2, prev ? 1u : 0u);
         win32_dialog_dispatch_msg(c, hwnd, W32_WM_SHOWWINDOW, show ? 1u : 0u, 0u);
@@ -1574,7 +1622,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             int32_t new_sx = (p ? p->x : 0) + nx;
             int32_t new_sy = (p ? p->y : 0) + ny;
             int32_t dx = new_sx - w->x, dy = new_sy - w->y;
-            w->x = new_sx; w->y = new_sy; w->w = nw; w->h = nh;
+            w->x = new_sx; w->y = new_sy; w->w = nw; cb_apply_height(w, nh);
             if (dx || dy) {
                 for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
                     if (g_wins[i].used && g_wins[i].parent == w->hwnd) {
@@ -1602,14 +1650,18 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             }
             if (!(flags & W32_SWP_NOSIZE)) {
                 w->w = (int32_t)d_arg(c, 5);
-                w->h = (int32_t)d_arg(c, 6);
+                cb_apply_height(w, (int32_t)d_arg(c, 6));
             }
             if (flags & W32_SWP_SHOWWINDOW) {
                 if ((w->is_dialog || w->is_popup) && !w->visible) w->z_order = g_next_z++;
                 w->visible = true;  w->style |=  W32_WS_VISIBLE;
                 mark_win_dirty(w, NULL);
             }
-            if (flags & W32_SWP_HIDEWINDOW) { w->visible = false; w->style &= ~W32_WS_VISIBLE; }
+            if (flags & W32_SWP_HIDEWINDOW) {
+                bool was_vis = w->visible;
+                w->visible = false; w->style &= ~W32_WS_VISIBLE;
+                if (was_vis && w->is_popup) invalidate_under_popup(w);
+            }
         }
         d_stdcall_ret(c, 7, 1u);
         return true;

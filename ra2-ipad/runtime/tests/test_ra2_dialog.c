@@ -552,6 +552,15 @@ static void test_combobox_and_dropdown(CPU *c) {
     uint32_t tab2 = call_u32(c, "GetNextDlgTabItem", 3, tab_a);
     assert(tab2 == hcb);
 
+    /* CBS_DROPDOWNLIST closed height vs CB_GETDROPPEDCONTROLRECT */
+    uint32_t mv_a[6] = { hcb, 10u, 20u, 150u, 200u, 1u };
+    assert(call_u32(c, "MoveWindow", 6, mv_a) == 1u);
+    uint32_t gr_a[2] = { hcb, out };
+    assert(call_u32(c, "GetClientRect", 2, gr_a) == 1u);
+    assert(mem_r32(c, out + 8u) == 150u && mem_r32(c, out + 12u) == 22u);
+    assert(send4(c, hcb, 0x0152u /* CB_GETDROPPEDCONTROLRECT */, 0u, out) == 1u);
+    assert((int32_t)mem_r32(c, out + 12u) - (int32_t)mem_r32(c, out + 4u) == 200);
+
     call_u32(c, "DestroyWindow", 1, &dlg);
 }
 
