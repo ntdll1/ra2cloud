@@ -770,7 +770,9 @@ int main(void) {
     assert(call_u32(&cpu, "IsDialogMessageA", 2, a_idm) == 1u);
     mem_w32(&cpu, msg_va + 4u,  0x0202u /* WM_LBUTTONUP */);
     assert(call_u32(&cpu, "IsDialogMessageA", 2, a_idm) == 1u);
-    assert(g_subproc_calls == 2);
+    /* 2 button messages + synthetic WM_NCHITTEST before each and WM_SETCURSOR
+     * before the down (the button holds capture before the up). */
+    assert(g_subproc_calls == 5);
     assert(g_cmd_calls == 1 && g_last_cmd_wp == 1670u);
 
     /* ESC via IsDialogMessageA -> WM_COMMAND(IDCANCEL=2) */
