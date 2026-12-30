@@ -1665,11 +1665,32 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             return;
         }
         if (strcmp(sym, "CreateMutexA") == 0 || strcmp(sym, "CreateMutexW") == 0) {
-            g_last_error = 0;
-            stdcall_ret(c, 3, ra2_kobj_create_mutex(arg(c, 2) != 0u));
+            char name[260];
+            uint32_t name_va = arg(c, 3);
+            name[0] = 0;
+            if (name_va) {
+                if (sym[11] == 'W') guest_wide_to_narrow(c, name_va, name, sizeof(name));
+                else snprintf(name, sizeof(name), "%s", (const char *)(c->mem + name_va));
+            }
+            int existed = 0;
+            uint32_t h = ra2_kobj_create_mutex_named(arg(c, 2) != 0u, name, &existed);
+            g_last_error = existed ? 183u : 0u; /* ERROR_ALREADY_EXISTS */
+            stdcall_ret(c, 3, h);
             return;
         }
-        if (strcmp(sym, "OpenMutexA") == 0) { g_last_error = 2; stdcall_ret(c, 3, 0u); return; } /* ERROR_FILE_NOT_FOUND -> not already running */
+        if (strcmp(sym, "OpenMutexA") == 0 || strcmp(sym, "OpenMutexW") == 0) {
+            char name[260];
+            uint32_t name_va = arg(c, 3);
+            name[0] = 0;
+            if (name_va) {
+                if (sym[9] == 'W') guest_wide_to_narrow(c, name_va, name, sizeof(name));
+                else snprintf(name, sizeof(name), "%s", (const char *)(c->mem + name_va));
+            }
+            uint32_t h = ra2_kobj_open_mutex(name);
+            g_last_error = h ? 0u : 2u; /* ERROR_FILE_NOT_FOUND -> not already running */
+            stdcall_ret(c, 3, h);
+            return;
+        }
         if (strcmp(sym, "ReleaseMutex") == 0) { stdcall_ret(c, 1, ra2_kobj_release_mutex(arg(c, 1)) ? 1u : 0u); return; }
         if (strcmp(sym, "CreateEventA") == 0 || strcmp(sym, "CreateEventW") == 0) {
             stdcall_ret(c, 4, ra2_kobj_create_event(arg(c, 2) != 0u, arg(c, 3) != 0u));
