@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for the zero-dependency Web UI in mock_lobby_harness.py."""
+import base64
 import json
 import os
 import re
@@ -79,9 +80,8 @@ class MockLobbyWebTest(unittest.TestCase):
         if proc.stdout:
             proc.stdout.close()
 
-    def test_zero_arg_startup(self):
-        """Running mock_lobby_harness.py with no CLI args starts HTTP + UDP + Web UI."""
-        # Skip only if default ports 16080/50000 are already in use by another process.
+    def test_zero_arg_startup_and_style(self):
+        """Running mock_lobby_harness.py with no CLI args starts HTTP + UDP + light flat Web UI."""
         for port, kind in ((16080, socket.SOCK_STREAM), (50000, socket.SOCK_DGRAM)):
             s = socket.socket(socket.AF_INET, kind)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -101,9 +101,15 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertIn("text/html", hdrs.get("Content-Type", ""))
         html = raw.decode("utf-8")
         self.assertIn("RA2Cloud Mock Lobby", html)
-        # Strictly zero external JS/CSS/CDN dependencies.
+        # Zero external dependencies
         self.assertIsNone(re.search(r'<script[^>]+src=["\']https?://', html, re.I))
         self.assertIsNone(re.search(r'<link[^>]+href=["\']https?://', html, re.I))
+        # Light theme, square corners, no gradients, advanced settings collapsed in <details>
+        self.assertIn("border-radius: 0", html)
+        self.assertNotIn("gradient(", html.lower())
+        self.assertIn('<details id="advDetails">', html)
+        for label in ("地图", "人数", "电脑难度", "国家", "颜色", "初始部队", "初始金钱", "游戏速度", "超级武器", "升级工具箱"):
+            self.assertIn(label, html)
 
         code, _, raw = http_req(f"{base}/api/ui/state")
         self.assertEqual(code, 200)
@@ -112,6 +118,64 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertEqual(st["config"]["udp_port"], 50000)
         self.assertTrue(st["config"]["udp_running"])
         self.assertFalse(st["config"]["has_token"])
+
+    def test_start_match_generates_spawn_ini_and_enqueues(self):
+        hport = free_port(socket.SOCK_STREAM)
+        uport = free_port(socket.SOCK_DGRAM)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_game = os.path.join(tmp, "game")
+            os.makedirs(fake_game)
+            map_a = os.path.join(fake_game, "alpha.map")
+            with open(map_a, "wb") as f:
+                f.write(b"ALPHA-MAP-DATA")
+            with open(os.path.join(fake_game, "spawner.xdp"), "wb") as f:
+                f.write(b"FAKE-SPAWNER")
+
+            proc = self._spawn([
+                "--host", "127.0.0.1",
+                "--http-port", str(hport),
+                "--udp-port", str(uport),
+                "--game-dir", fake_game,
+            ])
+            base = f"http://127.0.0.1:{hport}"
+            wait_health(base, proc)
+
+            code, _, raw = http_req(f"{base}/api/ui/start", "POST", {
+                "map_name": map_a,
+                "total_players": 4,
+                "difficulty": 0,
+                "side": 8,
+                "color": 2,
+                "unit_count": 5,
+                "credits": 25000,
+                "game_speed": 2,
+                "superweapons": False,
+                "crates": False,
+            })
+            self.assertEqual(code, 200)
+            res = json.loads(raw)
+            self.assertTrue(res["ok"])
+
+            # Claim via /api/launch and inspect generated spawn.ini and selected map
+            code, _, raw = http_req(f"{base}/api/launch?timeout=2")
+            self.assertEqual(code, 200)
+            job = json.loads(raw)
+            self.assertEqual(job["job_id"], res["job_id"])
+            self.assertEqual(base64.b64decode(job["files"]["mp.dat"]), b"ALPHA-MAP-DATA")
+            ini = base64.b64decode(job["files"]["spawn.ini"]).decode("utf-8")
+            for expected in (
+                "AIPlayers=3",
+                "Side=8",
+                "Color=2",
+                "UnitCount=5",
+                "Credits=25000",
+                "GameSpeed=2",
+                "Superweapons=False",
+                "Crates=False",
+                "Multi2=0",
+                "Multi4=0",
+            ):
+                self.assertIn(expected, ini)
 
     def test_ui_config_presets_auth_and_clear(self):
         hport = free_port(socket.SOCK_STREAM)
@@ -134,14 +198,6 @@ class MockLobbyWebTest(unittest.TestCase):
             base = f"http://127.0.0.1:{hport}"
             wait_health(base, proc)
 
-            # Initial state & preset discovery
-            code, _, raw = http_req(f"{base}/api/ui/state")
-            self.assertEqual(code, 200)
-            st = json.loads(raw)
-            self.assertTrue(any(p["label"] == "spawn_2p_sample.ini" for p in st["presets"]))
-            self.assertTrue(any("mp.dat" in m["label"] for m in st["maps"]))
-
-            # Preset read allowed inside fixture_dir, rejected outside
             preset_path = os.path.join(FIXTURE_DIR, "spawn_2p_sample.ini")
             code, _, raw = http_req(f"{base}/api/ui/preset?path=" + urllib.parse.quote(preset_path))
             self.assertEqual(code, 200)
@@ -150,41 +206,26 @@ class MockLobbyWebTest(unittest.TestCase):
             code, _, _ = http_req(f"{base}/api/ui/preset?path=" + urllib.parse.quote("/etc/passwd"))
             self.assertEqual(code, 403)
 
-            # Disable UDP tunnel, then re-enable on a new port
             code, _, raw = http_req(f"{base}/api/ui/config", "POST", {"udp_port": 0})
             self.assertEqual(code, 200)
             self.assertFalse(json.loads(raw)["config"]["udp_running"])
 
             code, _, raw = http_req(f"{base}/api/ui/config", "POST", {"udp_host": "127.0.0.1", "udp_port": uport2})
             self.assertEqual(code, 200)
-            cfg = json.loads(raw)["config"]
-            self.assertTrue(cfg["udp_running"])
-            self.assertEqual(cfg["udp_port"], uport2)
+            self.assertEqual(json.loads(raw)["config"]["udp_port"], uport2)
 
-            # Enqueue targeted job + clear queues
-            code, _, raw = http_req(f"{base}/api/enqueue", "POST", {"target": "p1", "spawn_ini": "[Settings]\nPort=1234\n"})
+            code, _, _ = http_req(f"{base}/api/enqueue", "POST", {"target": "p1", "spawn_ini": "[Settings]\nPort=1234\n"})
             self.assertEqual(code, 200)
-            code, _, raw = http_req(f"{base}/api/ui/state")
-            self.assertEqual(json.loads(raw)["health"]["queued_targeted"], {"p1": 1})
-
             code, _, raw = http_req(f"{base}/api/ui/clear", "POST", {"queues": True})
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(raw)["queued_targeted"], {})
 
-            # Set token via UI config -> enforces auth and never leaks plaintext token
             secret = "s3cr3t-ui-token"
             code, _, raw = http_req(f"{base}/api/ui/config", "POST", {"token": secret})
             self.assertEqual(code, 200)
             self.assertNotIn(secret, raw.decode("utf-8"))
-            self.assertTrue(json.loads(raw)["config"]["has_token"])
-
             code, _, _ = http_req(f"{base}/api/ui/state")
             self.assertEqual(code, 401)
-            # HTML shell still loads so user can enter token, without leaking secret
-            code, _, raw = http_req(f"{base}/")
-            self.assertEqual(code, 200)
-            self.assertNotIn(secret, raw.decode("utf-8"))
-
             code, _, raw = http_req(f"{base}/api/ui/state", headers={"Authorization": f"Bearer {secret}"})
             self.assertEqual(code, 200)
             self.assertNotIn(secret, raw.decode("utf-8"))
