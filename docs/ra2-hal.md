@@ -1,23 +1,34 @@
 # HAL 与 iPadOS 宿主参考（ra2-hal）
 
-范围：C11 HAL（`ra2-ipad/ipad/ra2_hal*.[ch]`：视频、音频混音、输入、单调时钟）、Linux SDL2 前端（`ipad/linux_frontend/`）、iPadOS 壳（`ipad/app/`，Swift / Metal / CoreAudio，XcodeGen，iPadOS 16+）、资产打包（`tools/pack_ipad_assets.py`）、iOS CI（`.github/workflows/ios-build.yml`）。runtime 核心见 [ra2-aot.md](ra2-aot.md)。
+范围：C11 HAL（`aot/hal/ra2_hal*.[ch]`：视频、音频混音、输入、单调时钟）、Linux SDL2 前端（`targets/linux/`）、iPadOS 壳（`targets/ipad/app/`，Swift / Metal / CoreAudio，XcodeGen，iPadOS 16+）、资产打包（`aot/tools/pack_ipad_assets.py`）、iOS CI（`.github/workflows/ios-build.yml`）。runtime 核心见 [ra2-aot.md](ra2-aot.md)。
 
 ## 测试
 
 ```bash
-make -C ra2-ipad/ipad clean test        # HAL 单测，x86_64
-make -C ra2-ipad/ipad cross-test        # HAL 单测，aarch64 + qemu-aarch64
-make -C ra2-ipad/ipad/linux_frontend test
-make -C ra2-ipad/ipad/linux_frontend cross-test
-make -C ra2-ipad/runtime ctx-test
-make -C ra2-ipad/runtime ctx-test-aarch64
-python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-run
+make -C aot/hal clean test        # HAL 单测，x86_64
+make -C aot/hal cross-test        # HAL 单测，aarch64 + qemu-aarch64
+make -C targets/linux test
+make -C targets/linux cross-test
+make -C aot/runtime ctx-test
+make -C aot/runtime ctx-test-aarch64
+python3 aot/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-run
 ```
 
-- HAL 单测共 10 项，通过时输出 `ALL 10 HAL TESTS PASSED`。`ipad` 的 `test` 还包含 `bridge-check`（编译 `ra2_bridge_client.c`）。`wip/hal-fixes` 的 `43b14d6` 上 `ipad` 与 `linux_frontend` 的 `test` / `cross-test` 均全过。
+- HAL 单测共 10 项，通过时输出 `ALL 10 HAL TESTS PASSED`。`aot/hal` 的 `test` 还包含 `bridge-check`（编译 `aot/runtime/ra2_bridge_client.c`）。`wip/hal-fixes` 的 `43b14d6` 上当时的 HAL 与 Linux SDL2 前端的 `test` / `cross-test` 均全过。
 - `ctx-test` 通过时输出 `ALL CTX TESTS PASSED coroutines=3 rounds=6 checks=27`。
 - 上下文切换约定：SysV AMD64 入口 `rsp % 16 == 8`；AAPCS64 入口 `sp % 16 == 0`。x86_64 测试校验 rbx、rbp、r12–r15（XMM 是调用者保存，不校验）；aarch64 校验 x19–x28 和 d8–d15。
 - `ra2_ctx_aarch64.S` 保存 x19–x29、lr、sp、d8–d15，不碰 x18；Darwin 符号带下划线前缀。只在 Linux aarch64 + qemu 上测过，Apple 模拟器或真机上**未验证**。
+
+## HAL 与平台宿主的边界
+
+| 目录 | 文件 | 依赖与职责 |
+| --- | --- | --- |
+| `aot/hal/` | `ra2_hal.{h,c}`、`ra2_hal_{video,audio,input}.{h,c}`、`tests/test_hal.c`、`Makefile` | 平台无关 HAL，仅依赖 C11 + POSIX（`pthread`、`clock_gettime(CLOCK_MONOTONIC)`），不依赖 Apple/UIKit/Metal/SDL |
+| `aot/runtime/` | `ra2_bridge_client.{h,c}` 及运行时 | 大厅 HTTP 桥接客户端只使用 POSIX socket，与 Linux、iPad 宿主解耦 |
+| `targets/linux/` | `ra2_linux_sdl2.{h,c}`、`test_sdl2_frontend.c`、`Makefile` | Linux 桌面/无头 SDL2 前端，依赖 `ra2_hal.h` 和 SDL2 |
+| `targets/ipad/` | `app/`、`scripts/` | iPadOS 宿主，使用 UIKit / Metal / CoreAudio / `<os/proc.h>` / `<mach/mach.h>`；XcodeGen 生成工程，`build_xcframework.sh` 与 `pack_for_mac.sh` 负责构建和打包 |
+
+构建通过 `-I` 传入包含目录，公共代码直接包含 `ra2_hal.h`，不依赖平台宿主。修改 HAL 后运行 `aot/hal` 的 `test` 和 `cross-test`；涉及宿主接口时同时运行 `targets/linux` 和 `aot/runtime` 的双架构测试。iPad 宿主编译由 iOS CI 的 `stub` / `full` 构建验证，真机行为需单独标注。
 
 ## HAL 接口速查
 
@@ -28,7 +39,7 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 
 ## 库入口与宿主
 
-接口见 [ra2-aot.md](ra2-aot.md#库入口-runtimera2_aoth)。壳直接调用 `ra2_aot_run` 和 `ra2_aot_request_stop`。`stopAll()` 请求停止，等游戏线程结束，再停音频并 `ra2_hal_shutdown()`。
+接口见 [ra2-aot.md](ra2-aot.md#库入口-aotruntimera2_aoth)。壳直接调用 `ra2_aot_run` 和 `ra2_aot_request_stop`。`stopAll()` 请求停止，等游戏线程结束，再停音频并 `ra2_hal_shutdown()`。
 
 `ra2_aot_run()` 运行期间不能调用 `ra2_video_set_present_callback`。iPad 壳用 `ra2_video_acquire_frame` 取帧，不受影响。
 
@@ -45,7 +56,7 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 ### 根因二：ShowCursor 常量桩导致死循环
 
 - 结算页关闭后，退出路径 `fn_007b9930`（`0x7b9a33`）执行 `while (ShowCursor(FALSE) >= 0)`。原来的桩恒返回 0，导致死循环（`eip=0x7b9a37`）。
-- 修复（`05c1c33`）：在 `ra2-ipad/runtime/win32_shim.c` 维护显示计数，初值为 0，`win32_init` 时清零。非零参数加一，零参数减一，返回新计数。
+- 修复（`05c1c33`）：在 `aot/runtime/win32_shim.c` 维护显示计数，初值为 0，`win32_init` 时清零。非零参数加一，零参数减一，返回新计数。
 - `ShowCursor` 不由 `win32_dialog.c` 处理，会回落到 `win32_shim.c`。
 - 单测：`test_ra2_showcursor`。
 
@@ -74,19 +85,19 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 
 ### Win32 常量桩与状态跟踪清单
 
-基于 `05c1c33`，路径相对于 `ra2-ipad/runtime/`。guest 调用点来自 `/workspace/ra2-build/lifted/*.c`，包括直接 IAT 调用和寄存器缓存的间接调用。USER32 调用先进入 `win32_dialog.c`，未处理时才回落到 `win32_shim.c`。
+基于 `05c1c33`，路径相对于 `aot/runtime/`。guest 调用点来自 `/workspace/ra2-build/lifted/*.c`，包括直接 IAT 调用和寄存器缓存的间接调用。USER32 调用先进入 `win32_dialog.c`，未处理时才回落到 `win32_shim.c`。
 
-**本节所有结论均为静态推断，未验证。** “未发现”仅指本次扫描的顶层 lifted 文件，不包括跨函数包装调用或通过 GetProcAddress 的动态调用。未实现的导入会在 `win32_shim.c:3125` 停止运行，与死循环不同。
+**本节按 `05c1c33` 起的静态分析记录，表中未另行标注的结论均为静态推断，未验证。** 后续对话框和条目存储修复见 [ra2-dialogs.md](ra2-dialogs.md)。 “未发现”仅指本次扫描的顶层 lifted 文件，不包括跨函数包装调用或通过 GetProcAddress 的动态调用。未实现的导入会在 `win32_shim.c:3125` 停止运行，与死循环不同。
 
 | API | 桩位置（文件:行） | 当前行为 | 正确行为 | guest 循环调用点 | 风险 | 建议改法 |
 | --- | --- | --- | --- | --- | --- | --- |
 | GetForegroundWindow | `win32_dialog.c`（`handle_user32_impl`） | 已实现：恒返回主窗口 `0x00060001`，与 shim 中的 `GetActiveWindow` 一致；USER32 调用先进入 dialog，在那里处理 | 返回当前前台窗口 | `fn_0077dc90`，`0x77de25`：比较前台窗口与 `[0xb73550]`（主窗口句柄）；相等时结束循环 | 已实现，单测 `test_ra2_foreground` 通过；真实对局未验证 | 保留现状 |
 | GetTopWindow | `win32_dialog.c`（`handle_user32_impl`） | 已实现：`GetTopWindow(NULL)` 返回 Z 序最高的可见顶层对话框，没有对话框时返回主窗口 `0x00060001`；指定父窗口时返回其 Z 序最上面的子窗口，没有子窗口或句柄无效时返回 NULL | `GetTopWindow(NULL)` 返回 Z 序最上面的顶层窗口 | 同一循环 `fn_0077dc90`，`0x77de15`；相等时结束循环，否则继续调用 GetForegroundWindow | 已实现，单测 `test_ra2_foreground` 通过；真实对局未验证 | 保留现状 |
 | WaitForMultipleObjects | `win32_shim.c:1697` | 已知内核对象会等待；任一未知句柄立即返回成功。最多检查前 64 个句柄 | 等待对象触发或超时；无效句柄返回失败 | `fn_00787770，0x787d4c`、`fn_00788b00，0x788bfd / 0x788c13`，返回 `WAIT_TIMEOUT (0x102)` 时继续等待 | 高（循环依赖该返回值；已知对象实际会等待）；静态推断，未验证 | 暂不改实现。`test_ra2_wfmo_unknown` 复现现状（未知句柄立即返回 `WAIT_OBJECT_0`），注释写明正确语义应为 `WAIT_FAILED` + `ERROR_INVALID_HANDLE` |
-| OpenMutexA / CreateMutexA | `win32_shim.c`（KERNEL32 分支） | 已实现：按名称跟踪命名互斥量（`ra2_kobj_*`，别名句柄 + 引用计数）。OpenMutex 找到同名对象返回新句柄，否则返回 NULL 并设 `ERROR_FILE_NOT_FOUND`；CreateMutex 遇到同名对象返回新句柄并设 `ERROR_ALREADY_EXISTS`，否则新建并清零错误码。最后一个句柄关闭后名称消失；`win32_init` → `ra2_threads_init` 清空对象表 | 按名称查找已有互斥量；创建同名对象时报告已存在 | `fn_006bb9a0`，`0x6bbeef`：打开失败后创建；在 `0x6bbfa0`，若句柄为空跳回 `0x6bbeef` | 已实现，单测 `test_ra2_named_mutex` 通过；真实对局未验证 | 保留现状 |
+| OpenMutexA / CreateMutexA | `win32_shim.c`（KERNEL32 分支） | 已实现：按名称跟踪命名互斥量（`ra2_kobj_*`，别名句柄 + 引用计数）。OpenMutex 找到同名对象返回新句柄，否则返回 NULL 并设 `ERROR_FILE_NOT_FOUND`；CreateMutex 遇到同名对象返回新句柄并设 `ERROR_ALREADY_EXISTS`，否则新建并清零错误码。最后一个句柄关闭后名称消失；`win32_init` → `ra2_threads_init` 清空对象表 | 按名称查找已有互斥量；创建同名对象时报告已存在 | `fn_006bb9a0`，`0x6bbeef`：打开失败后创建；在 `0x6bbfa0`，若句柄为空跳回 `0x6bbeef` | 已实现，单测 `test_ra2_named_mutex` 通过，另有 `test_ra2_named_mutex_shared`；真实对局未验证 | 保留现状 |
 | WaitForSingleObject / WaitForSingleObjectEx | `win32_shim.c:1692`<br>`win32_shim.c:982` | 并非恒立即返回：已知对象等待或超时；未知句柄立即返回成功 | 对象触发、超时或无效句柄分别返回对应结果 | `fn_007b8610，0x7b863e` 检查超时；`fn_006bb9a0，0x6bbf10` 检查失败；均在外层流程中，不是直接重试循环 | 中；静态推断，未验证 | 记录未知句柄，确认没有依赖后改为 `WAIT_FAILED` |
 | GetMessageA | `win32_shim.c:2410` | 没有消息时立即返回 0，相当于 `WM_QUIT` | 没有消息时阻塞等待；`WM_QUIT` 返回 0，其他消息返回正值 | 未发现 IAT 调用点 | 中（潜在）；静态推断，未验证 | 无消息时让出线程并轮询，直到有消息或停止 |
-| SendMessageA / SendDlgItemMessageA | `win32_dialog.c:1292`<br>`win32_dialog.c:1307`<br>`win32_shim.c:2334` | dialog 转发给控件；默认控件过程对未支持的消息返回 0，不保存列表或组合框内容 | 列表、组合框等默认控件应保存条目并返回正确数量 | SendMessageA：`fn_00596e50，0x596e86` 等 5 处删除组合框第 0 项（`0x144`），默认过程计数恒为 0，故会退出；SendDlgItemMessageA：`fn_004e5480，0x4e556e` 位于计数循环 | 中；静态推断，未验证 | 为游戏使用的默认控件实现常用消息，或继续依赖游戏自身的子类过程 |
+| SendMessageA / SendDlgItemMessageA | `win32_dialog.c:1292`<br>`win32_dialog.c:1307`<br>`win32_shim.c:2334` | dialog 转发给控件；`wip/hal-dialog-r` 已为列表框和组合框实现动态条目存储；默认控件过程对仍未支持的消息返回 0 | 列表、组合框等默认控件应保存条目并返回正确数量 | SendMessageA：`fn_00596e50，0x596e86` 等 5 处删除组合框第 0 项（`0x144`），默认过程计数恒为 0，故会退出；SendDlgItemMessageA：`fn_004e5480，0x4e556e` 位于计数循环 | 中；静态推断，未验证 | 为游戏使用的默认控件实现常用消息，或继续依赖游戏自身的子类过程 |
 | GetParent / GetWindow | `win32_dialog.c:999`<br>`win32_dialog.c:1004`<br>`win32_shim.c:2516`<br>`win32_shim.c:2517` | dialog 优先，按已登记窗口遍历；GetWindow 只支持部分命令；shim 常量回落不会生效（dialog 总会处理） | 返回实际父窗口或相邻窗口，遍历结束返回 0 | GetParent：`fn_00610ca0，0x610f4e`，非 0 且未到达目标时继续；GetWindow：`fn_00617250，0x6188c4`，向后找到 0 为止 | 中；静态推断，未验证 | 维护主窗口关系，补齐需要的 GetWindow 命令；清理无用回落 |
 | CoRegisterClassObject | `win32_shim.c:2700` | 登记表满或参数无效时仍返回成功 | 注册失败时返回错误 HRESULT | 78 处调用；未发现由此返回值控制的循环 | 中；静态推断，未验证 | 注册失败时返回错误码，必要时复用已撤销的槽位 |
 | SRW 锁 / 条件变量 | `win32_shim.c:923`<br>`win32_shim.c:930`<br>`win32_shim.c:943`<br>`win32_shim.c:947` | 获取 SRW 锁不等待；唤醒条件变量无操作；等待条件变量立即超时 | 获取锁时处理争用；条件变量等待通知或超时 | 未发现 IAT 调用点 | 中（潜在）；静态推断，未验证 | 若接入使用这些 API 的模块，基于 guest 线程调度实现 |
@@ -125,6 +136,15 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 
 以上仅为静态推断，未验证。另有 RegEnumKeyExA、GetExitCodeProcess 等未实现导入出现在 guest 循环中；按当前代码，调用它们会使运行时停止，而不会返回固定值。
 
+### 命名互斥量共享所有权测试
+
+`wip/hal-stubs`（已在 `268178a` 合入）新增 `aot/runtime/tests/test_ra2_named_mutex_shared.c`，由 `make -C aot/runtime lib-test` 和 `make -C aot/runtime lib-test-aarch64` 运行。该测试检查：
+
+- 同一命名互斥量的多个别名句柄共享所有权，支持同一线程递归获取；其他线程不能通过别名获取已被持有的互斥量，也不能释放它。
+- 重复创建已存在的命名互斥量不会再次获取；不同名称的互斥量相互独立。
+- 关闭最初的句柄后，其余别名仍保持对象有效；不能重复关闭同一句柄。
+- 释放持有的互斥量后等待线程才能取得它；关闭最后一个句柄后名称消失，同名新建的互斥量初始为无人持有。
+
 ## 资产
 
 默认构建不把游戏资产和 baked 打进 App。`Info.plist` 开启了 `UIFileSharingEnabled` 和 `LSSupportsOpeningDocumentsInPlace`。
@@ -141,7 +161,7 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 
 打包要点：必选上述 11 个文件（`RA2MD.ini` 会脱敏）；可选 `Taunts/*.wav`、`mp.dat`/`spawner.xdp`、战役地图包；排除 `.exe`/`.dll`、`spawn.ini`、`stats.dmp`。
 
-开发用构建：把资产和 baked 放进 `ra2-ipad/ipad/app/RA2Assets/`（已 gitignore），用 `RA2iPad-BundledAssets` scheme 或 `Debug-BundledAssets` 配置（Swift 开关 `RA2_ASSETS_IN_BUNDLE`）。不要用它发布。
+开发用构建：把资产和 baked 放进 `targets/ipad/app/RA2Assets/`（已 gitignore），用 `RA2iPad-BundledAssets` scheme 或 `Debug-BundledAssets` 配置（Swift 开关 `RA2_ASSETS_IN_BUNDLE`）。不要用它发布。
 
 ## 构建 iPad 工程
 
@@ -150,7 +170,7 @@ iPad 包现在由 GitHub Actions 构建（见下文 CI）。本地 Mac 构建：
 Linux 打包（传输包含游戏派生数据，只能放仓库外）：
 
 ```bash
-RA2_SOFTFLOAT_SRC=/workspace/ra2-build/softfloat-3e ra2-ipad/ipad/scripts/pack_for_mac.sh
+RA2_SOFTFLOAT_SRC=/workspace/ra2-build/softfloat-3e targets/ipad/scripts/pack_for_mac.sh
 cd /workspace/ra2-build/mac-bundle && sha256sum -c ra2-mac-bundle.tar.sha256
 ```
 
@@ -162,21 +182,25 @@ Mac 上：
 shasum -a 256 -c ra2-mac-bundle.tar.sha256 && tar -xf ra2-mac-bundle.tar
 cd ra2-mac-bundle && shasum -a 256 -c SHA256SUMS
 export RA2_LIFTED_DIR="$PWD/lifted" RA2_BAKED_DIR="$PWD/baked" RA2_SOFTFLOAT_SRC="$PWD/softfloat-3e"
-cd /path/to/ra2cloud && ra2-ipad/ipad/scripts/build_xcframework.sh
-cd ra2-ipad/ipad/app && xcodegen generate
+cd /path/to/ra2cloud && targets/ipad/scripts/build_xcframework.sh
+cd targets/ipad/app && xcodegen generate
 ```
 
-- `build_xcframework.sh` 为 `ios-arm64` 和 `ios-arm64-simulator` 编译 HAL、runtime（不含 `loader.c`、`lifted_stub.c`、`ra2_ctx_ucontext.c`）、SoftFloat 和 lifted，生成 `ipad/app/build-apple/RA2AOT.xcframework`。只校验 baked，不嵌入。
+- `build_xcframework.sh` 为 `ios-arm64` 和 `ios-arm64-simulator` 编译 HAL、runtime（不含 `loader.c`、`lifted_stub.c`、`ra2_ctx_ucontext.c`）、SoftFloat 和 lifted，生成 `targets/ipad/app/build-apple/RA2AOT.xcframework`。只校验 baked，不嵌入。
 - 变量：`RA2_XCFRAMEWORK_OUT`、`RA2_BUILD_JOBS`（默认 2）、`RA2_IOS_DEPLOYMENT_TARGET`（默认 16.0）、`RA2_USE_LIFTED_STUB=1`（链接 stub，只验证编译）。
 - `RA2_SOFTFLOAT_SRC` 路径不能带空格。
 - lifted 分片编译加 `-Wno-parentheses-equality`。
 - `project.yml` 链接 XCFramework，不再把 HAL / bridge 源文件编进壳。
 
-## iOS CI（`.github/workflows/ios-build.yml`）
+## iOS CI
+
+工作流文件：`.github/workflows/ios-build.yml`。
 
 ```bash
 gh workflow run ios-build.yml --ref <分支> -f mode=full -f runner=macos-15-intel
 ```
+
+推送到 `main` 且改动涉及 `aot/**`、`targets/ipad/**` 或该工作流本身时，自动运行 `full` 构建。手动运行没有指定 `mode` 时默认 `stub`。
 
 输入：
 - `mode`：`stub`（默认，只验证 XCFramework、Swift、Metal 编译，不能开局）或 `full`（取游戏文件、bake、lift，链接完整 lifted）。
@@ -186,13 +210,13 @@ gh workflow run ios-build.yml --ref <分支> -f mode=full -f runner=macos-15-int
 
 流程（full）：
 1. 计算 lift key `ra2-lifted-v2-<16 hex>`：exe/dll 的 md5、capstone 5.0.7、6 个工具脚本的 git blob 哈希。
-2. `actions/cache` 恢复 `baked` 和 lifted C 源码。`libra2_lifted` 每次用当前头文件重新编译，只改运行时头文件不会使缓存失效。
+2. `actions/cache` 恢复 `baked` 和 lifted C 源码。`full` 还通过 `RA2_XCFRAMEWORK_CACHE_DIR` 缓存 XCFramework 的 lifted/SoftFloat 静态库（`ra2-xcf-v1-<16 hex>`）；缓存键包含 lift key、部署目标、SDK、clang、SoftFloat 提交、`cpu_state.h`、`mem.h`、`x87_fpu.h` 和 `targets/ipad/scripts/build_xcframework.sh`。`full` 只构建 `ios-arm64` 真机切片；`stub` 构建真机和模拟器切片。
 3. 缓存未命中：依次尝试 `game_cache_url`、draft release 游戏缓存（asset 964874391，可由 `vars.RA2_GAME_CACHE_ASSET_ID` 覆盖）、原始下载（`game.7z` + HTEsport 安装包 + 9 个更新包）。校验 `gamemd-spawn.exe` md5 `4ba642ae693d31be6055ab599c9efd43`。
 4. 尝试 lifted 种子（asset 965069143，可由 `vars.RA2_LIFTED_SEED_ASSET_ID` 覆盖），`SEED_KEY.txt` 一致才使用；否则依次运行 `discover_cfg.py`、`lift_c.py`、`lift_imm.py`、`lift_missing.py`。
-5. 构建，打包前用 `codesign --force --sign - --entitlements ra2-ipad/ipad/app/RA2iPad.entitlements` 做 ad-hoc 签名，让 TrollStore 保留 `extended-virtual-addressing`。
+5. 构建，打包前用 `codesign --force --sign - --entitlements targets/ipad/app/RA2iPad.entitlements` 做 ad-hoc 签名，让 TrollStore 保留 `extended-virtual-addressing`。
 6. 上传 artifact `RA2iPad-unsigned-full` 或 `RA2iPad-unsigned-stub`，保留 14 天。full 附带 `baked-manifest.json` 和 `baked.sha256`；baked 二进制不上传。
 
-job 超时 180 分钟。
+job 超时 180 分钟。XcodeGen 优先使用预装版本，否则安装固定版本 `2.49.1` 的预编译包并校验 SHA-256。
 
 出包核对：exe md5、baked sha256、entitlements 含 `com.apple.developer.kernel.extended-virtual-addressing`、IPA sha256 与包内 `RA2iPad-unsigned.ipa.sha256` 一致、包内没有游戏资产或 baked。
 
@@ -205,7 +229,7 @@ job 超时 180 分钟。
 3. **`extended-virtual-addressing`**：运行时要为 32 位 guest 保留 4 GB 虚拟地址空间。免费 Apple ID 的描述文件不支持该 entitlement，重签时通常会被剥离，开局映射 4 GB 时可能失败。建议用付费开发者账号（App ID 勾选 Extended Virtual Addressing），或 TrollStore。经 TrollStore 安装的包在真机上已能进局；其他重签方式**未验证**。
 4. 通过“文件”App → 我的 iPad → RA2 iPad → RA2，把 11 个必需文件、三个 baked 文件平铺放入 `Documents/RA2/`；`Taunts/` 可选。baked 要与构建所用版本一致。也可先用 `pack_ipad_assets.py` 生成精简资产。
 5. 回到 App 点“重新检查”。
-6. 点游戏画面左侧 HUD 的 `Bridge`：Host 只填 IP 或主机名，Port 填大厅端口（默认 `6080`，App 初始值 `18080` 要改），Token 存 Keychain。详见 [IPAD_LAN_CHECKLIST.md](IPAD_LAN_CHECKLIST.md)。
+6. 点游戏画面左侧 HUD 的 `Bridge`：Host 只填 IP 或主机名，Port 填大厅端口（局域网大厅默认 `16080`，Docker 大厅默认 `6080`；App 初始值 `18080` 要改），Token 存 Keychain。详见 [env-setup.md](env-setup.md#7-局域网大厅与-ipad-接入)。
 
 ## 真机现状与待验证
 
@@ -213,7 +237,8 @@ job 超时 180 分钟。
 
 - 1P 测试图和 skirmish 都能进局、渲染、结算；触摸能选中单位和下命令。
 - 单人局 `GameSpeed=0` 不限帧，真机上比正常快，“慢一半”不成立。
-- 灰熊不开炮，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮未解决)。
+- 早期版本灰熊不开炮，已修复，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮已修复)。
+- 后续真机测试（`9fc6978`、`777778e`）：灰熊开火、局内菜单、退出、F-Atk、F-Move、Waypt、Sell、旧版 RMB 按钮、对局结束语音均正常；结算页表格显示数字，点“继续”正常退出。已能完成完整一局。较新的 4 按钮 HUD 和性能浮层见下文，其真机效果**未验证**。
 
 输入：
 - 触摸：单指轻点是左键（先发 MOUSEMOVE），单指拖动是框选，长按 450 ms；双指轻点是右键。双指按住拖动是右键拖动（`fd63704`）；App 失去活动时松开所有按住的键。双指缩放和平移默认关闭。
@@ -230,14 +255,19 @@ job 超时 180 分钟。
 - 右上角菜单按钮与 `ESC` / `TAB` / `H`：宿主与 HAL 路径均完整投递 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 及对应 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP`（已补 HAL 单测）。右上角菜单已有按下动画与音效说明点击已到达游戏；菜单不弹出的原因是运行时缺少 Win32 对话框，现已补上，见 [ra2-aot.md](ra2-aot.md)（游戏内**未验证**）。`H`（`0x48`）与已正常工作的字母键路径完全一致，原资产清单里本来就没有 `keyboardmd.ini`，`CenterBase` 只找己方建筑和基地车，原因仍未知。
 - `RMB` 在触摸下原本就会发右键，若用户当时用触摸测试，原因未找到。
 - 从领到任务到上报结束不轮询桥接，期间保存的 Bridge 配置延后生效（`3918d20`，**未验证**）。
-- 宿主默认 `RA2_LOG` 设置在 `ra2-ipad/ipad/app/Sources/App/RA2HostLog.swift:42`（`stats,video,file,thread,input,diag`）。`diag` 记录对话框桩、DirectSound 生命周期和调度间隔，需要运行时提交 `344000f`；旧运行时会忽略该类别。
+- 宿主默认 `RA2_LOG` 设置在 `targets/ipad/app/Sources/App/RA2HostLog.swift:42`（`stats,video,file,thread,input,diag`）。`diag` 记录对话框桩、DirectSound 生命周期和调度间隔，需要运行时提交 `344000f`；旧运行时会忽略该类别。
 
-待真机验证（新包均未上真机）：
-1. `Sell`（`L`）与 `F-Atk` / `F-Move` / `RMB` / `Waypt`（含多点路径）开关高亮与触屏/鼠标操作。
-2. `TAB` 按下后宿主侧是否不再卡顿；复测右上角菜单、`ESC`、`TAB`、`H` 和结算页。
-3. `logic_fps` 数值。
-4. 双指按住拖动滚屏（`fd63704`）。
-5. 回大厅再开一局：第二局进入战场，内存不持续增长。
+以上段落记录的是较早版本的真机反馈与修复，其中部分按钮已在当前 4 按钮 HUD 中移除。
+
+### 当前 iPad HUD 与实时性能浮层
+
+来自 `wip/hal-hud`（`b5d4527`），已在 `de3aacc` 合入 `main`。该分支基于 `main`（`059ba96`），已随 `wip/integration`（`cf0d4c2`）通过 iOS `full` CI [52695720432](https://github.com/ntdll1/ra2cloud/actions/runs/52695720432)。
+
+- **左侧按钮栏**：用 `Home`（单次发送 `0x48` / `h` 按下与抬起，回基地）替换 `RMB`，并移除游戏原界面已有的 `Waypt`、`Sell`、`Repair` 及未用回调，保留 4 个按钮：`F-Atk`、`F-Move`、`Home`、`Bridge`（`targets/ipad/app/Sources/App/RA2GameViewController.swift`）。
+- **实时性能浮层（FPS / CPU / MEM）**：
+  - `targets/ipad/app/Sources/Bridge/RA2ShellDiag.h` + `targets/ipad/app/Sources/Bridge/RA2AOTShim.c`：`ra2_shell_diag_t` 新增 `double cpu_percent`，通过 Mach `task_threads` + `thread_info(THREAD_BASIC_INFO)` 汇总非空闲线程 CPU 占用（逐项 `mach_port_deallocate` 并 `vm_deallocate` 防止端口/内存泄漏），内存复用已有的 `task_info(TASK_VM_INFO)` `phys_footprint`（回退 `resident`）。
+  - `targets/ipad/app/Sources/App/RA2GameViewController.swift`：在左上角安全区 `statusLabel` 下方 4pt 处新增等宽字体 `perfLabel`（`isUserInteractionEnabled = false`，不遮挡左下原 UI 也不与居中左侧按钮栏重叠），1 秒定时器低开销采样（退后台暂停、回前台恢复），显示渲染上传 FPS（对局中附逻辑帧率 `Lxx`）、CPU% 和 MEM（MB）。
+- **验证状态**：`RA2AOTShim.c` 通过 `gcc -fsyntax-only -std=c11 -Wall -Wextra -Werror`；iOS `full` CI 编译打包全绿；iPad 真机显示与交互效果**未验证**。
 
 ## 真机日志
 
@@ -253,7 +283,7 @@ job 超时 180 分钟。
 
 ## 坑
 
-- Bridge 共享类型放在 `ipad/app/Sources/Bridge/RA2ShellDiag.h`，shim 和桥接头都 include 它。不要把 C 文件要用的类型只定义在桥接头里（run 52532365985 因此失败）。
+- Bridge 共享类型放在 `targets/ipad/app/Sources/Bridge/RA2ShellDiag.h`，shim 和桥接头都 include 它。不要把 C 文件要用的类型只定义在桥接头里（run 52532365985 因此失败）。
 - box 上没有 Apple clang 和 swiftc。C 文件可用 `gcc -fsyntax-only -std=c11 -Wall -Wextra -Werror` 检查，`os/proc.h`、`mach/mach.h` 需要桩（`os_proc_available_memory`、`task_info`/`TASK_VM_INFO`/`task_vm_info_data_t`）。Swift 只能靠 CI 编译。
 - `lifted/aarch64/` 只有编译产物，C 源码在 `lifted/` 顶层；打包和构建脚本已处理。
 - 游戏派生数据（baked、lifted、mac-bundle）和游戏资产不能入库。

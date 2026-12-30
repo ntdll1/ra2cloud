@@ -1,222 +1,130 @@
 # RA2Cloud
 
-RA2Cloud 把鸿图对战平台（RA2OL / HTEsport 1.1.1.0）拆成可独立部署的**大厅端**和**对战端**。
+RA2Cloud 将红警 2（RA2OL / HTEsport）的**大厅**与**对战端**分离：大厅分发开局文件，各玩家在自己的 iPad、Windows 或 Linux/Wine 设备上运行游戏。iPad 和 Linux 原生运行时通过 [`aot/`](aot/) 中的 AOT 转译执行游戏。
 
-- 大厅镜像：打补丁的 Wine 10.0 + Xvfb + Fluxbox + x11vnc + noVNC + nginx + HTTP 桥接 + Wine 内置 `htesport.dll` 空壳。
-- 对战端：CLI 启动器 `ra2ol-game`，在玩家自己的设备上启动游戏进程。
+## 目录结构
 
-默认传输是**单端口 HTTP 桥接**：容器只暴露一个 HTTP 端口（默认 `6080`，也识别 PaaS 的 `PORT`），同时提供 noVNC（`/`）和对战端 API（`/api/health`、`/api/launch`、`/api/done/<job_id>`）。也可改用外部 Redis（支持 `AUTH` 与 ACL）。
+| 路径 | 内容 |
+| --- | --- |
+| `aot/hal/` | 平台无关 HAL：视频、音频、输入、时钟 |
+| `aot/runtime/` | AOT 运行时：加载器、Win32/COM 兼容层、对话框、HTTP 桥接客户端 |
+| `aot/tools/` | 烘焙、lift、联机与单人测试、资源打包工具 |
+| `aot/fixtures/` | 单人遭遇战、双人对局和测试场景 |
+| `aot/third_party/` | 本地 SoftFloat 依赖（不入库） |
+| `targets/linux/` | Linux SDL2 宿主 |
+| `targets/ipad/` | iPadOS 宿主（Swift / Metal / CoreAudio）及打包脚本 |
+| `lobby/` | `lan_lobby.py`：8 槽位局域网大厅；`test_lan_lobby.py`：大厅测试；`wine_shims/`：Docker 大厅的 `htesport.dll` 空壳 |
+| `game-client/` | `ra2ol_game_cli.py` 和入口 `ra2ol-game`：Linux/Wine 客户端；`ra2ol_win_client.ps1`：Windows 客户端；`wine_shims_game/`：Wine 用 `binkw64.dll` 空壳 |
+| `docker/`、`Dockerfile*`、`docker-compose.yml` | 原鸿图对战平台的 Docker 大厅 |
+| `docs/` | 技术文档 |
+| `.github/workflows/` | iOS 与 Docker 镜像构建 |
 
-- 协议、Wine 补丁、跨平台移植：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- iPadOS 原生 AOT 移植：[docs/HANDOFF.md](docs/HANDOFF.md)
+仓库不含游戏账号、`.env`、HTEsport 安装包或 HTRA2Game 游戏文件。`game-client/wine_shims_game/i386-windows/binkw64.dll` 是仓库自带的 Wine 空壳，不是游戏二进制。
 
-## 仓库目录
+## 快速上手：8 槽位局域网大厅
 
-```text
-.
-├── Dockerfile                         # 大厅镜像：基于 ghcr.io/ntdll1/ra2cloud-wine:10.0，不编译 Wine
-├── Dockerfile.wine                    # Wine 基础镜像：打补丁的 Wine 10.0（--disable-tests）+ htesport.dll 空壳 + innoextract 1.10-dev
-├── docker-compose.yml                 # 默认拉取 ghcr.io/ntdll1/ra2cloud；也可本地构建
-├── .env.example                       # 运行时环境变量模板
-├── .github/workflows/docker-ghcr.yml  # 构建并推送 ghcr.io/ntdll1/ra2cloud
-├── .github/workflows/wine-base.yml    # 构建并推送 ghcr.io/ntdll1/ra2cloud-wine
-├── .github/workflows/ios-build.yml    # 构建 iPadOS App（见 docs/ra2-hal.md）
-├── docker/
-│   ├── patches/                       # Wine 10.0 补丁：binutils2.44.patch、ntdll-delayload-signed-iat-offset.patch
-│   ├── configure_prefix_fonts.py      # Wine 中文字体替换
-│   ├── fwd_proxy.py                   # 可选代理转发（HTTP CONNECT / SOCKS5）
-│   ├── find_free_cn_proxy.py          # CI 自动发现免费代理
-│   ├── http_bridge.py                 # /api/health、/api/launch、/api/done/<id>
-│   ├── build_fetch.sh                 # 构建期安装 HTEsport，可选拉取 HTRA2Game
-│   └── entrypoint.sh                  # 容器入口
-├── lobby/
-│   ├── lan_lobby.py                   # RA2 LAN Lobby and its Web UI
-│   ├── test_lan_lobby.py              # LAN lobby tests
-│   └── wine_shims/                    # 大厅侧 htesport.dll 空壳（支持 Redis AUTH / ACL）
-├── game-client/
-│   ├── ra2ol-game, ra2ol_game_cli.py  # 对战端 CLI：init / check / run（HTTP 与 Redis）
-│   ├── ra2ol_win_client.ps1           # Windows LAN lobby client
-│   └── wine_shims_game/               # 对战端 binkw64.dll 空壳源码与预编译 i386-windows/binkw64.dll
-├── aot/                               # 平台无关 AOT 移植：runtime、hal、tools、fixtures
-└── targets/                           # 平台宿主：ipad（iPadOS/Metal）、linux（SDL2）
-```
-
-仓库不含游戏账号、`.env`、HTEsport 安装包或 HTRA2Game 游戏文件。`binkw64.dll` 是空壳，不是游戏二进制。
-
-## RA2 LAN Lobby
-
-Run the lobby from the repository root:
+大厅只需 Python 3 标准库。将所有设备连到同一局域网，在仓库根目录启动：
 
 ```bash
 python3 lobby/lan_lobby.py --host 0.0.0.0
 ```
 
-The lobby automatically detects the bundled presets in `aot/fixtures/` (including `aot/fixtures/skirmish/`), regardless of the working directory. Open `http://<LAN_IP>:16080` in a browser. For Windows players, copy `game-client/ra2ol_win_client.ps1` to the game directory and run it there.
+浏览器打开 `http://<LAN_IP>:16080`。不加 `--host` 时默认只监听 `127.0.0.1`。可用 `--token <token>` 启用令牌；大厅仅供可信局域网使用，不要暴露到公网。
 
-Run the lobby tests with `python3 lobby/test_lan_lobby.py`.
+大厅默认读取 `aot/fixtures/` 中的预设（含 `aot/fixtures/skirmish/`）。需要额外地图或缺少 `mp.dat` / `spawner.xdp` 时，加 `--game-dir /path/to/maps`，地图文件的准备方式见 [skirmish README](aot/fixtures/skirmish/README.md)。
 
-## 直接运行 GHCR 镜像（推荐）
+### 连接客户端
+
+**iPad**：安装 `full` 版本的 App，并按 [ra2-hal.md](docs/ra2-hal.md#真机侧载) 导入游戏资源。点左侧 HUD 的 **Bridge**，**Host** 填大厅主机的局域网 IP（不带 `http://` 或端口），**Port** 填 `16080`，如有令牌则填入 **Token**，然后保存。App 只能连接明文 HTTP，并需要 iPadOS 的本地网络访问权限。
+
+**Windows**：将 `game-client/ra2ol_win_client.ps1` 复制到含 `gamemd-spawn.exe` 的 HTRA2Game 目录，在该目录运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\ra2ol_win_client.ps1 -Server http://<LAN_IP>:16080
+```
+
+脚本不在游戏目录时用 `-GameDir C:\HTRA2Game` 指定目录；大厅启用令牌时加 `-Token <token>`。可选参数还有 `-Name`、`-Target`、`-Once`。
+
+**Linux / Wine**：预先按 [Wine 空壳设置](docs/env-setup.md#对战端-cli-ra2ol-game) 配置 Wine，然后运行：
+
+```bash
+python3 game-client/ra2ol_game_cli.py init --non-interactive \
+  --transport http --lobby-url http://<LAN_IP>:16080 \
+  --game-dir /path/to/HTRA2Game --runner wine --bink-stub
+python3 game-client/ra2ol_game_cli.py check
+python3 game-client/ra2ol_game_cli.py run
+```
+
+### 开始对局
+
+客户端连上后会自动加入房间。房间共 8 个槽位，可设为玩家或 AI；初始时槽位 1–7 为空，槽位 8 为简单难度 AI。在网页上设置阵营、地图和规则，点击 **Start Match**。对局结束后，各客户端向大厅回传 `stats.dmp`。
+
+网络模式默认 **LAN Direct**：玩家之间通过 UDP 端口（从 `28581` 起）直连，请在各设备防火墙中放行。也可以在 **UDP Tunnel Relay** 中切换为大厅中继，默认 UDP 端口 `50000`。
+
+## 本地构建与测试
+
+环境与完整 AOT 构建见 [env-setup.md](docs/env-setup.md)。以下命令从仓库根目录运行：
+
+```bash
+# HAL 与 Linux 宿主：x86_64 和 aarch64（需要交叉编译器与 qemu）
+make -C aot/hal test
+make -C aot/hal cross-test
+make -C targets/linux test
+make -C targets/linux cross-test
+
+# AOT 运行时（lib-test 使用 stub，不需要游戏文件）
+make -C aot/runtime ctx-test
+make -C aot/runtime ctx-test-aarch64
+make -C aot/runtime lib-test
+make -C aot/runtime lib-test-aarch64
+
+# 桥接回归（包含局域网大厅测试）
+sh aot/tools/test_bridge_all.sh
+
+# 只跑局域网大厅测试
+python3 lobby/test_lan_lobby.py
+```
+
+对局回归使用 `bash aot/tools/regress.sh`，见 [PROGRESS_ra2.md](docs/PROGRESS_ra2.md)。Mac 上用 `targets/ipad/scripts/build_xcframework.sh` 构建 XCFramework，再在 `targets/ipad/app` 运行 `xcodegen generate`。
+
+## GitHub Actions：iOS 构建
+
+[`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml)：推送到 `main` 且改动涉及 `aot/**`、`targets/ipad/**` 或该工作流时，自动运行 `full` 构建。
+
+```bash
+# Quick compile check: XCFramework, Swift, Metal; cannot start a game (default mode)
+gh workflow run ios-build.yml --ref <branch> -f mode=stub -f runner=macos-15-intel
+
+# Full build: fetch game files, bake, lift, and package a playable app
+gh workflow run ios-build.yml --ref <branch> -f mode=full -f runner=macos-15-intel
+```
+
+成功后下载 artifact `RA2iPad-unsigned-stub` 或 `RA2iPad-unsigned-full`（保留 14 天）。其他输入和侧载步骤见 [ra2-hal.md](docs/ra2-hal.md#ios-ci)。
+
+## Docker 大厅（原鸿图平台）
+
+Docker 大厅在打补丁的 Wine 10.0 中运行 HTEsport 1.1.1.0，通过 noVNC 提供界面。默认只暴露 HTTP 端口 `6080`（也识别 PaaS 的 `PORT`），同时提供 noVNC 和对战端 API；也可使用外部 Redis。
 
 ```bash
 cp .env.example .env
-# 编辑 .env：至少设置强随机 RA2OL_API_TOKEN 与 VNC_PASSWORD
-
+# Edit .env and set strong random values for RA2OL_API_TOKEN and VNC_PASSWORD.
 docker pull ghcr.io/ntdll1/ra2cloud:latest
 docker compose up -d --no-build
 ```
 
-不用 Compose：
+打开 `http://<服务器IP或域名>:6080/vnc.html` 登录大厅。客户端 `game-client/ra2ol_game_cli.py` 的 `--lobby-url` 指向 `http://<服务器IP或域名>:6080`。
 
-```bash
-docker run -d --name ra2ol-lobby \
-  -p 6080:6080 \
-  -e RA2OL_TRANSPORT=http \
-  -e RA2OL_API_TOKEN="替换成强随机令牌" \
-  -e VNC_PASSWORD="替换成VNC密码" \
-  -e RA2OL_PROXY="" \
-  ghcr.io/ntdll1/ra2cloud:latest
-```
+- 镜像版本、构建与部署：[env-setup.md 的 Docker 部分](docs/env-setup.md#直接运行-ghcr-镜像推荐)。
+- [`docker-ghcr.yml`](.github/workflows/docker-ghcr.yml)：手动运行或推送 `v*` 标签时构建大厅镜像。
+- [`wine-base.yml`](.github/workflows/wine-base.yml)：手动运行，或 `main` 上 Wine 相关文件变更时构建 Wine 基础镜像。
 
-浏览器打开 `http://<服务器IP或域名>:6080/vnc.html`。
+## 文档
 
-镜像标签：`latest`（main 最新构建）、`sha-<commit>`、`1.2.3` / `1.2`（来自 `v1.2.3` 标签）。
-
-`latest` 默认预装 HTEsport 和 HTRA2Game（CI 的 `auto` 即 `FETCH_GAME=1`，直接下载官方 `game.7z`，不需要账号）。只有手动运行并选 `fetch_game=false` 时才构建不含大厅和游戏文件的镜像；这种镜像仍能打开 noVNC 并响应 `/api/health`，但不能登录大厅。
-
-GHCR 软件包是私有的时先登录：`echo "$GITHUB_TOKEN" | docker login ghcr.io -u <github用户名> --password-stdin`。公开仓库首次推送后拉取返回 403，到软件包页面把可见性改为 Public。
-
-## 镜像拆分与 CI
-
-- **Wine 基础镜像** `ghcr.io/ntdll1/ra2cloud-wine:10.0`（同时打 `:latest`）：`Dockerfile.wine` 构建。`wine-base.yml` 在 `Dockerfile.wine`、`docker/patches/**`、`lobby/wine_shims/**` 或该工作流变更并推送到 `main` 时构建，也可手动 `workflow_dispatch`。
-- **大厅镜像** `ghcr.io/ntdll1/ra2cloud`：`Dockerfile` 以 `FROM ${WINE_BASE_IMAGE}` 为基础，只复制应用脚本、初始化 Wine prefix，按 `FETCH_GAME` 决定是否预取大厅/游戏文件。`docker-ghcr.yml` 构建；Wine 基础镜像在 main 上构建成功后也会通过 `workflow_run` 触发重建。
-
-`docker-ghcr.yml` 的触发：push 到 `main`、推送 `v*` 标签、手动 `workflow_dispatch`、上述 `workflow_run`。手动输入：
-- `proxy`：构建期代理，优先于 Secret `RA2OL_PROXY`。
-- `fetch_game`：`auto` / `true` / `false`，默认 `auto`。`auto` 和 `true` 都是 `FETCH_GAME=1`；只有 `false` 是 `FETCH_GAME=0`。
-
-`FETCH_GAME=1` 且没有代理时，工作流运行 `python3 docker/find_free_cn_proxy.py` 找代理；找不到就直连下载并重试。本地 Compose 用 `.env` 的 `BUILD_PROXY` 传同一个 build-arg `RA2OL_PROXY`。
-
-两个工作流都有 `concurrency`，同分支的新运行会取消旧运行。基础镜像尚未发布时，大厅镜像工作流跳过构建（不失败）。推送凭据用 `GITHUB_TOKEN`（`contents: read`、`packages: write`）。
-
-可选 Secrets：`RA2OL_USER` / `RA2OL_PASS`（构建期账号，会作为 BuildKit secret 传入；当前预取游戏不需要登录）、`RA2OL_PROXY`。账号密码不要写进仓库、工作流或 `.env.example`。
-
-注意：推送到 main 的最新提交信息若不带 `[skip ci]`，会触发镜像重建。
-
-## 自定义构建
-
-本地构建 Wine 基础镜像（只在改了 Wine 补丁或空壳、或拉不到 GHCR 基础镜像时需要，耗时长）：
-
-```bash
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.wine -t ra2cloud-wine:local .
-```
-
-大厅镜像加 `--build-arg WINE_BASE_IMAGE=ra2cloud-wine:local` 使用它；默认 `ghcr.io/ntdll1/ra2cloud-wine:10.0`。
-
-```bash
-# 不含大厅和游戏文件
-DOCKER_BUILDKIT=1 docker build --build-arg FETCH_GAME=0 -t ghcr.io/ntdll1/ra2cloud:local .
-
-# 预装 HTEsport 和 HTRA2Game（Dockerfile 默认 FETCH_GAME=0，要显式传 1）
-DOCKER_BUILDKIT=1 docker build --build-arg FETCH_GAME=1 -t ghcr.io/ntdll1/ra2cloud:local .
-
-# 只装大厅，跳过游戏下载
-DOCKER_BUILDKIT=1 docker build --build-arg FETCH_GAME=1 --build-arg SKIP_GAME_DOWNLOAD=1 -t ghcr.io/ntdll1/ra2cloud:local .
-
-# 需要构建期账号时用 BuildKit secret（账号只在构建期使用，不写入 docker history）
-printf '%s' '测试账号' > /tmp/ra2ol_user.txt
-printf '%s' '测试密码' > /tmp/ra2ol_pass.txt
-DOCKER_BUILDKIT=1 docker build --build-arg FETCH_GAME=1 \
-  --secret id=ra2ol_user,src=/tmp/ra2ol_user.txt \
-  --secret id=ra2ol_pass,src=/tmp/ra2ol_pass.txt \
-  --build-arg RA2OL_PROXY=http://127.0.0.1:7890 \
-  -t ghcr.io/ntdll1/ra2cloud:local .
-rm -f /tmp/ra2ol_user.txt /tmp/ra2ol_pass.txt
-```
-
-Compose 构建（`.env` 里默认 `FETCH_GAME=1`）：`docker compose build` 或 `docker compose up -d --build`。
-
-## 部署大厅容器
-
-运行时不需要提供游戏账号，用户在 noVNC 里登录。`RA2OL_PROXY` 留空则直连 `svr.htplat.com:17411`。
-
-Redis 模式：`.env` 设 `RA2OL_TRANSPORT=redis` 和 `RA2OL_REDIS_HOST` / `PORT` / `PASSWORD`。要在本地同时起带密码的 Redis：设 `RA2OL_REDIS_HOST=redis`，用 `docker compose --profile local-redis up -d`。
-
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `RA2OL_TRANSPORT` | `http` | `http`（内置桥接）或 `redis`（外部 Redis） |
-| `RA2OL_API_TOKEN` | 空 | HTTP API 令牌（`Authorization: Bearer <token>`），公网部署应设置 |
-| `PORT` / `NOVNC_PORT` | `6080` | 容器对外 HTTP 端口（优先 `PORT`）。Compose 把容器内端口固定为 6080，`NOVNC_PORT` 只改宿主机端口 |
-| `NOVNC_BIND` | `0.0.0.0` | 宿主机发布端口绑定的地址（仅 Compose） |
-| `VNC_PASSWORD` | 空 | noVNC 密码，公网部署应设置 |
-| `RA2OL_PROXY` | 空 | 可选代理 |
-| `RA2OL_REDIS_HOST` / `PORT` | `127.0.0.1` / `6379` | 仅 Redis 模式 |
-| `RA2OL_REDIS_USERNAME` / `PASSWORD` | 空 | 仅 Redis 模式：ACL 用户名、密码 |
-| `RA2OL_REDIS_QUEUE` | `ra2ol:launch` | 任务队列名 |
-| `SCREEN_WIDTH` / `SCREEN_HEIGHT` | `1280` / `800` | Xvfb 分辨率 |
-| `AUTO_RESTART_LOBBY` | `1` | 大厅进程退出后自动重启 |
-| `RA2CLOUD_TAG` | `latest` | Compose 拉取的 GHCR 标签 |
-
-iPad 接入时的绑定和端口注意事项见 [docs/IPAD_LAN_CHECKLIST.md](docs/IPAD_LAN_CHECKLIST.md)。
-
-## 打开 noVNC 登录大厅
-
-1. 访问 `http://<服务器IP或域名>:6080/vnc.html`。访问根路径会跳转到 `/vnc.html`。
-2. 设置了 `VNC_PASSWORD` 时先输入密码。
-3. 登录鸿图大厅。镜像没有预装游戏时，在首次使用弹窗点 **“从网络下载”**，等 `HTRA2Game` 解压完成。要保留下载结果，挂载 `/opt/ra2ol/prefix`。
-4. 进入或创建房间并开始游戏。大厅侧不显示对局画面：`htesport.dll` 空壳拦截 `gamemd-spawn.exe`，把 `spawn.ini`、`mp.dat`、`spawner.xdp` 发给对战端。
-
-## 对战端 CLI（`ra2ol-game`）
-
-需要：干净的 `HTRA2Game` 目录（含原版 `gamemd-spawn.exe`）；Python 3（HTTP 模式只用标准库，Redis 模式需 `pip install redis`）；Linux 下的 Wine（建议同样的打补丁 Wine 10.0）和 `binkw64.dll` 空壳。
-
-```bash
-cd game-client
-./ra2ol-game init
-```
-
-配置保存在 `~/.config/ra2ol-game/config.json`（权限 `600`）。非交互示例：
-
-```bash
-./ra2ol-game init --non-interactive \
-  --transport http \
-  --lobby-url https://your-lobby.example.com \
-  --token "你的API令牌" \
-  --game-dir /path/to/HTRA2Game \
-  --runner wine \
-  --wine-bin /opt/wine-10.0/bin/wine \
-  --prefix /path/to/wine_prefix_game \
-  --display :0 \
-  --bink-stub
-```
-
-Linux / Wine 启用 `binkw64.dll` 空壳（一次即可）：
-
-```bash
-WINEPREFIX=/path/to/wine_prefix_game /opt/wine-10.0/bin/wine reg add \
-  'HKCU\Software\Wine\AppDefaults\gamemd-spawn.exe\DllOverrides' \
-  /v binkw64 /t REG_SZ /d builtin /f
-```
-
-仓库附带预编译的 `game-client/wine_shims_game/i386-windows/binkw64.dll`；重编用 `bash game-client/wine_shims_game/build.sh`。
-
-```bash
-./ra2ol-game check
-./ra2ol-game run
-./ra2ol-game run --lobby-url http://127.0.0.1:6080 --token "你的API令牌" --once
-```
-
-`run` 还支持 `--dry-run`（不启动游戏，回传模拟 `stats.dmp`）。
-
-## 测试清单与常见问题
-
-1. 打开 `/vnc.html`，确认能看到大厅界面。
-2. `./ra2ol-game check`，确认桥接连通。
-3. `./ra2ol-game run --once --dry-run`，在大厅发起一局，确认走通 `/api/launch` → `/api/done`。
-4. 去掉 `--dry-run` 打一局真实对局。
-
-- **`check` 返回 401**：对战端 token 与容器 `RA2OL_API_TOKEN` 不一致。
-- **noVNC 中文变方块**：确认容器 `LANG=zh_CN.UTF-8`，且构建时执行了 `configure_prefix_fonts.py`。
-- **海外服务器连不上大厅**：设置 `RA2OL_PROXY`，查看 `/var/log/ra2ol/fwd_proxy.log`。
-- **大厅开始游戏后没反应**：查看 `/var/log/ra2ol/shim_wrapper.log`，确认空壳已拦截并连上 Redis。
-- **日志提示找不到 `HTEsport.Client.exe`**：镜像是 `FETCH_GAME=0` 构建的。用 `FETCH_GAME=1` 重新构建。
-- **`docker pull` 返回 403**：软件包改为 Public，或先 `docker login ghcr.io`。
+| 文档 | 内容 |
+| --- | --- |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | 总体架构、模块边界、HTTP 桥接与 Redis 协议、Wine 补丁 |
+| [env-setup.md](docs/env-setup.md) | 开发环境、AOT 构建、局域网与 iPad 接入、Docker 大厅部署 |
+| [ra2-aot.md](docs/ra2-aot.md) | 烘焙、lift、AOT 运行时、渲染优化与已知问题 |
+| [ra2-hal.md](docs/ra2-hal.md) | HAL、Linux 与 iPadOS 宿主、iOS CI、侧载与日志 |
+| [ra2-dialogs.md](docs/ra2-dialogs.md) | 游戏内菜单、设置页和结算页对话框 |
+| [PROGRESS_ra2.md](docs/PROGRESS_ra2.md) | 项目进展、联机测试、0-OOS 回归与验收标准 |

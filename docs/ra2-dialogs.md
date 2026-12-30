@@ -1,6 +1,6 @@
 # 局内菜单、外交菜单、结算页：静态调用细节（ra2-aot → ra2-hal，2026-12-30）
 
-全部来自 gamemd-spawn.exe 烘焙镜像的静态反汇编，运行时行为未验证。
+第 1–5 节和控件表来自 gamemd-spawn.exe 烘焙镜像的静态反汇编，其中未另行标注的运行时行为**未验证**。后续实现与实局验证见[设置页修复与实局验证](#设置页修复与实局验证)。当前实现位于 `aot/runtime/win32_dialog.c` 和 `aot/runtime/win32_shim.c`，回归测试位于 `aot/runtime/tests/`。
 原辅助脚本 `d.py`、`res.py`、`cfg.py` 只在当时的开发机上，未入库。
 
 ## 1. 公共流程
@@ -91,6 +91,31 @@
 - GDI（次要）：GetStockObject, SelectObject, Get/SetBkColor, Get/SetBkMode, Get/SetTextColor
 
 模板有 DLGTEMPLATE 和 DLGTEMPLATEEX 两种格式，都要支持。
+
+## 结算页与键盘设置控件
+
+- 结算页（`05c1c33` 等）：`InvalidateRect` 会传播到可见子控件，定时器每轮清空消息队列时最多触发一次，`ShowCursor` 维护显示计数。详见 [ra2-hal.md](ra2-hal.md#结算页不退出p1)。
+- 控件类名按系统注册的大小写返回（如 `msctls_trackbar32`、`msctls_hotkey32`）；滑块默认范围为 0–100，因为游戏滑块过程 `0x61d950` 用范围做除数。运行时还实现了 `GetKeyNameTextA`。
+- `777778e`：iPad 真机确认局内菜单和退出正常，结算页表格显示数字，点“继续”正常退出。
+
+## 设置页修复与实局验证
+
+已在 `76f00a4` 合并 `wip/hal-dialog-r`（`d093847`）到 `main`。
+
+基于 `wip/hal-dialog-r`（`9ff22f6` → `a6375b6` → `e9c685b` → `a898c54`）在 Linux x86_64 与 `qemu-aarch64` 真实对局中定位并修复了设置页下拉列表与列表框问题：
+
+1. **点击键盘设置「類別」下拉列表触发引擎退出**：
+   - **静态缺口修复（`a6375b6`）**：`CreateWindowExA` 在 `parent == 0` 时对已注册次级类（`ComboDropWin` 含类 atom `0xC002+i`）和系统控件类分配独立托管窗口，不再回落主窗口句柄 `0x00060001`；补齐 `WS_POPUP` 屏幕坐标、`CREATESTRUCTA`（`WM_NCCREATE`/`WM_CREATE`）、弹窗命中路由，以及缺失的 USER32 对话框/绘制 API。
+   - **实局直接退出根因（`e9c685b`）**：`ComboDropWin` 窗口过程 `0x0060d540` 首次调用了未实现的 `GDI32.dll!CreateSolidBrush`（`ret=0x0060d565`），触发 `0xdead0004` 致命退出；已在 `aot/runtime/win32_shim.c` 补齐 `CreateSolidBrush`、`DeleteObject`、`GetTextMetricsA`。
+2. **下拉控件错位与关闭残影**：
+   - `CBS_DROPDOWN`/`CBS_DROPDOWNLIST` 关闭态高度由模板总高（~230px）限制为 `sel_height + 6`（22px），保留 `drop_height` 给 `CB_GETDROPPEDCONTROLRECT`（`e9c685b`）。
+   - `ComboDropWin` 实际为 `WS_CHILD` 且销毁后对话框在排队 `WM_PAINT` 前被 `ValidateRect` 导致残影；改为下拉关闭时立即重绘父对话框与被遮挡控件（`a898c54`）。
+3. **ComboBox 与 ListBox 条目存储**：
+   - 在 `aot/runtime/win32_dialog.c` 实现完整 `CB_*` 与 `LB_*` 动态条目存储（支持标准字符串、无 `HASSTRINGS` 的自绘项及 `*_SORT`，默认行高 16 防整除 0，空/越界返回 `-1`，在 `WM_NCDESTROY` 和 `win32_dialog_reset` 释放），并在 `aot/runtime/tests/test_ra2_dialog.c` 补齐单测。
+4. **验证状态**：
+   - **已验证**：双架构 `aot/hal`/`targets/linux` `test`/`cross-test` 与 `lib-test`/`lib-test-aarch64` 全过；x86_64 实局（键盘设置页下拉展开 6 项、切换「選項 → 隊伍」、右侧命令 ListBox 填充与滚动、无残影，以及游戏控制 2 条 + 音效 3 条滑块拖动）通过；`qemu-aarch64` 实局（设置页下拉、命令 ListBox、控制页滑块）无 `[HALT]`/`[DIV0]`/`0xDEAD0004` 通过。
+   - **双架构 0-OOS 联机回归：PASS**（`d093847`）：`wine_vs_x86` 47.6 秒，UDP 381/381，丢包 0；`x86_vs_a64` 314.0 秒，UDP 587/587，丢包 0。两局双方均以 0 退出，`OOSY=0`，`stats.dmp` 为 1716 字节，`/api/done` 返回 200。
+   - **未验证**：iPad 真机 UI 实测。
 
 ## 附：控件表
 
