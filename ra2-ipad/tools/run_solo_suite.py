@@ -236,6 +236,15 @@ def analyze(work, name=None):
     au = summary.get("audio") or {}
     if au.get("requested"):
         checks["audio_recorded"] = bool(au.get("ok")) and not au.get("silent")
+    finalize_ok(res)
+    return res
+
+
+def finalize_ok(res):
+    """ok = the run itself succeeded and no check failed; None (not measurable) does not fail."""
+    res["run_ok"] = res.get("ok")
+    res["failed_checks"] = sorted(k for k, v in res.get("checks", {}).items() if v is False)
+    res["ok"] = bool(res["run_ok"]) and not res["failed_checks"] and not res.get("error")
     return res
 
 
@@ -278,7 +287,7 @@ def run_one(a, name, man, out):
     if not a.keep:
         for d in ("prefix", "game"):
             shutil.rmtree(work / d, ignore_errors=True)
-    brief = {k: res.get(k) for k in ("scenario", "outcome", "dialogs_seen", "checks", "unmet_waits",
+    brief = {k: res.get(k) for k in ("scenario", "ok", "outcome", "dialogs_seen", "checks", "unmet_waits",
                                      "skipped_actions", "error")}
     print(json.dumps(brief, ensure_ascii=False), flush=True)
     return res
