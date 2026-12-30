@@ -168,6 +168,45 @@ uint32_t           ra2_input_get_device_generation(void);
  * Values other than TOUCH/MOUSE are ignored. */
 void               ra2_input_set_default_device(ra2_input_device_t dev);
 
+/* ---- Host fallback cursor (menu pointer drawn by the host) -------------- */
+
+/* Standard Win32 cursor resource ids reported by the runtime. */
+#define RA2_IDC_ARROW 32512u
+#define RA2_IDC_WAIT  32514u
+
+/* Cursor display state supplied by the runtime (aot-menu-cursor:
+ * ra2_cursor_get_state). The host adapts the runtime struct into this one. */
+typedef struct {
+    uint32_t idc;         /* RA2_IDC_ARROW, RA2_IDC_WAIT, ...; 0 = unknown/named */
+    int32_t  game_x;      /* game coordinates, same as GetCursorPos */
+    int32_t  game_y;
+    int32_t  show_count;  /* ShowCursor display count */
+    bool     win32_visible; /* runtime's "system cursor should be visible":
+                             * show_count >= 0 and cursor handle non-NULL */
+} ra2_cursor_display_state_t;
+
+/* Returns false when no state is available (then the overlay stays hidden).
+ * May be called from any thread; must not call back into HAL cursor queries. */
+typedef bool (*ra2_cursor_state_provider_fn)(ra2_cursor_display_state_t *out);
+
+/* Register the runtime cursor-state provider (NULL = none, overlay hidden).
+ * Thread-safe. */
+void ra2_input_set_cursor_state_provider(ra2_cursor_state_provider_fn fn);
+
+typedef struct {
+    bool     visible;   /* draw the host cursor this frame */
+    float    screen_x;  /* hotspot (top-left of the arrow) in view points */
+    float    screen_y;
+    uint32_t idc;       /* shape to draw; 0 = unknown, draw the arrow */
+    int32_t  game_x;
+    int32_t  game_y;
+} ra2_host_cursor_overlay_t;
+
+/* visible = provider available && last input device == MOUSE && win32_visible.
+ * Position comes from the provider (game coordinates) mapped through
+ * ra2_video_game_to_screen. Thread-safe; call once per displayed frame. */
+void ra2_input_get_host_cursor_overlay(ra2_host_cursor_overlay_t *out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -751,6 +751,27 @@ bool ra2_video_screen_to_game(float screen_x, float screen_y, int32_t *out_game_
     return inside;
 }
 
+void ra2_video_game_to_screen(int32_t game_x, int32_t game_y, float *out_screen_x, float *out_screen_y) {
+    float sx = 0.0f, sy = 0.0f;
+    if (g_vid.mutex_ready) {
+        pthread_mutex_lock(&g_vid.lock);
+        if (g_vid.initialized && g_vid.width > 0 && g_vid.height > 0) {
+            float fx, fy, fw, fh;
+            compute_aspect_fit_locked(&fx, &fy, &fw, &fh);
+            float zoom = g_vid.viewport.zoom >= 1.0f ? g_vid.viewport.zoom : 1.0f;
+            float u = ((float)game_x + 0.5f) / (float)g_vid.width;
+            float v = ((float)game_y + 0.5f) / (float)g_vid.height;
+            float nx = (u - 0.5f - g_vid.viewport.pan_x) * zoom + 0.5f;
+            float ny = (v - 0.5f - g_vid.viewport.pan_y) * zoom + 0.5f;
+            sx = fx + nx * fw;
+            sy = fy + ny * fh;
+        }
+        pthread_mutex_unlock(&g_vid.lock);
+    }
+    if (out_screen_x) *out_screen_x = sx;
+    if (out_screen_y) *out_screen_y = sy;
+}
+
 void ra2_video_get_aspect_fit_norm(float *out_x, float *out_y, float *out_w, float *out_h) {
     if (!g_vid.mutex_ready) {
         if (out_x) *out_x = 0.0f;

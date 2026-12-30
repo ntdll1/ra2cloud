@@ -1169,6 +1169,149 @@ static void test_input_last_device(void) {
     ra2_video_shutdown();
 }
 
+/* Menu coordinate chain and host fallback cursor overlay. */
+static ra2_cursor_display_state_t g_fake_cursor;
+static bool g_fake_cursor_available = true;
+
+static bool fake_cursor_provider(ra2_cursor_display_state_t *out) {
+    if (!g_fake_cursor_available) return false;
+    *out = g_fake_cursor;
+    return true;
+}
+
+static void test_menu_coordinates_and_host_cursor(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    /* iPad Pro 11" landscape 1194x834: 800x600 fit -> scale 1.39, fit 1112x834, bars x in [0,41). */
+    ra2_viewport_t vp = { 1194.0f, 834.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+
+    /* Round trip: every sampled game pixel -> screen -> game returns itself,
+     * with letterbox, and with zoom 2x + pan. */
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) ra2_video_adjust_zoom_pan(2.0f, 0.1f, -0.1f);
+        for (int32_t gy = 0; gy < 600; gy += 37) {
+            for (int32_t gx = 0; gx < 800; gx += 41) {
+                float sx = 0, sy = 0;
+                ra2_video_game_to_screen(gx, gy, &sx, &sy);
+                int32_t rx = -1, ry = -1;
+                ra2_video_screen_to_game(sx, sy, &rx, &ry);
+                assert(rx == gx && ry == gy);
+            }
+        }
+    }
+    ra2_video_reset_viewport();
+    vp.zoom = 1.0f; vp.pan_x = 0.0f; vp.pan_y = 0.0f;
+    ra2_video_set_viewport(&vp);
+
+    /* Known points: game (0,0) centre is half a pixel inside the fit rect. */
+    float sx = 0, sy = 0;
+    ra2_video_game_to_screen(0, 0, &sx, &sy);
+    assert(fabsf(sx - (41.0f + 0.5f * 1.39f)) < 0.01f);
+    assert(fabsf(sy - 0.5f * 1.39f) < 0.01f);
+    ra2_video_game_to_screen(400, 300, &sx, &sy);
+    int32_t gx = -1, gy = -1;
+    ra2_video_screen_to_game(sx, sy, &gx, &gy);
+    assert(gx == 400 && gy == 300);
+    assert(fabsf(sx - 597.0f) < 0.8f && fabsf(sy - 417.0f) < 0.8f);
+
+    /* Unlocked absolute mouse: view point -> game coordinate in the message. */
+    ra2_win32_msg_t m;
+    ra2_input_mouse_move(41.0f + 139.0f, 139.0f); /* 100 px, 100 px into the fit area */
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(m.pt_x == 100 && m.pt_y == 100);
+    ra2_input_mouse_button(0, true, 597.0f, 417.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && m.pt_x == 400 && m.pt_y == 300);
+    ra2_input_mouse_button(0, false, 597.0f, 417.0f);
+    drain_input_queue();
+
+    /* Locked relative motion with letterbox: deltas are view points, scaled by 1/1.39. */
+    ra2_input_set_pointer_locked(true);
+    ra2_input_set_cursor_pos(400, 300);
+    ra2_input_mouse_move_relative(13.9f, -13.9f);
+    int32_t cx = 0, cy = 0;
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 410 && cy == 290);
+    /* Push far past the left/top: clamps to game (0,0) and stays there. */
+    ra2_input_mouse_move_relative(-5000.0f, -5000.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 0 && cy == 0);
+    /* After clamping, a small move back in responds immediately (re-anchored
+     * on the edge pixel, not stuck out in the letterbox bar). */
+    ra2_input_mouse_move_relative(13.9f, 13.9f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 10 && cy == 10);
+    /* Push past right/bottom: clamps to (799, 599); small move back responds. */
+    ra2_input_mouse_move_relative(9000.0f, 9000.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 799 && cy == 599);
+    ra2_input_mouse_move_relative(-13.9f, -13.9f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 789 && cy == 589);
+    drain_input_queue();
+
+    /* Host cursor overlay. */
+    ra2_host_cursor_overlay_t o;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible); /* no provider: hidden */
+
+    ra2_input_set_cursor_state_provider(fake_cursor_provider);
+    g_fake_cursor_available = true;
+    g_fake_cursor.idc = RA2_IDC_ARROW;
+    g_fake_cursor.show_count = 0;
+    g_fake_cursor.win32_visible = true;
+    ra2_input_get_cursor_pos(&g_fake_cursor.game_x, &g_fake_cursor.game_y);
+
+    /* Touch mode (iPad default): never draw. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_input_set_pointer_locked(true);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+
+    /* Mouse mode + should_show: draw at the mapped position. */
+    ra2_input_mouse_move_relative(5.0f, 5.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_get_cursor_pos(&g_fake_cursor.game_x, &g_fake_cursor.game_y);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.visible);
+    assert(o.idc == RA2_IDC_ARROW);
+    float ex = 0, ey = 0;
+    ra2_video_game_to_screen(g_fake_cursor.game_x, g_fake_cursor.game_y, &ex, &ey);
+    assert(fabsf(o.screen_x - ex) < 1e-3f && fabsf(o.screen_y - ey) < 1e-3f);
+    assert(o.screen_x > 41.0f && o.screen_x < 1153.0f);
+
+    /* Game hides the system cursor (draws its own): no host cursor. */
+    g_fake_cursor.show_count = -1;
+    g_fake_cursor.win32_visible = false;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+    g_fake_cursor.show_count = 0;
+    g_fake_cursor.win32_visible = true;
+    g_fake_cursor.idc = RA2_IDC_WAIT;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.visible && o.idc == RA2_IDC_WAIT);
+
+    /* Finger press -> touch mode: hidden immediately. */
+    ra2_touch_event_t tb = { 1u, RA2_TOUCH_BEGAN, 300.0f, 300.0f, 0u };
+    ra2_input_touch_event(&tb);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+
+    /* Provider reports unavailable: hidden even in mouse mode. */
+    ra2_input_mouse_move_relative(2.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    g_fake_cursor_available = false;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+
+    ra2_input_set_cursor_state_provider(NULL);
+    ra2_input_set_pointer_locked(false);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -1180,6 +1323,7 @@ int main(void) {
     RUN_TEST(test_input_pointer_lock_single_source);
     RUN_TEST(test_input_hud_modes_and_keys);
     RUN_TEST(test_input_last_device);
+    RUN_TEST(test_menu_coordinates_and_host_cursor);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;
