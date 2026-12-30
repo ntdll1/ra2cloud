@@ -1,0 +1,31 @@
+# 灰熊开火: phase 1 selects the starting units and force-fires at the ground with Ctrl
+# (the method that fired under Wine before). Phase 2 waits for the AI to attack so
+# return fire can be seen without relying on the keyboard.
+0       wait_for frame 120 90
++2      screenshot match_start
++0.5    key h
++1      screenshot base
++0.5    drag 120 120 760 660
++0.8    screenshot selected
++0.3    burst on
++0.2    keydown Control_L
++0.4    move 700 620
++0.4    screenshot ctrl_held
++0.2    click 700 620
++0.5    keyup Control_L
++0.3    screenshot fire_a
++0.5    screenshot fire_b
++0.5    screenshot fire_c
++1      screenshot fire_d
++2      screenshot fire_e
++0      burst off
++0.5    key s
++0.5    rclick 400 400
++0      mark ai_phase
++30     screenshot ai_30
++30     screenshot ai_60
++30     screenshot ai_90
++30     screenshot ai_120
++0      burst on
++5      burst off
++0.2    screenshot ai_end

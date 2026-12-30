@@ -1,0 +1,11 @@
+# 结束音效: natural end with audio recorded. The end window around match_end is checked
+# for repeated ~1 s loops. The score page is left up so the end sequence plays out.
+0       wait_for frame 120 90
++2      screenshot match_start
++0      wait_for end 900
++0      mark match_end
++0      screenshot end_0s
++2      screenshot end_2s
++3      screenshot end_5s
++5      screenshot end_10s
++5      screenshot end_15s

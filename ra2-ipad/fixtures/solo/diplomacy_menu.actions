@@ -1,0 +1,18 @@
+# 外交菜单: open with Tab, keep it up for a few timer refreshes, close with Return,
+# then reopen with the top-right Diplomacy button.
+0       wait_for frame 120 90
++2      move @wake_mouse
++0.5    screenshot match_start
++0.5    key Tab
++0.2    wait_for dialog 0x73 8
++1.5    screenshot diplomacy
++2      screenshot diplomacy_2s
++0.5    click @diplomacy_return
++0.2    wait_for nodialog 8
++1.5    screenshot diplomacy_closed
++0.5    click @diplomacy_button
++0.2    wait_for dialog 0x73 8
++1.5    screenshot diplomacy_button
++0.5    click @diplomacy_return
++0.2    wait_for nodialog 8
++1.5    screenshot diplomacy_closed_again
