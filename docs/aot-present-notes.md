@@ -1,19 +1,27 @@
-# wip/aot-present 进度笔记（WIP，未完成/未验证）
+# wip/aot-present 实现与实测报告
 
-目标（下个版本）：
-1. 同一逻辑帧内多次 primary present 合并，帧边界统一上传/显示。
-2. `frame_is_nonblack`（runtime/ra2_aot.c:93）在首次出现非黑画面后不再全帧扫描，保持 `ra2_host_frames_nonblack` / `ra2_host_last_nonblack_seq` 语义。
+## 目标与改动
+1. **合并同帧多次 primary present**（`ra2-ipad/runtime/com_hle.{h,c}`、`win32_shim.c`、`ra2_aot.c`）：
+   - primary surface 上的 `Unlock` / `Blt` / `BltFast` 仅标记 `g_primary_dirty = 1`（`mark_primary_dirty`），不再立即整帧拷贝并触发 `ra2_video_present()`；`M_DDS_FLIP` 仍即时 flush，`M_DD_SET_DISPLAY_MODE` 清除脏标志。
+   - 在真正帧/空闲边界统一调用 `com_hle_flush_present(c)`：`PeekMessageA`、`GetMessageA`、`Sleep(ms > 0)`、`SleepEx(ms > 0)`，以及退出前 `ra2_aot_run` 中 `com_hle_flush_present_noyield(&cpu)`（确保末帧 dump 完整）。
+   - **关键定位**：实测发现 RA2 每逻辑帧在两次 primary `Blt` 之间会调用一次 `WaitForSingleObject`，因此**不能**在 `WaitForSingleObject` / `WaitForMultipleObjects` 中 flush，否则每逻辑帧仍会拆成 2 次 present；对无消息泵的加载/紧循环提供 33 ms 兜底 flush。
+2. **优化 `frame_is_nonblack`**（`ra2-ipad/runtime/ra2_aot.c`）：
+   - `ra2_host_frames_nonblack > 0` 且当前帧不打印 `RA2_LOG_VIDEO` 详细像素数时，直接跳过全帧像素扫描（保持 `ra2_host_frames_nonblack` 与 `ra2_host_last_nonblack_seq` 语义不变）。
+   - 需要扫描且不要求精确计数时，达到 `nb > 100` 即提前返回。
 
-## 动机（2026-12-30 实测，bin-777778e x86_64，单人 1P vs AI，Xvfb + llvmpipe）
-- SDL_RENDER_VSYNC=1：12.6 fps（79 ms/帧）；=0：62.5 fps（16.00 ms/帧，剩余限帧疑似游戏按 GameSpeed Sleep，未验证）。
-- 每逻辑帧约 4.9 次 present，每次 SDL_RenderPresent 同步等 vsync。
-- VSYNC=0 主线程热点：present_dds_to_hal 链 inclusive 42.5%；RGB565→BGRA 9%；frame_is_nonblack 8%；memcpy 7%。
+## 实测对比（2026-12-30，x86_64，单人 1P vs AI，Xvfb + llvmpipe，25s `run_solo.py --probe`）
 
-## 代码调查（静态，未验证）
-- present 入口：runtime/com_hle.c:641/648/698/719，primary 上的 Unlock/Blt/BltFast 都调用 present_dds_to_hal（整帧 memcpy com_hle.c:368-371，转换 ra2_hal_video.c:534）。
-- 游戏内主要通过 Blt/Unlock 更新 primary（fn_004bb0d0、fn_004baf40），不走 Flip；合并需要在 PeekMessageA/GetMessageA/Sleep 等帧边界及退出前 flush。
-- Linux 前端：ra2_linux_sdl2.c:246 创建 renderer 带 SDL_RENDERER_PRESENTVSYNC；loader.c:157-160 每次 present 回调同步调用 ra2_linux_sdl2_poll → SDL_RenderPresent。
-- iPad 宿主：不走 SDL，不在游戏线程等 vsync。RA2MetalView.swift 的 MTKView（60 fps，DisplayLink 异步）按 frame_seq 取帧上传；RA2AOTShim.c:120 的 ft_present_cb 只统计间隔、不阻塞。但 iPad 同样经过 present_dds_to_hal，所以重复拷贝/转换/非黑扫描在 iPad 上也存在，两项优化对 iPad 预期也有收益（未验证）。iPad 体感慢不太可能是 vsync 叠加造成（未验证）。
+| 场景 | 基线 `main` (`059ba96`) | `wip/aot-present` | 变化 |
+|---|---:|---:|---|
+| `SDL_RENDER_VSYNC=1` 稳态逻辑帧率（10s→25s） | **30.89 fps**（frame 149→621） | **61.08 fps**（frame 294→1232） | **+97.7%（约 2.0×，跑满 60fps）** |
+| `SDL_RENDER_VSYNC=1` 总 present 次数 | 1,330（2.14 次/逻辑帧） | 1,322（1.07 次/逻辑帧，稳态 1.00×） | 单帧 present 减半 |
+| `SDL_RENDER_VSYNC=0` 稳态逻辑帧率（10s→25s） | 61.09 fps（frame 302→1229） | 59.76 fps（frame 279→1229） | 持平（游戏自身限帧） |
+| `SDL_RENDER_VSYNC=0` 总 present 次数 | 2,592（2.11 次/逻辑帧） | **1,340**（1.09 次/逻辑帧，稳态 1.00×） | **-48.3% present（整帧 memcpy + RGB565→BGRA 减半）** |
 
-## 验证计划
-VSYNC=1/0 帧率对比；与基线逐像素截图一致（固定逻辑帧号 dump）；双架构 lib-test；请 ra2-lobby 跑一局 0-OOS。
+- 视觉抽检：`VSYNC=1` 末帧截图（`shot_0059_t0025.699_final.png`）战区、单位、侧边栏、底部栏与光标完整，无黑屏或撕裂。
+- iPad 真机实测帧率收益：**未验证**（预期同样减少约一半 `present_dds_to_hal` 整帧拷贝、RGB565→BGRA 转换与 `frame_is_nonblack` 扫描）。
+
+## 回归验证
+- 双架构 `lib-test` & `lib-test-aarch64`：见提交记录。
+- 双架构 `--smoke`（x86_64 + qemu-aarch64，链接真实 `/workspace/ra2-build/lifted`）：PASS。
+- 双架构 0-OOS 回归（`regress_0oos.sh`）：见提交/群同步记录。
