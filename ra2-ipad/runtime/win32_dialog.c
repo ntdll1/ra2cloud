@@ -1516,6 +1516,45 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         d_stdcall_ret(c, 2, 0u);
         return true;
     }
+    if (strcmp(sym, "GetForegroundWindow") == 0) {
+        /* Single-process environment: the game's main window is always the
+         * foreground window, matching GetActiveWindow in win32_shim.c (which
+         * also always returns 0x00060001). gamemd 0x77de25 leaves the
+         * fn_0077dc90 wait loop when this equals [0xb73550] (main hwnd). */
+        d_stdcall_ret(c, 0, RA2_MAIN_HWND);
+        return true;
+    }
+    if (strcmp(sym, "GetTopWindow") == 0) {
+        uint32_t hwnd = d_arg(c, 1);
+        uint32_t res = 0u;
+        if (hwnd == 0u) {
+            /* Top-level Z order: visible modeless dialogs sit above the main
+             * window; the highest z_order wins. Owned dialogs are top-level
+             * windows in Win32, so they count here. */
+            res = RA2_MAIN_HWND;
+            const ra2_win_t *best = NULL;
+            for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                const ra2_win_t *d = &g_wins[i];
+                if (!d->used || !d->is_dialog || !d->visible || d->destroying) continue;
+                if (d->style & W32_WS_CHILD) continue;
+                if (!best || d->z_order >= best->z_order) best = d;
+            }
+            if (best) res = best->hwnd;
+        } else if (hwnd == RA2_MAIN_HWND || find_win(hwnd)) {
+            /* Top child in Z order. Controls carry no z_order, so ties fall
+             * back to creation order (earlier slot = created first = top). */
+            const ra2_win_t *best = NULL;
+            for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                const ra2_win_t *ch = &g_wins[i];
+                if (!ch->used || ch->destroying || ch->parent != hwnd) continue;
+                if (ch->is_dialog && !(ch->style & W32_WS_CHILD)) continue;
+                if (!best || ch->z_order > best->z_order) best = ch;
+            }
+            if (best) res = best->hwnd;
+        }
+        d_stdcall_ret(c, 1, res);
+        return true;
+    }
     return false;
 }
 
