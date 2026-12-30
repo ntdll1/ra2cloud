@@ -25,6 +25,14 @@ Action file (text, one action per line; or JSON list of objects / {"actions": [.
 Actions: click X Y [button] | rclick X Y | mclick X Y | move X Y | drag X1 Y1 X2 Y2 [button]
          mousedown [button] | mouseup [button] | key NAME | keydown NAME | keyup NAME
          type TEXT | screenshot [label] | sleep SECONDS | wait SECONDS | mark TEXT
+         wait_for stats TIMEOUT | wait_for frame N TIMEOUT | wait_for menu N TIMEOUT
+         wait_for dialog ID TIMEOUT | wait_for nodialog TIMEOUT | wait_for end TIMEOUT
+         burst on|off
+wait_for holds the script until the condition is met or TIMEOUT seconds pass; later
+actions are shifted by the time spent waiting. frame/menu/dialog/nodialog need --probe.
+"end" is stats.dmp or the score dialog (0x108). burst on|off toggles --burst-fps capture.
+A click may name a --layout entry instead of coordinates: click @resume. Entries that
+are missing or null are skipped and recorded as skipped.
 Coordinates are game pixels (1024x768 game image) by default; prefix with "s:" for
 absolute X screen pixels, e.g. "click s:500 s:300". See --coords.
 
@@ -52,13 +60,25 @@ import run_match as rm  # noqa: E402  (reuse helpers; run_match is not modified)
 
 DEFAULT_INI = REPO / "ra2-ipad" / "fixtures" / "skirmish" / "spawn_1p_skirmish_normal.ini"
 DEFAULT_MAP = "/workspace/ra2-dl/ht/x_all/RA2/Map/Official/e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
-DEFAULT_RUNNER = "/workspace/ra2-build/bin-cpuspeed/x86_64/ra2_aot_runner"
-OLD_BIN = "/workspace/ra2-build/bin"
+DEFAULT_RUNNER = "/workspace/ra2-build/bin/x86_64/ra2_aot_runner"
 GAME_W, GAME_H = 1024, 768
 AUDIO_RATE, AUDIO_CH = 48000, 2
 
 ACTIONS = {"click", "rclick", "mclick", "move", "drag", "mousedown", "mouseup", "key", "keydown",
-           "keyup", "type", "screenshot", "shot", "sleep", "wait", "mark"}
+           "keyup", "type", "screenshot", "shot", "sleep", "wait", "mark", "wait_for", "burst"}
+
+# Guest addresses: docs/ra2-dialogs.md and tools/calib/calib.py.
+G_FRAME, G_ACTIVE = 0xA8ED84, 0xA8E9A0
+G_MENU, G_MODE, G_SKIP_SCORE = 0xA8EDA0, 0xA8B238, 0xBB342C
+G_DLG_STACK, G_DLG_DEPTH = 0xB72D28, 0xB72F50
+G_SIG_VA, G_SIG = 0x8332E8, b"GameSpeed\0"
+DIALOGS = {0xB5: "ingame_menu", 0xBBA: "ingame_menu_mp", 0xFF: "ingame_menu_ff", 0xB6: "abort_confirm",
+           0x73: "diplomacy", 0x108: "score"}
+SCORE_DIALOG = 0x108
+# YR 1.001 object layout, checked under Wine.
+G_TACTICAL, TACTICAL_POS = 0x887324, 0xB0
+G_BULLETS, G_UNITS, G_PLAYER = 0xA8ED40, 0x8B4108, 0xA83D4C
+BULLET_TYPE, BULLET_OWNER, UNIT_TYPE, TECHNO_OWNER, TYPE_ID = 0xAC, 0xB0, 0x6C4, 0x21C, 0x24
 
 
 def log(msg):
@@ -144,6 +164,130 @@ def schedule(acts):
     return sorted(acts, key=lambda a: a["at"])
 
 
+class GuestMem:
+    """Read-only view of guest memory through /proc/<pid>/mem."""
+
+    def __init__(self, pid, aot):
+        self.fd = os.open(f"/proc/{pid}/mem", os.O_RDONLY)
+        cands = [0]
+        if aot:  # the runtime reserves one 4 GiB anonymous arena
+            cands = []
+            for line in open(f"/proc/{pid}/maps"):
+                a, b = (int(x, 16) for x in line.split()[0].split("-"))
+                if b - a >= 1 << 32:
+                    cands += [a, b - (1 << 32)] + [a + o for o in range(4096, min(b - a - (1 << 32), 1 << 26) + 1, 4096)]
+        for c in cands:
+            self.base = c
+            try:
+                if self.read(G_SIG_VA, len(G_SIG)) == G_SIG:
+                    return
+            except OSError:
+                pass
+        self.close()
+        raise OSError("guest memory not found")
+
+    def read(self, va, n):
+        b = os.pread(self.fd, n, self.base + va)
+        if len(b) != n:
+            raise OSError("short read")
+        return b
+
+    def u32(self, va):
+        return int.from_bytes(self.read(va, 4), "little")
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def state(self):
+        depth = self.u32(G_DLG_DEPTH)
+        dlgs = []
+        if 0 < depth <= 16:
+            raw = self.read(G_DLG_STACK, 8 * depth)
+            for i in range(depth):
+                hwnd = int.from_bytes(raw[8 * i:8 * i + 4], "little")
+                did = int.from_bytes(raw[8 * i + 4:8 * i + 8], "little")
+                if did or hwnd:
+                    dlgs.append({"id": did, "name": DIALOGS.get(did, f"0x{did:x}"), "hwnd": hwnd})
+        return {"frame": self.u32(G_FRAME), "active": self.read(G_ACTIVE, 1)[0], "menu": self.u32(G_MENU),
+                "mode": self.u32(G_MODE), "skip_score": self.read(G_SKIP_SCORE, 1)[0],
+                "depth": depth, "dialogs": dlgs}
+
+    def camera(self):
+        tac = self.u32(G_TACTICAL)
+        if not tac:
+            return None
+        b = self.read(tac + TACTICAL_POS, 8)
+        return [int.from_bytes(b[:4], "little", signed=True), int.from_bytes(b[4:], "little", signed=True)]
+
+    def vector(self, va, cap=512):
+        items, n = self.u32(va + 4), self.u32(va + 0x10)
+        if not items or not n or n > cap:
+            return []
+        raw = self.read(items, 4 * n)
+        return [int.from_bytes(raw[i:i + 4], "little") for i in range(0, 4 * n, 4)]
+
+    def type_id(self, t):
+        return self.read(t + TYPE_ID, 24).split(b"\0")[0].decode("latin-1")
+
+
+class XCapture:
+    """Root-window capture through libX11, used when ImageMagick import is missing."""
+
+    def __init__(self, display):
+        import ctypes
+        import ctypes.util
+
+        class XImage(ctypes.Structure):
+            _fields_ = [("width", ctypes.c_int), ("height", ctypes.c_int), ("xoffset", ctypes.c_int),
+                        ("format", ctypes.c_int), ("data", ctypes.c_void_p), ("byte_order", ctypes.c_int),
+                        ("bitmap_unit", ctypes.c_int), ("bitmap_bit_order", ctypes.c_int),
+                        ("bitmap_pad", ctypes.c_int), ("depth", ctypes.c_int), ("bytes_per_line", ctypes.c_int),
+                        ("bits_per_pixel", ctypes.c_int), ("red_mask", ctypes.c_ulong),
+                        ("green_mask", ctypes.c_ulong), ("blue_mask", ctypes.c_ulong)]
+        x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        for fn in (x.XDisplayWidth, x.XDisplayHeight):
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x.XGetImage.restype = ctypes.POINTER(XImage)
+        x.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+                                ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+        x.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
+        x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        self.ct, self.x = ctypes, x
+        self.d = x.XOpenDisplay(display.encode())
+        if not self.d:
+            raise OSError(f"cannot open display {display}")
+        self.root = x.XDefaultRootWindow(self.d)
+        self.w, self.h = x.XDisplayWidth(self.d, 0), x.XDisplayHeight(self.d, 0)
+
+    def save(self, path):
+        from PIL import Image
+        ip = self.x.XGetImage(self.d, self.root, 0, 0, self.w, self.h, 0xFFFFFFFF, 2)
+        if not ip:
+            raise OSError("XGetImage failed")
+        try:
+            im = ip.contents
+            buf = self.ct.string_at(im.data, im.bytes_per_line * im.height)
+            if im.bits_per_pixel == 16 and im.red_mask == 0xF800:
+                mode = "BGR;16"
+            elif im.bits_per_pixel == 32 and im.red_mask == 0xFF0000:
+                mode = "BGRX"
+            else:
+                raise OSError(f"unsupported X visual {im.bits_per_pixel}bpp")
+            Image.frombuffer("RGB", (im.width, im.height), buf, "raw", mode, im.bytes_per_line, 1).save(path)
+        finally:
+            self.x.XDestroyImage(ip)
+
+    def close(self):
+        if self.d:
+            self.x.XCloseDisplay(self.d)
+            self.d = None
+
+
 # ---------------------------------------------------------------- runner
 class Solo:
     def __init__(self, a):
@@ -177,6 +321,18 @@ class Solo:
         self.pending_live = []
         self.exit_code = None
         self.exit_mono = None
+        self.mem = None
+        self.gstate = None
+        self.next_probe = 0.0
+        self.probe_log = []
+        self.burst_forced = False
+        self.xcap = None
+        self.layout = {}
+        self.skipped = []
+        self.waits = []
+        self.shots_seen = {}
+        self.live_bullets = set()
+        self.fire_log = []
 
     # ---- timeline
     def ev(self, kind, **kw):
@@ -213,9 +369,6 @@ class Solo:
             if not self.wine:
                 probs.append("wine not found")
         else:
-            rp = os.path.realpath(a.runner)
-            if rp == OLD_BIN or rp.startswith(OLD_BIN + "/"):
-                probs.append(f"refusing old pre-fix runner under {OLD_BIN}: {a.runner}")
             if not (os.path.isfile(a.runner) and os.access(a.runner, os.X_OK)):
                 probs.append(f"runner missing: {a.runner}")
             for b in ("gamemd_baked.bin", "htesport_baked.bin"):
@@ -226,7 +379,12 @@ class Solo:
         if not rm.which("xdotool"):
             self.summary["notes"].append("xdotool not found: actions will fail")
         if not rm.which("import"):
-            self.summary["notes"].append("ImageMagick import not found: no screenshots")
+            self.summary["notes"].append("ImageMagick import not found: capturing through libX11")
+        if a.layout:
+            try:
+                self.layout = json.loads(Path(a.layout).read_text(encoding="utf-8")).get("points", {})
+            except (OSError, ValueError) as e:
+                probs.append(f"bad --layout {a.layout}: {e}")
         for s in a.set:
             if "=" not in s:
                 probs.append(f"--set expects KEY=VAL: {s}")
@@ -360,10 +518,24 @@ class Solo:
         self.xdo("mouseup", button)
 
     def do_action(self, act, source):
-        name, args = act["name"], act["args"]
+        name, args = act["name"], list(act["args"])
         info = {"action": name, "args": args, "source": source, "spec": act.get("raw", "").strip()}
+        if args and str(args[0]).startswith("@") and name in ("click", "rclick", "mclick", "move"):
+            pt = self.layout.get(args[0][1:])
+            if not pt:
+                info.update(ok=True, skipped=f"layout point {args[0]} not calibrated")
+                self.skipped.append(args[0])
+                self.ev("action", **info)
+                log(f"action[{source}] {info['spec']} -> skipped (not calibrated)")
+                return info
+            args = [str(pt[0]), str(pt[1])] + args[1:]
+            info["resolved"] = args
         try:
-            if name in ("click", "rclick", "mclick"):
+            if name == "wait_for":
+                raise RuntimeError("wait_for is only supported in --actions scripts")
+            if name == "burst":
+                self.burst_forced = bool(args) and args[0].lower() == "on"
+            elif name in ("click", "rclick", "mclick"):
                 x, y, w = self.point(args[0], args[1])
                 btn = args[2] if len(args) > 2 else {"click": "1", "rclick": "3", "mclick": "2"}[name]
                 self.click_at(x, y, btn)
@@ -454,8 +626,6 @@ class Solo:
                 return None
 
     def screenshot(self, label="", burst=False):
-        if not rm.which("import"):
-            return None
         self.shot_n += 1
         now = time.monotonic()
         t = now - self.game_start_mono if self.game_start_mono else 0.0
@@ -465,8 +635,14 @@ class Solo:
         path = os.path.join(self.burst_dir if burst else self.shots_dir, fn)
         env = dict(os.environ, DISPLAY=self.display)
         try:
-            r = subprocess.run(["import", "-window", "root", path], env=env, capture_output=True, timeout=20)
-            ok = r.returncode == 0 and os.path.isfile(path)
+            if rm.which("import"):
+                r = subprocess.run(["import", "-window", "root", path], env=env, capture_output=True, timeout=20)
+                ok = r.returncode == 0 and os.path.isfile(path)
+            else:
+                if self.xcap is None:
+                    self.xcap = XCapture(self.display)
+                self.xcap.save(path)
+                ok = os.path.isfile(path)
         except Exception:
             ok = False
         done = time.monotonic()
@@ -482,6 +658,8 @@ class Solo:
             rec = {"file": os.path.relpath(path, self.work) if ok else None, "label": label, "ok": ok,
                    "capture_done_mono": round(done, 3), "nonblack": nonblack,
                    "window": {"id": w[0], "geom": list(w[1])} if w else None}
+            if self.gstate:
+                rec["guest"] = self.brief_state()
             self.ev("screenshot", **rec)
         if ok:
             ent = {"file": os.path.relpath(path, self.work), "t": round(t, 3), "mono": round(now, 3),
@@ -638,6 +816,8 @@ class Solo:
             au.update(ok=True, wav=os.path.relpath(self.audio_wav, self.work), bytes=len(raw),
                       seconds=round(n / (AUDIO_CH * src_rate), 2), peak=peak, rms=round(rms, 1),
                       nonzero_fraction=round(nz / n, 4) if n else 0.0, silent=(peak < 50))
+            if getattr(self, "audio_t0", None) and self.game_start_mono:
+                au["start_rel_game"] = round(self.audio_t0 - self.game_start_mono, 3)
             for p in (getattr(self, "audio_raw", None), getattr(self, "audio_disk", None)):
                 if p and os.path.isfile(p) and au.get("method") == "pulse-null-sink":
                     os.remove(p)
@@ -729,6 +909,93 @@ class Solo:
                 self.exit_mono = time.monotonic()
                 self.ev("process_exit", exit_code=rc)
 
+    # ---- guest probe
+    def brief_state(self):
+        g = self.gstate
+        out = {"frame": g["frame"], "menu": g["menu"], "dialogs": [d["name"] for d in g["dialogs"]]}
+        if self.mem is not None and g["active"]:
+            try:
+                out["camera"] = self.mem.camera()
+            except OSError:
+                pass
+        if self.shots_seen:
+            out["fire"] = dict(self.shots_seen)
+        return out
+
+    def track_fire(self):
+        """Count new projectiles by owner unit type, e.g. MTNK/Cannon/mine."""
+        m = self.mem
+        if m is None or not self.gstate or not self.gstate["active"]:
+            return
+        try:
+            cur = set(m.vector(G_BULLETS))
+            new = cur - self.live_bullets
+            self.live_bullets = cur
+            if not new:
+                return
+            units = set(m.vector(G_UNITS, 4096))
+            me = m.u32(G_PLAYER)
+            for b in new:
+                try:
+                    owner = m.u32(b + BULLET_OWNER)
+                    if owner not in units:
+                        continue
+                    key = f"{m.type_id(m.u32(owner + UNIT_TYPE))}/{m.type_id(m.u32(b + BULLET_TYPE))}/" \
+                          f"{'mine' if m.u32(owner + TECHNO_OWNER) == me else 'other'}"
+                except OSError:
+                    continue
+                self.shots_seen[key] = self.shots_seen.get(key, 0) + 1
+                self.fire_log.append({"t": round(time.monotonic() - self.game_start_mono, 2),
+                                      "frame": m.u32(G_FRAME), "kind": key})
+        except OSError:
+            pass
+
+    def probe(self, force=False):
+        if not self.a.probe or not self.game or self.exit_code is not None:
+            return
+        now = time.monotonic()
+        if not force and now < self.next_probe:
+            return
+        self.next_probe = now + 0.2
+        try:
+            if self.mem is None:
+                self.mem = GuestMem(self.game.pid, self.a.engine != "wine")
+                self.ev("probe_attached")
+            st = self.mem.state()
+        except OSError:
+            if self.mem is not None:
+                self.mem.close()
+                self.mem = None
+            self.next_probe = now + 1.0
+            return
+        key = (st["active"], st["menu"], st["mode"], st["skip_score"], st["depth"],
+               tuple(d["id"] for d in st["dialogs"]))
+        self.gstate = st
+        if key != getattr(self, "probe_key", None):
+            self.probe_key = key
+            rec = self.ev("guest", **st)
+            self.probe_log.append({"t": rec["t"], **st})
+
+    def wait_met(self, args):
+        kind = args[0].lower()
+        g = self.gstate
+        ids = [d["id"] for d in g["dialogs"]] if g else []
+        if kind == "stats":
+            return self.stats_seen
+        if kind == "end":
+            return self.stats_seen or SCORE_DIALOG in ids
+        if g is None:
+            return False
+        if kind == "frame":
+            return bool(g["active"]) and g["frame"] >= int(args[1], 0)
+        if kind == "menu":
+            return g["menu"] == int(args[1], 0)
+        if kind == "dialog":
+            return int(args[1], 0) in ids
+        if kind == "nodialog":
+            return g["depth"] == 0
+        raise ValueError(f"unknown wait_for condition {kind!r}")
+
     # ---- main
     def run(self):
         a = self.a
@@ -786,7 +1053,7 @@ class Solo:
             self.ev("xvfb_start", display=self.display)
         wm = a.wm
         if wm == "auto":
-            wm = "openbox" if rm.which("openbox") else "none"
+            wm = next((c for c in ("openbox", "xfwm4") if rm.which(c)), "none")
         if wm != "none" and rm.which(wm):
             self.start("wm", [wm], env=dict(os.environ, DISPLAY=self.display), logname="wm.log")
             time.sleep(0.7)
@@ -799,6 +1066,15 @@ class Solo:
         udir = os.path.join(self.work, "user")
         if a.engine != "wine":
             os.makedirs(udir, exist_ok=True)
+        if a.no_music:
+            ini = rm.ci_find(gdir, "ra2md.ini")
+            if ini and not os.path.islink(ini):
+                txt = Path(ini).read_bytes()
+                txt = re.sub(rb"(?im)^(\s*ScoreVolume\s*=)[^\r\n]*", rb"\g<1>0.000000", txt)
+                txt = re.sub(rb"(?im)^(\s*InGameMusic\s*=)[^\r\n]*", rb"\g<1>no", txt)
+                Path(ini).write_bytes(txt)
+                if a.engine != "wine":
+                    Path(udir, os.path.basename(ini)).write_bytes(txt)
         self.game_dir = gdir
         self.out_dirs = [gdir] if a.engine == "wine" else [udir, gdir]
         spawn = Path(a.ini).read_bytes().decode("latin-1")
@@ -857,6 +1133,9 @@ class Solo:
         sched = schedule(load_actions(a.actions)) if a.actions else []
         s["actions_loaded"] = len(sched)
         idx = 0
+        shift = 0.0
+        waiting = None
+        script_done = None
         duration = a.duration
         next_shot = 0.0
         outcome = None
@@ -868,8 +1147,39 @@ class Solo:
             for line in self.poll_fifo():
                 if self.handle_live(line) == "stop":
                     stop_live = True
-            while idx < len(sched) and sched[idx]["at"] <= now:
-                self.do_action(sched[idx], "script")
+            self.probe()
+            if a.probe_fire and self.exit_code is None:
+                self.track_fire()
+            while idx < len(sched) and sched[idx]["at"] + shift <= now:
+                act = sched[idx]
+                if act["name"] == "wait_for":
+                    if waiting is None:
+                        waiting = now
+                    args = act["args"]
+                    kind = args[0].lower() if args else ""
+                    n_args = 2 if kind in ("stats", "end", "nodialog") else 3
+                    limit_w = float(args[n_args - 1]) if len(args) >= n_args else 30.0
+                    try:
+                        met = self.wait_met(args)
+                    except (ValueError, IndexError) as e:
+                        met = None
+                        self.ev("wait_error", spec=act["raw"], error=str(e))
+                    if met is False and self.gstate is None and kind not in ("stats", "end") \
+                            and now - waiting >= min(limit_w, 20.0 if kind == "frame" else 2.0):
+                        met = None  # no probe: fall back to a fixed delay
+                    if met is False and now - waiting < limit_w and self.exit_code is None:
+                        break
+                    spent = now - waiting
+                    shift += max(0.0, now - (act["at"] + shift))
+                    w = {"spec": act["raw"].strip(), "met": bool(met), "waited": round(spent, 2),
+                         "t": round(now, 2)}
+                    self.waits.append(w)
+                    self.ev("wait_for", **w)
+                    log(f"wait_for {w['spec']} -> {'met' if met else 'not met'} after {w['waited']}s")
+                    waiting = None
+                    idx += 1
+                    continue
+                self.do_action(act, "script")
                 idx += 1
             due = [x for x in self.pending_live if x["live_at"] <= now]
             for x in due:
@@ -887,7 +1197,7 @@ class Solo:
                     next_shot = now + iv
             # high-rate burst capture (ring buffer and/or end phase / around stats.dmp)
             if a.burst_fps > 0 and self.exit_code is None:
-                want = a.ring_seconds > 0
+                want = a.ring_seconds > 0 or self.burst_forced
                 limit = a.max_seconds if a.until_exit else duration
                 if limit and limit - now <= a.burst_before_end:
                     want = True
@@ -922,12 +1232,19 @@ class Solo:
                 else:
                     outcome = "duration"
                     break
+            if a.stop_after_actions >= 0 and sched and idx >= len(sched):
+                if script_done is None:
+                    script_done = now
+                elif now - script_done >= a.stop_after_actions:
+                    outcome = "actions_done"
+                    break
             if self.stats_seen and a.stop_after_stats >= 0 and \
                     time.monotonic() - self.stats_mono >= a.stop_after_stats:
                 outcome = "stats_then_grace"
                 break
-            time.sleep(0.02 if self.burst_active else 0.1)
+            time.sleep(0.02 if self.burst_active or a.probe_fire else 0.1)
         s["outcome"] = outcome
+        s["actions_done"] = idx
         self.monitor()
         if self.exit_code is None:
             self.screenshot("final")
@@ -981,6 +1298,12 @@ class Solo:
         if self.game and self.exit_code is None and self.game.poll() is not None:
             self.exit_code = self.game.poll()
             self.ev("process_exit", exit_code=self.exit_code, killed_by_runner=True)
+        if self.xcap is not None:
+            self.xcap.close()
+            self.xcap = None
+        if self.mem is not None:
+            self.mem.close()
+            self.mem = None
         if a.engine == "wine" and getattr(self, "wine", None) and getattr(self, "prefix", None) \
                 and os.path.isdir(self.prefix):
             ws = os.path.join(os.path.dirname(self.wine), "wineserver")
@@ -1009,6 +1332,14 @@ class Solo:
         if self.fifo_fd is not None:
             os.close(self.fifo_fd)
         s["screenshots"] = self.shots
+        s["waits"] = self.waits
+        s["skipped_actions"] = self.skipped
+        if a.probe:
+            s["probe"] = {"attached": self.gstate is not None, "changes": self.probe_log,
+                          "dialogs_seen": sorted({d["name"] for c in self.probe_log for d in c["dialogs"]})}
+            if a.probe_fire:
+                s["probe"]["fire"] = self.shots_seen
+                s["probe"]["fire_log"] = self.fire_log[:2000]
         s["burst"] = {"fps": a.burst_fps, "ring_seconds": a.ring_seconds, "kept": len(self.burst),
                       "pruned": self.burst_pruned, "dir": "burst"}
         s["last_nonblack_frame"] = self.last_nonblack
@@ -1116,7 +1447,7 @@ def main():
     ap.add_argument("--reuse-work-dir", action="store_true")
     ap.add_argument("--display", default="", help="use an existing X display instead of starting Xvfb")
     ap.add_argument("--screen", default="1024x768")
-    ap.add_argument("--wm", choices=("auto", "openbox", "none"), default="auto")
+    ap.add_argument("--wm", choices=("auto", "openbox", "xfwm4", "none"), default="auto")
     ap.add_argument("--cpu", default="", help="taskset CPU list, e.g. 3 or 2-3")
     ap.add_argument("--runner", default=DEFAULT_RUNNER)
     ap.add_argument("--window-size", default="", help="AOT --window-size WxH (default runner choice)")
@@ -1128,6 +1459,11 @@ def main():
                                                                       "/workspace/ra2-dl/prefix-test2"))
     ap.add_argument("--env", action="append", default=[], metavar="K=V", help="extra env for the game")
     ap.add_argument("--actions", default="", help="action script (text or JSON)")
+    ap.add_argument("--stop-after-actions", type=float, default=-1,
+                    help="stop N seconds after the last scripted action (-1 = disabled)")
+    ap.add_argument("--layout", default="", help='JSON {"points": {"name": [x, y]}} for @name clicks')
+    ap.add_argument("--probe", action="store_true",
+                    help="sample guest frame, menu state and dialog stack read-only from /proc/<pid>/mem")
     ap.add_argument("--coords", choices=("game", "screen"), default="game",
                     help="default coordinate system for action coordinates")
     ap.add_argument("--shot-interval", type=float, default=10.0, help="periodic screenshot interval (0 = off)")
@@ -1149,7 +1485,13 @@ def main():
     ap.add_argument("--record", action="store_true", help="record audio output to audio.wav")
     ap.add_argument("--audio", choices=("auto", "pulse", "disk"), default="auto",
                     help="auto = PulseAudio private null sink for both engines, SDL disk driver fallback for AOT")
+    ap.add_argument("--probe-fire", action="store_true",
+                    help="with --probe, count projectiles fired by vehicles")
+    ap.add_argument("--no-music", action="store_true",
+                    help="turn off music in the private RA2MD.INI so sound effects are easier to hear")
     a = ap.parse_args()
+    if a.probe_fire:
+        a.probe = True
     return Solo(a).run()
 
 

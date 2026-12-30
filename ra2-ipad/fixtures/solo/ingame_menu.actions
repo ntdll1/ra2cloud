@@ -1,0 +1,20 @@
+# 局内菜单: open with ESC, enter the abort confirmation and go back to the game,
+# then reopen with the top-right Options button and resume. @points come from layout.json.
+0       wait_for frame 120 90
++2      move @wake_mouse
++0.5    screenshot match_start
++0.5    key Escape
++0.2    wait_for menu 1 8
++1.5    screenshot ingame_menu
++0.5    click @abort
++0.2    wait_for menu 3 8
++1.5    screenshot abort_confirm
++0.5    click @abort_back
++0.2    wait_for nodialog 8
++1.5    screenshot resumed
++0.5    click @options_button
++0.2    wait_for menu 1 8
++1.5    screenshot ingame_menu_button
++0.5    click @resume
++0.2    wait_for nodialog 8
++1.5    screenshot resumed_again
