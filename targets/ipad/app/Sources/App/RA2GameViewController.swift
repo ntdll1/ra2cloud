@@ -83,6 +83,12 @@ final class RA2GameViewController: UIViewController {
             self?.showAssetProblems(problems)
         }
         engineController.startHAL(width: 800, height: 600)
+        metalView.onBeforeFrame = { [weak self] in
+            self?.engineController.syncTouchPark()
+        }
+        touchView.onBeforeTouch = { [weak self] in
+            self?.engineController.syncTouchPark()
+        }
         metalView.syncViewportBounds()
         let nc = NotificationCenter.default
         nc.addObserver(

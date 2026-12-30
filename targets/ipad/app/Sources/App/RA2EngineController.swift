@@ -74,10 +74,6 @@ final class RA2EngineController {
         cfg.video_format = RA2_PIXFMT_RGB565
         // iPad starts in touch mode; mouse/trackpad activity switches to mouse.
         ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH)
-        // Optional: move the cursor off the last touch point after each touch
-        // gesture so hover highlights do not stick. Off by default.
-        // TODO: 游戏坐标待 ra2-aot 实测（侧栏中非按钮的区域）
-        // ra2_input_set_touch_park(true, TODO_game_x, TODO_game_y)
         let rc = ra2_hal_init(&cfg)
         // Host fallback cursor: the runtime registers its cursor-state provider
         // with ra2_input_set_cursor_state_provider(); until then it stays hidden.
@@ -87,6 +83,7 @@ final class RA2EngineController {
             return
         }
         isHALReady = true
+        syncTouchPark(force: true)
         ra2_shell_frame_timing_install()
         renderStandbyPattern()
 
@@ -96,6 +93,36 @@ final class RA2EngineController {
         } catch {
             // Report instead of swallowing: the game can still run without sound.
             onStatusUpdate?("HAL Ready, audio failed: \(error.localizedDescription)")
+        }
+    }
+
+    private var touchParkWidth: UInt32 = 0
+    private var touchParkHeight: UInt32 = 0
+
+    /// Main thread. The game can change its resolution at runtime (DirectDraw
+    /// SetDisplayMode), so this re-applies the park position whenever the actual
+    /// framebuffer size differs from the size last used.
+    func syncTouchPark(force: Bool = false) {
+        guard isHALReady else { return }
+        var w: UInt32 = 0
+        var h: UInt32 = 0
+        var fmt = RA2_PIXFMT_RGB565
+        ra2_video_get_size(&w, &h, &fmt)
+        if !force && w == touchParkWidth && h == touchParkHeight {
+            return
+        }
+        touchParkWidth = w
+        touchParkHeight = h
+        // Move the cursor to the sidebar flag area after each touch gesture so
+        // hover highlights do not stick.
+        var x: Int32 = 0
+        var y: Int32 = 0
+        if ra2_input_touch_park_default_for(w, h, &x, &y) {
+            ra2_input_set_touch_park(true, x, y)
+            RA2HostLog.log("touch park enabled for \(w)x\(h) at (\(x),\(y))")
+        } else {
+            ra2_input_set_touch_park(false, 0, 0)
+            RA2HostLog.log("touch park disabled for \(w)x\(h)")
         }
     }
 

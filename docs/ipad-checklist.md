@@ -28,6 +28,11 @@
 | T9 | 选中单位，点 `F-Atk`，连续两次点击地面；再点一次 `F-Atk`。同样测 `F-Move` | 开启时按钮变橙色并保持，点击为强制攻击 / 强制移动；再次点击恢复普通模式；两者互斥 | `VC:toggleInputMode`、`VC:updateModeButtonStyles`；`IN:ra2_input_set_mode` | 已验证（较早版本的基础功能）。当前开关式实现真机未验证 |
 | T10 | 把镜头移离基地，点 `Home` | 镜头回到己方基地；只发送一次 H 键按下和抬起 | `VC:tapHome` | 已知问题：文档记录过 H 键消息已送达但回基地无效，原因未知 |
 | T11 | 鼠标模式下用手指点一个 HUD 按钮 | 切到触屏模式，光标隐藏；只触发该按钮 | `VC:toggleInputMode`；`Touch:touchesBegan`；`RA2HUDButton:touchesBegan`；`IN:ra2_input_note_touch` | 未验证；已在 8c27704 修复（Swift 部分未验证）（见第 8 节） |
+| T12 | 进入对局，手指轻点战场空地后抬起；再单指拖动框选后抬起。可用 1024×768 以及其他分辨率 | 每次抬起后，光标停到右侧栏顶部的旗子区。1024×768 下游戏坐标为 (935,121)；其他分辨率为 (游戏宽度−89,121) | `IN:ra2_input_touch_park_default_for`、`IN:ra2_input_set_touch_park`；`Engine:syncTouchPark` | 未验证；只有 1024×768 有 ra2-aot 的 Wine 基线，其他分辨率未验证 |
+| T13 | 光标停到旗子区后等待 3 秒以上，不要碰屏幕和鼠标 | 画面不卷屏，不会持续漂移 | `IN:ra2_input_touch_park_default_for`、`IN:ra2_input_set_touch_park`；`Engine:syncTouchPark` | 未验证 |
+| T14 | 光标停到旗子区后等待 3 秒以上，并观察之前触摸单位留下的提示 | 旗子区不出提示，之前的单位提示消失 | `IN:ra2_input_touch_park_default_for`、`IN:ra2_input_set_touch_park`；`Engine:syncTouchPark` | 未验证 |
+| T15 | 用手指点一下右侧栏顶部的旗子区 | 记录是否触发任何操作，例如选中单位、下达命令或打开菜单 | `IN:ra2_input_touch_park_default_for`、`IN:ra2_input_set_touch_park`；`Engine:syncTouchPark` | 未验证 |
+| T16 | 指针锁定时，手指轻点战场后，不要再碰屏幕，稍微移动鼠标或触控板 | 切到鼠标后，光标从最后的触点继续移动，而不是从旗子区开始 | `IN:ra2_input_touch_park_default_for`、`IN:ra2_input_set_touch_park`；`Engine:syncTouchPark` | 未验证（HAL 单测覆盖） |
 
 ## 2. 鼠标 / 触控板模式
 

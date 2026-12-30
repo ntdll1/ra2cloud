@@ -252,8 +252,9 @@ int32_t ra2_input_hud_mouse_button(uint8_t button, bool down);
 
 /* Optional, off by default, with no default position. Enable parking at the
  * host-supplied game coordinates (game_x, game_y), which should be a neutral
- * area such as a non-button part of the sidebar. The HAL has no built-in
- * target. Coordinates are clamped to the framebuffer, at least
+ * area such as a non-button part of the sidebar. The HAL does not enable
+ * parking by itself; see ra2_input_touch_park_default_for() for the suggested
+ * iPad target. Coordinates are clamped to the framebuffer, at least
  * RA2_TOUCH_PARK_EDGE_MARGIN pixels from every edge. If enabled is false or
  * either coordinate is RA2_TOUCH_PARK_UNSET, parking is disabled.
  *
@@ -275,6 +276,16 @@ void ra2_input_set_touch_park(bool enabled, int32_t game_x, int32_t game_y);
  * to x and y (either may be NULL). Writes RA2_TOUCH_PARK_UNSET when disabled.
  * Before video initialization the coordinates are returned as given. */
 bool ra2_input_get_touch_park(int32_t *x, int32_t *y);
+
+/* Suggested park position: the flag area at the top of the sidebar.
+ * Source: ra2-aot's Wine baseline at 1024x768, where (935, 121) showed no
+ * tooltip and no edge scrolling after 3 seconds. The sidebar is attached to the
+ * right edge, so other resolutions are derived as (game_w - 89, 121); those
+ * other resolutions are unverified. Pure function; does not enable parking.
+ * Returns true only when game_w >= 800 and game_h >= 600. Otherwise returns
+ * false (do not enable parking) and writes RA2_TOUCH_PARK_UNSET. x and y may
+ * be NULL. */
+bool ra2_input_touch_park_default_for(uint32_t game_w, uint32_t game_h, int32_t *x, int32_t *y);
 
 #ifdef __cplusplus
 }
