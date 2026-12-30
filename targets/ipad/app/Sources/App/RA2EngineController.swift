@@ -74,6 +74,9 @@ final class RA2EngineController {
         cfg.video_format = RA2_PIXFMT_RGB565
         // iPad starts in touch mode; mouse/trackpad activity switches to mouse.
         ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH)
+        // Optional: move the cursor off the last touch point after each touch
+        // gesture so hover highlights do not stick. Off by default.
+        // ra2_input_set_touch_park(true)
         let rc = ra2_hal_init(&cfg)
         // Host fallback cursor: read the runtime cursor state when available.
         ra2_shell_install_cursor_provider()

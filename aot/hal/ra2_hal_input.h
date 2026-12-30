@@ -238,6 +238,21 @@ int32_t ra2_input_hud_hit_test(float x, float y);
  * Returns -1 when the event went to the game as usual. Thread-safe. */
 int32_t ra2_input_hud_mouse_button(uint8_t button, bool down);
 
+/* ---- Touch park ---------------------------------------------------------- */
+
+/* Optional, off by default. When enabled, after a touch gesture ends (all
+ * fingers lifted, touch mode) the HAL queues a WM_MOUSEMOVE to (-1, -1),
+ * outside the framebuffer, so hover highlights/tooltips from the last touch do
+ * not stick. Until the game consumes that message, ra2_input_get_cursor_pos()
+ * still reports the last touch position; afterwards it reports (-1, -1).
+ * When the next touch begins, a WM_MOUSEMOVE to the new touch point is queued
+ * first. A pending park is cancelled when the device switches to mouse (the
+ * cursor then returns to the last touch position if it was already parked),
+ * when SetCursorPos runs, or when parking is disabled. Thread-safe; the
+ * setting survives ra2_input_init(). */
+void ra2_input_set_touch_park(bool enabled);
+bool ra2_input_get_touch_park(void);
+
 #ifdef __cplusplus
 }
 #endif
