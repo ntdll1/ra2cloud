@@ -379,6 +379,12 @@ class Runner:
                 # Placeholder for the upcoming writable user_dir in the AOT runner.
                 cmd += [a.aot_user_dir_args, os.path.abspath(user_dir)]
             env["SDL_AUDIODRIVER"] = a.sdl_audiodriver
+            if a.auto_exit_score:
+                # Opt-in hook in the runtime's dialog layer: press Continue on the
+                # score screen. Runners without the hook ignore it.
+                # Under Wine, spawn.ini sss=True patches out the score screen (0x5c9720);
+                # that patch is not in the baked image, so AOT sides need this hook.
+                env["RA2_AUTO_DISMISS_SCORE"] = "1"
             if user_dir:
                 env[a.aot_user_dir_env] = os.path.abspath(user_dir)
         return cmd, env
@@ -525,7 +531,7 @@ class Runner:
         a = self.a
         s = self.summary
         s["config"] = {k: getattr(a, k) for k in ("p1", "p2", "game_dir", "baked_dir", "runner_x86_64",
-                                                   "runner_aarch64", "map", "timeout")}
+                                                   "runner_aarch64", "map", "timeout", "auto_exit_score")}
         problems, notes = self.check_prereqs(fix=not a.dry_run)
         s["prereq_problems"] = problems
         s["notes"] = notes
@@ -846,6 +852,9 @@ def main():
     ap.add_argument("--max-seconds", type=int, default=0, help="pass --max-seconds to AOT runners")
     ap.add_argument("--settle-grace", type=float, default=20.0,
                     help="seconds to wait after both stats.dmp appear before stopping")
+    ap.add_argument("--auto-exit-score", action="store_true",
+                    help="set RA2_AUTO_DISMISS_SCORE=1 for AOT sides so they leave the score screen "
+                         "by themselves (Wine sides are unchanged)")
     ap.add_argument("--surrender-after", type=float, default=0,
                     help="seconds after start to try the xdotool surrender hook (0 = disabled)")
     ap.add_argument("--surrender-side", choices=("p1", "p2"), default="p1")

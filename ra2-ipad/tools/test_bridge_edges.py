@@ -14,6 +14,7 @@ Redis), ra2-ipad/tools/mock_lobby_harness.py and small raw-socket fault servers:
   - non-zero rc reporting with and without stats.dmp to http_bridge.py and the mock
   - malformed /api/done bodies on http_bridge.py return 400 instead of 500
   - two consecutive jobs through ra2_bridge_client.c + http_bridge.py
+  - a new job drops the previous match's stats.dmp; 204 and partial jobs keep it
 
 usage: python3 ra2-ipad/tools/test_bridge_edges.py
 """
@@ -268,6 +269,23 @@ def main():
               "both consecutive jobs recorded rc=0 + stats in ra2ol:done:<job_id>")
         p, _, _ = run("127.0.0.1", br.port, TOKEN, "poll", 1)
         check("poll=0" in p.stdout, f"queue empty after two jobs -> 204 -> 0 ({p.stdout.strip()})")
+
+        # ---- stale stats.dmp from the previous match in the same directory ----
+        br.enqueue("job-stale-1")
+        p, d, _ = run("127.0.0.1", br.port, TOKEN, "cycle", 3, 0, sub="stale")
+        sp = os.path.join(d, "stats.dmp")
+        check("done=0" in p.stdout and os.path.exists(sp), "stale-stats setup: first job left stats.dmp")
+        p, _, _ = run("127.0.0.1", br.port, TOKEN, "poll", 1, sub="stale")
+        check("poll=0" in p.stdout and os.path.exists(sp), "204 poll keeps stats.dmp")
+        br.enqueue("job-stale-partial", {"spawn.ini": b"x"})
+        p, _, _ = run("127.0.0.1", br.port, TOKEN, "poll", 2, sub="stale")
+        check("poll=-1" in p.stdout and os.path.exists(sp), "partial job keeps stats.dmp")
+        br.enqueue("job-stale-2")
+        p, _, _ = run("127.0.0.1", br.port, TOKEN, "poll", 3, sub="stale")
+        cleared = "poll=1" in p.stdout and not os.path.exists(sp)
+        p2, _, _ = run("127.0.0.1", br.port, TOKEN, "done", "job-stale-2", 0, sub="stale")
+        check(cleared and "done=-2" in p2.stdout and br.done("job-stale-2") == ["rc=0"],
+              f"new job drops previous stats.dmp -> no-stats report ({p2.stdout.strip()})")
 
         # ---- non-zero rc reporting to http_bridge.py ----
         stats = bytes((i * 17) & 0xFF for i in range(1716))

@@ -57,7 +57,7 @@
 - `--max-seconds` 通过 SIGALRM 调用 `ra2_aot_request_stop(0)`。
 - 停止请求发出 5 秒后 `ra2_aot_run()` 仍未返回时，watchdog 打印摘要并以 142 退出。
 - 库的负返回值映射为退出码 `128 + (-返回值)`。
-- `RA2_LOG`：不设置时静默。类别 `file,video,iat,wsock,com,thread,stats,input`，或 `all`。`input` 逐条打印鼠标（0x0200–0x020E）和键盘（0x0100–0x0109）消息。iPad 宿主默认设为 `stats,video,file,thread,input`。
+- `RA2_LOG`：不设置时静默。类别 `file,video,iat,wsock,com,thread,stats,input,diag`，或 `all`。`diag` 记录资源和对话框桩调用、`ExitProcess`、DirectSound 缓冲的创建/播放/停止/释放，以及主线程两个调度点间隔超过 200 ms 的情况。`input` 逐条打印鼠标（0x0200–0x020E）和键盘（0x0100–0x0109）消息。iPad 宿主默认设为 `stats,video,file,thread,input`。
 
 单机战场示例：
 
@@ -101,6 +101,21 @@ x86_64 AOT 在 box 上的复现没有结论，aarch64 未跑。当时框选成�
 3. x86_64 能开火：用 qemu 跑 aarch64 对比，重点查 softfloat 三角/开方、`ra2_ctx_aarch64.S`、跨架构行为不同的 UB（移位、有符号溢出、浮点转整数越界：x86 `cvttsd2si` 返回 `0x80000000`，aarch64 饱和）。这些是猜测，**未验证**。
    x86_64 也不开火：查 105mm/Cannon 弹道函数的 lift。
 4. 用同一 ini、无输入分别跑 x86_64 和 aarch64，按 `CurrentFrame`（`ra2_aot_peek_u32(0xA8ED84)`）对比状态，找首个分歧。
+
+### 静态排查（2026-12-30）
+
+- `lift_c.py` 已修复两处 x87 翻译错误，需要重新 lift。回归测试：`python3 ra2-ipad/runtime/tests/test_lift_x87.py`（需要 capstone 5.0.7）。
+  - capstone 5 把 `fxch st(i)` 报告为两个操作数 `(st(0), st(i))`，旧代码因此一律生成 `x87_fxch(c, 1)`。
+  - 不弹栈的 `ficom` 执行后，`st(0)` 被替换成比较用的整数。
+  - 游戏里是否执行到这些指令、是否就是灰熊不开炮的原因，**未验证**。
+- 运行时没有实现 Win32 对话框：`FindResourceA`/`LoadResource`/`LockResource` 和 `DialogBoxParamA` 固定返回 0，`CreateDialog*ParamA` 未实现，子窗口、`Get/SetWindowLongA`、`SetTimer` 都是桩。这可能同时导致结算页不停留，以及 ESC、TAB、右上角菜单打不开，**未验证**。
+- 弹道求解函数 `0x48a9d0` 在 `0x48aa4e` 有一条 `fxch st(2)`，由开火路径 `0x6fed21` 经 `0x48a8d0` 调用。按旧的错误翻译模拟，高度差不大于 0 时判别式为负、求解失败。游戏内效果**未验证**。
+- DirectSound：游戏的音频通道都用约 1 秒的循环环形缓冲（4 块，每块约 240 ms），由音频线程 `0x4095b0` 补数据并在播完时停止。销毁通道（`0x402550`）前会先停止，换格式重建缓冲（`0x402720` → `0x40a340`）只在未播放时进行，所以“释放后继续播放”不太像是重复播放的原因。
+  - 音频线程只在主线程让出时运行，而主线程只在消息泵、Sleep/Wait、`SwitchToThread` 和 present 处让出。主线程长时间不让出时，环形缓冲会重播旧数据。
+  - 对局结束时游戏用 `0x48d080` 忙等音频：胜负判定后等语音（`0x4f8649`、`0x4f8772`，最多约 1.9 秒），进结算页前等音量淡出（`0x4070b0`，最多 1 秒）和语音（`0x68577a`、`0x685f06`，最多约 4.8 秒）。战役和遭遇战（GameMode 0/5）下 `0x48d080` 不取消息也不 Sleep，音频线程得不到运行；联机（3/4）下它会取消息。
+  - `dispatch.c` 现在在这些等待循环调用 `0x48d080` 时每 5 ms 让出一次，其他调用点不变，不需要重新 lift。回归测试 `runtime/tests/test_ra2_audio_wait.c`。这是否消除了结束音效重复，**未验证**。
+  - `com_hle.c` 现在在缓冲 `Release` 到 0 时停止并回收 HAL 缓冲。此前每次换格式都会泄漏一个，HAL 上限 32 个用完后新缓冲没有声音。回归测试 `runtime/tests/test_ra2_dsound.c`。
+- iPad 宿主只在 `stopAll()` 中请求停止，正常结束时是等 `ra2_aot_run()` 自己返回。
 
 ## 其他待办
 

@@ -593,41 +593,46 @@ RA2_HOT_INLINE void alu_imul1_32(CPU *c, uint32_t b) {
     c->cf = ov; c->of = ov;
 }
 
+/* Integer divide by zero (STATUS_INTEGER_DIVIDE_BY_ZERO). Implemented in
+ * dispatch.c: logs and ends the run as a guest fatal error. */
+#define RA2_STATUS_INT_DIVIDE_BY_ZERO 0xC0000094u
+void ra2_divide_by_zero(CPU *c, const char *op);
+
 RA2_HOT_INLINE void alu_div8(CPU *c, uint8_t d) {
-    if (d == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
+    if (d == 0) { ra2_divide_by_zero(c, "div8"); return; }
     uint16_t num = reg_ax(c);
     set_al(c, (uint8_t)(num / d));
     set_ah(c, (uint8_t)(num % d));
 }
 RA2_HOT_INLINE void alu_div16(CPU *c, uint16_t d) {
-    if (d == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
+    if (d == 0) { ra2_divide_by_zero(c, "div16"); return; }
     uint32_t num = ((uint32_t)reg_dx(c) << 16) | reg_ax(c);
     set_ax(c, (uint16_t)(num / d));
     set_dx(c, (uint16_t)(num % d));
 }
 RA2_HOT_INLINE void alu_div32(CPU *c, uint32_t d) {
-    if (d == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
+    if (d == 0) { ra2_divide_by_zero(c, "div32"); return; }
     uint64_t num = ((uint64_t)c->edx << 32) | c->eax;
     c->eax = (uint32_t)(num / d);
     c->edx = (uint32_t)(num % d);
 }
 RA2_HOT_INLINE void alu_idiv8(CPU *c, uint8_t d) {
     int8_t sd = (int8_t)d;
-    if (sd == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
+    if (sd == 0) { ra2_divide_by_zero(c, "idiv8"); return; }
     int16_t num = (int16_t)reg_ax(c);
     set_al(c, (uint8_t)(num / sd));
     set_ah(c, (uint8_t)(num % sd));
 }
 RA2_HOT_INLINE void alu_idiv16(CPU *c, uint16_t d) {
     int16_t sd = (int16_t)d;
-    if (sd == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
+    if (sd == 0) { ra2_divide_by_zero(c, "idiv16"); return; }
     int32_t num = (int32_t)(((uint32_t)reg_dx(c) << 16) | reg_ax(c));
     set_ax(c, (uint16_t)(num / sd));
     set_dx(c, (uint16_t)(num % sd));
 }
 RA2_HOT_INLINE void alu_idiv32(CPU *c, uint32_t d) {
     int32_t sd = (int32_t)d;
-    if (sd == 0) { c->halted = 1; c->exit_code = 0xC0000094u; return; }
+    if (sd == 0) { ra2_divide_by_zero(c, "idiv32"); return; }
     int64_t num = (int64_t)(((uint64_t)c->edx << 32) | c->eax);
     c->eax = (uint32_t)(num / sd);
     c->edx = (uint32_t)(num % sd);
