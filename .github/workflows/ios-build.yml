@@ -1,6 +1,11 @@
 name: Build iPadOS App (RA2iPad)
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'ra2-ipad/**'
+      - '.github/workflows/ios-build.yml'
   workflow_dispatch:
     inputs:
       mode:
@@ -44,10 +49,16 @@ env:
   # Private draft-release asset holding a pre-lifted seed (ra2-lifted-<commit>.tar.zst); empty disables it
   RA2_LIFTED_SEED_ASSET_ID: ${{ vars.RA2_LIFTED_SEED_ASSET_ID || '965069143' }}
 
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ios:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 180
+    env:
+      BUILD_MODE: ${{ github.event_name == 'push' && 'full' || inputs.mode || 'stub' }}
     permissions:
       # write is required only so GITHUB_TOKEN can read the private draft release holding the game cache
       contents: write
@@ -65,10 +76,39 @@ jobs:
 
       - name: Install XcodeGen
         env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+        shell: bash
         run: |
-          brew install xcodegen
+          set -euo pipefail
+          use_preinstalled=false
+          if command -v xcodegen >/dev/null 2>&1; then
+            installed="$(xcodegen --version 2>/dev/null || true)"
+            # The project spec uses standard XcodeGen 2 options; accept stable 2.x releases.
+            if [[ "$installed" =~ ^Version:\ 2\.[0-9]+\.[0-9]+$ ]]; then
+              use_preinstalled=true
+            fi
+          fi
+
+          if [ "$use_preinstalled" = true ]; then
+            echo "Using preinstalled XcodeGen: $(command -v xcodegen)"
+          else
+            dest="$RUNNER_TEMP/xcodegen-$XCODEGEN_VERSION"
+            archive="$RUNNER_TEMP/xcodegen-$XCODEGEN_VERSION.zip"
+            mkdir -p "$dest"
+            curl --fail --silent --show-error --location --retry 3 \
+              --proto '=https' --proto-redir '=https' \
+              --output "$archive" \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+            if ! printf '%s  %s\n' "$XCODEGEN_SHA256" "$archive" | shasum -a 256 -c -; then
+              echo "::error::XcodeGen checksum verification failed"
+              exit 1
+            fi
+            unzip -oq "$archive" -d "$dest"
+            echo "$dest/xcodegen/bin" >> "$GITHUB_PATH"
+            export PATH="$dest/xcodegen/bin:$PATH"
+            rm -f "$archive"
+          fi
           xcodegen --version
 
       - name: Clone Berkeley SoftFloat 3e (outside repository)
@@ -76,7 +116,7 @@ jobs:
           git clone --depth 1 https://github.com/ucb-bar/berkeley-softfloat-3.git "$RUNNER_TEMP/softfloat-3e"
 
       - name: Set full-mode paths
-        if: ${{ inputs.mode == 'full' }}
+        if: ${{ env.BUILD_MODE == 'full' }}
         run: |
           {
             echo "GAME_DIR=$RUNNER_TEMP/HTRA2Game"
@@ -88,7 +128,7 @@ jobs:
       # Only files that change lift output go into the key (runtime headers such as cpu_state.h do not:
       # generated C merely #includes them). The same git blob hashes are compared against a seed's SEED_KEY.txt.
       - name: Compute lift key (full mode)
-        if: ${{ inputs.mode == 'full' }}
+        if: ${{ env.BUILD_MODE == 'full' }}
         id: liftkey
         run: |
           set -euo pipefail
@@ -106,7 +146,7 @@ jobs:
       # baked + lifted are pure functions of the pinned game binary and ra2-ipad/tools; cache them
       # in this repository's private Actions cache (never committed, never uploaded as an artifact).
       - name: Restore baked/lifted cache (full mode)
-        if: ${{ inputs.mode == 'full' }}
+        if: ${{ env.BUILD_MODE == 'full' }}
         id: lifted-cache
         uses: actions/cache/restore@v4
         with:
@@ -116,7 +156,7 @@ jobs:
           key: ${{ steps.liftkey.outputs.key }}
 
       - name: Fetch game binaries (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -269,7 +309,7 @@ jobs:
           echo "HTEsport.dll md5 verified: $GOT_DLL_MD5"
 
       - name: Bake images (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
         run: |
           mkdir -p "$RA2_BAKED_DIR" "$RA2_LIFTED_DIR"
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/bake_image.py --game-dir "$GAME_DIR" --out-dir "$RA2_BAKED_DIR"
@@ -277,7 +317,7 @@ jobs:
       # Seed: a pre-lifted tarball in a private draft release, used only if its SEED_KEY.txt equals lift_key.txt
       # (plus base_commit, which is informational). Saves the ~25-45 min single-threaded lift_imm/lift_missing.
       - name: Restore lifted seed (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && env.RA2_LIFTED_SEED_ASSET_ID != '' }}
+        if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && env.RA2_LIFTED_SEED_ASSET_ID != '' }}
         id: seed
         env:
           GH_TOKEN: ${{ github.token }}
@@ -305,27 +345,27 @@ jobs:
           rm -rf "$SEED_DIR"
 
       - name: Discover CFG (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
+        if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/discover_cfg.py
 
       - name: Lift to C - lift_c (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
+        if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_c.py
 
       - name: Lift to C - lift_imm (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
+        if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_imm.py
 
       - name: Lift to C - lift_missing (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
+        if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' && steps.seed.outputs.hit != 'true' }}
         run: |
           "$RUNNER_TEMP/venv/bin/python3" ra2-ipad/tools/lift_missing.py
 
       - name: Save baked/lifted cache (full mode)
-        if: ${{ inputs.mode == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
+        if: ${{ env.BUILD_MODE == 'full' && steps.lifted-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -334,24 +374,61 @@ jobs:
           key: ${{ steps.lifted-cache.outputs.cache-primary-key }}
 
       - name: Show baked SHA-256 (full mode)
-        if: ${{ inputs.mode == 'full' }}
+        if: ${{ env.BUILD_MODE == 'full' }}
         run: |
           echo "Baked artifacts SHA-256 (compare with local bake):"
           (cd "$RA2_BAKED_DIR" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json)
           if [ -s "${GAME_DIR}/gamemd-spawn.exe" ]; then shasum -a 256 "$GAME_DIR/gamemd-spawn.exe" "$GAME_DIR/HTEsport.dll"; fi
+
+      - name: Compute xcframework archive cache key (full mode)
+        if: ${{ env.BUILD_MODE == 'full' }}
+        id: xcfkey
+        run: |
+          set -euo pipefail
+          {
+            echo "lift_key=${{ steps.liftkey.outputs.key }}"
+            echo "slices=ios-arm64"
+            echo "deployment_target=16.0"
+            echo "sdk=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "clang=$(xcrun --sdk iphoneos clang --version | head -n 1)"
+            echo "softfloat=$(git -C "$RUNNER_TEMP/softfloat-3e" rev-parse HEAD)"
+            for f in ra2-ipad/runtime/cpu_state.h ra2-ipad/runtime/mem.h ra2-ipad/runtime/x87_fpu.h ra2-ipad/ipad/scripts/build_xcframework.sh; do
+              echo "$f=$(git hash-object "$f")"
+            done
+          } > "$RUNNER_TEMP/xcf_key.txt"
+          cat "$RUNNER_TEMP/xcf_key.txt"
+          echo "key=ra2-xcf-v1-$(shasum -a 256 "$RUNNER_TEMP/xcf_key.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore xcframework archive cache (full mode)
+        if: ${{ env.BUILD_MODE == 'full' }}
+        id: xcf-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/xcf-cache
+          key: ${{ steps.xcfkey.outputs.key }}
 
       - name: Build RA2AOT.xcframework
         run: |
           set -euo pipefail
           export RA2_SOFTFLOAT_SRC="$RUNNER_TEMP/softfloat-3e"
           export RA2_BUILD_JOBS="$(sysctl -n hw.ncpu)"
-          if [ "${{ inputs.mode }}" = "stub" ]; then
+          if [ "${{ env.BUILD_MODE }}" = "stub" ]; then
             export RA2_USE_LIFTED_STUB=1
+            export RA2_XCFRAMEWORK_SLICES="ios-arm64,ios-arm64-simulator"
           else
             export RA2_LIFTED_DIR="$RUNNER_TEMP/lifted"
             export RA2_BAKED_DIR="$RUNNER_TEMP/baked"
+            export RA2_XCFRAMEWORK_SLICES="ios-arm64"
+            export RA2_XCFRAMEWORK_CACHE_DIR="$RUNNER_TEMP/xcf-cache"
           fi
           bash ra2-ipad/ipad/scripts/build_xcframework.sh
+
+      - name: Save xcframework archive cache (full mode)
+        if: ${{ env.BUILD_MODE == 'full' && steps.xcf-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/xcf-cache
+          key: ${{ steps.xcfkey.outputs.key }}
 
       - name: Generate Xcode project
         working-directory: ra2-ipad/ipad/app
@@ -359,6 +436,7 @@ jobs:
           xcodegen generate
 
       - name: Build for iOS Simulator (unsigned, arm64 slice)
+        if: ${{ env.BUILD_MODE == 'stub' }}
         run: |
           xcodebuild \
             -project ra2-ipad/ipad/app/RA2iPad.xcodeproj \
@@ -408,7 +486,7 @@ jobs:
           codesign -d --entitlements :- "$PKG_DIR/Payload/RA2iPad.app"
           (cd "$PKG_DIR" && zip -qry "$ART_DIR/RA2iPad-unsigned.ipa" Payload)
           cp ra2-ipad/ipad/app/RA2iPad.entitlements "$ART_DIR/RA2iPad.entitlements"
-          if [ "${{ inputs.mode }}" = "full" ]; then
+          if [ "${{ env.BUILD_MODE }}" = "full" ]; then
             # manifest.json only (sizes + SHA-256); baked binaries are game-derived and never uploaded
             cp "$RUNNER_TEMP/baked/manifest.json" "$ART_DIR/baked-manifest.json"
             (cd "$RUNNER_TEMP/baked" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json) > "$ART_DIR/baked.sha256"
@@ -420,7 +498,7 @@ jobs:
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: RA2iPad-unsigned-${{ inputs.mode }}
+          name: RA2iPad-unsigned-${{ env.BUILD_MODE }}
           path: ${{ runner.temp }}/artifacts/
           if-no-files-found: error
           retention-days: 14

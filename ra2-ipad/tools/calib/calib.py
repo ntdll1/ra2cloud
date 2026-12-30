@@ -116,6 +116,7 @@ def run(a, name, ini, body):
     cmd = [sys.executable, solo, "--engine", a.engine, "--ini", str(ini), "--work-dir", work,
            "--duration", str(a.timeout), "--shot-interval", "0", "--burst-fps", "0",
            "--env", "RA2_AUTO_DISMISS_SCORE=1"]
+    for kv in a.env: cmd += ["--env", kv]
     if a.runner: cmd += ["--runner", a.runner]
     if a.cpu: cmd += ["--cpu", a.cpu]
     if a.map: cmd += ["--map", a.map]
@@ -200,7 +201,10 @@ def main():
     ap.add_argument("--play-frames", type=int, default=0, help="also let each difficulty run this many frames")
     ap.add_argument("--timeout", type=float, default=300)
     ap.add_argument("--cpu", default=""); ap.add_argument("--map", default="")
-    ap.add_argument("--out", default="")
+    ap.add_argument("--out", default="", help="default /workspace/ra2-build/logs/calib-<engine>-<time>")
+    ap.add_argument("--env", action="append", default=[], metavar="K=V",
+                    help="extra env for the game (AOT runs already get SDL_RENDER_VSYNC=0 from run_solo.py)")
+    ap.add_argument("--repeat", type=int, default=1, help="runs per speed or difficulty")
     ap.add_argument("--keep", action="store_true", help="keep prefix and game dirs")
     a = ap.parse_args()
     sp, df = scenarios(a.repo, [int(x) for x in a.speeds.split(",")])
@@ -208,16 +212,25 @@ def main():
         print(HERE / "scenarios"); return 0
     if a.engine != "wine" and not os.access(a.runner, os.X_OK):
         ap.error("--runner PATH is required for AOT")
-    a.out = os.path.abspath(a.out or Path("/tmp/ra2-calib") / f"{a.engine}-{time.strftime('%m%d-%H%M%S')}")
+    a.out = os.path.abspath(a.out or Path("/workspace/ra2-build/logs") / f"calib-{a.engine}-{time.strftime('%m%d-%H%M%S')}")
     os.makedirs(a.out, exist_ok=True)
     results = []
     def rec(r):
         results.append(r); print(json.dumps(r), flush=True)
         Path(a.out, "results.json").write_text(json.dumps(results, indent=1))
     if a.mode in ("speed", "all"):
-        for n, p in sp: rec(run(a, f"speed_{n}", p, speed_body(a, n)))
+        for n, p in sp:
+            for i in range(a.repeat):
+                rec(run(a, f"speed_{n}" + (f"_r{i + 1}" if a.repeat > 1 else ""), p, speed_body(a, n)))
+        for n, _ in sp:
+            fps = sorted(r["fps"] for r in results if r.get("gamespeed") == n and "fps" in r)
+            if fps:
+                print(f"GameSpeed {n}: median fps {fps[len(fps) // 2]} over {len(fps)} run(s)"
+                      + (f", expected {round(62.5 / n, 2)}" if n else ""), flush=True)
     if a.mode in ("diff", "all"):
-        for name, v, p in df: rec(run(a, f"diff_{name}_{v}", p, diff_body(a, name, v)))
+        for name, v, p in df:
+            for i in range(a.repeat):
+                rec(run(a, f"diff_{name}_{v}" + (f"_r{i + 1}" if a.repeat > 1 else ""), p, diff_body(a, name, v)))
         ok = {r["handicap"]: r["ai"] for r in results if "ai" in r}
         if len(ok) == 3:
             good = ok[0]["armor"] >= ok[1]["armor"] >= ok[2]["armor"] and ok[0]["rof"] <= ok[1]["rof"] <= ok[2]["rof"] \

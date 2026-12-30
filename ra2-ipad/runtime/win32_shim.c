@@ -384,7 +384,11 @@ static uint32_t alloc_static_w(CPU *c, const char *s, size_t extra_nuls) {
     return va;
 }
 
+/* Win32 cursor display counter; 0 is the default with a mouse present. */
+static int g_show_cursor_count = 0;
+
 void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
+    g_show_cursor_count = 0;
     g_heap_ptr = 0x20001000u;
     g_valloc_ptr = 0x50000000u;
     g_static_ptr = 0x7D000000u;
@@ -1695,11 +1699,32 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             return;
         }
         if (strcmp(sym, "CreateMutexA") == 0 || strcmp(sym, "CreateMutexW") == 0) {
-            g_last_error = 0;
-            stdcall_ret(c, 3, ra2_kobj_create_mutex(arg(c, 2) != 0u));
+            char name[260];
+            uint32_t name_va = arg(c, 3);
+            name[0] = 0;
+            if (name_va) {
+                if (sym[11] == 'W') guest_wide_to_narrow(c, name_va, name, sizeof(name));
+                else snprintf(name, sizeof(name), "%s", (const char *)(c->mem + name_va));
+            }
+            int existed = 0;
+            uint32_t h = ra2_kobj_create_mutex_named(arg(c, 2) != 0u, name, &existed);
+            g_last_error = existed ? 183u : 0u; /* ERROR_ALREADY_EXISTS */
+            stdcall_ret(c, 3, h);
             return;
         }
-        if (strcmp(sym, "OpenMutexA") == 0) { g_last_error = 2; stdcall_ret(c, 3, 0u); return; } /* ERROR_FILE_NOT_FOUND -> not already running */
+        if (strcmp(sym, "OpenMutexA") == 0 || strcmp(sym, "OpenMutexW") == 0) {
+            char name[260];
+            uint32_t name_va = arg(c, 3);
+            name[0] = 0;
+            if (name_va) {
+                if (sym[9] == 'W') guest_wide_to_narrow(c, name_va, name, sizeof(name));
+                else snprintf(name, sizeof(name), "%s", (const char *)(c->mem + name_va));
+            }
+            uint32_t h = ra2_kobj_open_mutex(name);
+            g_last_error = h ? 0u : 2u; /* ERROR_FILE_NOT_FOUND -> not already running */
+            stdcall_ret(c, 3, h);
+            return;
+        }
         if (strcmp(sym, "ReleaseMutex") == 0) { stdcall_ret(c, 1, ra2_kobj_release_mutex(arg(c, 1)) ? 1u : 0u); return; }
         if (strcmp(sym, "CreateEventA") == 0 || strcmp(sym, "CreateEventW") == 0) {
             stdcall_ret(c, 4, ra2_kobj_create_event(arg(c, 2) != 0u, arg(c, 3) != 0u));
@@ -2336,7 +2361,12 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "SetForegroundWindow") == 0) { stdcall_ret(c, 1, 1u); return; }
         if (strcmp(sym, "GetActiveWindow") == 0) { stdcall_ret(c, 0, 0x00060001u); return; }
         if (strcmp(sym, "SetCursor") == 0) { stdcall_ret(c, 1, arg(c, 1)); return; }
-        if (strcmp(sym, "ShowCursor") == 0) { stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "ShowCursor") == 0) {
+            if (arg(c, 1) != 0u) g_show_cursor_count++;
+            else g_show_cursor_count--;
+            stdcall_ret(c, 1, (uint32_t)g_show_cursor_count);
+            return;
+        }
         if (strcmp(sym, "RegisterHotKey") == 0) { stdcall_ret(c, 4, 1u); return; }
         if (strcmp(sym, "GetClientRect") == 0 || strcmp(sym, "GetWindowRect") == 0) {
             uint32_t r = arg(c, 2);

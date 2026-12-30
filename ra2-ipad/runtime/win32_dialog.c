@@ -217,6 +217,7 @@ typedef struct {
     uint32_t id;
     uint32_t interval_ms;
     uint64_t next_ms;
+    uint32_t fired_epoch; /* g_poll_epoch value when this timer last fired */
 } ra2_timer_t;
 
 typedef struct {
@@ -228,6 +229,13 @@ typedef struct {
 static ra2_win_t       g_wins[RA2_MAX_WINS];
 static uint32_t        g_active_win_count = 0u;
 static ra2_timer_t     g_timers[RA2_MAX_TIMERS];
+/* Advances each time win32_dialog_poll_synthetic_msg finds nothing to return.
+ * A timer fires at most once per epoch, so a PeekMessage drain loop such as
+ * gamemd 0x5d4d50 always reaches an empty queue even when a WM_TIMER handler
+ * plus the WM_PAINT it triggers (with a throttled present) takes longer than
+ * the timer interval. Without this the score screen's exit animation looped
+ * forever on x86_64: static 0x695 WM_TIMER -> InvalidateRect -> WM_PAINT. */
+static uint32_t        g_poll_epoch = 1u;
 static uint32_t        g_active_timer_count = 0u;
 static ra2_reg_class_t g_classes[RA2_MAX_CLASSES];
 static uint32_t        g_next_hwnd        = RA2_DLG_HWND_BASE;
@@ -1613,6 +1621,48 @@ static void invalidate_under_popup(CPU *c, const ra2_win_t *pop) {
     }
 }
 
+#define W32_WS_CLIPCHILDREN 0x02000000u
+
+/* Without WS_CLIPCHILDREN, invalidating a parent also invalidates its
+ * intersecting visible children, translated into each child's coordinates. */
+static void invalidate_children(const ra2_win_t *parent, const int32_t *rect, unsigned depth) {
+    if ((parent->style & W32_WS_CLIPCHILDREN) || depth >= RA2_MAX_WINS) return;
+    int64_t l = 0, t = 0, r = parent->w, b = parent->h;
+    if (rect) {
+        if (rect[0] > l) l = rect[0];
+        if (rect[1] > t) t = rect[1];
+        if (rect[2] < r) r = rect[2];
+        if (rect[3] < b) b = rect[3];
+    }
+    if (l >= r || t >= b) return;
+    for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+        ra2_win_t *ch = &g_wins[i];
+        if (!ch->used || ch->parent != parent->hwnd || ch == parent ||
+            !ch->visible || ch->destroying) continue;
+        /* An owned popup dialog is not part of its owner's client area. */
+        if (ch->is_dialog && !(ch->style & W32_WS_CHILD)) continue;
+        int64_t dx = (int64_t)ch->x - parent->x;
+        int64_t dy = (int64_t)ch->y - parent->y;
+        int64_t cl = l - dx, ct = t - dy, cr = r - dx, cb = b - dy;
+        if (cl < 0) cl = 0;
+        if (ct < 0) ct = 0;
+        if (cr > ch->w) cr = ch->w;
+        if (cb > ch->h) cb = ch->h;
+        if (cl >= cr || ct >= cb) continue;
+        int32_t cr4[4] = { (int32_t)cl, (int32_t)ct, (int32_t)cr, (int32_t)cb };
+        int32_t merged[4] = { cr4[0], cr4[1], cr4[2], cr4[3] };
+        if (ch->dirty) {
+            /* Preserve an earlier update region that has not been painted. */
+            if (ch->inv_l < merged[0]) merged[0] = ch->inv_l;
+            if (ch->inv_t < merged[1]) merged[1] = ch->inv_t;
+            if (ch->inv_r > merged[2]) merged[2] = ch->inv_r;
+            if (ch->inv_b > merged[3]) merged[3] = ch->inv_b;
+        }
+        mark_win_dirty(ch, merged);
+        invalidate_children(ch, cr4, depth + 1u);
+    }
+}
+
 static uint32_t lookup_registered_class(const char *name) {
     if (!name || !name[0]) return 0u;
     for (uint32_t i = 0; i < RA2_MAX_CLASSES; ++i) {
@@ -1635,6 +1685,7 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
             ra2_timer_t *t = &g_timers[i];
             if (!t->used) continue;
             if (hwnd_filter && t->hwnd != hwnd_filter) continue;
+            if (t->fired_epoch == g_poll_epoch) continue;
             if (now >= t->next_ms) {
                 if (out_hwnd) *out_hwnd = t->hwnd;
                 if (out_msg)  *out_msg  = W32_WM_TIMER;
@@ -1643,6 +1694,7 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
                 if (remove) {
                     uint32_t iv = t->interval_ms ? t->interval_ms : 10u;
                     t->next_ms = now + iv;
+                    t->fired_epoch = g_poll_epoch;
                 }
                 return true;
             }
@@ -1665,6 +1717,7 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
             return true;
         }
     }
+    ++g_poll_epoch;
     return false;
 }
 
@@ -2257,7 +2310,10 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             }
         } else {
             ra2_win_t *w = find_win(hwnd);
-            if (w) mark_win_dirty(w, rp);
+            if (w) {
+                mark_win_dirty(w, rp);
+                invalidate_children(w, rp, 0u);
+            }
         }
         d_stdcall_ret(c, 3, 1u);
         return true;
@@ -2348,6 +2404,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
                     g_timers[i].id          = id;
                     g_timers[i].interval_ms = elapse;
                     g_timers[i].next_ms     = now + elapse;
+                    g_timers[i].fired_epoch = 0u;
                     g_active_timer_count++;
                     ret = id ? id : (i + 1u);
                     break;
@@ -2557,6 +2614,45 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             return true;
         }
         d_stdcall_ret(c, 2, 0u);
+        return true;
+    }
+    if (strcmp(sym, "GetForegroundWindow") == 0) {
+        /* Single-process environment: the game's main window is always the
+         * foreground window, matching GetActiveWindow in win32_shim.c (which
+         * also always returns 0x00060001). gamemd 0x77de25 leaves the
+         * fn_0077dc90 wait loop when this equals [0xb73550] (main hwnd). */
+        d_stdcall_ret(c, 0, RA2_MAIN_HWND);
+        return true;
+    }
+    if (strcmp(sym, "GetTopWindow") == 0) {
+        uint32_t hwnd = d_arg(c, 1);
+        uint32_t res = 0u;
+        if (hwnd == 0u) {
+            /* Top-level Z order: visible modeless dialogs sit above the main
+             * window; the highest z_order wins. Owned dialogs are top-level
+             * windows in Win32, so they count here. */
+            res = RA2_MAIN_HWND;
+            const ra2_win_t *best = NULL;
+            for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                const ra2_win_t *d = &g_wins[i];
+                if (!d->used || !d->is_dialog || !d->visible || d->destroying) continue;
+                if (d->style & W32_WS_CHILD) continue;
+                if (!best || d->z_order >= best->z_order) best = d;
+            }
+            if (best) res = best->hwnd;
+        } else if (hwnd == RA2_MAIN_HWND || find_win(hwnd)) {
+            /* Top child in Z order. Controls carry no z_order, so ties fall
+             * back to creation order (earlier slot = created first = top). */
+            const ra2_win_t *best = NULL;
+            for (uint32_t i = 0; i < RA2_MAX_WINS; ++i) {
+                const ra2_win_t *ch = &g_wins[i];
+                if (!ch->used || ch->destroying || ch->parent != hwnd) continue;
+                if (ch->is_dialog && !(ch->style & W32_WS_CHILD)) continue;
+                if (!best || ch->z_order > best->z_order) best = ch;
+            }
+            if (best) res = best->hwnd;
+        }
+        d_stdcall_ret(c, 1, res);
         return true;
     }
     return false;

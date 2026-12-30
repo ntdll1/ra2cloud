@@ -8,6 +8,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -896,6 +897,23 @@ int main(void) {
 
         uint32_t sta[4] = { h2, 7u, 250u, 0u };
         assert(call_u32(&cpu, "SetTimer", 4, sta) == 7u);
+        /* A due timer fires at most once per drain: after it fires, the next
+         * poll must report an empty queue even though the timer is due again,
+         * so PeekMessage loops like gamemd 0x5d4d50 terminate. */
+        {
+            uint32_t fta[4] = { h2, 8u, 10u, 0u };
+            assert(call_u32(&cpu, "SetTimer", 4, fta) == 8u);
+            uint32_t th = 0, tm = 0, tw = 0, tl = 0;
+            usleep(20000);
+            assert(win32_dialog_poll_synthetic_msg(h2, 0x113u, 0x113u, true, &th, &tm, &tw, &tl));
+            assert(tm == 0x113u && tw == 8u);
+            usleep(20000); /* due again: handler + paint took longer than the interval */
+            assert(!win32_dialog_poll_synthetic_msg(h2, 0x113u, 0x113u, true, &th, &tm, &tw, &tl));
+            assert(win32_dialog_poll_synthetic_msg(h2, 0x113u, 0x113u, true, &th, &tm, &tw, &tl));
+            assert(tm == 0x113u && tw == 8u);
+            uint32_t fka[2] = { h2, 8u };
+            assert(call_u32(&cpu, "KillTimer", 2, fka) == 1u);
+        }
         uint32_t kta[2] = { h2, 7u };
         assert(call_u32(&cpu, "KillTimer", 2, kta) == 1u);
         assert(call_u32(&cpu, "KillTimer", 2, kta) == 0u);

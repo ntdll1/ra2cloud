@@ -7,6 +7,10 @@
 #   RA2_SOFTFLOAT_SRC   SoftFloat 3e source root
 #   RA2_XCFRAMEWORK_OUT output directory
 #   RA2_BUILD_JOBS      parallel jobs (default 2)
+#   RA2_XCFRAMEWORK_SLICES
+#                       comma/space-separated slices to build (default: ios-arm64,ios-arm64-simulator)
+#   RA2_XCFRAMEWORK_CACHE_DIR
+#                       optional directory for caching prebuilt softfloat.a and libra2_lifted.a per slice
 #   RA2_USE_LIFTED_STUB set to 1 to compile runtime/lifted_stub.c instead of lifted shards
 #                       (skips RA2_LIFTED_DIR and RA2_BAKED_DIR requirements)
 set -euo pipefail
@@ -27,6 +31,8 @@ OUT_DIR="${RA2_XCFRAMEWORK_OUT:-${IPAD_DIR}/app/build-apple}"
 DEPLOYMENT_TARGET="${RA2_IOS_DEPLOYMENT_TARGET:-16.0}"
 JOBS="${RA2_BUILD_JOBS:-2}"
 SF_DIR="${RA2_SOFTFLOAT_SRC:-${ROOT_DIR}/third_party/softfloat-3e}"
+SLICES_RAW="${RA2_XCFRAMEWORK_SLICES:-ios-arm64,ios-arm64-simulator}"
+CACHE_DIR="${RA2_XCFRAMEWORK_CACHE_DIR:-}"
 
 case "$JOBS" in
     ''|*[!0-9]*|0) die "RA2_BUILD_JOBS must be a positive integer: $JOBS" ;;
@@ -183,12 +189,20 @@ build_slice() {
     )
 
     echo "==> ${slice}: HAL"
+    local hal_srcs=(ra2_hal.c ra2_hal_video.c ra2_hal_audio.c ra2_hal_input.c)
     local hal_objs=()
     local src base
-    for src in ra2_hal.c ra2_hal_video.c ra2_hal_audio.c ra2_hal_input.c; do
+    # shellcheck disable=SC2016 # The inner shell expands these arguments.
+    printf '%s\n' "${hal_srcs[@]}" | xargs -P "${JOBS}" -I{} bash -c '
+        src="$1"
         base="${src%.c}"
-        "${cc}" "${common[@]}" -c "${IPAD_DIR}/${src}" -o "${slice_dir}/obj/hal_${base}.o"
-        hal_objs+=("${slice_dir}/obj/hal_${base}.o")
+        in_dir="$2"
+        out_dir="$3"
+        shift 3
+        "$@" -c "${in_dir}/${src}" -o "${out_dir}/hal_${base}.o"
+    ' _ {} "${IPAD_DIR}" "${slice_dir}/obj" "${cc}" "${common[@]}"
+    for src in "${hal_srcs[@]}"; do
+        hal_objs+=("${slice_dir}/obj/hal_${src%.c}.o")
     done
     "${ar}" rcs "${slice_dir}/libra2_ipad_hal.a" "${hal_objs[@]}"
 
@@ -205,57 +219,86 @@ build_slice() {
     [ -f "${ROOT_DIR}/runtime/ra2_aot.c" ] || die "missing runtime/ra2_aot.c"
     [ -f "${ROOT_DIR}/runtime/ra2_fs.c" ] || die "missing runtime/ra2_fs.c"
     rt_srcs+=(ra2_aot.c ra2_fs.c)
-    for src in "${rt_srcs[@]}"; do
+    # shellcheck disable=SC2016 # The inner shell expands these arguments.
+    printf '%s\n' "${rt_srcs[@]}" | xargs -P "${JOBS}" -I{} bash -c '
+        src="$1"
         base="${src%.c}"
-        "${cc}" "${common[@]}" -c "${ROOT_DIR}/runtime/${src}" -o "${slice_dir}/obj/rt_${base}.o"
-        rt_objs+=("${slice_dir}/obj/rt_${base}.o")
+        in_dir="$2"
+        out_dir="$3"
+        shift 3
+        "$@" -c "${in_dir}/${src}" -o "${out_dir}/rt_${base}.o"
+    ' _ {} "${ROOT_DIR}/runtime" "${slice_dir}/obj" "${cc}" "${common[@]}"
+    for src in "${rt_srcs[@]}"; do
+        rt_objs+=("${slice_dir}/obj/rt_${src%.c}.o")
     done
     "${cc}" "${common[@]}" -c "${ROOT_DIR}/runtime/ra2_ctx_aarch64.S" -o "${slice_dir}/obj/rt_ra2_ctx_aarch64.o"
     rt_objs+=("${slice_dir}/obj/rt_ra2_ctx_aarch64.o")
     "${ar}" rcs "${slice_dir}/libra2_runtime.a" "${rt_objs[@]}"
 
-    echo "==> ${slice}: SoftFloat"
-    local sf_build="${slice_dir}/softfloat"
-    prepare_softfloat_dir "${sf_build}"
-    check_recipe_text "$cc"
-    check_recipe_text "$ar"
-    check_recipe_text "$sdk_path"
-    # 8086-SSE selects the guest x86 SSE floating-point semantics.
-    # The code is portable C; no x86 instruction-set flags are used.
-    local sf_opts="-DSOFTFLOAT_ROUND_ODD -DINLINE_LEVEL=5 -DSOFTFLOAT_FAST_DIV32TO16 -DSOFTFLOAT_FAST_DIV64TO32"
-    local sf_cflags="-target ${target} -isysroot \"${sdk_path}\" -c -Werror-implicit-function-declaration -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN ${sf_opts} -I. -I\"${SF_DIR}/source/8086-SSE\" -I\"${SF_DIR}/source/include\" -O2"
-    local sf_make=(
-        "SOURCE_DIR=${SF_DIR}/source"
-        "SPECIALIZE_TYPE=8086-SSE"
-        "SOFTFLOAT_OPTS=${sf_opts}"
-        "CC=${cc}"
-        "AR=${ar}"
-        "CFLAGS="
-        "CPPFLAGS="
-        "LDFLAGS="
-        "COMPILE_C=\"${cc}\" ${sf_cflags} -o \$@"
-        "MAKELIB=\"${ar}\" crs \$@"
-    )
-    echo "SoftFloat make -C ${sf_build}"
-    echo "  CC=${cc}"
-    echo "  AR=${ar}"
-    echo "  effective CFLAGS=${sf_cflags}"
+    local slice_cache=""
+    if [ -n "${CACHE_DIR}" ]; then
+        slice_cache="${CACHE_DIR%/}/${slice}"
+        mkdir -p "${slice_cache}"
+    fi
 
-    env -u MAKEFLAGS -u MFLAGS -u MAKEOVERRIDES -u MAKEFILES \
-        make -C "${sf_build}" -j"${JOBS}" "${sf_make[@]}" softfloat.a
-    cp "${sf_build}/softfloat.a" "${slice_dir}/softfloat.a"
-    rm -rf "${sf_build}"
+    echo "==> ${slice}: SoftFloat"
+    if [ -n "${slice_cache}" ] && [ -s "${slice_cache}/softfloat.a" ]; then
+        echo "Reusing cached ${slice_cache}/softfloat.a"
+        cp "${slice_cache}/softfloat.a" "${slice_dir}/softfloat.a"
+    else
+        local sf_build="${slice_dir}/softfloat"
+        prepare_softfloat_dir "${sf_build}"
+        check_recipe_text "$cc"
+        check_recipe_text "$ar"
+        check_recipe_text "$sdk_path"
+        # 8086-SSE selects the guest x86 SSE floating-point semantics.
+        # The code is portable C; no x86 instruction-set flags are used.
+        local sf_opts="-DSOFTFLOAT_ROUND_ODD -DINLINE_LEVEL=5 -DSOFTFLOAT_FAST_DIV32TO16 -DSOFTFLOAT_FAST_DIV64TO32"
+        local sf_cflags="-target ${target} -isysroot \"${sdk_path}\" -c -Werror-implicit-function-declaration -DSOFTFLOAT_FAST_INT64 -DLITTLEENDIAN ${sf_opts} -I. -I\"${SF_DIR}/source/8086-SSE\" -I\"${SF_DIR}/source/include\" -O2"
+        local sf_make=(
+            "SOURCE_DIR=${SF_DIR}/source"
+            "SPECIALIZE_TYPE=8086-SSE"
+            "SOFTFLOAT_OPTS=${sf_opts}"
+            "CC=${cc}"
+            "AR=${ar}"
+            "CFLAGS="
+            "CPPFLAGS="
+            "LDFLAGS="
+            "COMPILE_C=\"${cc}\" ${sf_cflags} -o \$@"
+            "MAKELIB=\"${ar}\" crs \$@"
+        )
+        echo "SoftFloat make -C ${sf_build}"
+        echo "  CC=${cc}"
+        echo "  AR=${ar}"
+        echo "  effective CFLAGS=${sf_cflags}"
+
+        env -u MAKEFLAGS -u MFLAGS -u MAKEOVERRIDES -u MAKEFILES \
+            make -C "${sf_build}" -j"${JOBS}" "${sf_make[@]}" softfloat.a
+        cp "${sf_build}/softfloat.a" "${slice_dir}/softfloat.a"
+        rm -rf "${sf_build}"
+        if [ -n "${slice_cache}" ]; then
+            cp "${slice_dir}/softfloat.a" "${slice_cache}/softfloat.a"
+        fi
+    fi
 
     echo "==> ${slice}: lifted"
-    # shellcheck disable=SC2016 # The inner shell expands these arguments.
-    printf '%s\n' "${LIFTED_FILES[@]}" | xargs -P "${JOBS}" -I{} bash -c '
-        f="$1"
-        b="$(basename "$f" .c)"
-        out="$2"
-        shift 2
-        "$@" -c "$f" -o "${out}/${b}.o"
-    ' _ {} "${slice_dir}/lifted" "${cc}" "${common[@]}" -Wno-unused-label -Wno-unused-variable -Wno-parentheses-equality
-    "${ar}" rcs "${slice_dir}/libra2_lifted.a" "${slice_dir}"/lifted/*.o
+    if [ "${USE_LIFTED_STUB}" != "1" ] && [ -n "${slice_cache}" ] && [ -s "${slice_cache}/libra2_lifted.a" ]; then
+        echo "Reusing cached ${slice_cache}/libra2_lifted.a"
+        cp "${slice_cache}/libra2_lifted.a" "${slice_dir}/libra2_lifted.a"
+    else
+        # shellcheck disable=SC2016 # The inner shell expands these arguments.
+        printf '%s\n' "${LIFTED_FILES[@]}" | xargs -P "${JOBS}" -I{} bash -c '
+            f="$1"
+            b="$(basename "$f" .c)"
+            out="$2"
+            shift 2
+            "$@" -c "$f" -o "${out}/${b}.o"
+        ' _ {} "${slice_dir}/lifted" "${cc}" "${common[@]}" -Wno-unused-label -Wno-unused-variable -Wno-parentheses-equality
+        "${ar}" rcs "${slice_dir}/libra2_lifted.a" "${slice_dir}"/lifted/*.o
+        if [ "${USE_LIFTED_STUB}" != "1" ] && [ -n "${slice_cache}" ]; then
+            cp "${slice_dir}/libra2_lifted.a" "${slice_cache}/libra2_lifted.a"
+        fi
+    fi
 
     echo "==> ${slice}: verify component archives"
     local archive
@@ -272,9 +315,26 @@ build_slice() {
     verify_archive "${slice_dir}/libra2_aot.a" "$platform"
 }
 
+SLICES=()
+for tok in ${SLICES_RAW//,/ }; do
+    case "$tok" in
+        ios-arm64|ios-arm64-simulator) SLICES+=("$tok") ;;
+        *) die "unsupported slice in RA2_XCFRAMEWORK_SLICES: $tok (expected ios-arm64 or ios-arm64-simulator)" ;;
+    esac
+done
+[ "${#SLICES[@]}" -gt 0 ] || die "RA2_XCFRAMEWORK_SLICES resolved to empty slice list"
+
 rm -rf "${OUT_DIR}/RA2AOT.xcframework"
-build_slice "ios-arm64" "iphoneos" "arm64-apple-ios${DEPLOYMENT_TARGET}" "IOS"
-build_slice "ios-arm64-simulator" "iphonesimulator" "arm64-apple-ios${DEPLOYMENT_TARGET}-simulator" "IOSSIMULATOR"
+for slice in "${SLICES[@]}"; do
+    case "$slice" in
+        ios-arm64)
+            build_slice "ios-arm64" "iphoneos" "arm64-apple-ios${DEPLOYMENT_TARGET}" "IOS"
+            ;;
+        ios-arm64-simulator)
+            build_slice "ios-arm64-simulator" "iphonesimulator" "arm64-apple-ios${DEPLOYMENT_TARGET}-simulator" "IOSSIMULATOR"
+            ;;
+    esac
+done
 
 HEADERS_DIR="${OUT_DIR}/headers"
 rm -rf "${HEADERS_DIR}"
@@ -282,10 +342,14 @@ mkdir -p "${HEADERS_DIR}"
 cp "${IPAD_DIR}"/ra2_hal.h "${IPAD_DIR}"/ra2_hal_video.h "${IPAD_DIR}"/ra2_hal_audio.h "${IPAD_DIR}"/ra2_hal_input.h "${HEADERS_DIR}/"
 cp "${ROOT_DIR}/runtime/ra2_aot.h" "${ROOT_DIR}/runtime/ra2_bridge_client.h" "${ROOT_DIR}/runtime/ra2_ctx.h" "${HEADERS_DIR}/"
 
+XCF_ARGS=()
+for slice in "${SLICES[@]}"; do
+    XCF_ARGS+=(-library "${OUT_DIR}/${slice}/libra2_aot.a" -headers "${HEADERS_DIR}")
+done
+
 rm -rf "${OUT_DIR}/RA2AOT.xcframework"
 xcodebuild -create-xcframework \
-    -library "${OUT_DIR}/ios-arm64/libra2_aot.a" -headers "${HEADERS_DIR}" \
-    -library "${OUT_DIR}/ios-arm64-simulator/libra2_aot.a" -headers "${HEADERS_DIR}" \
+    "${XCF_ARGS[@]}" \
     -output "${OUT_DIR}/RA2AOT.xcframework"
 
 echo "Wrote ${OUT_DIR}/RA2AOT.xcframework"

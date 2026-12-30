@@ -1,6 +1,66 @@
 # RA2Cloud 交接入口
 
-## 本轮进展（2026-12-30 09:30–11:22 UTC+8，`wip/integration` = `e5666c8`）
+## 当前稳定版本（2026-12-30 13:47 UTC+8，已合入 `main`）
+
+本轮已封版并合入 `main`（不含旧 `wip/aot` 的 step2）。真机已跑通完整一局比赛。
+
+### 真机验证（用户实测）
+
+- 基于 `9fc6978`（[52672871929](https://github.com/ntdll1/ra2cloud/actions/runs/52672871929)）和 `777778e`（[52683922074](https://github.com/ntdll1/ra2cloud/actions/runs/52683922074)）两个 IPA：
+  - 灰熊开火、局内菜单、退出：正常。
+  - F-Atk、F-Move、Waypt、Sell、RMB：正常。
+  - 对局结束语音：正常。
+  - 结算页：表格有数字，点“继续”正常退出。
+- **结论**：目前 iPad 真机已经可以正常完成一局比赛。
+
+### 本版合入 `main` 的主要改动
+
+- **结算页修复**（`05c1c33`）：`InvalidateRect` 传播到可见子控件（表格出字）、定时器单次派发避免刷爆消息队列、`ShowCursor` 维护显示计数解决光标死循环。
+- **AOT lift 提速 20 倍**（`855deea`）：增量闭合 + 多进程 Pass 1。本地总耗时 1302 s → 63 s，65/65 个分片与 `functions.json` 逐字节一致，峰值内存 6.5 GB → 0.76 GB。CI `lift_imm` 从 2560 s 降到 115 s，整次 iOS 构建从 80 分钟降到 24 分 22 秒。
+- **握手期间响应停止**（`9f484ed`，经 `7634c8c` 合入）：真实 runner 双架构测试通过，停止后 0.1 s 内退出。
+- **回归与校准工具**（`wip/qa-regress` `82a102f`）：重建 `regress.py`/`regress.sh` 和 `calib.py` 扩展。
+- **CI XcodeGen 安装加速**（`352db46`）：改为优先使用预装或固定版本预编译包加 sha256 校验（CI 上未验证）。
+- **Win32 常量 stub 静态分析文档**（`0da6288`，未验证）。
+
+### 回归与 CI 状态
+
+- `777778e` 0-OOS 回归通过：Wine 对 x86_64（45.6 s）、x86_64 对 aarch64（qemu，290 s），双方 exit=0、OOSY=0、0 丢包。日志 `/workspace/ra2-qa-work/oos-777778e-1/`。
+- `777778e` `test_handshake_stop.py` 双架构通过。
+- iOS full CI [52683922074](https://github.com/ntdll1/ra2cloud/actions/runs/52683922074)（`777778e`）成功，耗时 24 分 22 秒，未命中 lift 缓存或 seed（从头 lift）。IPA sha256 `9665c21cddea…`，baked 哈希与本机一致，`extended-virtual-addressing=true`，包内 5 个文件（34.7 MiB），无游戏资产。
+- **单人场景套件本版未跑完**：13:16 开跑后被并行的 lift 内存补测打断，只跑到 `ingame_menu` 一部分，本机自动化套件算未验证（核心交互已由用户真机确认）。
+- p2-run1 曾出现过一次握手丢 102 包，重跑未复现，疑似与多进程抢 CPU 有关（未验证），再出现时单独立项。
+- 当前本机 runner：`/workspace/ra2-build/bin-777778e/`。
+
+### 保留分支（下个版本起点）
+
+| 分支 | 提交 | 内容 | 状态 |
+| --- | --- | --- | --- |
+| `main` / `wip/integration` | 本次合入 | 当前稳定封版基线 | 已推送 |
+| `wip/hal-stubs` | `9c21ccc` | `GetForegroundWindow`/`GetTopWindow`、命名 mutex、`WaitForMultipleObjects` 复现用例、文档 | 双架构 `lib-test` 16 组通过，实局未验证 |
+| `wip/hal-dialog-r` | `9ff22f6` | 控件类名、滑块默认范围、`GetKeyNameTextA` | `lib-test` 通过，缺游戏内滑块实测与组合框条目 |
+| `wip/aot-present` | `3b0fb4e` | `docs/aot-present-notes.md`（perf 热点、iPad Metal 路径调查、present 合并方案） | 仅文档，无代码改动，未验证 |
+| `wip/aot` | `5d39d07` | 旧分支，含 step2 | 冻结，不合入，仅供参考 |
+
+已清理的已合入/过期分支：`cursor/*`（4 个）、`wip/aot-build`、`wip/aot-fixes`、`wip/aot-lift-perf`、`wip/env`、`wip/hal-ci-xcodegen`、`wip/hal-dialog`、`wip/hal-docs`、`wip/hal-fixes`、`wip/hal-score`、`wip/hal-score-r`、`wip/ios`、`wip/lobby-fixes`、`wip/net`、`wip/qa`、`wip/qa-regress`、`wip/qa-tests`。
+
+### 下个版本待办（按优先级）
+
+1. **完整跑一遍单人场景套件**（在当前 `main` 基线上单独跑，不要和 lift 并行）。
+2. **iPad 左侧 HUD 调整**：用户反馈 RMB 用处不大，建议把 `H`（回基地）放到左侧按钮栏。
+3. **验证并合入 `wip/hal-stubs`（`9c21ccc`）**：跑 1 局单人 + 1 局 0-OOS 后合入。
+4. **缩短 CI `Build RA2AOT.xcframework` 耗时**：目前这一步接近 10 分钟（541 s 左右），同时在下次 CI 验证 `352db46` 的 XcodeGen 预编译包加速。
+5. **合并同帧多次 present + 优化 `frame_is_nonblack`**（续做 `wip/aot-present`）：Linux VSYNC=1 12.6 fps → 0 为 62.5 fps；iPad 走 Metal 不等 vsync，但同样会重复拷贝和全屏扫描（未验证）。
+6. **设置页面下拉列表导致引擎退出**（低优先级）：与 `wip/hal-dialog-r`（`9ff22f6`）的控件修复、组合框条目存储一并处理，补游戏内滑块实测。
+7. **GameSpeed/难度标定**；分析 step2 无收益原因。
+8. **Tailscale 接入**（需用户批准）；**交接完成后在 GitHub 撤销或轮换临时 PAT**。
+
+### 协作与资源规则
+
+- 单局对战约占 2 核，可与轻任务并行；占满全部 CPU 的编译和 lift 单独执行，或限进程加 `nice` 留出至少 2 核。
+- `wip/*` 分支（含 `wip/integration`）可直接推送；不强推；合入 `main` 前须先问用户，且推送到 `main` 的最新提交带 `[skip ci]`。
+- 游戏资产、baked、lifted、二进制、IPA、日志、令牌不进仓库不贴聊天；未验证的结论标明“未验证”。
+
+## 历史进展（2026-12-30 09:30–11:22 UTC+8，`wip/integration` = `e5666c8`）
 
 本轮在 11:22（UTC+8）按用户要求停止，所有对局、回归和编译进程已结束。代码在 `wip/integration`（`e5666c8`），**未合入 main**，不含 step2。iOS full 未出包，**所有结论都没有在 iPad 真机上验证**。
 

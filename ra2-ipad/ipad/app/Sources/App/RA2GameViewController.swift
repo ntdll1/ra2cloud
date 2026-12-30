@@ -4,7 +4,7 @@ import UIKit
 ///  - RA2MetalView (framebuffer presentation)
 ///  - RA2TouchInputView (multi-touch + external keyboard/mouse)
 ///  - Compact HUD overlay for RA2 tactical modes (Force-Attack, Force-Move,
-///    Waypoint, Right-Click, Sell, Repair, Reset Zoom) + bridge status badge.
+///    Home) + bridge status badge + live FPS/CPU/MEM indicator.
 private final class RA2HUDButton: UIButton {
     override var canBecomeFocused: Bool { false }
 }
@@ -13,7 +13,12 @@ final class RA2GameViewController: UIViewController {
     private let metalView = RA2MetalView(frame: .zero, device: nil)
     private let touchView = RA2TouchInputView(frame: .zero)
     private let statusLabel = UILabel()
+    private let perfLabel = UILabel()
     private let hudStack = UIStackView()
+    private var perfTimer: Timer?
+    private var perfLastTime: CFTimeInterval = 0
+    private var perfLastUploads: UInt64 = 0
+    private var perfLastGameFrame: UInt32 = 0
     private var modeButtons: [(mode: ra2_input_mode_t, button: UIButton)] = []
     private let assetPanel = UIView()
     private let assetTextView = UITextView()
@@ -87,10 +92,12 @@ final class RA2GameViewController: UIViewController {
             name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
+        startPerfTimer()
         recheckAssets()
     }
 
     deinit {
+        perfTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -112,6 +119,7 @@ final class RA2GameViewController: UIViewController {
     }
 
     func shutdownForTermination() {
+        stopPerfTimer()
         metalView.isPaused = true
         touchView.releaseAllInputs()
         engineController.stopAll()
@@ -119,6 +127,7 @@ final class RA2GameViewController: UIViewController {
 
     @objc private func appDidBecomeActive() {
         metalView.isPaused = false
+        startPerfTimer()
         metalView.syncViewportBounds()
         ra2_input_set_app_active(true)
         engineController.resumeAudioIfNeeded()
@@ -135,6 +144,7 @@ final class RA2GameViewController: UIViewController {
 
     @objc private func appDidEnterBackground() {
         // iPadOS kills apps that commit Metal command buffers in the background.
+        stopPerfTimer()
         metalView.isPaused = true
         touchView.releaseAllInputs()
         ra2_input_set_app_active(false)
@@ -267,6 +277,16 @@ final class RA2GameViewController: UIViewController {
         statusLabel.text = "  Initializing...  "
         view.addSubview(statusLabel)
 
+        perfLabel.translatesAutoresizingMaskIntoConstraints = false
+        perfLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        perfLabel.textColor = UIColor.white.withAlphaComponent(0.9)
+        perfLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        perfLabel.layer.cornerRadius = 6
+        perfLabel.clipsToBounds = true
+        perfLabel.isUserInteractionEnabled = false
+        perfLabel.text = "  FPS --  CPU --  MEM --  "
+        view.addSubview(perfLabel)
+
         hudStack.translatesAutoresizingMaskIntoConstraints = false
         hudStack.axis = .vertical
         hudStack.spacing = 8
@@ -276,10 +296,7 @@ final class RA2GameViewController: UIViewController {
         let buttons: [(String, Selector, ra2_input_mode_t?)] = [
             ("F-Atk",  #selector(tapForceAttack),    RA2_INPUT_MODE_FORCE_ATTACK),
             ("F-Move", #selector(tapForceMove),      RA2_INPUT_MODE_FORCE_MOVE),
-            ("RMB",    #selector(tapRightClickMode), RA2_INPUT_MODE_RIGHT_CLICK),
-            ("Waypt",  #selector(tapWaypoint),       RA2_INPUT_MODE_WAYPOINT),
-            ("Sell",   #selector(tapSell),           nil),
-            ("Repair", #selector(tapRepair),         nil),
+            ("Home",   #selector(tapHome),           nil),
             ("Bridge", #selector(tapBridgeSettings), nil)
         ]
         for (title, action, mode) in buttons {
@@ -304,10 +321,63 @@ final class RA2GameViewController: UIViewController {
             statusLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             statusLabel.heightAnchor.constraint(equalToConstant: 24),
 
+            perfLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
+            perfLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            perfLabel.heightAnchor.constraint(equalToConstant: 22),
+
             hudStack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             hudStack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             hudStack.widthAnchor.constraint(equalToConstant: 72)
         ])
+    }
+
+    private func startPerfTimer() {
+        guard perfTimer == nil else { return }
+        var d = ra2_shell_diag_t()
+        ra2_shell_diag_snapshot(&d)
+        perfLastTime = CACurrentMediaTime()
+        perfLastUploads = d.metal_uploads
+        perfLastGameFrame = ra2_aot_peek_u32(RA2HostLog.gameFrameVA)
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refreshPerfHUD()
+        }
+        timer.tolerance = 0.2
+        perfTimer = timer
+    }
+
+    private func stopPerfTimer() {
+        perfTimer?.invalidate()
+        perfTimer = nil
+    }
+
+    private func refreshPerfHUD() {
+        let now = CACurrentMediaTime()
+        let dt = now - perfLastTime
+        guard dt > 0.05 else { return }
+        var d = ra2_shell_diag_t()
+        ra2_shell_diag_snapshot(&d)
+        let uploads = d.metal_uploads
+        let renderFPS = uploads >= perfLastUploads ? Double(uploads - perfLastUploads) / dt : 0.0
+        let gf = ra2_aot_peek_u32(RA2HostLog.gameFrameVA)
+        let logicFPS: Double
+        if gf > perfLastGameFrame && perfLastGameFrame > 0 {
+            logicFPS = Double(gf - perfLastGameFrame) / dt
+        } else {
+            logicFPS = 0.0
+        }
+        perfLastTime = now
+        perfLastUploads = uploads
+        perfLastGameFrame = gf
+
+        let fpsStr = logicFPS > 0.5
+            ? String(format: "%.0f(L%.0f)", renderFPS, logicFPS)
+            : String(format: "%.0f", renderFPS)
+        let cpuStr = d.cpu_percent >= 0.0
+            ? String(format: "%.0f%%", d.cpu_percent)
+            : "--"
+        let memBytes = d.phys_footprint > 0 ? d.phys_footprint : d.resident
+        let memMB = memBytes / 1_048_576
+        perfLabel.text = "  FPS \(fpsStr)  CPU \(cpuStr)  MEM \(memMB)M  "
     }
 
     private func toggleInputMode(_ mode: ra2_input_mode_t) {
@@ -332,13 +402,6 @@ final class RA2GameViewController: UIViewController {
 
     @objc private func tapForceAttack()    { toggleInputMode(RA2_INPUT_MODE_FORCE_ATTACK) }
     @objc private func tapForceMove()      { toggleInputMode(RA2_INPUT_MODE_FORCE_MOVE) }
-    @objc private func tapRightClickMode() { toggleInputMode(RA2_INPUT_MODE_RIGHT_CLICK) }
-    @objc private func tapWaypoint()       { toggleInputMode(RA2_INPUT_MODE_WAYPOINT) }
-
-    @objc private func tapSell() {
-        ra2_input_key_event(UInt8(ascii: "L"), true, UInt32(UnicodeScalar("l").value))
-        ra2_input_key_event(UInt8(ascii: "L"), false, 0)
-    }
 
     @objc private func tapBridgeSettings() {
         let settings = RA2BridgeSettingsViewController()
@@ -351,8 +414,8 @@ final class RA2GameViewController: UIViewController {
         present(nav, animated: true)
     }
 
-    @objc private func tapRepair() {
-        ra2_input_key_event(UInt8(ascii: "K"), true, UInt32(UnicodeScalar("k").value))
-        ra2_input_key_event(UInt8(ascii: "K"), false, 0)
+    @objc private func tapHome() {
+        ra2_input_key_event(UInt8(ascii: "H"), true, UInt32(UnicodeScalar("h").value))
+        ra2_input_key_event(UInt8(ascii: "H"), false, 0)
     }
 }

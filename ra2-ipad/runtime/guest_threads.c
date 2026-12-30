@@ -29,6 +29,7 @@
 #define HOST_STACK_BYTES (8u * 1024u * 1024u)
 #define GUEST_STACK_MIN  (1024u * 1024u)
 #define MAX_KOBJS 512
+#define RA2_KOBJ_NAME_MAX 260
 #define MAX_CS 512
 #define MAX_WAIT_HANDLES 64
 #define KOBJ_HANDLE_BASE 0x00050000u
@@ -78,6 +79,15 @@ typedef struct {
     int      recursion;
     int      sem_count;
     int      thread_index;
+    /* Named mutexes. A named mutex may be referenced by several handles
+     * (CreateMutex/OpenMutex each return their own handle). The first slot
+     * is the object; later handles are alias slots whose alias_of is the
+     * object slot + 1 (0 = this slot is the object). The object stays alive
+     * while refs > 0, even after its own handle was closed. */
+    int      alias_of;
+    int      refs;
+    int      handle_closed;
+    char     name[RA2_KOBJ_NAME_MAX];
 } kobj_t;
 
 typedef struct {
@@ -121,10 +131,20 @@ static void host_sleep_ns(uint64_t ns) {
 
 /* ---------------- kernel objects ---------------- */
 
-static kobj_t *kobj_from_handle(uint32_t h) {
+static kobj_t *kobj_slot(uint32_t h) {
     if (h < KOBJ_HANDLE_BASE || h >= KOBJ_HANDLE_BASE + MAX_KOBJS) return NULL;
     kobj_t *k = &g_ko[h - KOBJ_HANDLE_BASE];
     return k->used ? k : NULL;
+}
+
+static kobj_t *kobj_from_handle(uint32_t h) {
+    kobj_t *k = kobj_slot(h);
+    if (!k) return NULL;
+    if (k->alias_of) {
+        kobj_t *o = &g_ko[k->alias_of - 1];
+        return o->used ? o : NULL;
+    }
+    return k->handle_closed ? NULL : k;
 }
 
 static uint32_t kobj_alloc(int type) {
@@ -134,6 +154,7 @@ static uint32_t kobj_alloc(int type) {
             g_ko[i].used = 1;
             g_ko[i].type = type;
             g_ko[i].owner = -1;
+            g_ko[i].refs = 1;
             return KOBJ_HANDLE_BASE + i;
         }
     }
@@ -651,10 +672,70 @@ uint32_t ra2_thread_exit_code(uint32_t h, int *found) {
 }
 
 int ra2_kobj_close(uint32_t h) {
-    kobj_t *k = kobj_from_handle(h);
-    if (!k) return 0;
-    k->used = 0;
+    kobj_t *s = kobj_slot(h);
+    if (!s) return 0;
+    if (s->alias_of) {
+        kobj_t *o = &g_ko[s->alias_of - 1];
+        s->used = 0;
+        if (o->used && --o->refs <= 0) o->used = 0;
+        return 1;
+    }
+    if (s->handle_closed) return 0;
+    if (s->refs > 1) {
+        /* Other handles (aliases) still reference this object. */
+        s->refs--;
+        s->handle_closed = 1;
+        return 1;
+    }
+    s->used = 0;
     return 1;
+}
+
+static kobj_t *kobj_find_named_mutex(const char *name) {
+    if (!name || !name[0]) return NULL;
+    for (uint32_t i = 0; i < MAX_KOBJS; i++) {
+        kobj_t *k = &g_ko[i];
+        if (k->used && !k->alias_of && k->type == KO_MUTEX && k->refs > 0 &&
+            strcmp(k->name, name) == 0)
+            return k;
+    }
+    return NULL;
+}
+
+/* New handle referring to an existing object. */
+static uint32_t kobj_alias(kobj_t *o) {
+    for (uint32_t i = 0; i < MAX_KOBJS; i++) {
+        if (!g_ko[i].used) {
+            memset(&g_ko[i], 0, sizeof(g_ko[i]));
+            g_ko[i].used = 1;
+            g_ko[i].type = o->type;
+            g_ko[i].owner = -1;
+            g_ko[i].alias_of = (int)(o - g_ko) + 1;
+            o->refs++;
+            return KOBJ_HANDLE_BASE + i;
+        }
+    }
+    return 0;
+}
+
+uint32_t ra2_kobj_open_mutex(const char *name) {
+    kobj_t *o = kobj_find_named_mutex(name);
+    return o ? kobj_alias(o) : 0u;
+}
+
+uint32_t ra2_kobj_create_mutex_named(int initial_owner, const char *name, int *existed) {
+    if (existed) *existed = 0;
+    kobj_t *o = kobj_find_named_mutex(name);
+    if (o) {
+        if (existed) *existed = 1;
+        return kobj_alias(o);
+    }
+    uint32_t h = ra2_kobj_create_mutex(initial_owner);
+    if (h && name && name[0]) {
+        kobj_t *k = &g_ko[h - KOBJ_HANDLE_BASE];
+        snprintf(k->name, sizeof(k->name), "%s", name);
+    }
+    return h;
 }
 
 uint32_t ra2_kobj_create_event(int manual_reset, int initial) {
