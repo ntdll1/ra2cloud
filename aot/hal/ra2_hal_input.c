@@ -989,3 +989,33 @@ void ra2_input_set_app_active(bool active) {
     }
     pthread_mutex_unlock(&g_in.lock);
 }
+
+/* ---- Host fallback cursor ------------------------------------------------ */
+
+static _Atomic(ra2_cursor_state_provider_fn) g_cursor_provider = NULL;
+
+void ra2_input_set_cursor_state_provider(ra2_cursor_state_provider_fn fn) {
+    atomic_store_explicit(&g_cursor_provider, fn, memory_order_release);
+}
+
+void ra2_input_get_host_cursor_overlay(ra2_host_cursor_overlay_t *out) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    ra2_cursor_state_provider_fn fn = atomic_load_explicit(&g_cursor_provider, memory_order_acquire);
+    if (!fn) {
+        return;
+    }
+    ra2_cursor_display_state_t st;
+    memset(&st, 0, sizeof(st));
+    if (!fn(&st)) {
+        return;
+    }
+    out->idc    = st.idc;
+    out->game_x = st.game_x;
+    out->game_y = st.game_y;
+    ra2_video_game_to_screen(st.game_x, st.game_y, &out->screen_x, &out->screen_y);
+    out->visible = st.win32_visible &&
+                   ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE;
+}

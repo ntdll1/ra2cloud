@@ -99,6 +99,15 @@ void ra2_video_reset_viewport(void);
  */
 bool ra2_video_screen_to_game(float screen_x, float screen_y, int32_t *out_game_x, int32_t *out_game_y);
 
+/*
+ * Inverse of ra2_video_screen_to_game: view point (logical points) of the
+ * centre of game pixel (game_x, game_y), honouring aspect-fit letterboxing and
+ * zoom/pan. A host cursor drawn with its hotspot at this point sits on the
+ * pixel the game reports through GetCursorPos. May fall outside the view when
+ * zoom/pan moves that pixel off screen.
+ */
+void ra2_video_game_to_screen(int32_t game_x, int32_t game_y, float *out_screen_x, float *out_screen_y);
+
 /* Normalized [0..1] aspect-fit rectangle inside the MTKView for Metal shader uniforms. */
 void ra2_video_get_aspect_fit_norm(float *out_x, float *out_y, float *out_w, float *out_h);
 

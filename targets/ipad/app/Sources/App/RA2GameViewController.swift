@@ -12,6 +12,7 @@ private final class RA2HUDButton: UIButton {
 final class RA2GameViewController: UIViewController {
     private let metalView = RA2MetalView(frame: .zero, device: nil)
     private let touchView = RA2TouchInputView(frame: .zero)
+    private let cursorOverlay = RA2HostCursorOverlayView(frame: .zero)
     private let statusLabel = UILabel()
     private let perfLabel = UILabel()
     private let hudStack = UIStackView()
@@ -253,6 +254,9 @@ final class RA2GameViewController: UIViewController {
         touchView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(metalView)
         view.addSubview(touchView)
+        // Above the game and the (transparent) input view; never hit-tested.
+        cursorOverlay.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(cursorOverlay)
 
         NSLayoutConstraint.activate([
             metalView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -263,7 +267,12 @@ final class RA2GameViewController: UIViewController {
             touchView.topAnchor.constraint(equalTo: view.topAnchor),
             touchView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             touchView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            touchView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            touchView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            cursorOverlay.topAnchor.constraint(equalTo: metalView.topAnchor),
+            cursorOverlay.bottomAnchor.constraint(equalTo: metalView.bottomAnchor),
+            cursorOverlay.leadingAnchor.constraint(equalTo: metalView.leadingAnchor),
+            cursorOverlay.trailingAnchor.constraint(equalTo: metalView.trailingAnchor)
         ])
     }
 
