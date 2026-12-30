@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -102,15 +103,16 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("text/html", hdrs.get("Content-Type", ""))
         html = raw.decode("utf-8")
-        self.assertIn("RA2Cloud 局域网大厅", html)
+        self.assertIn("<title>RA2 LAN Lobby</title>", html)
+        self.assertIn("<h1>RA2 LAN Lobby</h1>", html)
         self.assertIsNone(re.search(r'<script[^>]+src=["\']https?://', html, re.I))
         self.assertIsNone(re.search(r'<link[^>]+href=["\']https?://', html, re.I))
         self.assertIn("border-radius: 0", html)
         self.assertNotIn("gradient(", html.lower())
         self.assertIn('<details id="advDetails">', html)
         for label in (
-            "房间槽位（1 ~ 8）", "地图", "初始部队", "初始金钱", "游戏速度",
-            "超级武器", "升级工具箱", "开始游戏", "ra2ol_win_client.ps1",
+            "Room Slots (1-8)", "Map", "Starting Units", "Starting Credits", "Game Settings",
+            "Superweapons", "Crates", "Start Match", "Clear Queue", "ra2ol_win_client.ps1",
         ):
             self.assertIn(label, html)
 
@@ -124,7 +126,7 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertNotEqual(st["config"]["detected_lan_ip"], "127.0.0.1")
         self.assertIsInstance(st["config"]["detected_lan_ips"], list)
         self.assertIn('id="fTunnelIpSelect"', html)
-        self.assertIn("1 - 默认 (62.5fps)", html)
+        self.assertIn("1 - Default (62.5 fps)", html)
 
     def test_multi_client_online_and_8slot_1p_2p_3p_protocol(self):
         """Online iPad (no target) + Windows (targeted) clients get paired spawn.ini delivered."""
@@ -190,6 +192,7 @@ class MockLobbyWebTest(unittest.TestCase):
                     {"kind": "human", "client_id": "win-PC1-a1b2", "side": 1, "color": 1},
                     {"kind": "human", "client_id": "win-PC1-a1b2", "side": 8, "color": 2},
                 ],
+                "network_mode": "tunnel",
                 "tunnel_ip": "192.168.1.50",
             })
             self.assertEqual(code, 400)
@@ -199,6 +202,7 @@ class MockLobbyWebTest(unittest.TestCase):
                     {"kind": "human", "client_id": "ipad@127.0.0.1", "side": 1, "color": 1},
                     {"kind": "human", "client_id": "win-PC1-a1b2", "side": 8, "color": 2},
                 ],
+                "network_mode": "tunnel",
                 "tunnel_ip": "",
             })
             self.assertEqual(code, 400)
@@ -217,6 +221,7 @@ class MockLobbyWebTest(unittest.TestCase):
                 "game_speed": 2,
                 "superweapons": True,
                 "crates": False,
+                "network_mode": "tunnel",
                 "tunnel_ip": "192.168.1.50",
                 "tunnel_port": uport,
             })
@@ -269,11 +274,12 @@ class MockLobbyWebTest(unittest.TestCase):
             self.assertIn("[Multi1_Alliances]\r\nHouseAllyOne=3", win_ini)
             self.assertIn("[Multi2_Alliances]\r\nHouseAllyOne=2", win_ini)
 
-            # Download endpoint works for each dispatched job
-            code, hdrs, raw = http_req(f"{base}{res2['jobs'][1]['download_url']}")
-            self.assertEqual(code, 200)
-            self.assertIn('filename="spawn.ini"', hdrs.get("Content-Disposition", ""))
-            self.assertEqual(raw.decode("utf-8"), win_ini)
+            # spawn.ini is delivered to clients; there is no separate download endpoint.
+            for job in res2["jobs"]:
+                self.assertNotIn("download_url", job)
+            job_id = res2["jobs"][1]["job_id"]
+            code, _, _ = http_req(f"{base}/api/ui/download/{job_id}/spawn.ini")
+            self.assertEqual(code, 404)
 
             # 3. 1P vs 3 AI (skirmish mode: no [Tunnel], no [Other1])
             code, _, raw = http_req(f"{base}/api/ui/start", "POST", {
@@ -306,6 +312,7 @@ class MockLobbyWebTest(unittest.TestCase):
                     {"kind": "human", "client_id": "p2", "name": "B", "side": 2, "color": 2},
                     {"kind": "human", "client_id": "p3", "name": "C", "side": 8, "color": 3},
                 ],
+                "network_mode": "tunnel",
                 "tunnel_ip": "192.168.1.50",
                 "tunnel_port": uport,
             })
@@ -418,7 +425,7 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertIn("Port=28581\r\n", a.split("[Other1]")[0])
         self.assertTrue(a.endswith("\r\n"))
         tun, _, _, _, _ = mod.build_room_spawn_inis({
-            "slots": base_slots, "tunnel_ip": "192.168.1.190", "tunnel_port": 50000})
+            "slots": base_slots, "network_mode": "tunnel", "tunnel_ip": "192.168.1.190", "tunnel_port": 50000})
         self.assertIn("[Tunnel]\r\nIp=192.168.1.190\r\nPort=50000", tun[0]["spawn_ini"])
         self.assertIn("Ip=0.0.0.0\r\nPort=28582", tun[0]["spawn_ini"])
         bad = [dict(base_slots[0]), dict(base_slots[1], lan_ip="")]
@@ -446,7 +453,11 @@ class MockLobbyWebTest(unittest.TestCase):
                 html = html.decode("utf-8")
                 self.assertIn('id="relayPanel"', html)
                 self.assertIn('id="fNetMode"', html)
-                self.assertLess(html.index('id="relayPanel"'), html.index('<details id="advDetails">'))
+                relay = html.split('<details id="relayDetails">', 1)[1].split("</details>", 1)[0]
+                self.assertIn('id="relayPanel"', relay)
+                self.assertIn('id="fNetMode"', relay)
+                advanced = html.split('<details id="advDetails">', 1)[1].split("</details>", 1)[0]
+                self.assertNotIn('id="relayPanel"', advanced)
                 code, _, raw = http_req(f"{base}/api/ui/state")
                 st = json.loads(raw)
                 self.assertIn("udp_sources", st["health"])
@@ -527,6 +538,685 @@ class MockLobbyWebTest(unittest.TestCase):
                         self.assertNotIn("[Tunnel]", ini, key)
                         self.assertNotIn("3232235966", ini, key)
                         self.assertIn("Ip=127.0.0.1\r\n", ini, key)
+
+
+FRONTEND_TEST_JS = r'''
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makePage(initialClients, storage) {
+  storage = storage || new Map();
+  const elements = {};
+  let state = JSON.parse(JSON.stringify(input.state));
+  const client = (id, online = true) => ({
+    client_id: id, player_id: id, name: id, ip: "192.168.1.20", kind: "windows",
+    online: online, last_seen_ago: online ? 0 : 60
+  });
+  state.clients = initialClients.map(id => client(id));
+  let submitted = null;
+
+  class Element {
+    set id(v) { this._id = v; elements[v] = this; }
+  get id() { return this._id; }
+  constructor(tag) {
+      this.tagName = tag; this.children = []; this.value = ""; this.checked = false;
+      this.textContent = ""; this.disabled = false; this._html = ""; this.attrs = {};
+      this.className = ""; this.style = {}; this.placeholder = "";
+    }
+    appendChild(c) { this.children.push(c); return c; }
+    get options() {
+      const out = [];
+      const walk = e => { for (const c of e.children) { if (c.tagName === "option") out.push(c); else walk(c); } };
+      walk(this); return out;
+    }
+    set innerHTML(v) { this._html = v; this.children = []; }
+    get innerHTML() { return this._html; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
+    getAttribute(k) { return this.attrs[k]; }
+    querySelectorAll() { return this.children.filter(c => c.tagName === "input"); }
+  }
+  const get = id => elements[id] || (elements[id] = new Element("div"));
+  for (const m of input.html.matchAll(/<input\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
+    const id = m[1];
+    const tag = m[0];
+    const value = /\bvalue="([^"]*)"/.exec(tag);
+    get(id).value = value ? value[1] : "";
+    get(id).checked = /\bchecked\b/.test(tag);
+  }
+  const modeSelect = input.html.match(/<select id="fNetMode"[^>]*>([\s\S]*?)<\/select>/)[1];
+  const selectedMode = modeSelect.match(/<option value="([^"]+)" selected>/);
+  get("fNetMode").value = selectedMode ? selectedMode[1] : "";
+
+  const context = {
+    console, Set, Map, Array, Object, String, Number, JSON, Error, parseInt,
+    document: { getElementById: get, createElement: tag => new Element(tag) },
+    sessionStorage: {
+      getItem: k => storage.has(k) ? storage.get(k) : null,
+      setItem: (k, v) => storage.set(k, String(v))
+    },
+    setInterval: () => 0,
+    fetch: async (path, opts) => {
+      if (path === "/api/ui/start") {
+        submitted = JSON.parse(opts.body);
+        return { ok: true, text: async () => JSON.stringify({jobs: [], seed: 1}) };
+      }
+      return { ok: true, text: async () => JSON.stringify(state) };
+    }
+  };
+  vm.createContext(context);
+  const script = input.html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  vm.runInContext(script, context);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  return {
+    get, storage, flush, context,
+    roles: () => Array.from({length: 8}, (_, i) => get("slotRole_" + i).value),
+    set(i, value) { const e = get("slotRole_" + i); e.value = value; e.onchange(); },
+    async poll(ids, offline = []) {
+      state.clients = ids.map(id => client(id)).concat(offline.map(id => client(id, false)));
+      await vm.runInContext("refreshState()", context);
+      await flush();
+    },
+    async start() {
+      await vm.runInContext("startMatch()", context);
+      assert(submitted, "startMatch did not submit: " + get("startMsg").textContent);
+      return submitted;
+    },
+    run(code) { return vm.runInContext(code, context); }
+  };
+}
+
+(async () => {
+  // Initial load: all already-online players are filled, skipping default AI slots.
+  const initial = makePage(["A", "B", "A"]);
+  await initial.flush();
+  assert.deepStrictEqual(initial.roles(), [
+    "client:A", "client:B", "empty", "empty", "empty", "empty", "empty", "ai:2"
+  ]);
+  assert.strictEqual(initial.get("fShortGame").checked, true);
+  const defaults = await initial.start();
+  assert.strictEqual(defaults.settings.ShortGame, true);
+  assert.deepStrictEqual(defaults.slots[defaults.slots.length - 1], {
+    slot: 8, side: 7, color: 7, pos: "", team: 0, kind: "ai", difficulty: 2
+  });
+
+  // With nobody online, slots 1-7 are empty and only slot 8 contains an Easy AI.
+  const p = makePage([]);
+  await p.flush();
+  assert.deepStrictEqual(p.roles().slice(0, 7), Array(7).fill("empty"));
+  assert.strictEqual(p.roles()[7], "ai:2");
+  assert.strictEqual(JSON.stringify(p.run("collectSlots()").map(s => [s.slot, s.kind, s.difficulty])),
+                     JSON.stringify([[8, "ai", 2]]));
+  await p.poll([]);
+  assert.deepStrictEqual(p.roles().slice(0, 7), Array(7).fill("empty"));
+  assert.strictEqual(p.roles()[7], "ai:2");
+
+  const pair = makePage([]);
+  await pair.flush();
+  await pair.poll(["First", "Second"]);
+  assert.deepStrictEqual(pair.roles(), [
+    "client:First", "client:Second", "empty", "empty", "empty", "empty", "empty", "ai:2"
+  ]);
+
+  await p.poll(["A"]);
+  assert.strictEqual(p.roles()[0], "client:A");
+
+  // Manually reserved empty slot and manually configured AI slot must not be overwritten.
+  p.set(1, "empty");
+  p.set(2, "empty");
+  p.set(3, "ai:0");
+  await p.poll(["A", "B"], ["Offline"]);
+  assert.deepStrictEqual(p.roles(), [
+    "client:A", "empty", "empty", "ai:0", "client:B", "empty", "empty", "ai:2"
+  ]);
+
+  // Removing A dismisses it for the session, including after offline/online transitions.
+  p.set(0, "empty");
+  await p.poll(["A", "B"]);
+  await p.poll(["B"], ["A"]);
+  await p.poll(["A", "B", "C"]);
+  assert(!p.roles().includes("client:A"));
+  assert.strictEqual(p.roles()[0], "empty");
+  assert.strictEqual(p.roles()[5], "client:C");
+
+  // Replacing B also dismisses B.
+  p.set(4, "ai:1");
+  await p.poll(["A", "B", "C"]);
+  assert(!p.roles().includes("client:B"));
+
+  // Manual placement is respected and never duplicated.
+  p.set(6, "client:D");
+  p.set(3, "client:E");
+  await p.poll(["A", "B", "C", "D", "E"]);
+  for (const id of ["C", "D", "E"]) {
+    assert.strictEqual(p.roles().filter(r => r === "client:" + id).length, 1);
+  }
+
+  // Changing a player's attributes protects that slot without dismissing the player.
+  p.get("slotSide_5").value = "8";
+  p.get("slotSide_5").onchange();
+  await p.poll(["A", "C", "D", "E"]);
+  assert.strictEqual(p.roles()[5], "client:C");
+  assert.strictEqual(p.get("slotSide_5").value, "8");
+
+  // User can clear slot 8; polling must not restore the default AI.
+  p.set(7, "empty");
+  p.set(7, "ai:0");
+  p.set(7, "empty");
+  await p.poll(["A", "C", "D", "E", "F"]);
+  assert.strictEqual(p.roles()[7], "empty");
+  p.run("initDefaultSlot8()");
+  assert.strictEqual(p.roles()[7], "empty");
+
+  // Dismissals survive a reload in the same browser session.
+  const reloaded = makePage(["A", "B", "C"], p.storage);
+  await reloaded.flush();
+  assert.deepStrictEqual(reloaded.roles(), [
+    "client:C", "empty", "empty", "empty", "empty", "empty", "empty", "ai:2"
+  ]);
+
+  // A player can still be added back manually after dismissal.
+  reloaded.set(3, "client:A");
+  await reloaded.poll(["A", "B", "C"]);
+  assert.strictEqual(reloaded.roles().filter(r => r === "client:A").length, 1);
+
+  // When the room is full, pending players are added once a later slot is available.
+  const full = makePage(["1", "2", "3", "4", "5", "6", "7", "8"]);
+  await full.flush();
+  assert.deepStrictEqual(full.roles().slice(0, 7), ["1", "2", "3", "4", "5", "6", "7"].map(id => "client:" + id));
+  assert.strictEqual(full.roles().filter(r => r.startsWith("client:")).length, 7);
+  assert.strictEqual(full.roles()[7], "ai:2");
+
+  const boxes = initial.run("MATCH_RULES");
+  for (const [, id] of boxes) initial.get(id).checked = !initial.get(id).checked;
+  initial.get("fSw").checked = false;
+  initial.get("fCrates").checked = false;
+  const toggled = await initial.start();
+
+  // Rendered English labels and dynamic status values.
+  const english = makePage(["Alice"]);
+  await english.flush();
+  const roleLabels = english.get("slotRole_0").options.map(o => o.textContent);
+  for (const label of ["Easy AI", "Normal AI", "Hard AI"]) assert(roleLabels.includes(label), label);
+  if (english.get("clientTable").children.length) {
+    assert(english.get("clientTable").children[0].innerHTML.includes("<td>Windows</td>"));
+    assert(english.get("clientTable").children[0].innerHTML.includes("Online"));
+  } else {
+    assert.fail("Expected a client row");
+  }
+  const rendered = JSON.parse(JSON.stringify(input.state));
+  rendered.clients = [{client_id: "offline", player_id: "P1", name: "Bob", ip: "192.168.1.20",
+                        kind: "ipad", online: false, last_seen_ago: 5}];
+  rendered.results = {
+    a: {rc: 0, stats_len: 12, ok: true},
+    b: {rc: 1, stats_len: 0, ok: false, reason: "missing_or_empty_stats"}
+  };
+  english.context.__state = rendered;
+  english.run("renderState(__state)");
+  assert(english.get("clientTable").children[0].innerHTML.includes("Offline for 5 s"));
+  assert(english.get("clientTable").children[0].innerHTML.includes("<td>iPad</td>"));
+  const done = english.get("doneTable").children.map(c => c.innerHTML).join("");
+  assert(done.includes("Success"));
+  assert(done.includes("Failed: missing or empty stats"));
+
+  process.stdout.write(JSON.stringify({
+    defaults, toggled,
+    game_dir: initial.get("cfgGameDir").value,
+    fixture_dir: initial.get("cfgFixtureDir").value,
+    fixture_placeholder: initial.get("cfgFixtureDir").placeholder
+  }));
+})().catch(e => { console.error(e.stack || e); process.exit(1); });
+'''
+
+ROOM_RULE_FIXTURE = {
+    # key: (frontend id, default value, toggled value)
+    "ShortGame": ("fShortGame", b"True", b"False"),
+    "MCVRedeploy": ("fMCVRedeploy", b"True", b"False"),
+    "BuildOffAlly": ("fBuildOffAlly", b"True", b"False"),
+    "MultiEngineer": ("fMultiEngineer", b"False", b"True"),
+    "BridgeDestroy": ("fBridgeDestroy", b"True", b"False"),
+    "AlliesAllowed": ("fAlliesAllowed", b"True", b"False"),
+    "FogOfWar": ("fFogOfWar", b"No", b"Yes"),
+    "Ra2Mode": ("fRa2Mode", b"False", b"True"),
+    "Bases": ("fBases", b"Yes", b"No"),
+    "AttackNeutralUnits": ("fAttackNeutralUnits", b"Yes", b"No"),
+    "DisableChat": ("fDisableChat", b"False", b"True"),
+}
+
+
+class MockLobbyPolishTest(unittest.TestCase):
+    _kill = staticmethod(MockLobbyWebTest._kill)
+
+    def setUp(self):
+        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_obj.cleanup)
+        self.tmp = self.tmp_obj.name
+
+    def start_server(self, extra=()):
+        port = free_port()
+        env = dict(os.environ)
+        env.pop("RA2_GAME_DIR", None)
+        env.pop("RA2_MAP", None)
+        proc = subprocess.Popen(
+            [sys.executable, HARNESS, "--host", "127.0.0.1",
+             "--http-port", str(port), "--udp-port", "0", *extra],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=self.tmp,
+        )
+        self.addCleanup(self._kill, proc)
+        base = f"http://127.0.0.1:{port}"
+        wait_health(base, proc)
+        return base
+
+    def request_json(self, base, path, body=None, expected=200):
+        code, _, raw = http_req(base + path, "POST" if body is not None else "GET", body)
+        self.assertEqual(code, expected, raw)
+        return json.loads(raw)
+
+    def module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mlh_polish", HARNESS)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def make_game(self):
+        game = os.path.join(self.tmp, "maps")
+        os.makedirs(game, exist_ok=True)
+        for name, data in (
+            ("alpha.map", b"ALPHA-MAP-DATA" * 8),
+            ("mp.dat", b"DEFAULT-MAP-DATA" * 8),
+            ("spawner.xdp", b"FAKE-SPAWNER" * 8),
+        ):
+            with open(os.path.join(game, name), "wb") as f:
+                f.write(data)
+        return game
+
+    def assert_rules(self, raw, toggled=False):
+        settings = raw.split(b"\r\n\r\n", 1)[0]
+        lines = settings.split(b"\r\n")
+        for key, (_, default, changed) in ROOM_RULE_FIXTURE.items():
+            expected = key.encode() + b"=" + (changed if toggled else default)
+            matching = [line for line in lines if line.split(b"=", 1)[0].lower() == key.encode().lower()]
+            self.assertEqual(matching, [expected])
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+
+    def test_match_settings_defaults_and_toggles_in_delivered_bytes(self):
+        game = self.make_game()
+        base = self.start_server(["--game-dir", game])
+        targets = ["ipad-test", "win-test"]
+
+        def launch_round(extra):
+            body = {
+                "map_name": os.path.join(game, "alpha.map"),
+                "slots": [
+                    {"kind": "human", "client_id": targets[0], "name": "One"},
+                    {"kind": "human", "client_id": targets[1], "name": "Two"},
+                    {"kind": "ai", "difficulty": 2},
+                ],
+                "network_mode": "tunnel",
+                "tunnel_ip": "192.168.1.50",
+            }
+            body.update(extra)
+            result = self.request_json(base, "/api/ui/start", body)
+            delivered = []
+            for target in targets:
+                job = self.request_json(
+                    base, "/api/launch?timeout=1&target=" + urllib.parse.quote(target))
+                delivered.append(base64.b64decode(job["files"]["spawn.ini"]))
+            return result, delivered
+
+        result, delivered = launch_round({})
+        for raw in delivered:
+            self.assert_rules(raw)
+            self.assertIn(b"Superweapons=True\r\n", raw)
+            self.assertIn(b"Crates=True\r\n", raw)
+
+        toggles = {key: changed in (b"True", b"Yes")
+                   for key, (_, _, changed) in ROOM_RULE_FIXTURE.items()}
+        _, delivered = launch_round({"settings": toggles, "superweapons": False, "crates": False})
+        for raw in delivered:
+            self.assert_rules(raw, toggled=True)
+            self.assertIn(b"Superweapons=False\r\n", raw)
+            self.assertIn(b"Crates=False\r\n", raw)
+
+        # Toggling one option must leave every other option at its default.
+        for key, (_, _, changed) in ROOM_RULE_FIXTURE.items():
+            res = self.request_json(base, "/api/ui/start", {
+                "map_name": os.path.join(game, "alpha.map"),
+                "slots": [{"kind": "human", "client_id": "__default__"}, {"kind": "ai", "difficulty": 2}],
+                "settings": {key: changed in (b"True", b"Yes")},
+            })
+            raw = res["jobs"][0]["spawn_ini"].encode("utf-8")
+            for other, (_, default, other_changed) in ROOM_RULE_FIXTURE.items():
+                value = other_changed if other == key else default
+                self.assertIn(b"\r\n" + other.encode() + b"=" + value + b"\r\n", raw)
+
+        for bad in ([], {"UnknownRule": True}, {"ShortGame": "False"}):
+            self.request_json(base, "/api/ui/start", {
+                "map_name": os.path.join(game, "alpha.map"),
+                "slots": [{"kind": "human", "client_id": "__default__"}, {"kind": "ai", "difficulty": 2}],
+                "settings": bad,
+            }, expected=400)
+
+        # Remaining defaults match the sample; the lobby now enables Short Game by default.
+        with open(os.path.join(FIXTURE_DIR, "spawn_2p_sample.ini"), "rb") as f:
+            sample = f.read()
+        self.assertIn(b"ShortGame=False", sample)
+        self.assert_rules(sample.replace(b"ShortGame=False", b"ShortGame=True"))
+
+    def test_frontend_autofill_defaults_and_session_dismissals(self):
+        base = self.start_server()
+        code, _, raw = http_req(base + "/")
+        self.assertEqual(code, 200)
+        html = raw.decode("utf-8")
+        for key, (fid, default, _) in ROOM_RULE_FIXTURE.items():
+            m = re.search(r'<input id="' + re.escape(fid) + r'" type="checkbox"( checked)?>', html)
+            self.assertIsNotNone(m, key)
+            self.assertEqual(bool(m.group(1)), default in (b"True", b"Yes"), key)
+        for token in (
+            "function autoFillOnlinePlayers(clients)",
+            "autoFillOnlinePlayers(latestClients);",
+            "manuallyEditedSlots[i] = true",
+            "dismissedClients.add(cid)",
+            "dismissedClients.has(cid)",
+            "placed.has(cid)",
+            "sessionStorage.setItem(DISMISSED_STORAGE_KEY",
+            "function initDefaultSlot8()",
+            'role.value = "ai:2"',
+        ):
+            self.assertIn(token, html)
+        self.assertIn("border-radius: 0", html)
+        self.assertNotIn("gradient(", html.lower())
+
+        node = shutil.which("node") or shutil.which("nodejs")
+        if not node:
+            self.skipTest("Node.js is unavailable for executing the frontend behavior test")
+        state = self.request_json(base, "/api/ui/state")
+        run = subprocess.run(
+            [node, "-e", FRONTEND_TEST_JS],
+            input=json.dumps({"html": html, "state": state}).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", "replace"))
+        out = json.loads(run.stdout)
+        self.assertEqual(out["game_dir"], "")
+        self.assertEqual(out["fixture_dir"], "")
+        self.assertIn("Use bundled presets automatically", out["fixture_placeholder"])
+
+        # Feed the actual frontend payloads through the backend generator.
+        mod = self.module()
+        for name, toggled in (("defaults", False), ("toggled", True)):
+            payload = dict(out[name])
+            self.assertEqual(payload["network_mode"], "direct")
+            payload["tunnel_ip"] = "192.168.1.50"
+            for i, slot in enumerate(payload["slots"]):
+                if slot["kind"] == "human":
+                    slot["lan_ip"] = f"192.168.1.{60 + i}"
+            entries, _, _, _, _ = mod.build_room_spawn_inis(payload)
+            for entry in entries:
+                raw_ini = entry["spawn_ini"].encode("utf-8")
+                self.assert_rules(raw_ini, toggled=toggled)
+                value = b"False" if toggled else b"True"
+                self.assertIn(b"Superweapons=" + value + b"\r\n", raw_ini)
+                self.assertIn(b"Crates=" + value + b"\r\n", raw_ini)
+
+    def test_spawn_download_removed(self):
+        game = self.make_game()
+        base = self.start_server(["--game-dir", game])
+        _, _, raw = http_req(base + "/")
+        html = raw.decode("utf-8")
+        for token in ("dlList", "download_url", "/api/ui/download", "a.download", "Download"):
+            self.assertNotIn(token, html)
+
+        res = self.request_json(base, "/api/ui/start", {
+            "slots": [{"kind": "human", "client_id": "__default__"}, {"kind": "ai", "difficulty": 2}],
+        })
+        job = res["jobs"][0]
+        self.assertNotIn("download_url", job)
+        self.assertIn("[Settings]", job["spawn_ini"])
+        code, _, _ = http_req(f"{base}/api/ui/download/{job['job_id']}/spawn.ini")
+        self.assertEqual(code, 404)
+
+        legacy = self.request_json(base, "/api/ui/start", {"mode": "2p", "tunnel_ip": "192.168.1.50"})
+        self.assertNotIn("win_download_url", legacy)
+        self.assertIn("win_spawn_ini", legacy)
+
+    def test_default_directories_and_optional_scanning(self):
+        base = self.start_server()
+        state = self.request_json(base, "/api/ui/state")
+        cfg = state["config"]
+        self.assertEqual(cfg["game_dir"], "")
+        self.assertFalse(cfg["game_dir_exists"])
+        self.assertEqual(cfg["fixture_dir"], FIXTURE_DIR)
+        self.assertTrue(cfg["fixture_dir_exists"])
+        self.assertEqual(cfg["bundled_fixture_dir"], FIXTURE_DIR)
+        self.assertIn(os.path.join(FIXTURE_DIR, "spawn_2p_sample.ini"),
+                      [p["path"] for p in state["presets"]])
+        self.assertFalse([m for m in state["maps"] if m["label"].startswith("[game]")])
+
+        _, _, raw = http_req(base + "/")
+        html = raw.decode("utf-8")
+        self.assertNotIn("/workspace/HTRA2Game", html)
+        self.assertIn("Additional Map Directory (optional", html)
+        self.assertIn("Preset Directory (optional", html)
+        with open(HARNESS, "r", encoding="utf-8") as f:
+            self.assertNotIn("/workspace/HTRA2Game", f.read())
+
+        missing = os.path.join(self.tmp, "missing")
+        missing_state = self.start_server(["--game-dir", missing])
+        st = self.request_json(missing_state, "/api/ui/state")
+        self.assertFalse(st["config"]["game_dir_exists"])
+        self.assertFalse([m for m in st["maps"] if m["label"].startswith("[game]")])
+
+        game = self.make_game()
+        self.request_json(base, "/api/ui/config", {"game_dir": game})
+        st = self.request_json(base, "/api/ui/state")
+        self.assertTrue(st["config"]["game_dir_exists"])
+        self.assertIn(os.path.join(game, "alpha.map"), [m["path"] for m in st["maps"]])
+
+        custom = os.path.join(self.tmp, "custom-presets")
+        os.makedirs(custom)
+        shutil.copyfile(os.path.join(FIXTURE_DIR, "spawn_2p_sample.ini"),
+                        os.path.join(custom, "custom.ini"))
+        self.request_json(base, "/api/ui/config", {"fixture_dir": custom})
+        self.assertEqual(self.request_json(base, "/api/ui/state")["config"]["fixture_dir"], custom)
+        self.request_json(base, "/api/ui/config", {"game_dir": "", "fixture_dir": ""})
+        st = self.request_json(base, "/api/ui/state")
+        self.assertEqual(st["config"]["game_dir"], "")
+        self.assertEqual(st["config"]["fixture_dir"], FIXTURE_DIR)
+        self.assertFalse([m for m in st["maps"] if m["label"].startswith("[game]")])
+
+
+
+    def test_slim_player_facing_ui_and_default_direct(self):
+        from html.parser import HTMLParser
+
+        game = self.make_game()
+        base = self.start_server(["--game-dir", game, "--udp-host", "127.0.0.1"])
+        code, _, raw = http_req(base + "/")
+        self.assertEqual(code, 200)
+        html = raw.decode("utf-8")
+
+        self.assertIn("<title>RA2 LAN Lobby</title>", html)
+        self.assertIn("<h1>RA2 LAN Lobby</h1>", html)
+        self.assertIsNone(re.search(r"mock", html, re.I))
+        self.assertNotIn("unmodified iPad client", html)
+        self.assertIn("How to Join", html)
+
+        # The Web status bar has no leading whitespace before its status text.
+        bar = re.search(r'<div class="bar">([\s\S]*?)<div class="layout">', html).group(1)
+        self.assertIsNone(re.search(r'(?:>|\n)[^\S\n]+Polling', bar))
+        self.assertIsNone(re.search(r'(?:&nbsp;|\s)+Polling', html))
+        self.assertIn("<span>Online players:", bar)
+
+        # "Polling Bridge" itself is displayed by the iPad client's top-left status label.
+        swift = os.path.join(HERE, "..", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
+        with open(swift, "r", encoding="utf-8") as f:
+            swift_text = f.read()
+        self.assertIn("self?.statusLabel.text = text.trimmingCharacters(in: .whitespacesAndNewlines)", swift_text)
+        self.assertIn('statusLabel.text = "Initializing..."', swift_text)
+        self.assertIsNone(re.search(r'statusLabel\.text\s*=\s*"\s+', swift_text))
+
+        class Scan(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack = []
+                self.elements = []
+                self.outside_text = []
+
+            def handle_starttag(self, tag, attrs):
+                d = dict(attrs)
+                inside = any(t == "details" and a.get("id") == "advDetails" for t, a in self.stack)
+                self.elements.append((tag, d, inside))
+                if tag not in ("meta", "input", "br", "link", "img", "hr"):
+                    self.stack.append((tag, d))
+
+            def handle_endtag(self, tag):
+                if self.stack and self.stack[-1][0] == tag:
+                    self.stack.pop()
+
+            def handle_data(self, data):
+                inside = any(t == "details" and a.get("id") in ("advDetails", "relayDetails") for t, a in self.stack)
+                hidden = any(t in ("script", "style") for t, _ in self.stack)
+                if not inside and not hidden:
+                    self.outside_text.append(data)
+
+        scan = Scan()
+        scan.feed(html)
+        details = [d for t, d, _ in scan.elements if t == "details" and d.get("id") == "advDetails"]
+        self.assertEqual(len(details), 1)
+        self.assertNotIn("open", details[0])
+        for eid in ("clientTable", "cfgGameDir", "cfgFixtureDir", "cfgToken", "doneTable"):
+            found = [(d, inside) for _, d, inside in scan.elements if d.get("id") == eid]
+            self.assertEqual(len(found), 1, eid)
+            self.assertTrue(found[0][1], eid)
+        self.assertNotIn('id="fTunnelPort"', html)
+        self.assertNotIn('id="stUdp"', html)
+        self.assertIn('<option value="direct" selected>', html)
+        outside = "".join(scan.outside_text)
+        for text in ("Network Mode", "Detected LAN IP", "Save UDP Relay Settings", "UDP Relay Listening Address"):
+            self.assertNotIn(text, outside)
+
+        for text in ("Manual raw spawn.ini", 'id="rawIni"', 'id="rawTarget"',
+                     'id="presetSelect"', "enqueueRaw", "loadPreset"):
+            self.assertNotIn(text, html)
+
+        # The automated enqueue endpoint remains available.
+        ini = "[Settings]\r\nName=Auto\r\n"
+        queued = self.request_json(base, "/api/enqueue", {"spawn_ini": ini, "target": "auto-player"})
+        self.assertTrue(queued["ok"])
+        self.assertRegex(queued["job_id"], r"^match-[0-9a-f]{10}$")
+        delivered = self.request_json(base, "/api/launch?timeout=1&target=auto-player")
+        self.assertEqual(delivered["job_id"], queued["job_id"])
+        self.assertEqual(base64.b64decode(delivered["files"]["spawn.ini"]).decode("utf-8"), ini)
+
+        # Register two players, whose source IPs are used by the default direct mode.
+        for target in ("direct-a", "direct-b"):
+            code, _, _ = http_req(base + f"/api/launch?timeout=0.1&target={target}")
+            self.assertEqual(code, 204)
+        slots = [
+            {"kind": "human", "client_id": "direct-a", "name": "A"},
+            {"kind": "human", "client_id": "direct-b", "name": "B"},
+        ]
+        default = self.request_json(base, "/api/ui/start", {"slots": slots})
+        self.assertEqual(len(default["jobs"]), 2)
+        for job in default["jobs"]:
+            self.assertTrue(job["job_id"].startswith("match-"))
+            self.assertNotIn("[Tunnel]", job["spawn_ini"])
+            self.assertIn("Ip=127.0.0.1\r\n", job["spawn_ini"].split("[Other1]", 1)[1])
+        self.assertEqual(self.request_json(base, "/api/ui/state")["last_match"]["network_mode"], "direct")
+
+        tunnel = self.request_json(base, "/api/ui/start", {
+            "slots": slots, "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.190", "tunnel_port": 50000,
+        })
+        for job in tunnel["jobs"]:
+            self.assertIn("[Tunnel]\r\n", job["spawn_ini"])
+        self.assertEqual(self.request_json(base, "/api/ui/state")["last_match"]["network_mode"], "tunnel")
+
+    def test_short_game_enabled_by_default_and_can_be_disabled(self):
+        mod = self.module()
+        slots = [{"kind": "human", "client_id": "__default__"}, {"kind": "ai", "difficulty": 2}]
+        for extra, expected in (
+            ({}, "ShortGame=True"),
+            ({"settings": {}}, "ShortGame=True"),
+            ({"settings": None}, "ShortGame=True"),
+            ({"settings": {"ShortGame": True}}, "ShortGame=True"),
+            ({"settings": {"ShortGame": False}}, "ShortGame=False"),
+        ):
+            entries, _, _, _, _ = mod.build_room_spawn_inis(dict({"slots": slots}, **extra))
+            self.assertIn("\r\n" + expected + "\r\n", entries[0]["spawn_ini"])
+        self.assertIn('<label><input id="fShortGame" type="checkbox" checked> Short Game</label>',
+                      mod.WEB_UI_HTML)
+
+    def test_relay_and_advanced_settings_are_separate_collapsed_groups(self):
+        from html.parser import HTMLParser
+
+        html = self.module().WEB_UI_HTML
+        parents = {}
+        stack = []
+        details = []
+
+        class Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                d = dict(attrs)
+                group = [a.get("id") for t, a in stack if t == "details"]
+                if tag == "details":
+                    sibling = [a.get("id") or a.get("class") for a in [x[1] for x in stack]]
+                    details.append((d.get("id"), d, group, sibling))
+                key = d.get("id") or d.get("onclick")
+                if key:
+                    parents[key] = group
+                if tag not in ("meta", "input", "br", "link", "img", "hr"):
+                    stack.append((tag, d))
+
+            def handle_endtag(self, tag):
+                if stack and stack[-1][0] == tag:
+                    stack.pop()
+
+        Parser().feed(html)
+        self.assertEqual([d[0] for d in details], ["relayDetails", "advDetails"])
+        for _, attrs, nested, ancestors in details:
+            self.assertNotIn("open", attrs)
+            self.assertEqual(nested, [])
+        self.assertEqual(details[0][3], details[1][3])
+        self.assertRegex(html, r'<details id="relayDetails">\s*<summary>UDP Tunnel Relay</summary>')
+        self.assertRegex(html, r'<details id="advDetails">\s*<summary>Advanced Settings</summary>')
+        for key in ("networkSettings", "fNetMode", "fTunnelIpSelect", "fTunnelIp",
+                    "cfgUdpHost", "cfgUdpPort", "directIpRows", "relayPanel",
+                    "relaySaveActions", "saveRelayConfig()"):
+            self.assertEqual(parents.get(key), ["relayDetails"], key)
+        for key in ("clientTable", "cfgGameDir", "cfgFixtureDir", "cfgToken", "doneTable"):
+            self.assertEqual(parents.get(key), ["advDetails"], key)
+        self.assertRegex(html, r"\.relay-save-actions\s*\{[^}]*margin:\s*4px 0 12px;")
+        self.assertRegex(html, r"#networkSettings #relayPanel\s*\{[^}]*margin-top:\s*12px;")
+        between = html.split('id="relaySaveActions"', 1)[1].split('id="relayPanel"', 1)[0]
+        self.assertIn("Save UDP Relay Settings", between)
+
+    def test_lobby_files_and_ui_are_english_only(self):
+        cjk = re.compile("[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
+        swift = os.path.join(HERE, "..", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
+        for path in (HARNESS, WIN_PS1, os.path.abspath(__file__), swift):
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+            hits = [n for n, line in enumerate(text.splitlines(), 1) if cjk.search(line)]
+            self.assertEqual(hits, [], os.path.basename(path))
+
+        base = self.start_server()
+        code, _, raw = http_req(base + "/")
+        self.assertEqual(code, 200)
+        html = raw.decode("utf-8")
+        self.assertIsNone(cjk.search(html))
+        self.assertIn('<html lang="en">', html)
+        for label in ("RA2 LAN Lobby", "Room Slots (1-8)", "Game Settings", "Game Rules",
+                      "UDP Tunnel Relay", "Advanced Settings", "Start Match", "Clear Queue",
+                      "Easy AI", "Normal AI", "Hard AI", "Short Game"):
+            self.assertIn(label, html)
+        error = self.request_json(base, "/api/ui/start", {
+            "slots": [{"kind": "ai", "difficulty": 2}],
+        }, expected=400)
+        self.assertEqual(error["detail"], "At least 1 human player is required")
 
 
 if __name__ == "__main__":
