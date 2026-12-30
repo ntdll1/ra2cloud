@@ -122,6 +122,9 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertTrue(st["config"]["udp_running"])
         self.assertFalse(st["config"]["has_token"])
         self.assertNotEqual(st["config"]["detected_lan_ip"], "127.0.0.1")
+        self.assertIsInstance(st["config"]["detected_lan_ips"], list)
+        self.assertIn('id="fTunnelIpSelect"', html)
+        self.assertIn("1 - 默认 (62.5fps)", html)
 
     def test_multi_client_online_and_8slot_1p_2p_3p_protocol(self):
         """Online iPad (no target) + Windows (targeted) clients get paired spawn.ini delivered."""
@@ -132,9 +135,9 @@ class MockLobbyWebTest(unittest.TestCase):
             os.makedirs(fake_game)
             map_a = os.path.join(fake_game, "alpha.map")
             with open(map_a, "wb") as f:
-                f.write(b"ALPHA-MAP-DATA")
+                f.write(b"ALPHA-MAP-DATA" * 8)
             with open(os.path.join(fake_game, "spawner.xdp"), "wb") as f:
-                f.write(b"FAKE-SPAWNER")
+                f.write(b"FAKE-SPAWNER" * 8)
 
             proc = self._spawn([
                 "--host", "127.0.0.1",
@@ -176,7 +179,12 @@ class MockLobbyWebTest(unittest.TestCase):
             # Sequential player_ids assigned (P1, P2)
             self.assertEqual({c["player_id"] for c in online_ids.values()}, {"P1", "P2"})
 
-            # Validation errors: duplicate client, missing tunnel_ip for 2P
+            # Validation errors: 1P + 0 AI (<2 total), duplicate client, missing tunnel_ip
+            code, _, _ = http_req(f"{base}/api/ui/start", "POST", {
+                "map_name": map_a,
+                "slots": [{"kind": "human", "client_id": "win-PC1-a1b2", "side": 1, "color": 1}],
+            })
+            self.assertEqual(code, 400)
             code, _, _ = http_req(f"{base}/api/ui/start", "POST", {
                 "slots": [
                     {"kind": "human", "client_id": "win-PC1-a1b2", "side": 1, "color": 1},
@@ -225,8 +233,8 @@ class MockLobbyWebTest(unittest.TestCase):
 
             ipad_job = json.loads(results["ipad"][2])
             win_job = json.loads(results["win"][2])
-            self.assertEqual(base64.b64decode(ipad_job["files"]["mp.dat"]), b"ALPHA-MAP-DATA")
-            self.assertEqual(base64.b64decode(win_job["files"]["mp.dat"]), b"ALPHA-MAP-DATA")
+            self.assertEqual(base64.b64decode(ipad_job["files"]["mp.dat"]), b"ALPHA-MAP-DATA" * 8)
+            self.assertEqual(base64.b64decode(win_job["files"]["mp.dat"]), b"ALPHA-MAP-DATA" * 8)
             ipad_ini = base64.b64decode(ipad_job["files"]["spawn.ini"]).decode("utf-8")
             win_ini = base64.b64decode(win_job["files"]["spawn.ini"]).decode("utf-8")
 
@@ -305,7 +313,23 @@ class MockLobbyWebTest(unittest.TestCase):
             for j in res3["jobs"]:
                 self.assertIn("PlayerCount=3\r\n", j["spawn_ini"])
                 self.assertIn("[Other1]", j["spawn_ini"])
+                self.assertIn("GameSpeed=1\r\n", j["spawn_ini"])
                 self.assertIn("[Other2]", j["spawn_ini"])
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("mlh_unit", HARNESS)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _, s_lan, _ = mod._score_lan_candidate("192.168.1.50", "en0")
+            _, s_vpn, _ = mod._score_lan_candidate("100.64.0.10", "utun3")
+            _, s_fake, _ = mod._score_lan_candidate("198.18.0.1", "utun4")
+            self.assertFalse(mod._score_lan_candidate("127.0.0.1", "lo")[0])
+            self.assertFalse(mod._score_lan_candidate("169.254.10.2", "en0")[0])
+            self.assertGreater(s_lan, s_vpn)
+            self.assertGreater(s_vpn, s_fake)
+            relay = mod.UDPTunnelRelay.__new__(mod.UDPTunnelRelay)
+            relay.clients = {28581: ("192.168.1.42", 54321)}
+            relay.stale_mappings_cleared = 0
+            self.assertEqual(relay._drop_stale_target(28581), ("192.168.1.42", 54321))
 
     def test_ui_config_presets_auth_and_ps1_script(self):
         """Server config, preset safety, auth, and Windows PowerShell client static checks."""
@@ -329,9 +353,9 @@ class MockLobbyWebTest(unittest.TestCase):
             fake_game = os.path.join(tmp, "game")
             os.makedirs(fake_game)
             with open(os.path.join(fake_game, "mp.dat"), "wb") as f:
-                f.write(b"FAKE-MAP")
+                f.write(b"FAKE-MAP" * 10)
             with open(os.path.join(fake_game, "spawner.xdp"), "wb") as f:
-                f.write(b"FAKE-SPAWNER")
+                f.write(b"FAKE-SPAWNER" * 8)
 
             proc = self._spawn([
                 "--host", "127.0.0.1",

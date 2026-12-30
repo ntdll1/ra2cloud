@@ -24,6 +24,7 @@ Also runs a local CnCNet/RA2OL UDP tunnel relay on UDP <udp_host>:<udp_port>.
 import argparse
 import base64
 import gzip
+import ipaddress
 import json
 import os
 import queue
@@ -31,6 +32,7 @@ import random
 import re
 import socket
 import struct
+import subprocess
 import threading
 import time
 import uuid
@@ -192,9 +194,13 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 
         <div class="net-box">
           <div class="sub">联机中继（2+ 真人写入 <code>[Tunnel]</code>，禁止默认 127.0.0.1）</div>
+          <div class="field">
+            <label for="fTunnelIpSelect">检测到的本机网卡 IP</label>
+            <select id="fTunnelIpSelect" onchange="onTunnelIpSelect()"></select>
+          </div>
           <div class="row2">
             <div class="field" style="margin-bottom:0">
-              <label for="fTunnelIp">局域网 IP</label>
+              <label for="fTunnelIp">局域网 IP（可手填）</label>
               <input id="fTunnelIp" type="text" placeholder="例如 192.168.1.10">
             </div>
             <div class="field" style="margin-bottom:0">
@@ -276,7 +282,7 @@ const COLORS = [
 ];
 const DIFFS = [[2,"简单电脑 (2)"],[1,"中等电脑 (1)"],[0,"冷酷电脑 (0)"]];
 const SPEEDS = [
-  [2,"2 - 标准 (31fps)"],[1,"1 - 极快 (62fps)"],[3,"3 - 偏慢 (21fps)"],[4,"4 - 慢速 (16fps)"],[0,"0 - 不限帧 (_fast)"]
+  [1,"1 - 默认 (62.5fps)"],[2,"2 - 较慢 (31fps)"],[3,"3 - 偏慢 (21fps)"],[4,"4 - 慢速 (16fps)"],[0,"0 - 不限帧 (_fast)"]
 ];
 const SLOT_DEFAULTS = [
   { role: "client:__default__", side: 1, color: 1, pos: "", team: 0 },
@@ -489,10 +495,16 @@ function renderState(st) {
 
   if (!initialized) {
     fillSelect($("fSpeed"), SPEEDS, false);
-    $("fSpeed").value = "2";
+    $("fSpeed").value = "1";
     initSlots(latestClients);
+    const lanList = st.config.detected_lan_ips || [];
+    const ipItems = lanList.length
+      ? lanList.map(x => [x.ip, x.label])
+      : [["", "未检测到局域网 IP，请手动填写"]];
+    fillSelect($("fTunnelIpSelect"), ipItems, false);
     if (st.config.detected_lan_ip && !$("fTunnelIp").value.trim()) {
       $("fTunnelIp").value = st.config.detected_lan_ip;
+      $("fTunnelIpSelect").value = st.config.detected_lan_ip;
     }
     if (st.config.udp_port) $("fTunnelPort").value = String(st.config.udp_port);
     $("cfgGameDir").value = st.config.game_dir || "";
@@ -555,10 +567,20 @@ async function refreshState() {
   }
 }
 
+function onTunnelIpSelect() {
+  const v = $("fTunnelIpSelect").value.trim();
+  if (v) $("fTunnelIp").value = v;
+}
+
 async function startMatch() {
   try {
+    const slots = collectSlots();
+    if (slots.length < 2) {
+      setMsg("startMsg", "总人数（真人 + 电脑）至少为 2，单人游戏请至少保留 1 个电脑 AI", true);
+      return;
+    }
     const payload = {
-      slots: collectSlots(),
+      slots: slots,
       map_name: $("fMap").value,
       unit_count: parseInt($("fUnits").value, 10),
       credits: parseInt($("fCredits").value, 10),
@@ -667,27 +689,144 @@ def _is_usable_lan_ipv4(ip: str) -> bool:
     return not (ip.startswith("127.") or ip.startswith("0.") or ip.startswith("169.254."))
 
 
-def detect_lan_ip() -> str:
-    """Detect a non-loopback local IPv4 address using stdlib only; never returns 127.0.0.1."""
-    for probe in (("192.0.2.1", 80), ("8.8.8.8", 80), ("10.255.255.255", 1)):
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def _score_lan_candidate(ip_str: str, iface: str = "", host_ip: str = ""):
+    """Return (valid, score, note) for a local IPv4 candidate. Higher score = preferred."""
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return False, -999, ""
+    if addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_multicast:
+        return False, -999, ""
+
+    score = 10
+    note = ""
+    if addr in ipaddress.IPv4Network("192.168.0.0/16"):
+        score += 50
+    elif addr in ipaddress.IPv4Network("10.0.0.0/8"):
+        score += 45
+    elif addr in ipaddress.IPv4Network("172.16.0.0/12"):
+        score += 20
+        if ip_str.startswith(("172.17.", "172.18.", "172.19.")):
+            score -= 35
+            note = "docker?"
+
+    if addr in ipaddress.IPv4Network("198.18.0.0/15"):
+        score -= 80
+        note = "proxy/fake-ip"
+    elif addr in ipaddress.IPv4Network("100.64.0.0/10"):
+        score -= 40
+        note = "cgnat/vpn"
+
+    low_if = (iface or "").lower()
+    if any(k in low_if for k in ("utun", "tun", "tap", "wg", "tailscale", "docker", "br-", "veth",
+                                 "vmnet", "vbox", "virbr", "vethernet", "wsl", "zerotier", "clash",
+                                 "mihomo", "bridge", "awdl", "llw")):
+        score -= 50
+        if not note:
+            note = "virtual"
+    elif any(k in low_if for k in ("en0", "en1", "wlan", "wlp", "wi-fi", "wifi", "eth", "enp", "eno", "ethernet", "以太网")):
+        score += 20
+
+    if host_ip and ip_str == host_ip:
+        score += 25
+    return True, score, note
+
+
+def list_lan_ips(host_header: str = ""):
+    """Enumerate local non-loopback IPv4 addresses across macOS/Linux/Windows using stdlib only."""
+    host_ip = ""
+    if host_header:
+        h = host_header.strip()
+        if h.startswith("["):
+            h = ""
+        elif ":" in h:
+            h = h.split(":", 1)[0]
         try:
-            s.connect(probe)
-            ip = s.getsockname()[0]
-            if _is_usable_lan_ipv4(ip):
-                return ip
-        except OSError:
+            a = ipaddress.IPv4Address(h)
+            if not (a.is_loopback or a.is_unspecified or a.is_link_local):
+                host_ip = h
+        except ValueError:
             pass
-        finally:
-            s.close()
+
+    found = {}
+
+    def _add(ip_str, iface=""):
+        ip_str = ip_str.strip()
+        ok, _, _ = _score_lan_candidate(ip_str, iface, host_ip)
+        if not ok:
+            return
+        if ip_str not in found or (iface and not found[ip_str]):
+            found[ip_str] = iface
+
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "-o", "addr", "show"],
+            stderr=subprocess.DEVNULL, timeout=2.0, text=True,
+        )
+        for line in out.splitlines():
+            m = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/", line.strip())
+            if m:
+                _add(m.group(2), m.group(1))
+    except Exception:
+        pass
+
+    if not found:
+        try:
+            out = subprocess.check_output(
+                ["ifconfig"],
+                stderr=subprocess.DEVNULL, timeout=2.0, text=True,
+            )
+            cur_if = ""
+            for line in out.splitlines():
+                if line and not line[0].isspace() and ":" in line:
+                    cur_if = line.split(":", 1)[0].strip()
+                m = re.search(r"\binet\s+(?:addr:)?(\d+\.\d+\.\d+\.\d+)\b", line)
+                if m:
+                    _add(m.group(1), cur_if)
+        except Exception:
+            pass
+
+    if not found and os.name == "nt":
+        try:
+            out = subprocess.check_output(
+                ["ipconfig"],
+                stderr=subprocess.DEVNULL, timeout=2.0, text=True, errors="replace",
+            )
+            cur_if = ""
+            for line in out.splitlines():
+                if line and not line[0].isspace() and line.rstrip().endswith(":"):
+                    cur_if = line.rstrip(": \r\n")
+                m = re.search(r"(?:IPv4[^:]*|IP Address[^:]*):\s*(\d+\.\d+\.\d+\.\d+)", line)
+                if m:
+                    _add(m.group(1), cur_if)
+        except Exception:
+            pass
+
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if _is_usable_lan_ipv4(ip):
-                return ip
+            _add(info[4][0], "")
     except OSError:
         pass
-    return ""
+
+    if host_ip:
+        _add(host_ip, found.get(host_ip, "HTTP Host"))
+
+    ranked = []
+    for ip_str, iface in found.items():
+        ok, score, note = _score_lan_candidate(ip_str, iface, host_ip)
+        if not ok:
+            continue
+        tags = [t for t in (iface, note) if t]
+        label = f"{ip_str} ({', '.join(tags)})" if tags else ip_str
+        ranked.append((score, ip_str, label, iface))
+    ranked.sort(key=lambda x: (-x[0], x[1]))
+    return [{"ip": ip_s, "label": lbl, "iface": ifc} for _, ip_s, lbl, ifc in ranked]
+
+
+def detect_lan_ip(host_header: str = "") -> str:
+    """Return the highest-priority non-loopback local IPv4 address (never 127.0.0.1)."""
+    ips = list_lan_ips(host_header=host_header)
+    return ips[0]["ip"] if ips else ""
 
 
 def build_skirmish_spawn_ini(params: dict) -> str:
@@ -930,15 +1069,24 @@ class UDPTunnelRelay(threading.Thread):
                         pass
         return ports if seen else None
 
+    @staticmethod
+    def _is_loopback_ip(ip: str) -> bool:
+        return ip.startswith("127.") or ip in ("::1", "0.0.0.127", "localhost")
+
+    def clear_sessions(self):
+        self.clients.clear()
+        self.pending.clear()
+
     def _drop_stale_target(self, dst_id):
         target = self.clients.get(dst_id)
         if not target:
             return None
-        bound = self._bound_udp_ports()
-        if bound is not None and target[1] not in bound:
-            del self.clients[dst_id]
-            self.stale_mappings_cleared += 1
-            return None
+        if self._is_loopback_ip(target[0]):
+            bound = self._bound_udp_ports()
+            if bound is not None and target[1] not in bound:
+                del self.clients[dst_id]
+                self.stale_mappings_cleared += 1
+                return None
         return target
 
     def run(self):
@@ -1051,6 +1199,11 @@ class TunnelManager:
                     except OSError:
                         self.port = 0
                 raise
+
+    def clear_sessions(self):
+        with self.lock:
+            if self.relay is not None:
+                self.relay.clear_sessions()
 
     def stats(self):
         with self.lock:
@@ -1167,8 +1320,8 @@ CLIENT_ONLINE_TTL = 35.0
 
 
 def _sanitize_player_name(name, fallback):
-    s = re.sub(r"[\r\n=;\[\]]+", "", str(name or "")).strip()
-    return (s or fallback)[:24]
+    s = re.sub(r"[^A-Za-z0-9_-]+", "", str(name or ""))
+    return (s or fallback)[:16]
 
 
 def build_room_spawn_inis(spec: dict):
@@ -1197,6 +1350,8 @@ def build_room_spawn_inis(spec: dict):
     n_ais = len(ais)
     if n_humans < 1:
         raise ValueError("至少需要 1 个真人玩家槽位")
+    if n_humans + n_ais < 2:
+        raise ValueError("总人数（真人 + 电脑）至少为 2，单人游戏请至少添加 1 个电脑 AI")
     if n_humans + n_ais > 8:
         raise ValueError("房间总人数（真人 + 电脑）不能超过 8")
 
@@ -1212,7 +1367,7 @@ def build_room_spawn_inis(spec: dict):
     game_id = int(spec["game_id"]) if spec.get("game_id") is not None else random.randint(10000000, 99999999)
     unit_count = max(0, min(10, int(spec.get("unit_count", 10))))
     credits = max(0, min(100000, int(spec.get("credits", 10000))))
-    game_speed = max(0, min(6, int(spec.get("game_speed", 2))))
+    game_speed = max(0, min(6, int(spec.get("game_speed", 1))))
     sw = "True" if bool(spec.get("superweapons", True)) else "False"
     cr = "True" if bool(spec.get("crates", True)) else "False"
 
@@ -1421,7 +1576,10 @@ class LobbyState:
                 f"with the game assets available (game dir {game_dir!r}"
                 f"{'' if os.path.isdir(game_dir) else ' does not exist'}; override with --game-dir or RA2_GAME_DIR)")
         with open(path, "rb") as f:
-            return f.read()
+            data = f.read()
+        if len(data) == 0:
+            raise FixtureError(f"map file too small/corrupt ({len(data)} bytes): {path}")
+        return data
 
     def _spawner_bytes(self):
         with self.lock:
@@ -1435,7 +1593,10 @@ class LobbyState:
                 f"(looked for spawner.xdp / spawner2.xdp in game dir {game_dir!r}"
                 f"{'' if os.path.isdir(game_dir) else ', which does not exist'}; override with --game-dir or RA2_GAME_DIR)")
         with open(path, "rb") as f:
-            return f.read()
+            data = f.read()
+        if len(data) == 0:
+            raise FixtureError(f"spawner.xdp too small/corrupt ({len(data)} bytes): {path}")
+        return data
 
     def build_fixture_files(self, spawn_override: bytes = None, file_overrides: dict = None,
                             map_override: str = ""):
@@ -1712,6 +1873,9 @@ def make_handler(state: LobbyState, tunnel):
             if parsed.path == "/api/ui/state":
                 ts = _tunnel_stats()
                 cfg = state.config_snapshot(tunnel if isinstance(tunnel, TunnelManager) else None)
+                lan_ips = list_lan_ips(host_header=self.headers.get("Host", ""))
+                cfg["detected_lan_ips"] = lan_ips
+                cfg["detected_lan_ip"] = lan_ips[0]["ip"] if lan_ips else ""
                 if not isinstance(tunnel, TunnelManager):
                     cfg["udp_host"] = ts["udp_host"]
                     cfg["udp_port"] = ts["udp_port"]
@@ -1814,6 +1978,8 @@ def make_handler(state: LobbyState, tunnel):
                     except (TypeError, ValueError) as e:
                         self._send_json(400, {"error": "invalid_room_settings", "detail": str(e)})
                         return
+                    if n_humans >= 2 and hasattr(tunnel, "clear_sessions"):
+                        tunnel.clear_sessions()
                     jobs_out = []
                     for ent in entries:
                         cid = ent["client_id"]

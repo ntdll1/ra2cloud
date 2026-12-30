@@ -153,14 +153,23 @@ while ($true) {
     }
     Write-Host "[ra2ol-win] Received job_id=$jobId"
 
+    # Wait briefly if a previous gamemd-spawn.exe instance is still shutting down
+    for ($w = 0; $w -lt 10; $w++) {
+        $prev = Get-Process -Name "gamemd-spawn" -ErrorAction SilentlyContinue
+        if (-not $prev) { break }
+        Write-Warning "[ra2ol-win] Previous gamemd-spawn.exe still exiting, waiting..."
+        Start-Sleep -Milliseconds 500
+    }
+
     # Remove stale stats.dmp before launching a new match
     $statsPath = Join-Path $GameDir "stats.dmp"
     if (Test-Path -LiteralPath $statsPath -PathType Leaf) {
         Remove-Item -LiteralPath $statsPath -Force -ErrorAction SilentlyContinue
     }
 
-    # Write job files (spawn.ini, mp.dat, spawner.xdp, ...)
+    # Write job files (spawn.ini, mp.dat, spawner.xdp, ...), never overwriting with 0 bytes
     $written = 0
+    $sizes = @()
     if ($null -ne $job.files) {
         foreach ($prop in $job.files.PSObject.Properties) {
             $fname = [string]$prop.Name
@@ -168,13 +177,18 @@ while ($true) {
                 Write-Warning "[ra2ol-win] Skipping unsafe filename: $fname"
                 continue
             }
-            $dst = Join-Path $GameDir $fname
             $bytes = [Convert]::FromBase64String([string]$prop.Value)
+            if ($bytes.Length -eq 0) {
+                Write-Warning "[ra2ol-win] Skipping empty file from server to protect local copy: $fname"
+                continue
+            }
+            $dst = Join-Path $GameDir $fname
             [IO.File]::WriteAllBytes($dst, $bytes)
+            $sizes += "$fname=$($bytes.Length)B"
             $written++
         }
     }
-    Write-Host "[ra2ol-win] Wrote $written file(s) to $GameDir"
+    Write-Host "[ra2ol-win] Wrote $written file(s) to $GameDir ($($sizes -join ', '))"
 
     $cmdLine = Decode-Base64Cmd -CmdField ([string]$job.cmd)
     $parts = Split-CommandLine -CmdLine $cmdLine
@@ -197,8 +211,16 @@ while ($true) {
         if ($exeArgs) {
             $spArgs["ArgumentList"] = $exeArgs
         }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
         $proc = Start-Process @spArgs
+        $sw.Stop()
         $exitCode = [int]$proc.ExitCode
+        $elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+        Write-Host "[ra2ol-win] Game exited: rc=$exitCode elapsed=${elapsedSec}s"
+        if ($elapsedSec -lt 2.0) {
+            Write-Warning "[ra2ol-win] Game exited in ${elapsedSec}s (<2s)! Check for leftover gamemd-spawn.exe mutex, invalid mp.dat/spawner.xdp, or spawn.ini errors."
+        }
+        Start-Sleep -Milliseconds 500
     } catch {
         Write-Warning "[ra2ol-win] Failed to launch game: $($_.Exception.Message)"
         $exitCode = -1
