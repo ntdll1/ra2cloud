@@ -193,7 +193,7 @@ function Show-SpawnIniNetwork {
             Write-Host "[ra2ol-win]   $section $t"
         }
     }
-    if ($text -notmatch "(?im)^\s*\[Tunnel\]") {
+    if ($text -notmatch '(?im)^\s*\[Tunnel\]') {
         Write-Host "[ra2ol-win]   (no [Tunnel] section: LAN direct mode, or spawn.ini was not produced by the lobby)"
     }
 }
@@ -227,18 +227,24 @@ function Test-TunnelUdp {
     # [Tunnel] endpoint in spawn.ini and waits briefly for any reply. Diagnostic only.
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
     $text = [IO.File]::ReadAllText($Path)
-    $m = [regex]::Match($text, "(?ims)^\s*\[Tunnel\]\s*$(.*?)(?=^\s*\[|\z)")
+    $m = [regex]::Match($text, '(?ims)^\s*\[Tunnel\]\s*$(.*?)(?=^\s*\[|\z)')
     if (-not $m.Success) {
         Write-Host "[ra2ol-win] UDP probe skipped: spawn.ini has no [Tunnel] section"
         return
     }
-    $ipm = [regex]::Match($m.Groups[1].Value, "(?im)^\s*Ip\s*=\s*(\S+)")
-    $pm = [regex]::Match($m.Groups[1].Value, "(?im)^\s*Port\s*=\s*(\d+)")
+    $ipm = [regex]::Match($m.Groups[1].Value, '(?im)^\s*Ip\s*=\s*(\S+)')
+    $pm = [regex]::Match($m.Groups[1].Value, '(?im)^\s*Port\s*=\s*(\d+)')
     if (-not $ipm.Success -or -not $pm.Success) {
         Write-Warning "[ra2ol-win] UDP probe skipped: [Tunnel] Ip/Port missing"
         return
     }
     $tip = $ipm.Groups[1].Value
+    if ($tip -match '^\d+$') {
+        $u = [uint64]$tip
+        if ($u -le 4294967295) {
+            $tip = "{0}.{1}.{2}.{3}" -f ([int](($u -shr 24) -band 255)), ([int](($u -shr 16) -band 255)), ([int](($u -shr 8) -band 255)), ([int]($u -band 255))
+        }
+    }
     $tport = [int]$pm.Groups[1].Value
     $udp = $null
     try {
