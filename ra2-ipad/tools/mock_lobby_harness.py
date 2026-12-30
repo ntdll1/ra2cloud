@@ -380,8 +380,8 @@ const SPEEDS = [
   [1,"1 - 默认 (62.5fps)"],[2,"2 - 较慢 (31fps)"],[3,"3 - 偏慢 (21fps)"],[4,"4 - 慢速 (16fps)"],[0,"0 - 不限帧 (_fast)"]
 ];
 const SLOT_DEFAULTS = [
-  { role: "client:__default__", side: 1, color: 1, pos: "", team: 0 },
-  { role: "ai:1",               side: 8, color: 2, pos: "", team: 0 },
+  { role: "empty",              side: 1, color: 1, pos: "", team: 0 },
+  { role: "empty",              side: 8, color: 2, pos: "", team: 0 },
   { role: "empty",              side: 2, color: 0, pos: "", team: 0 },
   { role: "empty",              side: 3, color: 3, pos: "", team: 0 },
   { role: "empty",              side: 4, color: 4, pos: "", team: 0 },
@@ -581,9 +581,7 @@ function autoFillOnlinePlayers(clients) {
     for (let i = 0; i < 8; i++) {
       if (manuallyEditedSlots[i]) continue;
       const role = $("slotRole_" + i).value;
-      // The untouched public-queue placeholder is reserved for the first real online player.
-      const placeholder = i === 0 && role === "client:__default__";
-      if (role === "empty" || placeholder) {
+      if (role === "empty") {
         target = i;
         break;
       }

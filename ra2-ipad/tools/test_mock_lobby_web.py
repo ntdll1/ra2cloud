@@ -621,28 +621,41 @@ function makePage(initialClients, storage) {
   const initial = makePage(["A", "B", "A"]);
   await initial.flush();
   assert.deepStrictEqual(initial.roles(), [
-    "client:A", "ai:1", "client:B", "empty", "empty", "empty", "empty", "ai:2"
+    "client:A", "client:B", "empty", "empty", "empty", "empty", "empty", "ai:2"
   ]);
   const defaults = await initial.start();
   assert.deepStrictEqual(defaults.slots[defaults.slots.length - 1], {
     slot: 8, side: 7, color: 7, pos: "", team: 0, kind: "ai", difficulty: 2
   });
 
-  // Later polls discover new players; the untouched public placeholder takes the first one.
+  // With nobody online, slots 1-7 are empty and only slot 8 contains an Easy AI.
   const p = makePage([]);
   await p.flush();
-  assert.deepStrictEqual(p.roles(), [
-    "client:__default__", "ai:1", "empty", "empty", "empty", "empty", "empty", "ai:2"
+  assert.deepStrictEqual(p.roles().slice(0, 7), Array(7).fill("empty"));
+  assert.strictEqual(p.roles()[7], "ai:2");
+  assert.strictEqual(JSON.stringify(p.run("collectSlots()").map(s => [s.slot, s.kind, s.difficulty])),
+                     JSON.stringify([[8, "ai", 2]]));
+  await p.poll([]);
+  assert.deepStrictEqual(p.roles().slice(0, 7), Array(7).fill("empty"));
+  assert.strictEqual(p.roles()[7], "ai:2");
+
+  const pair = makePage([]);
+  await pair.flush();
+  await pair.poll(["First", "Second"]);
+  assert.deepStrictEqual(pair.roles(), [
+    "client:First", "client:Second", "empty", "empty", "empty", "empty", "empty", "ai:2"
   ]);
+
   await p.poll(["A"]);
   assert.strictEqual(p.roles()[0], "client:A");
 
   // Manually reserved empty slot and manually configured AI slot must not be overwritten.
+  p.set(1, "empty");
   p.set(2, "empty");
   p.set(3, "ai:0");
   await p.poll(["A", "B"], ["Offline"]);
   assert.deepStrictEqual(p.roles(), [
-    "client:A", "ai:1", "empty", "ai:0", "client:B", "empty", "empty", "ai:2"
+    "client:A", "empty", "empty", "ai:0", "client:B", "empty", "empty", "ai:2"
   ]);
 
   // Removing A dismisses it for the session, including after offline/online transitions.
@@ -687,7 +700,7 @@ function makePage(initialClients, storage) {
   const reloaded = makePage(["A", "B", "C"], p.storage);
   await reloaded.flush();
   assert.deepStrictEqual(reloaded.roles(), [
-    "client:C", "ai:1", "empty", "empty", "empty", "empty", "empty", "ai:2"
+    "client:C", "empty", "empty", "empty", "empty", "empty", "empty", "ai:2"
   ]);
 
   // A player can still be added back manually after dismissal.
@@ -696,9 +709,10 @@ function makePage(initialClients, storage) {
   assert.strictEqual(reloaded.roles().filter(r => r === "client:A").length, 1);
 
   // When the room is full, pending players are added once a later slot is available.
-  const full = makePage(["1", "2", "3", "4", "5", "6", "7"]);
+  const full = makePage(["1", "2", "3", "4", "5", "6", "7", "8"]);
   await full.flush();
-  assert.strictEqual(full.roles().filter(r => r.startsWith("client:")).length, 6);
+  assert.deepStrictEqual(full.roles().slice(0, 7), ["1", "2", "3", "4", "5", "6", "7"].map(id => "client:" + id));
+  assert.strictEqual(full.roles().filter(r => r.startsWith("client:")).length, 7);
   assert.strictEqual(full.roles()[7], "ai:2");
 
   const boxes = initial.run("MATCH_RULES");
