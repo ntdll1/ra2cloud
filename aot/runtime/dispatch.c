@@ -5,7 +5,6 @@
 #include "iat_table.h"
 #include "ra2_aot_internal.h"
 #include "guest_threads.h"
-#include "ra2_hal_input.h"
 #include <stdio.h>
 
 typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;
@@ -117,31 +116,6 @@ static void hle_idle_callback_0048d080(CPU *c) {
     g_orig_0048d080(c);
 }
 
-/* WWMouseClass software-cursor blit (gamemd 0x007b93f0, thiscall, ret 0xc).
-
- * Every path that paints the mouse shape ends here: WWMouseClass::Draw
- * (0x7b8a00), the save-background-and-draw slot (0x7b90c0) and ShowCursor
- * (0x7b9750). The function only reads WWMouseClass fields and draws the SHP
- * frame; the matching background restore (0x7b92d0, HideCursor 0x7b9930)
- * does not go through it, so skipping it hides the cursor without leaving
- * the saved background out of sync. In touch mode the blit is skipped; the
- * surrounding bookkeeping (cursor position, shape, hide count, saved
- * background) still runs in the original callers. */
-static lifted_fn_t g_orig_007b93f0;
-
-static int pointer_device_is_mouse(void) {
-    return ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE;
-}
-
-static void hle_mouse_blit_007b93f0(CPU *c) {
-    if (!pointer_device_is_mouse()) {
-        c->eip = pop32(c);
-        c->esp += 0xcu; /* callee pops 3 stack args */
-        return;
-    }
-    g_orig_007b93f0(c);
-}
-
 static lifted_fn_t hle_override(uint32_t va) {
     switch (va) {
     case 0x00409ff0u: return hle_audio_shutdown_00409ff0;
@@ -161,10 +135,6 @@ void ra2_dispatch_init(void) {
         }
         ht_va[idx] = va;
         lifted_fn_t hle = hle_override(va);
-        if (va == 0x007b93f0u) {
-            g_orig_007b93f0 = ra2_fn_table[i].fn;
-            hle = hle_mouse_blit_007b93f0;
-        }
         if (va == 0x0048d080u) {
             g_orig_0048d080 = ra2_fn_table[i].fn;
             hle = hle_idle_callback_0048d080;
