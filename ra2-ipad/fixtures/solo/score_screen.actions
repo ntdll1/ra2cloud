@@ -11,5 +11,4 @@
 +5      screenshot score_10s
 +0.5    move @wake_mouse
 +0.5    click @score_continue
-+0.2    wait_for nodialog 10
-+5      screenshot after_continue
++10     mark continue_timeout

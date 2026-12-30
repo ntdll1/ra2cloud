@@ -220,6 +220,7 @@ def analyze(work, name=None):
         checks["exited_after_continue"] = summary.get("outcome") == "exited"
     if name in ("end_audio", "score_screen"):
         mark = next((e["t"] for e in evs if e["event"] == "action" and e.get("mark") == "match_end"), None)
+        checks["match_ended"] = any(w["met"] for w in summary.get("waits", []) if "wait_for end" in w["spec"])
         if mark is not None:
             res["end_audio"] = audio_window(work, summary, max(0.0, mark - 12), mark + 8, "end_audio.wav")
     if name == "grizzly_fire":
@@ -232,120 +233,6 @@ def analyze(work, name=None):
                                "ai_phase_mine": sum(f["kind"].endswith("/mine") for f in later),
                                "ai_phase_other": sum(f["kind"].endswith("/other") for f in later)}
         checks["grizzly_forced_fire"] = bool(forced) if probe.get("attached") else None
-    au = summary.get("audio") or {}
-    if not au.get("ok") or "start_rel_game" not in au:
-        return {"error": "no aligned audio recording"}
-    with wave.open(str(Path(work, au["wav"])), "rb") as w:
-        rate, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
-        i0 = max(0, int((t_from - au["start_rel_game"]) * rate))
-        i1 = min(n, int((t_to - au["start_rel_game"]) * rate))
-        if i1 <= i0:
-            return {"error": "window outside recording"}
-        w.setpos(i0)
-        raw = w.readframes(i1 - i0)
-    if clip:
-        with wave.open(str(Path(work, clip)), "wb") as o:
-            o.setnchannels(ch)
-            o.setsampwidth(2)
-            o.setframerate(rate)
-            o.writeframes(raw)
-    s = array.array("h")
-    s.frombytes(raw)
-    mono = s[::ch]
-    step = rate // 4
-    rms = []
-    for i in range(0, len(mono) - step + 1, step):
-        blk = mono[i:i + step:4]
-        rms.append(round((sum(v * v for v in blk) / len(blk)) ** 0.5))
-    return {"from": round(t_from, 2), "to": round(t_to, 2), "rms_250ms": rms,
-            "repeat_1s": repeat_score(mono, rate)}
-
-
-def repeat_score(mono, rate):
-    """Share of loud 0.25 s blocks that nearly repeat the block about 1 s earlier (heuristic)."""
-    try:
-        import numpy as np
-    except ImportError:
-        return {"error": "numpy not installed"}
-    x = np.frombuffer(mono.tobytes(), dtype=np.int16).astype(np.float32)[::4]
-    r = rate // 4
-    blk = r // 4
-    lo, hi = int(r * 0.9), int(r * 1.1)
-    loud = rep = 0
-    for i in range(hi, len(x) - blk, blk):
-        cur = x[i:i + blk]
-        e = float(cur @ cur)
-        if e / blk < 200 ** 2:
-            continue
-        loud += 1
-        seg = x[i - hi:i - lo + blk]
-        num = np.correlate(seg, cur, mode="valid")
-        c2 = np.concatenate(([0.0], np.cumsum(seg.astype(np.float64) ** 2)))
-        en = c2[blk:] - c2[:-blk]
-        corr = num / np.sqrt(np.maximum(en * e, 1.0))
-        if corr.max() > 0.95:
-            rep += 1
-    return {"loud_blocks": loud, "repeated_blocks": rep, "ratio": round(rep / loud, 3) if loud else 0.0}
-
-
-def analyze(work, name=None):
-    work = Path(work)
-    summary = json.loads((work / "summary.json").read_text(encoding="utf-8"))
-    name = name or work.name
-    man = load_manifest()
-    sc = man["scenarios"].get(name, {})
-    probe = summary.get("probe") or {}
-    seen = probe.get("dialogs_seen", [])
-    res = {"scenario": name, "work_dir": str(work), "ok": summary.get("ok"), "outcome": summary.get("outcome"),
-           "problems": summary.get("problems", []), "error": summary.get("error"),
-           "probe_attached": probe.get("attached"), "dialogs_seen": seen,
-           "stats": summary.get("stats"), "reports": summary.get("reports"),
-           "failed_actions": len(summary.get("failed_actions", [])),
-           "skipped_actions": summary.get("skipped_actions", []),
-           "unmet_waits": [w["spec"] for w in summary.get("waits", []) if not w["met"]],
-           "checks": {}}
-    checks = res["checks"]
-    for d in sc.get("expect_dialogs", []):
-        checks[f"dialog_{d}"] = any(x in seen for x in MENU_ALIASES.get(d, (d,))) if probe.get("attached") else None
-
-    tl = work / "timeline.jsonl"
-    evs = [json.loads(l) for l in tl.read_text(encoding="utf-8").splitlines() if l.strip()] if tl.exists() else []
-    guest_at = {e["label"]: e.get("guest") for e in evs if e["event"] == "screenshot" and e.get("label")}
-    res["state_at_shots"] = {k: v for k, v in guest_at.items() if v and k not in ("periodic",)}
-    shots = shots_by_label(summary, work)
-    for label, want in sc.get("expect_state", {}).items():
-        g = guest_at.get(label)
-        if not g:
-            checks[f"at_{label}"] = False if probe.get("attached") else None
-        elif want is None:
-            checks[f"at_{label}"] = not g["dialogs"]
-        else:
-            checks[f"at_{label}"] = any(x in g["dialogs"] for x in MENU_ALIASES.get(want, (want,)))
-
-    def diff(a, b):
-        if a in shots and b in shots:
-            return image_diff(shots[a], shots[b])
-        return None
-
-    if name == "h_key":
-        for sfx in ("", "2"):
-            moved = diff("h_initial", "before_h" + sfx)
-            back = diff("h_initial", "after_h" + sfx)
-            res[f"h{sfx or '1'}_diff"] = {"scrolled": moved, "after": back}
-            checks[f"h{sfx or '1'}_centered"] = (moved > 8 and back < moved / 2) if moved is not None and back is not None else None
-    if name == "score_screen":
-        g = guest_at.get("score_10s")
-        checks["score_stays_10s"] = ("score" in g["dialogs"]) if g else (False if probe.get("attached") else None)
-    if name in ("end_audio", "score_screen"):
-        mark = next((e["t"] for e in evs if e["event"] == "action" and e.get("mark") == "match_end"), None)
-        if mark is not None:
-            res["end_audio"] = audio_window(work, summary, max(0.0, mark - 12), mark + 8, "end_audio.wav")
-    if name == "grizzly_fire":
-        res["grizzly_diff"] = {"selected_vs_fire_c": diff("selected", "fire_c"), "fire_a_vs_fire_e": diff("fire_a", "fire_e")}
-        t = next((e["t"] for e in evs if e["event"] == "screenshot" and e.get("label") == "selected"), None)
-        if t is not None:
-            res["fire_audio"] = audio_window(work, summary, t, t + 8)
-            res["fire_audio"].pop("repeat_1s", None)
     au = summary.get("audio") or {}
     if au.get("requested"):
         checks["audio_recorded"] = bool(au.get("ok")) and not au.get("silent")

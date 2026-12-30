@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline checks for the solo scenario fixtures."""
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -29,6 +31,17 @@ class SoloSuite(unittest.TestCase):
                 self.assertIn(p, pts)
             for kv in man["common_set"] + sc.get("set", []):
                 self.assertIn("=", kv)
+
+    def test_analyze_offline(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "summary.json").write_text(json.dumps({"ok": True, "outcome": "exited",
+                                                           "probe": {"attached": True, "dialogs_seen": []}}))
+            Path(d, "timeline.jsonl").write_text("")
+            for name in su.load_manifest()["scenarios"]:
+                r = su.analyze(d, name)
+                self.assertEqual(r["scenario"], name)
+                self.assertTrue(r["checks"], name)
+            self.assertTrue(su.analyze(d, "score_screen")["checks"]["exited_after_continue"])
 
 
 if __name__ == "__main__":

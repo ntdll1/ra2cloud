@@ -87,7 +87,6 @@
       ],
       "max_seconds": 360,
       "record": true,
-      "burst_fps": 6,
       "probe_fire": true,
       "no_music": true
     },
