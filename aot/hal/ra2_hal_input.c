@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #define RA2_INPUT_QUEUE_CAP 512u
@@ -78,9 +79,52 @@ typedef struct {
     float                 tf_prev_cy;
     float                 tf_prev_dist;
     uint32_t              tf_last_ms;
+
+    /* Last absolute mouse/hover position, for zero-motion detection. */
+    bool                  abs_mouse_seen;
+    float                 abs_mouse_x;
+    float                 abs_mouse_y;
 } ra2_input_state_t;
 
 static ra2_input_state_t g_in;
+
+/* Last input device. Kept outside g_in so readers never take g_in.lock and
+ * work before the mutex exists. The default survives shutdown/re-init. */
+static atomic_int      g_default_device = RA2_INPUT_DEVICE_MOUSE;
+static atomic_int      g_last_device    = RA2_INPUT_DEVICE_MOUSE;
+static atomic_uint     g_device_generation = 0u;
+
+/* Caller holds g_in.lock (or the mutex does not exist yet). */
+static void note_device_locked(ra2_input_device_t dev) {
+    if (atomic_load_explicit(&g_last_device, memory_order_relaxed) != (int)dev) {
+        /* Publish the device before the generation so a reader that sees a new
+         * generation also sees the new device. */
+        atomic_store_explicit(&g_last_device, (int)dev, memory_order_release);
+        atomic_fetch_add_explicit(&g_device_generation, 1u, memory_order_release);
+    }
+}
+
+ra2_input_device_t ra2_input_get_last_device(void) {
+    return (ra2_input_device_t)atomic_load_explicit(&g_last_device, memory_order_acquire);
+}
+
+uint32_t ra2_input_get_device_generation(void) {
+    return atomic_load_explicit(&g_device_generation, memory_order_acquire);
+}
+
+void ra2_input_set_default_device(ra2_input_device_t dev) {
+    if (dev != RA2_INPUT_DEVICE_TOUCH && dev != RA2_INPUT_DEVICE_MOUSE) {
+        return;
+    }
+    atomic_store_explicit(&g_default_device, (int)dev, memory_order_release);
+    if (g_in.mutex_ready) {
+        pthread_mutex_lock(&g_in.lock);
+        note_device_locked(dev);
+        pthread_mutex_unlock(&g_in.lock);
+    } else {
+        note_device_locked(dev);
+    }
+}
 
 static uint32_t current_mouse_wparam_locked(void) {
     uint32_t wp = 0u;
@@ -278,6 +322,13 @@ int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
     g_in.long_press_fired  = false;
     g_in.two_finger_active = false;
     g_in.two_finger_moved  = false;
+    g_in.abs_mouse_seen    = false;
+    g_in.abs_mouse_x       = 0.0f;
+    g_in.abs_mouse_y       = 0.0f;
+    atomic_store_explicit(&g_last_device,
+                          atomic_load_explicit(&g_default_device, memory_order_acquire),
+                          memory_order_release);
+    atomic_store_explicit(&g_device_generation, 0u, memory_order_release);
     g_in.initialized       = true;
     pthread_mutex_unlock(&g_in.lock);
     return 0;
@@ -496,6 +547,9 @@ void ra2_input_mouse_move_relative(float dx, float dy) {
     }
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized && g_in.pointer_locked) {
+        if (dx != 0.0f || dy != 0.0f) {
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
         int32_t cx, cy;
         cursor_locked(&cx, &cy);
         if (!g_in.rel_anchor_valid || g_in.rel_gx != cx || g_in.rel_gy != cy) {
@@ -529,6 +583,11 @@ void ra2_input_mouse_button_at_cursor(uint8_t button, bool down) {
     }
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (down) {
+            /* Presses only: releases synthesized on lock changes/disconnects
+             * must not switch the device. */
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
         int32_t cx, cy;
         cursor_locked(&cx, &cy);
         emit_host_mouse_btn_locked(button, down, cx, cy, 0u);
@@ -622,6 +681,12 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
     }
 
     if (ev->phase == RA2_TOUCH_BEGAN) {
+        /* Finger press: back to touch immediately. Indirect-pointer (mouse)
+         * touches never reach here; the iPad host routes them as mouse. */
+        note_device_locked(RA2_INPUT_DEVICE_TOUCH);
+        /* The next absolute mouse position counts as motion even if it equals
+         * the last mouse position seen before the finger press. */
+        g_in.abs_mouse_seen = false;
         ra2_touch_slot_t *slot = find_touch_locked(ev->touch_id);
         if (!slot) {
             for (int i = 0; i < RA2_MAX_TOUCHES; ++i) {
@@ -844,6 +909,12 @@ void ra2_input_mouse_move(float screen_x, float screen_y) {
                     (unsigned)n, (int)screen_x, (int)screen_y, (int)cx, (int)cy);
         }
     } else if (g_in.initialized) {
+        if (!g_in.abs_mouse_seen || screen_x != g_in.abs_mouse_x || screen_y != g_in.abs_mouse_y) {
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
+        g_in.abs_mouse_seen = true;
+        g_in.abs_mouse_x = screen_x;
+        g_in.abs_mouse_y = screen_y;
         emit_mouse_move_game_locked(gx, gy, 0u);
     }
     pthread_mutex_unlock(&g_in.lock);
@@ -857,6 +928,9 @@ void ra2_input_mouse_button(uint8_t button, bool down, float screen_x, float scr
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (down) {
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
         if (g_in.pointer_locked) {
             /* Keep the HAL cursor; the passed UIKit position may be stale. */
             cursor_locked(&gx, &gy);
@@ -874,6 +948,9 @@ void ra2_input_mouse_wheel(int32_t delta, float screen_x, float screen_y) {
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (delta != 0) {
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
         if (g_in.pointer_locked) {
             cursor_locked(&gx, &gy);
         }

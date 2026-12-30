@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -967,6 +968,207 @@ static void test_input_hud_modes_and_keys(void) {
     ra2_video_shutdown();
 }
 
+/* Last input device: touch -> mouse (unlocked and locked) -> touch, events that
+ * must not switch, default/re-init behaviour, and concurrent readers. */
+static void touch_began(uint64_t id, float x, float y) {
+    ra2_touch_event_t ev = { id, RA2_TOUCH_BEGAN, x, y, 0u };
+    ra2_input_touch_event(&ev);
+}
+static void touch_end(uint64_t id, float x, float y) {
+    ra2_touch_event_t ev = { id, RA2_TOUCH_ENDED, x, y, 10u };
+    ra2_input_touch_event(&ev);
+}
+
+static atomic_int  g_conc_stop = 0;
+static atomic_int  g_conc_bad = 0;
+
+static void *device_reader_thread(void *arg) {
+    (void)arg;
+    uint32_t last_gen = ra2_input_get_device_generation();
+    while (!atomic_load(&g_conc_stop)) {
+        uint32_t g = ra2_input_get_device_generation();
+        ra2_input_device_t d = ra2_input_get_last_device();
+        if (g < last_gen || (d != RA2_INPUT_DEVICE_TOUCH && d != RA2_INPUT_DEVICE_MOUSE)) {
+            atomic_store(&g_conc_bad, 1);
+        }
+        last_gen = g;
+    }
+    return NULL;
+}
+
+static void *device_writer_thread(void *arg) {
+    uintptr_t id = (uintptr_t)arg;
+    for (int i = 0; i < 20000; ++i) {
+        if ((i + (int)id) % 2 == 0) {
+            if (i % 4 == 0) ra2_input_mouse_move_relative(1.0f, 0.0f);
+            else ra2_input_mouse_button_at_cursor(0u, true);
+            ra2_input_mouse_button_at_cursor(0u, false);
+        } else {
+            touch_began(100u + id, 50.0f, 50.0f);
+            touch_end(100u + id, 50.0f, 50.0f);
+        }
+    }
+    return NULL;
+}
+
+static void test_input_last_device(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+
+    /* HAL default (no host call) is MOUSE. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+
+    /* iPad host: default TOUCH, before or after init. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == 0u);
+    uint32_t gen = 0u;
+
+    /* Unlocked: absolute mouse move -> MOUSE. */
+    assert(!ra2_input_get_pointer_locked());
+    ra2_input_mouse_move(100.0f, 100.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+    /* Same position again: zero motion, no change, no generation bump. */
+    ra2_input_mouse_move(100.0f, 100.0f);
+    assert(ra2_input_get_device_generation() == gen);
+    ra2_input_mouse_move(140.0f, 120.0f);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Events that must not switch. */
+    ra2_input_set_pointer_locked(true);
+    ra2_input_set_pointer_locked(false);
+    ra2_input_set_cursor_pos(10, 10);
+    ra2_input_key_event('A', true, 'a');
+    ra2_input_key_event('A', false, 0u);
+    ra2_input_mouse_move_relative(5.0f, 5.0f); /* ignored while unlocked */
+    ra2_input_set_app_active(false);
+    ra2_input_set_app_active(true);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Finger press -> TOUCH immediately; finger lift does not change it. */
+    touch_began(1u, 200.0f, 200.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+    touch_end(1u, 200.0f, 200.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    drain_input_queue();
+
+    /* Mouse click (unlocked) -> MOUSE; its release keeps MOUSE. */
+    ra2_input_mouse_button(0u, true, 300.0f, 300.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_mouse_button(0u, false, 300.0f, 300.0f);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Finger press -> TOUCH. */
+    touch_began(2u, 210.0f, 210.0f);
+    touch_end(2u, 210.0f, 210.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+
+    /* Same absolute position as before the finger press still counts as mouse. */
+    ra2_input_mouse_move(140.0f, 120.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+
+    /* Locked: absolute UIKit positions are ignored and do not switch. */
+    touch_began(3u, 220.0f, 220.0f);
+    touch_end(3u, 220.0f, 220.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_set_pointer_locked(true);
+    ra2_input_mouse_move(500.0f, 400.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Locked: zero relative delta does not switch; non-zero does. */
+    ra2_input_mouse_move_relative(0.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    ra2_input_mouse_move_relative(3.0f, -2.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+
+    /* Locked: finger press -> TOUCH; click at cursor -> MOUSE. */
+    touch_began(4u, 230.0f, 230.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+    touch_end(4u, 230.0f, 230.0f);
+    ra2_input_mouse_button_at_cursor(1u, true);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_mouse_button_at_cursor(1u, false);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Locked: finger press -> TOUCH; wheel -> MOUSE; zero wheel does not. */
+    touch_began(5u, 240.0f, 240.0f);
+    touch_end(5u, 240.0f, 240.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_mouse_wheel(0, 0.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    ra2_input_mouse_wheel(120, 0.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+
+    /* Button release while in touch mode (e.g. synthesized on unlock) keeps TOUCH. */
+    touch_began(6u, 250.0f, 250.0f);
+    touch_end(6u, 250.0f, 250.0f);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_mouse_button_at_cursor(0u, false);
+    ra2_input_set_pointer_locked(false);
+    ra2_input_mouse_button(0u, false, 10.0f, 10.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Touch move/end without a new press does not switch. */
+    ra2_input_mouse_move(160.0f, 160.0f);
+    assert(ra2_input_get_device_generation() == ++gen);
+    {
+        ra2_touch_event_t mv = { 77u, RA2_TOUCH_MOVED, 1.0f, 1.0f, 0u };
+        ra2_input_touch_event(&mv);
+    }
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+
+    /* Invalid default ignored. */
+    ra2_input_set_default_device((ra2_input_device_t)7);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+
+    /* Re-init restores the default (TOUCH) and resets the generation. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == 0u);
+
+    /* Concurrent writers and lock-free readers. */
+    ra2_input_set_pointer_locked(true);
+    {
+        pthread_t rd[3], wr[3];
+        atomic_store(&g_conc_stop, 0);
+        atomic_store(&g_conc_bad, 0);
+        for (int i = 0; i < 3; ++i) assert(pthread_create(&rd[i], NULL, device_reader_thread, NULL) == 0);
+        for (int i = 0; i < 3; ++i) assert(pthread_create(&wr[i], NULL, device_writer_thread, (void *)(uintptr_t)i) == 0);
+        for (int i = 0; i < 3; ++i) pthread_join(wr[i], NULL);
+        atomic_store(&g_conc_stop, 1);
+        for (int i = 0; i < 3; ++i) pthread_join(rd[i], NULL);
+        assert(!atomic_load(&g_conc_bad));
+        ra2_input_device_t d = ra2_input_get_last_device();
+        assert(d == RA2_INPUT_DEVICE_TOUCH || d == RA2_INPUT_DEVICE_MOUSE);
+    }
+    ra2_input_set_pointer_locked(false);
+
+    /* Leave global default as the HAL default for any later test. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -977,6 +1179,7 @@ int main(void) {
     RUN_TEST(test_input_touch_keyboard_and_peek);
     RUN_TEST(test_input_pointer_lock_single_source);
     RUN_TEST(test_input_hud_modes_and_keys);
+    RUN_TEST(test_input_last_device);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;
