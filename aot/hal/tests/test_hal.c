@@ -1452,6 +1452,41 @@ static void test_ipad_hud_and_key_release(void) {
     ra2_video_shutdown();
 }
 
+/* Mouse/keyboard messages queued without an event timestamp get MSG.time
+ * from the monotonic clock; touch messages keep their own timestamp.
+ * (Unverified whether MSG.time matters for hover tooltips.) */
+static void test_input_message_time(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_win32_msg_t m;
+
+    uint32_t t0 = ra2_hal_time_ms();
+    ra2_input_mouse_move(100.0f, 100.0f);
+    ra2_input_mouse_button(0, true, 100.0f, 100.0f);
+    ra2_input_mouse_button(0, false, 100.0f, 100.0f);
+    ra2_input_mouse_wheel(120, 100.0f, 100.0f);
+    ra2_input_key_event(RA2_VK_SHIFT, true, 0);
+    ra2_input_key_event(RA2_VK_SHIFT, false, 0);
+    uint32_t t1 = ra2_hal_time_ms();
+    int n = 0;
+    while (ra2_input_pop_message(&m)) {
+        assert(m.time_ms >= t0 && m.time_ms <= t1);
+        n++;
+    }
+    assert(n >= 6);
+
+    /* Touch keeps the supplied timestamp. */
+    ra2_input_touch_event(&(ra2_touch_event_t){ 7, RA2_TOUCH_BEGAN, 100.0f, 200.0f, 10 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 7, RA2_TOUCH_ENDED, 102.0f, 201.0f, 60 });
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.time_ms == 60);
+    while (ra2_input_pop_message(&m)) { }
+
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -1465,6 +1500,7 @@ int main(void) {
     RUN_TEST(test_input_last_device);
     RUN_TEST(test_menu_coordinates_and_host_cursor);
     RUN_TEST(test_ipad_hud_and_key_release);
+    RUN_TEST(test_input_message_time);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;

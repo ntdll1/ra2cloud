@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ra2_hal_input.h"
 #include "ra2_hal_video.h"
+#include "ra2_hal.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -165,7 +166,10 @@ static void enqueue_msg_locked(uint32_t msg, uint32_t wparam, uint32_t lparam, u
     g_in.queue[tail].msg     = msg;
     g_in.queue[tail].wparam  = wparam;
     g_in.queue[tail].lparam  = lparam;
-    g_in.queue[tail].time_ms = time_ms;
+    /* MSG.time: callers without an event timestamp pass 0; stamp those with
+     * the monotonic clock so mouse/keyboard messages carry a real time
+     * (unverified whether this matters for hover tooltips). */
+    g_in.queue[tail].time_ms = time_ms ? time_ms : ra2_hal_time_ms();
     g_in.queue[tail].pt_x    = x;
     g_in.queue[tail].pt_y    = y;
     g_in.q_count++;

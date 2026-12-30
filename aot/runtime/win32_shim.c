@@ -2460,6 +2460,10 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             uint32_t idx = arg(c, 1);
             if (idx == 0) { stdcall_ret(c, 1, 1024u); return; } /* SM_CXSCREEN */
             if (idx == 1) { stdcall_ret(c, 1, 768u); return; }  /* SM_CYSCREEN */
+            /* SM_MOUSEPRESENT: a pointing device is always available (mouse,
+             * trackpad or touch mapped to mouse). Unverified whether this is
+             * related to missing hover tooltips. */
+            if (idx == 19) { stdcall_ret(c, 1, 1u); return; }
             stdcall_ret(c, 1, 0u);
             return;
         }
