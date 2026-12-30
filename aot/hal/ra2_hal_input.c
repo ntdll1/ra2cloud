@@ -87,6 +87,12 @@ typedef struct {
 } ra2_input_state_t;
 
 static ra2_input_state_t g_in;
+static void release_all_keys_locked(void);
+static ra2_hud_rect_t  g_hud_rects[RA2_HUD_MAX_RECTS];
+static uint32_t        g_hud_rect_count = 0u;
+static pthread_mutex_t g_hud_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Buttons whose press was swallowed by a HUD hit: bit b set while held. */
+static uint8_t         g_hud_swallowed = 0u;
 
 /* Last input device. Kept outside g_in so readers never take g_in.lock and
  * work before the mutex exists. The default survives shutdown/re-init. */
@@ -329,6 +335,9 @@ int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
                           atomic_load_explicit(&g_default_device, memory_order_acquire),
                           memory_order_release);
     atomic_store_explicit(&g_device_generation, 0u, memory_order_release);
+    pthread_mutex_lock(&g_hud_lock);
+    g_hud_swallowed = 0u;
+    pthread_mutex_unlock(&g_hud_lock);
     g_in.initialized       = true;
     pthread_mutex_unlock(&g_in.lock);
     return 0;
@@ -976,6 +985,8 @@ void ra2_input_set_app_active(bool active) {
                 if (g_in.key_down[btn_vk[b]]) emit_mouse_btn_game_locked(b, false, cx, cy, 0u);
             }
             set_mode_locked(RA2_INPUT_MODE_NORMAL, false, 0u);
+            /* Keys released while the app is inactive never report their release. */
+            release_all_keys_locked();
             g_in.mouse_lmb_as_rmb  = false;
             for (int i = 0; i < RA2_MAX_TOUCHES; ++i) g_in.touches[i].active = false;
             g_in.dragging          = false;
@@ -1018,4 +1029,110 @@ void ra2_input_get_host_cursor_overlay(ra2_host_cursor_overlay_t *out) {
     ra2_video_game_to_screen(st.game_x, st.game_y, &out->screen_x, &out->screen_y);
     out->visible = st.win32_visible &&
                    ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE;
+}
+
+/* ---- Host HUD / lifecycle helpers --------------------------------------- */
+
+void ra2_input_note_touch(void) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        note_device_locked(RA2_INPUT_DEVICE_TOUCH);
+        g_in.abs_mouse_seen = false;
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+/* Caller holds g_in.lock. */
+static void release_all_keys_locked(void) {
+    for (uint32_t vk = 0; vk < 256u; ++vk) {
+        if (vk == RA2_VK_LBUTTON || vk == RA2_VK_RBUTTON || vk == RA2_VK_MBUTTON) {
+            continue; /* mouse buttons are released separately */
+        }
+        if (g_in.key_down[vk]) {
+            set_key_locked((uint8_t)vk, false, 0u, 0u);
+        }
+    }
+}
+
+void ra2_input_release_all_keys(void) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        release_all_keys_locked();
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_get_cursor_screen_pos(float *out_x, float *out_y) {
+    int32_t cx = 0, cy = 0;
+    ra2_input_get_cursor_pos(&cx, &cy);
+    ra2_video_game_to_screen(cx, cy, out_x, out_y);
+}
+
+
+void ra2_input_set_hud_rects(const ra2_hud_rect_t *rects, uint32_t count) {
+    pthread_mutex_lock(&g_hud_lock);
+    if (!rects) count = 0u;
+    if (count > RA2_HUD_MAX_RECTS) count = RA2_HUD_MAX_RECTS;
+    for (uint32_t i = 0; i < count; ++i) g_hud_rects[i] = rects[i];
+    g_hud_rect_count = count;
+    pthread_mutex_unlock(&g_hud_lock);
+}
+
+int32_t ra2_input_hud_hit_test(float x, float y) {
+    int32_t hit = -1;
+    pthread_mutex_lock(&g_hud_lock);
+    for (uint32_t i = 0; i < g_hud_rect_count; ++i) {
+        const ra2_hud_rect_t *r = &g_hud_rects[i];
+        if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h) {
+            hit = (int32_t)i;
+        }
+    }
+    pthread_mutex_unlock(&g_hud_lock);
+    return hit;
+}
+
+int32_t ra2_input_hud_mouse_button(uint8_t button, bool down) {
+    if (button > 2u) {
+        return -1;
+    }
+    uint8_t bit = (uint8_t)(1u << button);
+    if (down) {
+        /* Only the left button activates HUD buttons. */
+        if (button != 0u || !ra2_input_get_pointer_locked()) {
+            ra2_input_mouse_button_at_cursor(button, true);
+            return -1;
+        }
+        float sx = 0.0f, sy = 0.0f;
+        ra2_input_get_cursor_screen_pos(&sx, &sy);
+        int32_t hit = ra2_input_hud_hit_test(sx, sy);
+        if (hit >= 0) {
+            pthread_mutex_lock(&g_hud_lock);
+            g_hud_swallowed |= bit;
+            pthread_mutex_unlock(&g_hud_lock);
+            /* A HUD click is mouse activity. */
+            if (g_in.mutex_ready) {
+                pthread_mutex_lock(&g_in.lock);
+                if (g_in.initialized) note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+                pthread_mutex_unlock(&g_in.lock);
+            }
+            return hit;
+        }
+        ra2_input_mouse_button_at_cursor(button, true);
+        return -1;
+    }
+    pthread_mutex_lock(&g_hud_lock);
+    bool swallowed = (g_hud_swallowed & bit) != 0u;
+    g_hud_swallowed &= (uint8_t)~bit;
+    pthread_mutex_unlock(&g_hud_lock);
+    if (swallowed) {
+        return -1; /* paired release swallowed; nothing to trigger */
+    }
+    ra2_input_mouse_button_at_cursor(button, false);
+    return -1;
 }
