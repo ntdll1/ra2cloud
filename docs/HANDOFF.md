@@ -23,9 +23,9 @@
 | 握手期间不响应停止 | 只加了复现脚本 `tools/test_handshake_stop.py`，未修复 | `ec5182c` | 仅模拟 runner |
 
 另有诊断日志 `RA2_LOG=diag`（`344000f`），iPad 宿主默认开启（`e4f30fe`）；回归自动退出结算页（`e51ed49`、`71df6c5`）。
-`wip/hal-fixes` 上的 `91b1097` 是停工时未完成、未测试的对话框审查修复，**没有并入** `wip/integration`。静态审查指出的风险：按钮只凭松开就触发、复选框多发一次通知、叠加对话框时输入落到下层、无界面回归可能卡在联机报错框上（均未验证）。
+`wip/hal-fixes` 上的 `91b1097` 是停工时未完成、未测试的对话框审查修复，**没有并入** `wip/integration`。静态审查指出的风险：按钮只凭松开就触发、复选框多发一次通知、叠加对话框时输入落到下层、无界面回归可能卡在联机报错框上、销毁窗口时漏发 `WM_NCDESTROY`（游戏靠它释放控件资源）（均未验证）。
 
-当时的开发机只恢复了工具链、Wine 10.0、`/workspace/HTRA2Game`、baked 和 SoftFloat；修复版 lift 在 `lift_missing.py` 阶段中止，没有可用的 runner。
+当时的开发机只恢复了工具链、Wine 10.0、`/workspace/HTRA2Game`、baked 和 SoftFloat；修复版 lift 在 `lift_missing.py` 阶段中止，`/workspace/ra2-build/lifted` 是半成品，不能直接编译，没有可用的 runner。
 
 ### 接下来（按优先级）
 
