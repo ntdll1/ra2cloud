@@ -91,6 +91,7 @@ setsid nohup sh ra2-ipad/tools/regress_0oos.sh [x86_64_runner] [aarch64_runner] 
 - 顺序跑两局：Wine (p1) 对 aot-x86_64 (p2)，25 秒后投降；aot-x86_64 (p1) 对 aot-aarch64 (p2, qemu)，自然打完，超时 1200 秒。自动选空闲端口。
 - 环境变量：`RA2_MAP`、`RA2_BAKED_DIR`、`RA2_WINE_PREFIX_TEMPLATE`、`RA2_REGRESS_DIR`（工作目录，默认 `mktemp -d /tmp/regress_0oos.XXXXXX`）。
 - 每局打印一行 PASS/FAIL，最后一行 `0-OOS regression: PASS|FAIL`，PASS 时退出码 0。
+- `regress_0oos.sh` 默认给 `run_match.py` 传 `--auto-exit-score`，为 AOT 端设置 `RA2_AUTO_DISMISS_SCORE=1`（`71df6c5`，真实对局**未验证**）。
 - 约 6 到 10 分钟，要独占 CPU，不要同时跑性能测试。放后台跑，见 [env-setup.md](env-setup.md#坑)。
 
 单局判定（脚本读取 `summary.json`）：`ok` 为真、`outcome=settled`、两端退出码 0、两端 `OOSY=0`、两端 `stats.dmp` 非空、两端 `/api/done` 为 200、`udp_packets_dropped` 为 0。`run_match.py` 另外检查有转发、无 `SYNC*.TXT` / `EXCEPT.TXT`、大厅记录的回传长度与文件一致。
@@ -143,6 +144,8 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 - `GameSpeed=1`：Wine 下 AFPS 47，节奏正常。
 - GameSpeed 2、3、4 对应的 AFPS **未实测**（按 YR 惯例约 30、20、15 fps）。
 - Wine 下灰熊会开炮（GameSpeed=1，Ctrl+点地面强制开火）。真机上敌我灰熊都不开炮，是 AOT 侧的问题，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮未解决)。
+- fixture 的 `spawn.ini` 写了 `sss=True`，Wine 下会把结算页入口 `0x5c9720` 改成直接返回；该补丁不在 baked 镜像里。Wine 对照结算页要加 `--set sss=False`。
+- 单人测试用 `ra2-ipad/tools/run_solo.py`（Wine 和 x86_64 AOT）。`ra2-ipad/fixtures/solo/*.actions` 是停工前留下的灰熊、H 键和结算场景草稿，结论**未验证**。
 - fixture 见 [skirmish README](../ra2-ipad/fixtures/skirmish/README.md)。
 
 ## Tailscale 接入方案（草案，未部署，要用户批准）

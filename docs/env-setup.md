@@ -2,7 +2,9 @@
 
 共享机器上的安装与重建步骤。游戏资产、baked / lifted / bin 产物都不入库。
 
-当前状态（2026-12-29 新机器）：工具链、`/opt/wine-10.0`、`/workspace/HTRA2Game`、`/workspace/ra2-build/{baked,lifted,bin,softfloat-3e}`、`/workspace/ra2-dl`（含 `prefix-test2`）都已恢复。
+2026-12-30 又换过一台机器，本轮状态见 [HANDOFF.md](HANDOFF.md)。`1db6801` 改了 `lift_c.py`，旧的 lifted 种子不再匹配。
+
+上一台机器的状态（2026-12-29）：工具链、`/opt/wine-10.0`、`/workspace/HTRA2Game`、`/workspace/ra2-build/{baked,lifted,bin,softfloat-3e}`、`/workspace/ra2-dl`（含 `prefix-test2`）都已恢复。
 
 ## 1. 工具链
 
