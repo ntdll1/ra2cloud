@@ -35,6 +35,7 @@ CLIENT_IO_TIMEOUT = 30          # idle / stalled client socket, seconds
 REDIS_CONNECT_TIMEOUT = 5
 REDIS_SOCKET_TIMEOUT = 65       # must exceed the maximum /api/launch BLPOP (55 s)
 SHUTDOWN_GRACE = 2.0
+SHUTDOWN_DRAIN = 0.5
 
 _secrets = set()
 _secrets_lock = threading.Lock()
@@ -63,8 +64,26 @@ def ts() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+_log_lock = threading.Lock()
+_log_closed = False
+
+
 def log(msg: str) -> None:
-    print(f"[http_bridge {ts()}] {redact(msg)}", flush=True)
+    line = f"[http_bridge {ts()}] {redact(msg)}"
+    with _log_lock:
+        if not _log_closed:
+            print(line, flush=True)
+
+
+def close_log() -> None:
+    """Stop logging before interpreter exit.
+
+    Handler threads are daemons. If one is writing to stdout while the
+    interpreter finalizes, CPython aborts with _enter_buffered_busy.
+    """
+    global _log_closed
+    with _log_lock:
+        _log_closed = True
 
 
 def parse_shim_payload(raw_bytes: bytes) -> dict:
@@ -507,6 +526,7 @@ def main():
         server.server_close()
         server.close_connections()
         pool.disconnect()
+        close_log()
 
 
 if __name__ == "__main__":
