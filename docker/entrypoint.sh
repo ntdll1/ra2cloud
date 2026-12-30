@@ -160,6 +160,7 @@ server {
 
     # noVNC static web UI
     location = / {
+        absolute_redirect off;
         return 302 /vnc.html?autoconnect=1&resize=scale;
     }
 
