@@ -6,7 +6,7 @@
 
 **单人场景套件本版未跑完**：13:16 开跑后被并行的 lift 内存补测打断，只跑到 ingame_menu 一部分，其余 5 个场景未验证（灰熊开火已由用户真机确认）。下个版本第一件事是在本基线上完整跑一遍。
 
-**移到下个版本**（未完成或未验证，不在本版）：`wip/hal-dialog-r`（缺游戏内滑块实测）、`wip/hal-stubs`（`9c21ccc`，Win32 stub 补齐，双架构 lib-test 通过，实局未验证）、合并 present（`wip/aot-present` 未建，只做了调查）、GameSpeed/难度标定、step2 分析、Tailscale、PAT 轮换。
+**移到下个版本**（未完成或未验证，不在本版）：`wip/hal-dialog-r`（缺游戏内滑块实测）、`wip/hal-stubs`（`9c21ccc`，Win32 stub 补齐，双架构 lib-test 通过，实局未验证）、合并 present（`wip/aot-present` `3b0fb4e`，仅调查笔记）、GameSpeed/难度标定、step2 分析、Tailscale、PAT 轮换。
 
 ## 最新进展（2026-12-30 13:17 UTC+8，代码基线 `wip/integration` = `777778e`）
 
@@ -33,7 +33,7 @@
 ### iOS CI
 
 - [52672871929](https://github.com/ntdll1/ra2cloud/actions/runs/52672871929)（`9fc6978`）成功，IPA 已核对，包内无游戏资产。
-- [52683922074](https://github.com/ntdll1/ra2cloud/actions/runs/52683922074)（`777778e`）构建中。
+- [52683922074](https://github.com/ntdll1/ra2cloud/actions/runs/52683922074)（`777778e`）成功，整个任务 24 分 22 秒。IPA sha256 `9665c21cddea…`；baked 哈希与本机一致；`extended-virtual-addressing=true`；包内 5 个文件，无游戏资产。未命中 lift 缓存或 seed，从头 lift。真机未验证。
 - 两次构建通过 Homebrew 安装 XcodeGen 都耗时约 7.5 分钟，可改为预装版本或官方发布的预编译包。
 
 ### 分支
@@ -48,7 +48,7 @@
 
 ### 待办
 
-1. 核对 `777778e` IPA，并请用户真机测试结算页。合入 main 前先问用户。
+1. 请用户真机测试 `777778e` IPA 的结算页。合入 main 前先问用户。
 2. 跑完单人场景套件；补齐 Win32 stub（`wip/hal-stubs`：`GetForegroundWindow`、`GetTopWindow`、命名 mutex 等）。
 3. 合并同帧多次 present，优化 `frame_is_nonblack`（ra2-aot）；加速 CI 安装 XcodeGen（ra2-hal）。
 4. GameSpeed/难度标定；分析 step2 无收益的原因。
