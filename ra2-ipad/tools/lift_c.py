@@ -1344,7 +1344,7 @@ class Lifter:
         return '\n'.join(lines)
 
     def lift_deduplicated(self, entry_vas, out_dir, nshards=64, max_insns=4000,
-                          pinned_roots=(0x00409ff0, 0x1001dbf0)):
+                          pinned_roots=(0x00409ff0, 0x1001dbf0), jobs=None):
         """Global instruction/block ownership pass: every basic block is lifted once.
 
         Multiple external entry points owned by the same C function share a single
@@ -1352,158 +1352,312 @@ class Lifter:
         and fallthroughs transfer via ra2_tail_jmp() into dispatch.c's O(1)-stack
         trampoline loop.
         """
-        import glob as _glob
-        import heapq
+        session = DedupSession(self, max_insns=max_insns, pinned_roots=pinned_roots)
+        session.add_roots(entry_vas, jobs=jobs)
+        return session.emit(out_dir, nshards=nshards)
 
-        pinned = {va for va in pinned_roots if self.in_exec(va)}
-        entries = sorted({va for va in entry_vas if self.in_exec(va)})
 
-        # Pass 1: Global instruction & leader discovery (Capstone runs once per VA)
-        global_insns = {}
-        global_leaders = set(entries) | pinned
+# Compact instruction record kinds (avoids retaining ~800k Capstone CsInsn/cs_detail objects)
+TERM_NORMAL = 0
+TERM_STOP = 1       # ret/retn/retf/int3/ud2/hlt
+TERM_JMP_INDIR = 2  # jmp non-imm
+TERM_JMP_IMM = 3    # jmp imm32
+TERM_JCC_IMM = 4    # Jcc imm32
+TERM_LOOP_IMM = 5   # jecxz/jcxz/loop* imm32
+TERM_JCC_OTHER = 6  # defensive fallback
 
-        def _strip_notrack(mn):
-            return mn[8:] if mn.startswith('notrack ') else mn
+_EMPTY_LABELS = frozenset()
+_STOP_MNS = frozenset(('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'))
+_LOOP_MNS = frozenset(('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz'))
 
-        for entry_va in entries:
-            visited = set()
-            work = deque([entry_va])
-            while work and len(visited) < max_insns:
-                bva = work.popleft()
-                if bva in visited or not self.in_exec(bva):
+_WORKER_LIFTER = None
+
+
+def default_jobs(jobs=None):
+    if jobs is not None and jobs > 0:
+        return int(jobs)
+    env_j = os.environ.get('RA2_LIFT_JOBS')
+    if env_j:
+        try:
+            v = int(env_j)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    return max(1, min(os.cpu_count() or 1, 6))
+
+
+def _strip_notrack(mn):
+    return mn[8:] if mn.startswith('notrack ') else mn
+
+
+def _strip_lock_notrack(mn):
+    if mn.startswith('lock '):
+        mn = mn[5:]
+    if mn.startswith('notrack '):
+        mn = mn[8:]
+    return mn
+
+
+def _lift_non_branch(lifter, insn):
+    prev_cold = lifter.stats['cold']
+    c_line = lifter.lift_insn(insn, _EMPTY_LABELS)
+    cold_mn = _strip_lock_notrack(insn.mnemonic) if lifter.stats['cold'] > prev_cold else None
+    return c_line, cold_mn
+
+
+def _lift_to_record(lifter, insn):
+    """Lift one Capstone instruction into a compact immutable tuple.
+
+    Returns (size, term_kind, br_tgt, payload, cold_mn).
+    For TERM_JMP_IMM / TERM_JCC_IMM / TERM_LOOP_IMM, payload is None or the
+    condition string so Pass 5 formats local vs tail-jmp branches identically to
+    Lifter.lift_insn(). For all other instructions, payload is the exact C line.
+    """
+    mn = _strip_notrack(insn.mnemonic)
+    ops = insn.operands
+    size = insn.size
+    if mn in _STOP_MNS:
+        c_line, cold_mn = _lift_non_branch(lifter, insn)
+        return (size, TERM_STOP, None, c_line, cold_mn)
+    if mn == 'jmp':
+        if len(ops) == 1 and ops[0].type == X86_OP_IMM:
+            return (size, TERM_JMP_IMM, ops[0].imm & 0xFFFFFFFF, None, None)
+        c_line, cold_mn = _lift_non_branch(lifter, insn)
+        return (size, TERM_JMP_INDIR, None, c_line, cold_mn)
+    if mn in JCC_COND:
+        if len(ops) == 1 and ops[0].type == X86_OP_IMM:
+            return (size, TERM_JCC_IMM, ops[0].imm & 0xFFFFFFFF, JCC_COND[mn], None)
+        c_line, cold_mn = _lift_non_branch(lifter, insn)
+        return (size, TERM_JCC_OTHER, None, c_line, cold_mn)
+    if mn in _LOOP_MNS:
+        if len(ops) == 1 and ops[0].type == X86_OP_IMM:
+            if mn == 'jecxz':
+                cond = '(c->ecx == 0)'
+            elif mn == 'jcxz':
+                cond = '(reg_cx(c) == 0)'
+            elif mn == 'loop':
+                cond = '(--c->ecx != 0)'
+            elif mn in ('loope', 'loopz'):
+                cond = '(--c->ecx != 0 && c->zf)'
+            else:
+                cond = '(--c->ecx != 0 && !c->zf)'
+            return (size, TERM_LOOP_IMM, ops[0].imm & 0xFFFFFFFF, cond, None)
+        c_line, cold_mn = _lift_non_branch(lifter, insn)
+        return (size, TERM_JCC_OTHER, None, c_line, cold_mn)
+    c_line, cold_mn = _lift_non_branch(lifter, insn)
+    return (size, TERM_NORMAL, None, c_line, cold_mn)
+
+
+def _discover_batch(lifter, entry_vas, existing_insns, max_insns):
+    """Run Pass 1 BFS + per-insn lifting on a batch of entry VAs."""
+    local_insns = {}
+    local_leaders = set()
+    in_exec = lifter.in_exec
+    get_slice = lifter.get_slice
+    disasm = lifter.md.disasm
+
+    for entry_va in entry_vas:
+        visited = set()
+        work = deque([entry_va])
+        while work and len(visited) < max_insns:
+            bva = work.popleft()
+            if bva in visited or not in_exec(bva):
+                continue
+            cur = bva
+            while len(visited) < max_insns:
+                if cur in visited:
+                    break
+                rec = existing_insns.get(cur)
+                if rec is None:
+                    rec = local_insns.get(cur)
+                if rec is not None:
+                    size, term_kind, br_tgt, _, _ = rec
+                    visited.add(cur)
+                    nxt = cur + size
+                    cur = nxt
+                    if term_kind in (TERM_STOP, TERM_JMP_INDIR):
+                        break
+                    if term_kind == TERM_JMP_IMM:
+                        if in_exec(br_tgt) and abs(br_tgt - entry_va) < 0x10000:
+                            local_leaders.add(br_tgt)
+                            if br_tgt not in visited:
+                                work.append(br_tgt)
+                        break
+                    if term_kind in (TERM_JCC_IMM, TERM_LOOP_IMM, TERM_JCC_OTHER):
+                        if br_tgt is not None and in_exec(br_tgt) and abs(br_tgt - entry_va) < 0x10000:
+                            local_leaders.add(br_tgt)
+                            if br_tgt not in visited:
+                                work.append(br_tgt)
+                        if in_exec(nxt):
+                            local_leaders.add(nxt)
+                            if nxt not in visited:
+                                work.append(nxt)
+                        break
                     continue
-                cur = bva
-                while len(visited) < max_insns:
-                    if cur in visited:
-                        break
-                    if cur in global_insns:
-                        insn = global_insns[cur]
-                        visited.add(cur)
-                        cur = insn.address + insn.size
-                        mn = _strip_notrack(insn.mnemonic)
-                        if mn in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
-                            break
-                        if mn == 'jmp':
-                            op = insn.operands[0] if insn.operands else None
-                            if op and op.type == X86_OP_IMM:
-                                tgt = op.imm & 0xFFFFFFFF
-                                if self.in_exec(tgt) and abs(tgt - entry_va) < 0x10000:
-                                    global_leaders.add(tgt)
-                                    if tgt not in visited:
-                                        work.append(tgt)
-                            break
-                        if mn in JCC_COND or mn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz'):
-                            op = insn.operands[0] if insn.operands else None
-                            if op and op.type == X86_OP_IMM:
-                                tgt = op.imm & 0xFFFFFFFF
-                                if self.in_exec(tgt) and abs(tgt - entry_va) < 0x10000:
-                                    global_leaders.add(tgt)
-                                    if tgt not in visited:
-                                        work.append(tgt)
-                            nxt = insn.address + insn.size
-                            if self.in_exec(nxt):
-                                global_leaders.add(nxt)
-                                if nxt not in visited:
-                                    work.append(nxt)
-                            break
-                        continue
 
-                    buf = self.get_slice(cur, 512)
-                    if not buf:
+                buf = get_slice(cur, 512)
+                if not buf:
+                    break
+                progressed = False
+                ended = False
+                for insn in disasm(buf, cur):
+                    iva = insn.address
+                    if iva in visited:
+                        ended = True
                         break
-                    progressed = False
-                    ended = False
-                    for insn in self.md.disasm(buf, cur):
-                        iva = insn.address
-                        if iva in visited:
-                            ended = True
-                            break
-                        if iva not in global_insns:
-                            global_insns[iva] = insn
-                        visited.add(iva)
-                        progressed = True
-                        cur = iva + insn.size
-                        mn = _strip_notrack(insn.mnemonic)
-                        if mn in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
-                            ended = True
-                            break
-                        if mn == 'jmp':
-                            op = insn.operands[0] if insn.operands else None
-                            if op and op.type == X86_OP_IMM:
-                                tgt = op.imm & 0xFFFFFFFF
-                                if self.in_exec(tgt) and abs(tgt - entry_va) < 0x10000:
-                                    global_leaders.add(tgt)
-                                    if tgt not in visited:
-                                        work.append(tgt)
-                            ended = True
-                            break
-                        if mn in JCC_COND or mn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz'):
-                            op = insn.operands[0] if insn.operands else None
-                            if op and op.type == X86_OP_IMM:
-                                tgt = op.imm & 0xFFFFFFFF
-                                if self.in_exec(tgt) and abs(tgt - entry_va) < 0x10000:
-                                    global_leaders.add(tgt)
-                                    if tgt not in visited:
-                                        work.append(tgt)
-                            nxt = iva + insn.size
-                            if self.in_exec(nxt):
-                                global_leaders.add(nxt)
-                                if nxt not in visited:
-                                    work.append(nxt)
-                            ended = True
-                            break
-                        if len(visited) >= max_insns:
-                            ended = True
-                            break
-                        if cur in global_insns:
-                            break
-                    if ended or not progressed:
+                    rec = existing_insns.get(iva)
+                    if rec is None:
+                        rec = local_insns.get(iva)
+                    if rec is None:
+                        rec = _lift_to_record(lifter, insn)
+                        local_insns[iva] = rec
+                    size, term_kind, br_tgt, _, _ = rec
+                    visited.add(iva)
+                    progressed = True
+                    nxt = iva + size
+                    cur = nxt
+                    if term_kind in (TERM_STOP, TERM_JMP_INDIR):
+                        ended = True
                         break
+                    if term_kind == TERM_JMP_IMM:
+                        if in_exec(br_tgt) and abs(br_tgt - entry_va) < 0x10000:
+                            local_leaders.add(br_tgt)
+                            if br_tgt not in visited:
+                                work.append(br_tgt)
+                        ended = True
+                        break
+                    if term_kind in (TERM_JCC_IMM, TERM_LOOP_IMM, TERM_JCC_OTHER):
+                        if br_tgt is not None and in_exec(br_tgt) and abs(br_tgt - entry_va) < 0x10000:
+                            local_leaders.add(br_tgt)
+                            if br_tgt not in visited:
+                                work.append(br_tgt)
+                        if in_exec(nxt):
+                            local_leaders.add(nxt)
+                            if nxt not in visited:
+                                work.append(nxt)
+                        ended = True
+                        break
+                    if len(visited) >= max_insns:
+                        ended = True
+                        break
+                    if cur in existing_insns or cur in local_insns:
+                        break
+                if ended or not progressed:
+                    break
 
-        # Any instruction with >=2 fallthrough predecessors (e.g. overlapping x86
-        # instructions resynchronizing) must also be a block leader so blocks are
-        # strictly disjoint.
-        ft_preds = Counter()
-        for iva, insn in global_insns.items():
-            mn = _strip_notrack(insn.mnemonic)
-            if mn not in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt', 'jmp'):
-                nxt = iva + insn.size
-                if nxt in global_insns:
-                    ft_preds[nxt] += 1
-        for nxt, cnt in ft_preds.items():
-            if cnt >= 2:
-                global_leaders.add(nxt)
+    return local_insns, local_leaders
+
+
+def _worker_init():
+    global _WORKER_LIFTER
+    if _WORKER_LIFTER is None:
+        _WORKER_LIFTER = Lifter()
+    else:
+        _WORKER_LIFTER.md = Cs(CS_ARCH_X86, CS_MODE_32)
+        _WORKER_LIFTER.md.detail = True
+        _WORKER_LIFTER.stats = {'lifted': 0, 'cold': 0}
+        _WORKER_LIFTER.cold_mnemonics = Counter()
+
+
+def _worker_discover(args):
+    batch, max_insns = args
+    return _discover_batch(_WORKER_LIFTER, batch, {}, max_insns)
+
+
+class DedupSession:
+    """Incremental CFG & deduplicated-emission state reusable across closure rounds."""
+
+    def __init__(self, lifter, max_insns=4000, pinned_roots=(0x00409ff0, 0x1001dbf0)):
+        self.lifter = lifter
+        self.max_insns = max_insns
+        self.pinned = {va for va in pinned_roots if lifter.in_exec(va)}
+        self.entries = set()
+        self.insns = {}
+        self.leaders = set(self.pinned)
+        self.ft_preds = Counter()
+        self.ft_multi_leaders = set()
+
+    def _merge_insns(self, local_insns, local_leaders):
+        self.leaders.update(local_leaders)
+        insns = self.insns
+        ft_preds = self.ft_preds
+        ft_multi = self.ft_multi_leaders
+        new_ivas = []
+        for iva, rec in local_insns.items():
+            if iva not in insns:
+                insns[iva] = rec
+                new_ivas.append(iva)
+                size, term_kind = rec[0], rec[1]
+                if term_kind not in (TERM_STOP, TERM_JMP_INDIR, TERM_JMP_IMM):
+                    nxt = iva + size
+                    cnt = ft_preds[nxt] + 1
+                    ft_preds[nxt] = cnt
+                    if cnt == 2:
+                        ft_multi.add(nxt)
+        return new_ivas
+
+    def add_roots(self, entry_vas, jobs=None):
+        """Incrementally run Pass 1 on any new executable roots. Returns newly discovered VAs."""
+        in_exec = self.lifter.in_exec
+        todo = sorted({va for va in entry_vas if va not in self.entries and in_exec(va)})
+        if not todo:
+            return []
+        self.entries.update(todo)
+        self.leaders.update(todo)
+
+        njobs = default_jobs(jobs)
+        if njobs > 1 and len(todo) >= 256 and len(self.insns) == 0:
+            import multiprocessing as mp
+            global _WORKER_LIFTER
+            methods = mp.get_all_start_methods()
+            ctx = mp.get_context('fork' if 'fork' in methods else methods[0])
+            chunk_size = max(64, (len(todo) + njobs * 4 - 1) // (njobs * 4))
+            chunks = [(todo[i:i + chunk_size], self.max_insns)
+                      for i in range(0, len(todo), chunk_size)]
+            new_ivas = []
+            _WORKER_LIFTER = self.lifter if ctx.get_start_method() == 'fork' else None
+            try:
+                with ctx.Pool(processes=njobs, initializer=_worker_init) as pool:
+                    for local_insns, local_leaders in pool.imap_unordered(_worker_discover, chunks):
+                        new_ivas.extend(self._merge_insns(local_insns, local_leaders))
+            finally:
+                _WORKER_LIFTER = None
+            return new_ivas
+
+        local_insns, local_leaders = _discover_batch(self.lifter, todo, self.insns, self.max_insns)
+        return self._merge_insns(local_insns, local_leaders)
+
+    def build_layout(self):
+        """Run Pass 2 (blocks), Pass 3 (owners), Pass 4 (cross-owner entries) in memory."""
+        insns = self.insns
+        entries = sorted(self.entries)
+        pinned = self.pinned
+        max_insns = self.max_insns
 
         # Pass 2: Build disjoint global basic blocks
-        valid_leaders = sorted(l for l in global_leaders if l in global_insns)
+        all_leaders = self.leaders | self.ft_multi_leaders
+        valid_leaders = sorted(l for l in all_leaders if l in insns)
         valid_leader_set = set(valid_leaders)
         blocks = {}
         block_succs = {}
         for lva in valid_leaders:
             blk = []
             cur = lva
-            while cur in global_insns:
+            while cur in insns:
                 if cur != lva and cur in valid_leader_set:
                     break
-                insn = global_insns[cur]
-                blk.append(insn)
-                mn = _strip_notrack(insn.mnemonic)
-                if (mn in ('ret', 'retn', 'retf', 'int3', 'ud2', 'hlt', 'jmp')
-                        or mn in JCC_COND
-                        or mn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz')):
+                rec = insns[cur]
+                blk.append(cur)
+                if rec[1] != TERM_NORMAL:
                     break
-                cur = insn.address + insn.size
+                cur = cur + rec[0]
             if blk:
                 blocks[lva] = blk
-                last = blk[-1]
-                lmn = _strip_notrack(last.mnemonic)
-                ft_va = None if lmn in ('jmp', 'ret', 'retn', 'retf', 'int3', 'ud2', 'hlt') else (last.address + last.size)
-                br_va = None
-                if (lmn == 'jmp' or lmn in JCC_COND
-                        or lmn in ('jecxz', 'jcxz', 'loop', 'loope', 'loopz', 'loopne', 'loopnz')):
-                    if last.operands and last.operands[0].type == X86_OP_IMM:
-                        br_va = last.operands[0].imm & 0xFFFFFFFF
-                block_succs[lva] = (ft_va, br_va)
+                last_va = blk[-1]
+                last_size, last_kind, last_br, _, _ = insns[last_va]
+                ft_va = None if last_kind in (TERM_STOP, TERM_JMP_INDIR, TERM_JMP_IMM) else (last_va + last_size)
+                block_succs[lva] = (ft_va, last_br)
 
         # Pass 3: Assign every basic block to exactly one owner C function
         block_owner = {}
@@ -1558,7 +1712,18 @@ class Lifter:
                     if succ is not None and succ not in local_set and succ in block_owner:
                         owner_entries[block_owner[succ]].add(succ)
 
-        # Pass 5: Emit balanced sharded C11 files + dispatch_table.c
+        return blocks, block_succs, block_owner, owner_blocks, owner_entries
+
+    def emit(self, out_dir, nshards=64, layout=None):
+        """Pass 5: Emit balanced sharded C11 files + dispatch_table.c."""
+        import glob as _glob
+        import heapq
+
+        if layout is None:
+            layout = self.build_layout()
+        blocks, _block_succs, _block_owner, owner_blocks, owner_entries = layout
+        insns = self.insns
+
         os.makedirs(out_dir, exist_ok=True)
         owners_sorted = sorted(owner_blocks.keys())
         nshards = max(1, min(nshards, len(owners_sorted)))
@@ -1567,8 +1732,9 @@ class Lifter:
         shard_heap = [(0, i) for i in range(nshards)]
         heapq.heapify(shard_heap)
 
-        self.stats = {'lifted': 0, 'cold': 0}
-        self.cold_mnemonics = Counter()
+        lifted_cnt = 0
+        cold_cnt = 0
+        cold_mnemonics = Counter()
 
         for owner_va in owners_sorted:
             bvas = owner_blocks[owner_va]
@@ -1589,14 +1755,37 @@ class Lifter:
             fn_insns = 0
             for bva in ordered:
                 fn_lines.append(f'L_{bva:08x}:')
-                insns = blocks[bva]
-                fn_insns += len(insns)
-                for insn in insns:
-                    fn_lines.append(self.lift_insn(insn, local_labels))
-                last = insns[-1]
-                lmn = _strip_notrack(last.mnemonic)
-                if lmn not in ('jmp', 'ret', 'retn', 'retf', 'int3', 'ud2', 'hlt'):
-                    nxt = last.address + last.size
+                blk = blocks[bva]
+                fn_insns += len(blk)
+                for iva in blk:
+                    size, term_kind, br_tgt, payload, cold_mn = insns[iva]
+                    if cold_mn is not None:
+                        cold_cnt += 1
+                        cold_mnemonics[cold_mn] += 1
+                        fn_lines.append(payload)
+                    else:
+                        lifted_cnt += 1
+                        if term_kind == TERM_JMP_IMM:
+                            if br_tgt in local_labels:
+                                fn_lines.append(f'    goto L_{br_tgt:08x};')
+                            else:
+                                fn_lines.append(f'    ra2_tail_jmp(c, 0x{br_tgt:08x}u); return;')
+                        elif term_kind == TERM_JCC_IMM:
+                            if br_tgt in local_labels:
+                                fn_lines.append(f'    if ({payload}) goto L_{br_tgt:08x};')
+                            else:
+                                fn_lines.append(f'    if ({payload}) {{ ra2_tail_jmp(c, 0x{br_tgt:08x}u); return; }}')
+                        elif term_kind == TERM_LOOP_IMM:
+                            if br_tgt in local_labels:
+                                fn_lines.append(f'    if {payload} goto L_{br_tgt:08x};')
+                            else:
+                                fn_lines.append(f'    if {payload} {{ ra2_tail_jmp(c, 0x{br_tgt:08x}u); return; }}')
+                        else:
+                            fn_lines.append(payload)
+                last_va = blk[-1]
+                last_size, last_kind = insns[last_va][0], insns[last_va][1]
+                if last_kind not in (TERM_STOP, TERM_JMP_INDIR, TERM_JMP_IMM):
+                    nxt = last_va + last_size
                     if nxt in local_labels:
                         fn_lines.append(f'    goto L_{nxt:08x};')
                     else:
@@ -1606,6 +1795,9 @@ class Lifter:
             load, sidx = heapq.heappop(shard_heap)
             shard_bufs[sidx].append('\n'.join(fn_lines) + '\n')
             heapq.heappush(shard_heap, (load + fn_insns, sidx))
+
+        self.lifter.stats = {'lifted': lifted_cnt, 'cold': cold_cnt}
+        self.lifter.cold_mnemonics = cold_mnemonics
 
         # Remove stale extra/imm shards and excess numbered shards
         for stale in (_glob.glob(os.path.join(out_dir, 'shard_imm_*.c'))
@@ -1649,7 +1841,7 @@ class Lifter:
             'owners': len(owners_sorted),
             'dispatch_entries': len(table_entries),
             'blocks': len(blocks),
-            'insns': len(global_insns),
+            'insns': len(insns),
             'shards': nshards,
             'changed': changed,
         }
@@ -1659,6 +1851,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--shards', type=int, default=64)
     ap.add_argument('--limit', type=int, default=0, help='0 = all functions')
+    ap.add_argument('--jobs', type=int, default=None, help='Worker processes (default: RA2_LIFT_JOBS or min(cpu, 6))')
     args = ap.parse_args()
 
     t0 = time.time()
@@ -1672,7 +1865,7 @@ def main():
     if args.limit > 0:
         funcs = [0x007CD80F] + [f for f in funcs[:args.limit] if f != 0x007CD80F]
 
-    res = lifter.lift_deduplicated(funcs, OUT_DIR, nshards=args.shards)
+    res = lifter.lift_deduplicated(funcs, OUT_DIR, nshards=args.shards, jobs=args.jobs)
     changed = res['changed']
     print(f"Changed shards ({len(changed)}): {' '.join(changed[:15])}{'...' if len(changed)>15 else ''}")
     tot = lifter.stats['lifted'] + lifter.stats['cold']
