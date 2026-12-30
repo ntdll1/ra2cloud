@@ -126,6 +126,7 @@ Redis 队列中的 `cmd=` 行和 JSON 字段 `cmd` **都是命令行原始字节
 ```
 
 - 字段名是 `stats_dmp`。桥接和 mock 也接受旧字段 `stats.dmp` 并打印 WARNING；两者都有时以 `stats_dmp` 为准。
+- 领取完整任务后，C 客户端会删除目录里上一局留下的 `stats.dmp`（`ra2ol-game` 在开局前做同样的事），避免本局没有结算数据时上报旧结果。
 - `stats.dmp` 缺失或为空时仍返回 200，但打印 WARNING。C 客户端此时返回 `RA2_BRIDGE_NO_STATS`（-2），表示已上报但没有结算数据。
 - 请求体上限 16 MiB。JSON 不是对象、`rc` 不是整数、`stats_dmp` 非法时返回 400。
 

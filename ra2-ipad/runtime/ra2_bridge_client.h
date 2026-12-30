@@ -23,7 +23,8 @@ typedef struct {
  * Poll GET /api/launch?timeout=<timeout_sec>.
  * On iPad, pass ra2_aot_config_t.user_dir as the directory argument.
  * Returns:
- *   1  = job received and files written into game_dir (spawn.ini, mp.dat, spawner.xdp)
+ *   1  = job received and files written into game_dir (spawn.ini, mp.dat, spawner.xdp);
+ *        any stats.dmp left by an earlier match is removed
  *   0  = 204 No Content (no job yet)
  *  -1  = transport / HTTP / parse / IO error
  */
