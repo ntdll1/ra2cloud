@@ -131,6 +131,8 @@ Redis 队列中的 `cmd=` 行和 JSON 字段 `cmd` **都是命令行原始字节
 
 桥接把结果写入 Redis 列表 `ra2ol:done:<job_id>`（`rc=` / `stats.dmp=` 行），600 秒过期。大厅空壳 `BLPOP` 这个键，把 `stats.dmp` 写回游戏目录，以 `rc` 作为 `gamemd-spawn.exe` 的退出码，大厅据此结算。
 
+同一 `job_id` 只转发第一次成功写入的结果。之后的重复上报（例如响应丢失后客户端重试）仍返回 200，响应中 `rc` 是第一次的值并带 `"duplicate": true`，日志记为 `duplicate /api/done ignored`。`RPUSH` 失败返回 503 时不记录，重试会正常转发。去重记录保存在桥接进程内存中，保留 1 小时、最多 4096 条，桥接重启后清空。
+
 成功响应：
 
 ```json
