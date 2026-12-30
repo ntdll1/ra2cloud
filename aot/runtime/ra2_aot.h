@@ -57,6 +57,55 @@ void ra2_aot_request_stop(int32_t exit_code);
  * 无运行中的 ra2_aot_run() 时返回 0。不加锁，读到的是某一瞬间的值，仅供诊断/心跳。 */
 uint32_t ra2_aot_peek_u32(uint32_t va);
 
+/* ---- Cursor display state (for the host to draw a pointer) --------------
+ * Read-only snapshot of the Win32 cursor state. Display only: nothing the
+ * host does with it feeds back into the game.
+ *
+ *   handle        current cursor handle set by SetCursor (0 = NULL cursor).
+ *                 Starts as the IDC_ARROW handle on each run.
+ *   show_count    ShowCursor display count (same value ShowCursor returns).
+ *   idc           standard cursor resource id of the current handle
+ *                 (IDC_ARROW = 32512, IDC_WAIT = 32514, ...), 0 if the handle
+ *                 is unknown or was loaded from a named resource.
+ *   x, y          cursor position in game coordinates, same as GetCursorPos.
+ *   win32_visible 1 if show_count >= 0 and handle != 0.
+ *   visible       win32_visible, and the last input device is a mouse /
+ *                 trackpad. The device comes from the hook installed with
+ *                 ra2_aot_set_pointer_device_hook(); if none is installed it
+ *                 comes from HAL ra2_input_get_last_device().
+ *
+ * When the game draws its own cursor it usually lowers ShowCursor below 0, so
+ * a host that draws a pointer only while visible should avoid a double cursor
+ * (unverified).
+ *
+ * Thread safety: may be called from any thread. handle/show_count/idc are read
+ * under an internal lock, the position under the HAL input lock; the fields
+ * are not one atomic snapshot. out->struct_size may be 0 or sizeof(*out). */
+typedef struct ra2_cursor_state {
+    uint32_t struct_size;
+    uint32_t handle;
+    int32_t  show_count;
+    uint32_t idc;
+    int32_t  x;
+    int32_t  y;
+    uint32_t win32_visible;
+    uint32_t visible;
+} ra2_cursor_state_t;
+
+void ra2_cursor_get_state(ra2_cursor_state_t *out);
+
+/* Hook for the HAL "last input device" state (ra2-hal wip/hal-pointer-mode:
+ * ra2_input_get_last_device()). Return nonzero for mouse/trackpad, 0 for touch.
+ * The hook may be called from any thread and must not call back into the
+ * runtime. NULL (default) = use HAL ra2_input_get_last_device(). Only affects
+ * ra2_cursor_get_state().visible. */
+typedef int (*ra2_aot_pointer_device_fn)(void);
+void ra2_aot_set_pointer_device_hook(ra2_aot_pointer_device_fn fn);
+
+/* Synthetic WM_NCHITTEST / WM_SETCURSOR before mouse messages: 1 = on
+ * (default), 0 = off. Same switch as env RA2_SYNTH_SETCURSOR=0. */
+void ra2_cursor_set_synth_messages(int enabled);
+
 #ifdef __cplusplus
 }
 #endif
