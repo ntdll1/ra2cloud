@@ -123,6 +123,7 @@ lib-test: softfloat
 	gcc $(LIB_TEST_CF) tests/test_ra2_showcursor.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_showcursor
 	gcc $(LIB_TEST_CF) tests/test_ra2_foreground.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_foreground
 	gcc $(LIB_TEST_CF) tests/test_ra2_named_mutex.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_named_mutex
+	gcc $(LIB_TEST_CF) tests/test_ra2_named_mutex_shared.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_named_mutex_shared
 	gcc $(LIB_TEST_CF) tests/test_ra2_wfmo_unknown.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_wfmo_unknown
 	gcc $(LIB_TEST_CF) tests/test_ra2_dsound.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dsound
 	gcc $(LIB_TEST_CF) tests/test_ra2_audio_wait.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_audio_wait
@@ -139,6 +140,7 @@ lib-test: softfloat
 	$(LIB_TEST_DIR)/test_ra2_showcursor
 	$(LIB_TEST_DIR)/test_ra2_foreground
 	$(LIB_TEST_DIR)/test_ra2_named_mutex
+	$(LIB_TEST_DIR)/test_ra2_named_mutex_shared
 	$(LIB_TEST_DIR)/test_ra2_wfmo_unknown
 	gcc $(LIB_TEST_CF) tests/test_ra2_div_zero.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_div_zero
 	$(LIB_TEST_DIR)/test_ra2_div_zero
@@ -160,6 +162,7 @@ lib-test-aarch64:
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_showcursor_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_foreground_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_named_mutex_a64
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_named_mutex_shared_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_wfmo_unknown_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_div_zero_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_keyboard_a64
@@ -179,6 +182,7 @@ lib-test-a64-build:
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_showcursor.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_showcursor_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_foreground.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_foreground_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_named_mutex.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_named_mutex_a64
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_named_mutex_shared.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_named_mutex_shared_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_wfmo_unknown.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_wfmo_unknown_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_div_zero.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_div_zero_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_keyboard.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_keyboard_a64
