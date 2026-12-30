@@ -195,7 +195,7 @@ build_slice() {
     echo "==> ${slice}: runtime"
     local rt_objs=()
     local rt_srcs=(
-        dispatch.c x87_fpu.c win32_shim.c com_hle.c blowfish.c
+        dispatch.c x87_fpu.c win32_shim.c win32_dialog.c com_hle.c blowfish.c
         guest_threads.c ra2_log.c ra2_bridge_client.c
     )
     # loader.c owns main() and is intentionally excluded.

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "ra2_log.h"
 #include "win32_shim.h"
+#include "win32_dialog.h"
 #include "mem.h"
 #include "iat_table.h"
 #include "com_hle.h"
@@ -393,6 +394,7 @@ void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
     g_env_a_va = 0;
     g_env_w_va = 0;
     g_wndproc_va = 0;
+    win32_dialog_reset();
 
     memset(g_com_classes, 0, sizeof(g_com_classes));
     g_com_reg_count = 0;
@@ -2114,6 +2116,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 1, 0u);
             return;
         }
+        if (win32_dialog_handle_kernel32(c, sym)) return;
         if (strcmp(sym, "FindResourceA") == 0) { stdcall_ret(c, 3, 0u); return; }
         if (strcmp(sym, "LoadResource") == 0) { stdcall_ret(c, 2, 0u); return; }
         if (strcmp(sym, "LockResource") == 0) { stdcall_ret(c, 1, 0u); return; }
@@ -2143,6 +2146,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
 
     /* ======================== USER32 ======================== */
     if (strcasecmp(dll, "USER32.dll") == 0) {
+        if (win32_dialog_handle_user32(c, sym, g_wndproc_va)) return;
         if (strcmp(sym, "GetSystemMetrics") == 0) {
             uint32_t idx = arg(c, 1);
             if (idx == 0) { stdcall_ret(c, 1, 1024u); return; } /* SM_CXSCREEN */
@@ -2324,7 +2328,9 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             if ((ra2_log_mask & RA2_LOG_INPUT) && input_msg_is_traced(msg))
                 fprintf(stderr, "[input] DispatchMessageA msg=0x%04x wp=0x%08x lp=0x%08x wndproc=0x%08x\n",
                         (unsigned)msg, (unsigned)wp, (unsigned)lp, (unsigned)g_wndproc_va);
-            if (g_wndproc_va && msg) {
+            if (msg && win32_dialog_is_managed_hwnd(hwnd)) {
+                c->eax = win32_dialog_dispatch_msg(c, hwnd, msg, wp, lp);
+            } else if (g_wndproc_va && msg) {
                 c->eax = call_guest_wndproc(c, hwnd, msg, wp, lp);
             }
             return;
@@ -3006,4 +3012,5 @@ void win32_close_all_handles(void) {
     memset(g_procs, 0, sizeof(g_procs));
     g_proc_count = 0;
     g_wndproc_va = 0;
+    win32_dialog_reset();
 }

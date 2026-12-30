@@ -1,0 +1,310 @@
+/* Unit test for Win32 PE .rsrc resource lookup and modeless dialog/child-window APIs. */
+#include "cpu_state.h"
+#include "mem.h"
+#include "cpu_state.h"
+#include "win32_shim.h"
+#include "win32_dialog.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define BASE_VA      0x00400000u
+#define RSRC_RVA     0x00010000u
+#define RSRC_VA      (BASE_VA + RSRC_RVA)
+#define SCRATCH_VA   0x00020000u
+#define STACK_VA     0x00080000u
+#define DLGPROC_VA   0x00401000u
+#define ENUMCB_VA    0x00401100u
+#define SUBPROC_VA   0x00401200u
+
+static int g_initdlg_calls = 0;
+static uint32_t g_initdlg_lparam = 0;
+static int g_cmd_calls = 0;
+static uint32_t g_last_cmd_wp = 0;
+static int g_destroy_calls = 0;
+static int g_enum_count = 0;
+static uint32_t g_enum_hwnds[16];
+static int g_subproc_calls = 0;
+static uint32_t g_prev_btn_proc = 0;
+
+static void fake_dlgproc(CPU *c) {
+    uint32_t ret  = mem_r32(c, c->esp);
+    uint32_t hwnd = mem_r32(c, c->esp + 4u);
+    uint32_t msg  = mem_r32(c, c->esp + 8u);
+    uint32_t wp   = mem_r32(c, c->esp + 12u);
+    uint32_t lp   = mem_r32(c, c->esp + 16u);
+    (void)hwnd;
+    if (msg == 0x0110u /* WM_INITDIALOG */) { g_initdlg_calls++; g_initdlg_lparam = lp; }
+    if (msg == 0x0111u /* WM_COMMAND */)    { g_cmd_calls++; g_last_cmd_wp = wp; }
+    if (msg == 0x0002u /* WM_DESTROY */)    { g_destroy_calls++; }
+    c->esp += 20u;
+    c->eax = 1u;
+    c->eip = ret;
+}
+
+static void fake_enumcb(CPU *c) {
+    uint32_t ret  = mem_r32(c, c->esp);
+    uint32_t hwnd = mem_r32(c, c->esp + 4u);
+    uint32_t lp   = mem_r32(c, c->esp + 8u);
+    assert(lp == 0xCAFEu);
+    if (g_enum_count < 16) g_enum_hwnds[g_enum_count++] = hwnd;
+    c->esp += 12u;
+    c->eax = 1u;
+    c->eip = ret;
+}
+
+static void fake_subproc(CPU *c) {
+    uint32_t ret  = mem_r32(c, c->esp);
+    uint32_t hwnd = mem_r32(c, c->esp + 4u);
+    uint32_t msg  = mem_r32(c, c->esp + 8u);
+    uint32_t wp   = mem_r32(c, c->esp + 12u);
+    uint32_t lp   = mem_r32(c, c->esp + 16u);
+    g_subproc_calls++;
+    /* Forward to previous button proc via CallWindowProcA */
+    push32(c, lp);
+    push32(c, wp);
+    push32(c, msg);
+    push32(c, hwnd);
+    push32(c, g_prev_btn_proc);
+    push32(c, 0xDEADBEEFu);
+    assert(win32_dialog_handle_user32(c, "CallWindowProcA", 0u));
+    uint32_t res = c->eax;
+    c->esp += 20u;
+    c->eax = res;
+    c->eip = ret;
+}
+
+typedef struct { uint32_t va; lifted_fn_t fn; } ra2_fn_entry_t;
+const ra2_fn_entry_t ra2_fn_table[] = {
+    { DLGPROC_VA, fake_dlgproc },
+    { ENUMCB_VA,  fake_enumcb  },
+    { SUBPROC_VA, fake_subproc },
+};
+const size_t ra2_fn_table_count = sizeof(ra2_fn_table) / sizeof(ra2_fn_table[0]);
+
+static uint32_t call_k32(CPU *c, const char *sym, int n, const uint32_t *args) {
+    for (int i = n - 1; i >= 0; --i) push32(c, args[i]);
+    push32(c, 0x11111111u);
+    assert(win32_dialog_handle_kernel32(c, sym));
+    assert(c->eip == 0x11111111u);
+    return c->eax;
+}
+
+static uint32_t call_u32(CPU *c, const char *sym, int n, const uint32_t *args) {
+    for (int i = n - 1; i >= 0; --i) push32(c, args[i]);
+    push32(c, 0x22222222u);
+    assert(win32_dialog_handle_user32(c, sym, 0u));
+    assert(c->eip == 0x22222222u);
+    return c->eax;
+}
+
+static uint32_t write_u16_str(CPU *c, uint32_t va, const char *s) {
+    while (*s) { mem_w16(c, va, (uint16_t)(unsigned char)*s++); va += 2u; }
+    mem_w16(c, va, 0u);
+    return va + 2u;
+}
+
+/* Build a minimal synthetic PE header + .rsrc directory with:
+ *   RT_DIALOG (5) -> ID 181 (STD, 1 Button + 1 Static, 533x369 DLU)
+ *                 -> ID 264 (EX,  1 Button, 533x369 DLU) */
+static void build_synthetic_pe(CPU *c) {
+    mem_w16(c, BASE_VA + 0x00u, 0x5A4Du); /* MZ */
+    mem_w32(c, BASE_VA + 0x3Cu, 0x80u);   /* e_lfanew */
+    mem_w32(c, BASE_VA + 0x80u, 0x00004550u); /* PE\0\0 */
+    mem_w32(c, BASE_VA + 0x80u + 24u + 112u, RSRC_RVA);
+    mem_w32(c, BASE_VA + 0x80u + 24u + 116u, 0x2000u);
+
+    /* Root dir @ RSRC_VA + 0x000: 1 ID entry (type=5 -> dir @ +0x100) */
+    mem_w16(c, RSRC_VA + 0x00Eu, 1u);
+    mem_w32(c, RSRC_VA + 0x010u, 5u);
+    mem_w32(c, RSRC_VA + 0x014u, 0x80000100u);
+
+    /* Type=5 dir @ +0x100: 2 ID entries (181 -> +0x200, 264 -> +0x280) */
+    mem_w16(c, RSRC_VA + 0x10Eu, 2u);
+    mem_w32(c, RSRC_VA + 0x110u, 181u);
+    mem_w32(c, RSRC_VA + 0x114u, 0x80000200u);
+    mem_w32(c, RSRC_VA + 0x118u, 264u);
+    mem_w32(c, RSRC_VA + 0x11Cu, 0x80000280u);
+
+    /* Lang dir for 181 @ +0x200 -> data entry @ +0x300 -> payload @ +0x400 */
+    mem_w16(c, RSRC_VA + 0x20Eu, 1u);
+    mem_w32(c, RSRC_VA + 0x210u, 0x0409u);
+    mem_w32(c, RSRC_VA + 0x214u, 0x00000300u);
+    mem_w32(c, RSRC_VA + 0x300u, RSRC_RVA + 0x400u);
+    mem_w32(c, RSRC_VA + 0x304u, 0x200u);
+
+    /* Lang dir for 264 @ +0x280 -> data entry @ +0x320 -> payload @ +0x600 */
+    mem_w16(c, RSRC_VA + 0x28Eu, 1u);
+    mem_w32(c, RSRC_VA + 0x290u, 0x0409u);
+    mem_w32(c, RSRC_VA + 0x294u, 0x00000320u);
+    mem_w32(c, RSRC_VA + 0x320u, RSRC_RVA + 0x600u);
+    mem_w32(c, RSRC_VA + 0x324u, 0x200u);
+
+    /* STD DLGTEMPLATE for ID 181 @ RSRC_VA + 0x400 */
+    uint32_t p = RSRC_VA + 0x400u;
+    mem_w32(c, p + 0u,  0x40000040u); /* DS_SETFONT */
+    mem_w32(c, p + 4u,  0u);
+    mem_w16(c, p + 8u,  2u);          /* 2 items */
+    mem_w16(c, p + 10u, 0u); mem_w16(c, p + 12u, 0u);
+    mem_w16(c, p + 14u, 533u); mem_w16(c, p + 16u, 369u);
+    p += 18u;
+    mem_w16(c, p, 0u); p += 2u; /* menu */
+    mem_w16(c, p, 0u); p += 2u; /* class */
+    p = write_u16_str(c, p, "Options");
+    mem_w16(c, p, 8u); p += 2u; /* font pt */
+    p = write_u16_str(c, p, "MS Sans Serif");
+
+    /* Item 0: Button id=1670 (GUI:ResumeMission) at (400, 320, 100, 20) DLU */
+    p = (p + 3u) & ~3u;
+    mem_w32(c, p + 0u, 0x5001000Bu); /* WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW */
+    mem_w32(c, p + 4u, 0u);
+    mem_w16(c, p + 8u,  400u); mem_w16(c, p + 10u, 320u);
+    mem_w16(c, p + 12u, 100u); mem_w16(c, p + 14u, 20u);
+    mem_w16(c, p + 16u, 1670u);
+    p += 18u;
+    mem_w16(c, p, 0xFFFFu); mem_w16(c, p + 2u, 0x0080u); p += 4u; /* Button */
+    p = write_u16_str(c, p, "GUI:ResumeMission");
+    mem_w16(c, p, 0u); p += 2u;
+
+    /* Item 1: Static id=1684 at (10, 10, 100, 10) DLU */
+    p = (p + 3u) & ~3u;
+    mem_w32(c, p + 0u, 0x50020001u);
+    mem_w32(c, p + 4u, 0u);
+    mem_w16(c, p + 8u,  10u);  mem_w16(c, p + 10u, 10u);
+    mem_w16(c, p + 12u, 100u); mem_w16(c, p + 14u, 10u);
+    mem_w16(c, p + 16u, 1684u);
+    p += 18u;
+    mem_w16(c, p, 0xFFFFu); mem_w16(c, p + 2u, 0x0082u); p += 4u; /* Static */
+    p = write_u16_str(c, p, "GUI:GameOptions");
+    mem_w16(c, p, 0u); p += 2u;
+
+    /* EX DLGTEMPLATEEX for ID 264 @ RSRC_VA + 0x600 */
+    p = RSRC_VA + 0x600u;
+    mem_w16(c, p + 0u, 1u); mem_w16(c, p + 2u, 0xFFFFu); /* DLGTEMPLATEEX */
+    mem_w32(c, p + 4u, 0u); mem_w32(c, p + 8u, 0u);
+    mem_w32(c, p + 12u, 0x40000040u);
+    mem_w16(c, p + 16u, 1u); /* 1 item */
+    mem_w16(c, p + 18u, 0u); mem_w16(c, p + 20u, 0u);
+    mem_w16(c, p + 22u, 533u); mem_w16(c, p + 24u, 369u);
+    p += 26u;
+    mem_w16(c, p, 0u); p += 2u; /* menu */
+    mem_w16(c, p, 0u); p += 2u; /* class */
+    mem_w16(c, p, 0u); p += 2u; /* title */
+    mem_w16(c, p, 8u); mem_w16(c, p + 2u, 400u); mem_w16(c, p + 4u, 0u); p += 6u;
+    p = write_u16_str(c, p, "MS Sans Serif");
+    p = (p + 3u) & ~3u;
+    mem_w32(c, p + 0u, 0u); mem_w32(c, p + 4u, 0u);
+    mem_w32(c, p + 8u, 0x5000000Bu);
+    mem_w16(c, p + 12u, 425u); mem_w16(c, p + 14u, 326u);
+    mem_w16(c, p + 16u, 108u); mem_w16(c, p + 18u, 23u);
+    mem_w32(c, p + 20u, 1745u);
+    p += 24u;
+    mem_w16(c, p, 0xFFFFu); mem_w16(c, p + 2u, 0x0080u); p += 4u;
+    p = write_u16_str(c, p, "GUI:Continue");
+    mem_w16(c, p, 0u);
+}
+
+int main(void) {
+    uint8_t *mem = calloc(1, 0x00500000u);
+    assert(mem != NULL);
+    CPU cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.mem = mem;
+    cpu.esp = STACK_VA;
+
+    ra2_dispatch_init();
+    win32_dialog_reset();
+    build_synthetic_pe(&cpu);
+
+    /* 1) FindResourceA -> LoadResource -> LockResource */
+    uint32_t a_find[3] = { BASE_VA, 181u, 5u };
+    uint32_t hrsrc = call_k32(&cpu, "FindResourceA", 3, a_find);
+    assert(hrsrc == RSRC_VA + 0x300u);
+    uint32_t a_miss[3] = { BASE_VA, 999u, 5u };
+    assert(call_k32(&cpu, "FindResourceA", 3, a_miss) == 0u);
+    uint32_t a_load[2] = { BASE_VA, hrsrc };
+    uint32_t hdata = call_k32(&cpu, "LoadResource", 2, a_load);
+    assert(hdata == RSRC_VA + 0x400u);
+    uint32_t tmpl = call_k32(&cpu, "LockResource", 1, &hdata);
+    assert(tmpl == RSRC_VA + 0x400u);
+
+    /* 2) CreateDialogIndirectParamA (STD template, 533x369 DLU -> 800x600 px) */
+    uint32_t a_cdlg[5] = { BASE_VA, tmpl, 0x00060001u, DLGPROC_VA, 0x1234u };
+    uint32_t hdlg = call_u32(&cpu, "CreateDialogIndirectParamA", 5, a_cdlg);
+    assert(hdlg != 0u && win32_dialog_is_managed_hwnd(hdlg));
+    assert(g_initdlg_calls == 1 && g_initdlg_lparam == 0x1234u);
+
+    uint32_t a_rect[2] = { hdlg, SCRATCH_VA };
+    assert(call_u32(&cpu, "GetClientRect", 2, a_rect) == 1u);
+    assert(mem_r32(&cpu, SCRATCH_VA + 8u) == 800u && mem_r32(&cpu, SCRATCH_VA + 12u) == 600u);
+
+    /* 3) GetDlgItem, GetDlgCtrlID, GetClassNameA, GetWindowTextA, EnumChildWindows */
+    uint32_t a_gdi[2] = { hdlg, 1670u };
+    uint32_t hbtn = call_u32(&cpu, "GetDlgItem", 2, a_gdi);
+    assert(hbtn != 0u);
+    assert(call_u32(&cpu, "GetDlgCtrlID", 1, &hbtn) == 1670u);
+    assert(call_u32(&cpu, "GetParent", 1, &hbtn) == hdlg);
+
+    uint32_t a_cls[3] = { hbtn, SCRATCH_VA, 64u };
+    assert(call_u32(&cpu, "GetClassNameA", 3, a_cls) == 6u);
+    assert(strcmp((const char *)(mem + SCRATCH_VA), "Button") == 0);
+
+    uint32_t a_txt[3] = { hbtn, SCRATCH_VA, 64u };
+    assert(call_u32(&cpu, "GetWindowTextA", 3, a_txt) == 17u);
+    assert(strcmp((const char *)(mem + SCRATCH_VA), "GUI:ResumeMission") == 0);
+
+    uint32_t a_enum[3] = { hdlg, ENUMCB_VA, 0xCAFEu };
+    assert(call_u32(&cpu, "EnumChildWindows", 3, a_enum) == 1u);
+    assert(g_enum_count == 2 && g_enum_hwnds[0] == hbtn);
+
+    /* 4) ShowWindow + Subclassing + IsDialogMessageA mouse click -> WM_COMMAND(1670) */
+    uint32_t a_sw[2] = { hdlg, 1u };
+    call_u32(&cpu, "ShowWindow", 2, a_sw);
+    assert(call_u32(&cpu, "IsWindowVisible", 1, &hdlg) == 1u);
+
+    uint32_t a_swl[3] = { hbtn, (uint32_t)(-4), SUBPROC_VA };
+    g_prev_btn_proc = call_u32(&cpu, "SetWindowLongA", 3, a_swl);
+    assert(g_prev_btn_proc != 0u);
+
+    /* Click inside button rect (400..500 DLU -> 600..750 px, 320..340 DLU -> 520..553 px) */
+    uint32_t msg_va = SCRATCH_VA + 0x100u;
+    mem_w32(&cpu, msg_va + 0u,  0x00060001u);
+    mem_w32(&cpu, msg_va + 4u,  0x0202u /* WM_LBUTTONUP */);
+    mem_w32(&cpu, msg_va + 8u,  0u);
+    mem_w32(&cpu, msg_va + 12u, (530u << 16) | 650u);
+    mem_w32(&cpu, msg_va + 20u, 650u);
+    mem_w32(&cpu, msg_va + 24u, 530u);
+    uint32_t a_idm[2] = { hdlg, msg_va };
+    assert(call_u32(&cpu, "IsDialogMessageA", 2, a_idm) == 1u);
+    assert(g_subproc_calls == 1);
+    assert(g_cmd_calls == 1 && g_last_cmd_wp == 1670u);
+
+    /* ESC via IsDialogMessageA -> WM_COMMAND(IDCANCEL=2) */
+    mem_w32(&cpu, msg_va + 4u, 0x0100u /* WM_KEYDOWN */);
+    mem_w32(&cpu, msg_va + 8u, 0x1Bu   /* VK_ESCAPE */);
+    assert(call_u32(&cpu, "IsDialogMessageA", 2, a_idm) == 1u);
+    assert(g_cmd_calls == 2 && g_last_cmd_wp == 2u);
+
+    /* 5) CreateDialogParamA with DLGTEMPLATEEX (ID 264, ScoreScreen) */
+    uint32_t a_cdp[5] = { BASE_VA, 264u, 0x00060001u, DLGPROC_VA, 0u };
+    uint32_t hdlg2 = call_u32(&cpu, "CreateDialogParamA", 5, a_cdp);
+    assert(hdlg2 != 0u);
+    uint32_t a_gdi2[2] = { hdlg2, 1745u };
+    uint32_t hcont = call_u32(&cpu, "GetDlgItem", 2, a_gdi2);
+    assert(hcont != 0u);
+    uint32_t a_txt2[3] = { hcont, SCRATCH_VA, 64u };
+    call_u32(&cpu, "GetWindowTextA", 3, a_txt2);
+    assert(strcmp((const char *)(mem + SCRATCH_VA), "GUI:Continue") == 0);
+
+    /* 6) DestroyWindow cleans up dialog and children */
+    assert(call_u32(&cpu, "DestroyWindow", 1, &hdlg) == 1u);
+    assert(!win32_dialog_is_managed_hwnd(hdlg));
+    assert(!win32_dialog_is_managed_hwnd(hbtn));
+    assert(g_destroy_calls >= 1);
+
+    free(mem);
+    printf("DIALOG TEST PASSED\n");
+    return 0;
+}
