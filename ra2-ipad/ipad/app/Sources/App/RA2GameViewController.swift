@@ -4,7 +4,7 @@ import UIKit
 ///  - RA2MetalView (framebuffer presentation)
 ///  - RA2TouchInputView (multi-touch + external keyboard/mouse)
 ///  - Compact HUD overlay for RA2 tactical modes (Force-Attack, Force-Move,
-///    Waypoint, Right-Click, Sell, Repair, Reset Zoom) + bridge status badge.
+///    Waypoint, Right-Click, Sell, Repair, Home) + bridge status badge.
 private final class RA2HUDButton: UIButton {
     override var canBecomeFocused: Bool { false }
 }
@@ -280,6 +280,7 @@ final class RA2GameViewController: UIViewController {
             ("Waypt",  #selector(tapWaypoint),       RA2_INPUT_MODE_WAYPOINT),
             ("Sell",   #selector(tapSell),           nil),
             ("Repair", #selector(tapRepair),         nil),
+            ("Home",   #selector(tapHome),           nil),
             ("Bridge", #selector(tapBridgeSettings), nil)
         ]
         for (title, action, mode) in buttons {
@@ -354,5 +355,10 @@ final class RA2GameViewController: UIViewController {
     @objc private func tapRepair() {
         ra2_input_key_event(UInt8(ascii: "K"), true, UInt32(UnicodeScalar("k").value))
         ra2_input_key_event(UInt8(ascii: "K"), false, 0)
+    }
+
+    @objc private func tapHome() {
+        ra2_input_key_event(UInt8(ascii: "H"), true, UInt32(UnicodeScalar("h").value))
+        ra2_input_key_event(UInt8(ascii: "H"), false, 0)
     }
 }
