@@ -22,7 +22,7 @@ python3 ra2-ipad/tools/mock_lobby_harness.py --host 127.0.0.1 --http-port 18089 
 ```
 
 - 默认 `--http-port 16080`、`--udp-port 50000`。`--udp-host` 默认沿用 `--host`。
-- `--game-dir`（默认 `RA2_GAME_DIR` 或 `/workspace/HTRA2Game`）提供 `mp.dat` / `spawner.xdp`；`--map`（或 `RA2_MAP`）指定地图。取不到文件时 `/api/enqueue` 返回 503。
+- `--game-dir`（可选，默认留空；显式传入或设置 `RA2_GAME_DIR` 且目录存在时扫描）提供 `mp.dat` / `spawner.xdp`；`--map`（或 `RA2_MAP`）指定地图。取不到文件时 `/api/enqueue` 返回 503。
 - `--spawn-ini <path>`：`--auto-enqueue` 和不带 spawn_ini 的 `/api/enqueue` 都用这个文件；文件不存在时报错。`--auto-enqueue` 在启动时把 spawn.ini 放入队列。
 - 接口：`GET /api/health`、`GET /api/launch`、`POST /api/done/<job_id>`、`GET /api/results`（已记录的结算，含 `stats_field`）、`POST /api/enqueue`（测试用，按需入队）。
 - 定向投递：`POST /api/enqueue` 发送 JSON `{"target": "p1", "spawn_ini": "...", "files": {...}}`，任务进入该 target 的队列；`GET /api/launch?client_id=p1` 只领取 p1 的任务。不带 `target` / `client_id` 时走原来的 FIFO 队列。

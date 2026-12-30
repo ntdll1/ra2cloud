@@ -14,7 +14,6 @@ Implements the exact ra2cloud single-port HTTP bridge contract:
   - POST /api/enqueue                     -> (test helper) enqueue a launch job on demand.
   - GET  /api/ui/state                    -> runtime config, detected LAN IP, presets/maps, tunnel stats, results
   - GET  /api/ui/preset?path=...          -> read a fixture .ini preset inside fixture_dir
-  - GET  /api/ui/download/<job_id>/spawn.ini -> download paired Windows spawn.ini for a 2P job
   - POST /api/ui/start                    -> generate 1P or paired 2P spawn.ini and enqueue immediately
   - POST /api/ui/config                   -> update runtime config
   - POST /api/ui/clear                    -> clear queued jobs and/or recorded results
@@ -39,7 +38,22 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-FIXTURE_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures"))
+def _detect_fixture_dir():
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(os.path.dirname(here))
+    for c in (
+        os.path.join(here, "..", "fixtures"),
+        os.path.join(root, "ra2-ipad", "fixtures"),
+        os.path.join(root, "aot", "fixtures"),
+        os.path.join(root, "fixtures"),
+    ):
+        c = os.path.normpath(c)
+        if os.path.isdir(c):
+            return c
+    return ""
+
+
+FIXTURE_DIR = _detect_fixture_dir()
 OFFICIAL_MAP_DIRS = ("/workspace/ra2-dl/ht/x_all/RA2/Map/Official",)
 
 WEB_UI_HTML = r"""<!DOCTYPE html>
@@ -93,6 +107,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
   .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .checks { display: flex; gap: 14px; flex-wrap: wrap; margin: 8px 0; }
   .checks label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
+  .rule-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 12px; margin: 0; }
+  @media (max-width: 1000px) { .rule-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .rule-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .net-box { border: 1px solid #d0d0d0; background: #f9f9f9; padding: 8px; margin: 8px 0; }
   .net-box .sub { font-size: 11px; color: #555555; margin-bottom: 6px; }
   .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
@@ -115,7 +132,6 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
   .msg.err { color: #b71c1c; }
   .hint-box { border: 1px solid #d8d8d8; background: #fafafa; padding: 8px 10px; font-size: 12px; color: #333333; margin-top: 10px; }
   .hint-box code { background: #eeeeee; padding: 1px 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
-  .dl-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
   details { background: #ffffff; border: 1px solid #cccccc; padding: 8px 12px; }
   details summary { cursor: pointer; font-weight: 600; font-size: 13px; }
   .adv-body { margin-top: 10px; border-top: 1px solid #e0e0e0; padding-top: 10px; }
@@ -164,6 +180,24 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           <div>2. Windows 端将 <code>ra2ol_win_client.ps1</code> 放到 <code>HTRA2Game</code> 目录运行：<code id="hintPs1">powershell -ExecutionPolicy Bypass -File ra2ol_win_client.ps1 -Server http://&lt;LAN_IP&gt;:16080</code></div>
         </div>
       </div>
+      <div class="panel" id="matchRulesPanel">
+        <div class="panel-title">游戏规则</div>
+        <div class="checks rule-grid">
+          <label title="Superweapons"><input id="fSw" type="checkbox" checked> 超级武器</label>
+          <label title="Crates"><input id="fCrates" type="checkbox" checked> 升级工具箱</label>
+          <label title="ShortGame"><input id="fShortGame" type="checkbox"> 快速游戏</label>
+          <label title="MCVRedeploy"><input id="fMCVRedeploy" type="checkbox" checked> 基地重新部署</label>
+          <label title="BuildOffAlly"><input id="fBuildOffAlly" type="checkbox" checked> 盟友旁建造</label>
+          <label title="MultiEngineer"><input id="fMultiEngineer" type="checkbox"> 多重工程师</label>
+          <label title="BridgeDestroy"><input id="fBridgeDestroy" type="checkbox" checked> 可摧毁桥梁</label>
+          <label title="AlliesAllowed"><input id="fAlliesAllowed" type="checkbox" checked> 允许结盟</label>
+          <label title="FogOfWar"><input id="fFogOfWar" type="checkbox"> 战争迷雾</label>
+          <label title="Ra2Mode"><input id="fRa2Mode" type="checkbox"> 原版红警2模式</label>
+          <label title="Bases"><input id="fBases" type="checkbox" checked> 初始基地</label>
+          <label title="AttackNeutralUnits"><input id="fAttackNeutralUnits" type="checkbox" checked> 自动攻击中立单位</label>
+          <label title="DisableChat"><input id="fDisableChat" type="checkbox"> 禁用聊天</label>
+        </div>
+      </div>
     </div>
 
     <div>
@@ -187,11 +221,6 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           <label for="fSpeed">游戏速度</label>
           <select id="fSpeed"></select>
         </div>
-        <div class="checks">
-          <label><input id="fSw" type="checkbox" checked> 超级武器</label>
-          <label><input id="fCrates" type="checkbox" checked> 升级工具箱</label>
-        </div>
-
         <div class="net-box">
           <div class="sub">联机方式（2+ 真人生效）</div>
           <div class="field">
@@ -227,7 +256,6 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           <button type="button" onclick="clearQueues()">清空队列</button>
         </div>
         <div id="startMsg" class="msg"></div>
-        <div id="dlList" class="dl-list"></div>
       </div>
     </div>
   </div>
@@ -277,8 +305,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 
       <div class="panel-title" style="margin-top:12px">服务器参数</div>
       <div class="row2">
-        <div class="field"><label>游戏目录 (--game-dir)</label><input id="cfgGameDir" type="text"></div>
-        <div class="field"><label>预设目录 (--fixture-dir)</label><input id="cfgFixtureDir" type="text"></div>
+        <div class="field"><label for="cfgGameDir">额外地图目录（可选，--game-dir）</label><input id="cfgGameDir" type="text" placeholder="留空则不扫描；可填写地图及 spawner.xdp 所在目录"></div>
+        <div class="field"><label for="cfgFixtureDir">预设目录（可选，--fixture-dir）</label><input id="cfgFixtureDir" type="text" placeholder="自动使用仓库自带 fixtures"></div>
       </div>
       <div class="row2">
         <div class="field"><label>UDP 监听地址</label><input id="cfgUdpHost" type="text"></div>
@@ -318,6 +346,27 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 const $ = (id) => document.getElementById(id);
 let initialized = false;
 let latestClients = [];
+const manuallyEditedSlots = Array(8).fill(false);
+const slotRoles = Array(8).fill("empty");
+const DISMISSED_STORAGE_KEY = "ra2cloud.lobby.dismissedClients";
+const dismissedClients = loadDismissedClients();
+
+function loadDismissedClients() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(DISMISSED_STORAGE_KEY) || "[]");
+    return new Set(Array.isArray(saved) ? saved.map(String) : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+function saveDismissedClients() {
+  try {
+    sessionStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify(Array.from(dismissedClients)));
+  } catch (_) {
+    // Storage may be unavailable; the in-memory set still lasts for this page.
+  }
+}
 
 const SIDES = [
   [0,"随机"],[1,"美国"],[2,"韩国"],[3,"法国"],[4,"德国"],[5,"英国"],
@@ -338,7 +387,7 @@ const SLOT_DEFAULTS = [
   { role: "empty",              side: 4, color: 4, pos: "", team: 0 },
   { role: "empty",              side: 5, color: 5, pos: "", team: 0 },
   { role: "empty",              side: 6, color: 6, pos: "", team: 0 },
-  { role: "empty",              side: 7, color: 7, pos: "", team: 0 },
+  { role: "ai:2",               side: 7, color: 7, pos: "", team: 0 },
 ];
 
 function authHeaders(extra) {
@@ -439,12 +488,9 @@ function initSlots(clients) {
     const sRole = document.createElement("select");
     sRole.id = "slotRole_" + i;
     buildRoleOptions(sRole, clients, false);
-    if (i === 0 && clients.some(c => c.online)) {
-      sRole.value = "client:" + clients.find(c => c.online).client_id;
-    } else {
-      sRole.value = def.role;
-    }
-    sRole.onchange = () => updateRowStyle(i);
+    sRole.value = def.role;
+    slotRoles[i] = def.role;
+    sRole.onchange = () => onSlotRoleChange(i);
     tdRole.appendChild(sRole);
     tr.appendChild(tdRole);
 
@@ -480,9 +526,76 @@ function initSlots(clients) {
     tdTeam.appendChild(sTeam);
     tr.appendChild(tdTeam);
 
+    for (const control of [sSide, sColor, sPos, sTeam]) {
+      control.onchange = () => { manuallyEditedSlots[i] = true; };
+    }
     tbody.appendChild(tr);
     updateRowStyle(i);
   }
+  initDefaultSlot8();
+}
+
+function initDefaultSlot8() {
+  const role = $("slotRole_7");
+  if (role && role.value === "empty" && !manuallyEditedSlots[7]) {
+    role.value = "ai:2";
+    slotRoles[7] = "ai:2";
+    updateRowStyle(7);
+  }
+}
+
+function placedClientIds() {
+  const placed = new Set();
+  for (let i = 0; i < 8; i++) {
+    const role = $("slotRole_" + i).value;
+    if (role.startsWith("client:")) placed.add(role.slice(7));
+  }
+  return placed;
+}
+
+function onSlotRoleChange(i) {
+  const previous = slotRoles[i];
+  const current = $("slotRole_" + i).value;
+  manuallyEditedSlots[i] = true;
+  slotRoles[i] = current;
+  if (previous !== current && previous.startsWith("client:")) {
+    const cid = previous.slice(7);
+    if (cid && cid !== "__default__") {
+      dismissedClients.add(cid);
+      saveDismissedClients();
+    }
+  }
+  updateRowStyle(i);
+  if ($("fNetMode").value === "direct") renderDirectRows();
+}
+
+function autoFillOnlinePlayers(clients) {
+  const placed = placedClientIds();
+  let changed = false;
+  for (const c of clients) {
+    if (!c || !c.online || c.client_id == null) continue;
+    const cid = String(c.client_id);
+    if (!cid || cid === "__default__" || placed.has(cid) || dismissedClients.has(cid)) continue;
+
+    let target = -1;
+    for (let i = 0; i < 8; i++) {
+      if (manuallyEditedSlots[i]) continue;
+      const role = $("slotRole_" + i).value;
+      // The untouched public-queue placeholder is reserved for the first real online player.
+      const placeholder = i === 0 && role === "client:__default__";
+      if (role === "empty" || placeholder) {
+        target = i;
+        break;
+      }
+    }
+    if (target < 0) break;
+    $("slotRole_" + target).value = "client:" + cid;
+    slotRoles[target] = "client:" + cid;
+    placed.add(cid);
+    updateRowStyle(target);
+    changed = true;
+  }
+  if (changed && $("fNetMode").value === "direct") renderDirectRows();
 }
 
 function updateRowStyle(i) {
@@ -494,6 +607,20 @@ function updateRowStyle(i) {
     $(k + i).disabled = isEmpty;
   }
 }
+
+const MATCH_RULES = [
+  ["ShortGame", "fShortGame"],
+  ["MCVRedeploy", "fMCVRedeploy"],
+  ["BuildOffAlly", "fBuildOffAlly"],
+  ["MultiEngineer", "fMultiEngineer"],
+  ["BridgeDestroy", "fBridgeDestroy"],
+  ["AlliesAllowed", "fAlliesAllowed"],
+  ["FogOfWar", "fFogOfWar"],
+  ["Ra2Mode", "fRa2Mode"],
+  ["Bases", "fBases"],
+  ["AttackNeutralUnits", "fAttackNeutralUnits"],
+  ["DisableChat", "fDisableChat"],
+];
 
 function collectSlots() {
   const out = [];
@@ -556,7 +683,11 @@ function renderState(st) {
     }
     if (st.config.udp_port) $("fTunnelPort").value = String(st.config.udp_port);
     $("cfgGameDir").value = st.config.game_dir || "";
-    $("cfgFixtureDir").value = st.config.fixture_dir || "";
+    const fixtureDir = st.config.fixture_dir || "";
+    $("cfgFixtureDir").value = (fixtureDir && fixtureDir !== st.config.bundled_fixture_dir) ? fixtureDir : "";
+    $("cfgFixtureDir").placeholder = st.config.bundled_fixture_dir
+      ? "自动使用仓库自带 fixtures"
+      : "未检测到仓库预设目录，可手动填写";
     $("cfgUdpHost").value = st.config.udp_host || "";
     $("cfgUdpPort").value = String(st.config.udp_port || 0);
     initialized = true;
@@ -565,13 +696,14 @@ function renderState(st) {
       buildRoleOptions($("slotRole_" + i), latestClients, true);
     }
   }
+  autoFillOnlinePlayers(latestClients);
 
   const maps = st.maps || [];
   const mapItems = maps.length ? maps.map(m => [m.path || m.name || m, m.label || m.name || m]) : [["", "mp.dat (默认)"]];
   fillSelect($("fMap"), mapItems, true);
 
   const presets = st.presets || [];
-  const presetItems = [["", "选择预设..."]].concat(presets.map(p => [p.path, p.name]));
+  const presetItems = [["", "选择预设..."]].concat(presets.map(p => [p.path, p.label || p.name || p.path]));
   fillSelect($("presetSelect"), presetItems, true);
 
   const ct = $("clientTable");
@@ -736,6 +868,7 @@ async function startMatch() {
       game_speed: parseInt($("fSpeed").value, 10),
       superweapons: $("fSw").checked,
       crates: $("fCrates").checked,
+      settings: Object.fromEntries(MATCH_RULES.map(([key, id]) => [key, $(id).checked])),
       tunnel_ip: $("fTunnelIp").value.trim(),
       tunnel_port: parseInt($("fTunnelPort").value || "50000", 10),
       network_mode: $("fNetMode").value || "tunnel",
@@ -751,16 +884,6 @@ async function startMatch() {
     const res = await api("/api/ui/start", "POST", payload);
     const summary = res.jobs.map(j => `${j.name} -> ${j.target || "公共队列"} (${j.job_id})`).join("；");
     setMsg("startMsg", `已入队 ${res.jobs.length} 份任务（Seed=${res.seed}）：${summary}`, false);
-    const dl = $("dlList");
-    dl.innerHTML = "";
-    for (const j of res.jobs) {
-      const a = document.createElement("a");
-      a.className = "btn";
-      a.href = j.download_url;
-      a.download = "spawn.ini";
-      a.textContent = `下载 ${j.name} 的 spawn.ini (Port ${j.port})`;
-      dl.appendChild(a);
-    }
     await refreshState();
   } catch (e) {
     setMsg("startMsg", "启动失败: " + e.message, true);
@@ -1525,6 +1648,39 @@ def _tunnel_ip_to_uint32(ip: str):
         return None
 
 
+ROOM_BOOLEAN_SETTINGS = {
+    "ShortGame": (False, "True", "False"),
+    "MCVRedeploy": (True, "True", "False"),
+    "BuildOffAlly": (True, "True", "False"),
+    "MultiEngineer": (False, "True", "False"),
+    "BridgeDestroy": (True, "True", "False"),
+    "AlliesAllowed": (True, "True", "False"),
+    "FogOfWar": (False, "Yes", "No"),
+    "Ra2Mode": (False, "True", "False"),
+    "Bases": (True, "Yes", "No"),
+    "AttackNeutralUnits": (True, "Yes", "No"),
+    "DisableChat": (False, "True", "False"),
+}
+
+
+def _room_boolean_settings(spec: dict):
+    requested = spec.get("settings", {})
+    if requested is None:
+        requested = {}
+    if not isinstance(requested, dict):
+        raise ValueError("settings 必须是对象")
+    unknown = set(requested) - set(ROOM_BOOLEAN_SETTINGS)
+    if unknown:
+        raise ValueError("未知的对局设置: " + ", ".join(sorted(str(k) for k in unknown)))
+    result = {}
+    for key, (default, yes, no) in ROOM_BOOLEAN_SETTINGS.items():
+        value = requested.get(key, default)
+        if not isinstance(value, bool):
+            raise ValueError(f"settings.{key} 必须是布尔值")
+        result[key] = yes if value else no
+    return result
+
+
 def build_room_spawn_inis(spec: dict):
     """Build CnCNet / HTPlatform spawn.ini text for every human player in the 8-slot room."""
     slots = spec.get("slots")
@@ -1574,6 +1730,7 @@ def build_room_spawn_inis(spec: dict):
     game_speed = max(0, min(6, int(spec.get("game_speed", 1))))
     sw = "True" if bool(spec.get("superweapons", True)) else "False"
     cr = "True" if bool(spec.get("crates", True)) else "False"
+    rules = _room_boolean_settings(spec)
 
     norm_humans = []
     for idx, h in enumerate(humans):
@@ -1631,23 +1788,23 @@ def build_room_spawn_inis(spec: dict):
             f"Color={me['color']}",
             f"AIPlayers={n_ais}",
             f"Seed={seed}",
-            "Ra2Mode=False",
-            "ShortGame=False",
+            f"Ra2Mode={rules['Ra2Mode']}",
+            f"ShortGame={rules['ShortGame']}",
             f"Crates={cr}",
-            "BuildOffAlly=True",
+            f"BuildOffAlly={rules['BuildOffAlly']}",
             f"Superweapons={sw}",
-            "MCVRedeploy=True",
-            "MultiEngineer=False",
-            "BridgeDestroy=True",
-            "AlliesAllowed=True",
+            f"MCVRedeploy={rules['MCVRedeploy']}",
+            f"MultiEngineer={rules['MultiEngineer']}",
+            f"BridgeDestroy={rules['BridgeDestroy']}",
+            f"AlliesAllowed={rules['AlliesAllowed']}",
             f"Credits={credits}",
             f"UnitCount={unit_count}",
             f"GameSpeed={game_speed}",
             "GameMode=1",
-            "Bases=Yes",
-            "FogOfWar=No",
+            f"Bases={rules['Bases']}",
+            f"FogOfWar={rules['FogOfWar']}",
             "SidebarHack=Yes",
-            "AttackNeutralUnits=Yes",
+            f"AttackNeutralUnits={rules['AttackNeutralUnits']}",
             "ConnTimeout=600",
             "ReconnectTimeout=400",
             "disable_reconn=True",
@@ -1661,7 +1818,7 @@ def build_room_spawn_inis(spec: dict):
             "sss=True",
             "ss=True",
             "Protocol=1",
-            "DisableChat=False",
+            f"DisableChat={rules['DisableChat']}",
             f"Port={me['port']}",
             "game_version=0",
             "ally_repair=false",
@@ -1751,8 +1908,8 @@ class LobbyState:
                  http_host: str = "127.0.0.1", http_port: int = 16080):
         self.token = token
         self.spawn_ini = spawn_ini
-        self.fixture_dir = fixture_dir
-        self.game_dir = game_dir
+        self.fixture_dir = fixture_dir or FIXTURE_DIR
+        self.game_dir = game_dir or ""
         self.map_name = map_name
         self.http_host = http_host
         self.http_port = http_port
@@ -1761,7 +1918,6 @@ class LobbyState:
         self.cond = threading.Condition()
         self.results = {}
         self.done_events = {}
-        self.win_downloads = {}  # job_id -> spawn.ini text (bounded)
         self.last_match = None  # network summary of the latest room start (diagnostics)
         self.clients = {}
         self._next_player_num = 1
@@ -1870,13 +2026,6 @@ class LobbyState:
                 self.jobs.put(payload)
             self.cond.notify_all()
         return payload["job_id"]
-
-    def save_win_download(self, job_id: str, ini_text: str):
-        with self.lock:
-            self.win_downloads[job_id] = ini_text
-            while len(self.win_downloads) > 64:
-                oldest = next(iter(self.win_downloads))
-                del self.win_downloads[oldest]
 
     def register_poll_start(self, raw_target: str, raw_name: str, client_ip: str,
                             tunnel_ip_format: str = ""):
@@ -2067,6 +2216,7 @@ class LobbyState:
                 "map_name": self.map_name,
                 "spawn_ini": self.spawn_ini,
                 "fixture_dir": self.fixture_dir,
+                "bundled_fixture_dir": FIXTURE_DIR,
                 "fixture_dir_exists": bool(self.fixture_dir and os.path.isdir(self.fixture_dir)),
                 "has_token": bool(self.token),
             }
@@ -2201,22 +2351,6 @@ def make_handler(state: LobbyState, tunnel):
                     "last_match": state.last_match_snapshot(),
                 })
                 return
-            if parsed.path.startswith("/api/ui/download/") and parsed.path.endswith("/spawn.ini"):
-                job_id = parsed.path[len("/api/ui/download/"):-len("/spawn.ini")]
-                with state.lock:
-                    ini_text = state.win_downloads.get(job_id)
-                if ini_text is None:
-                    self._send_json(404, {"error": "download_not_found"})
-                    return
-                raw = ini_text.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Disposition", 'attachment; filename="spawn.ini"')
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-                return
             if parsed.path == "/api/ui/preset":
                 qs = parse_qs(parsed.query)
                 req_path = (qs.get("path", [""])[0] or "").strip()
@@ -2313,14 +2447,12 @@ def make_handler(state: LobbyState, tunnel):
                         except FixtureError as e:
                             self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
                             return
-                        state.save_win_download(job_id, ent["spawn_ini"])
                         jobs_out.append({
                             "job_id": job_id,
                             "name": ent["name"],
                             "target": tgt,
                             "port": ent["port"],
                             "spawn_ini": ent["spawn_ini"],
-                            "download_url": f"/api/ui/download/{job_id}/spawn.ini",
                             "others": ent.get("others", []),
                             "tunnel": ent.get("tunnel", ""),
                             "tunnel_ip_format": ent.get("tunnel_ip_format", ""),
@@ -2366,7 +2498,6 @@ def make_handler(state: LobbyState, tunnel):
                     except FixtureError as e:
                         self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
                         return
-                    state.save_win_download(job_id, win_ini)
                     self._send_json(200, {
                         "ok": True,
                         "mode": "2p",
@@ -2376,7 +2507,6 @@ def make_handler(state: LobbyState, tunnel):
                         "game_id": game_id,
                         "spawn_ini": ipad_ini,
                         "win_spawn_ini": win_ini,
-                        "win_download_url": f"/api/ui/download/{job_id}/spawn.ini",
                     })
                     return
                 try:
@@ -2433,8 +2563,7 @@ def make_handler(state: LobbyState, tunnel):
                         state.spawn_ini = str(spec["spawn_ini"] or "").strip()
                     if "fixture_dir" in spec:
                         fdir = str(spec["fixture_dir"] or "").strip()
-                        if fdir:
-                            state.fixture_dir = fdir
+                        state.fixture_dir = fdir or FIXTURE_DIR
                     if "token" in spec:
                         state.token = str(spec["token"] or "")
                 self._send_json(200, {
@@ -2557,16 +2686,20 @@ def main():
                          "[Tunnel] Ip=127.0.0.1 to 0.0.0.127 in spawn.ini, so use 0.0.0.0 to receive those packets. "
                          "LOCAL TESTING ONLY: do not run on a publicly reachable machine.")
     ap.add_argument("--token", default="")
-    ap.add_argument("--fixture-dir", default=FIXTURE_DIR)
+    ap.add_argument("--fixture-dir", default=FIXTURE_DIR,
+                    help="optional preset directory (default: auto-detected bundled fixtures)")
     ap.add_argument("--auto-enqueue", action="store_true")
     ap.add_argument("--spawn-ini", default="",
                     help="spawn.ini used for --auto-enqueue and for /api/enqueue requests without a "
                          "spawn_ini (default: spawn_2p_sample.ini in --fixture-dir)")
-    ap.add_argument("--game-dir", default=os.environ.get("RA2_GAME_DIR", "/workspace/HTRA2Game"),
-                    help="game assets used to supply mp.dat / spawner.xdp when the fixture dir lacks them")
+    ap.add_argument("--game-dir", default=os.environ.get("RA2_GAME_DIR", ""),
+                    help="optional extra map directory, or RA2_GAME_DIR; supplies mp.dat / spawner.xdp "
+                         "when the fixture dir lacks them (default: none)")
     ap.add_argument("--map", default=os.environ.get("RA2_MAP", ""),
                     help="map file name inside --game-dir (or a path) delivered as mp.dat")
     args = ap.parse_args()
+    args.fixture_dir = args.fixture_dir or FIXTURE_DIR
+    args.game_dir = (args.game_dir or "").strip()
     if args.spawn_ini and not os.path.isfile(args.spawn_ini):
         ap.error(f"--spawn-ini file not found: {args.spawn_ini}")
 
