@@ -1723,8 +1723,8 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 4, ra2_kobj_wait(n, hs, arg(c, 3) != 0u, arg(c, 4)));
             return;
         }
-        if (strcmp(sym, "Sleep") == 0) { uint32_t ms = arg(c, 1); stdcall_ret(c, 1, 0u); ra2_thread_sleep(ms); return; }
-        if (strcmp(sym, "SleepEx") == 0) { uint32_t ms = arg(c, 1); stdcall_ret(c, 2, 0u); ra2_thread_sleep(ms); return; }
+        if (strcmp(sym, "Sleep") == 0) { uint32_t ms = arg(c, 1); if (ms > 0u) com_hle_flush_present(c); stdcall_ret(c, 1, 0u); ra2_thread_sleep(ms); return; }
+        if (strcmp(sym, "SleepEx") == 0) { uint32_t ms = arg(c, 1); if (ms > 0u) com_hle_flush_present(c); stdcall_ret(c, 2, 0u); ra2_thread_sleep(ms); return; }
         if (strcmp(sym, "SwitchToThread") == 0) { stdcall_ret(c, 0, 1u); ra2_thread_yield(); return; }
         if (strcmp(sym, "ResumeThread") == 0) { stdcall_ret(c, 1, ra2_thread_resume(arg(c, 1))); return; }
         if (strcmp(sym, "SuspendThread") == 0) { stdcall_ret(c, 1, ra2_thread_suspend(arg(c, 1))); return; }
@@ -2369,6 +2369,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "PeekMessageA") == 0) {
             uint32_t msg_va = arg(c, 1), fmin = arg(c, 3), fmax = arg(c, 4), rm = arg(c, 5);
+            com_hle_flush_present(c);
             ra2_thread_yield();
             if (g_ui_poll_cb) {
                 (void)g_ui_poll_cb();
@@ -2430,6 +2431,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         }
         if (strcmp(sym, "GetMessageA") == 0) {
             uint32_t msg_va = arg(c, 1);
+            com_hle_flush_present(c);
             ra2_thread_yield();
             if (g_ui_poll_cb) {
                 (void)g_ui_poll_cb();

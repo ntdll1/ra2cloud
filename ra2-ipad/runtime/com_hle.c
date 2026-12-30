@@ -201,7 +201,10 @@ static dsb_obj_t g_dsb_objs[MAX_DSB_OBJS];
 /* Stats */
 static uint64_t g_bf_keys = 0, g_bf_dec_blocks = 0, g_bf_enc_blocks = 0;
 static int g_bf_log_next = 0;
-static uint64_t g_dd_calls = 0, g_dds_locks = 0, g_dds_presents = 0;
+static uint64_t g_dd_calls = 0, g_dds_locks = 0, g_dds_presents = 0, g_dds_dirty_marks = 0;
+static int g_primary_dirty = 0;
+static uint32_t g_primary_dirty_idx = 0;
+static uint64_t g_last_present_ms = 0;
 static uint64_t g_ds_calls = 0, g_dsb_locks = 0;
 
 static uint32_t dd_mode_w = 800, dd_mode_h = 600, dd_mode_bpp = 16;
@@ -257,7 +260,10 @@ void com_hle_init(CPU *c) {
     g_bf_count = 0;
     g_bf_keys = g_bf_dec_blocks = g_bf_enc_blocks = 0;
     g_bf_log_next = 0;
-    g_dd_calls = g_dds_locks = g_dds_presents = 0;
+    g_dd_calls = g_dds_locks = g_dds_presents = g_dds_dirty_marks = 0;
+    g_primary_dirty = 0;
+    g_primary_dirty_idx = 0;
+    g_last_present_ms = 0;
     g_ds_calls = g_dsb_locks = 0;
     dd_mode_w = 800; dd_mode_h = 600; dd_mode_bpp = 16;
 
@@ -360,7 +366,7 @@ static void write_dd_pixfmt(CPU *c, uint32_t pf_va, uint32_t bpp) {
     }
 }
 
-static void present_dds_to_hal(CPU *c, const dds_obj_t *s) {
+static void present_dds_to_hal(CPU *c, const dds_obj_t *s, int allow_yield) {
     ra2_surface_lock_t lk;
     if (ra2_video_lock(&lk) == 0 && lk.pixels) {
         uint32_t rows = (s->height < lk.height) ? s->height : lk.height;
@@ -372,11 +378,39 @@ static void present_dds_to_hal(CPU *c, const dds_obj_t *s) {
         ra2_video_unlock(NULL);
         int present_rc = ra2_video_present();
         g_dds_presents++;
+        g_last_present_ms = ra2_hal_time_ms();
         /* HAL has released callback_held, so the guest may now yield or halt. */
-        if (present_rc == 0) {
+        if (allow_yield && present_rc == 0) {
             ra2_thread_yield();
             ra2_aot_check_stop();
         }
+    }
+}
+
+static void flush_primary_present(CPU *c, int allow_yield) {
+    if (!g_primary_dirty) return;
+    g_primary_dirty = 0;
+    if (g_primary_dirty_idx < MAX_DDS_OBJS && g_dds_objs[g_primary_dirty_idx].used) {
+        present_dds_to_hal(c, &g_dds_objs[g_primary_dirty_idx], allow_yield);
+    }
+}
+
+void com_hle_flush_present(CPU *c) {
+    flush_primary_present(c, 1);
+}
+
+void com_hle_flush_present_noyield(CPU *c) {
+    flush_primary_present(c, 0);
+}
+
+static void mark_primary_dirty(CPU *c, uint32_t idx) {
+    g_primary_dirty = 1;
+    g_primary_dirty_idx = idx;
+    g_dds_dirty_marks++;
+    /* Fallback for tight render/loading loops that do not pump messages or sleep. */
+    uint64_t now_ms = ra2_hal_time_ms();
+    if (g_last_present_ms != 0 && now_ms >= g_last_present_ms + 33u) {
+        flush_primary_present(c, 1);
     }
 }
 
@@ -509,6 +543,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
         case M_DD_SET_COOP_LEVEL:
             stdcall_ret(c, 3, 0u); return;
         case M_DD_SET_DISPLAY_MODE: {
+            g_primary_dirty = 0;
             uint32_t w = arg(c, 2), h = arg(c, 3), bpp = arg(c, 4);
             if (w && h) { dd_mode_w = w; dd_mode_h = h; }
             if (bpp) dd_mode_bpp = bpp;
@@ -638,17 +673,18 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
             stdcall_ret(c, 5, 0u); return;
         }
         case M_DDS_UNLOCK: {
-            if (s && s->is_primary) present_dds_to_hal(c, s);
+            if (s && s->is_primary) mark_primary_dirty(c, (uint32_t)(s - g_dds_objs));
             stdcall_ret(c, 2, 0u); return;
         }
         case M_DDS_FLIP: {
+            g_primary_dirty = 0;
             if (s && s->attached_va) {
                 uint32_t bidx = mem_r32(c, s->attached_va + 8u);
                 if (bidx < MAX_DDS_OBJS && g_dds_objs[bidx].used) {
-                    present_dds_to_hal(c, &g_dds_objs[bidx]);
+                    present_dds_to_hal(c, &g_dds_objs[bidx], 1);
                 }
             } else if (s) {
-                present_dds_to_hal(c, s);
+                present_dds_to_hal(c, s, 1);
             }
             stdcall_ret(c, 3, 0u); return;
         }
@@ -695,7 +731,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
                     }
                 }
             }
-            if (s && s->is_primary) present_dds_to_hal(c, s);
+            if (s && s->is_primary) mark_primary_dirty(c, (uint32_t)(s - g_dds_objs));
             stdcall_ret(c, 6, 0u); return;
         }
         case M_DDS_BLT_FAST: {
@@ -716,7 +752,7 @@ void com_hle_call(CPU *c, uint32_t thunk_va) {
                     }
                 }
             }
-            if (s && s->is_primary) present_dds_to_hal(c, s);
+            if (s && s->is_primary) mark_primary_dirty(c, (uint32_t)(s - g_dds_objs));
             stdcall_ret(c, 6, 0u); return;
         }
         case M_DDS_GET_ATTACHED: {
@@ -943,8 +979,8 @@ void com_hle_print_stats(void) {
     fprintf(stderr, "=== COM HLE Stats ===\n");
     fprintf(stderr, "  IBlowfish: keys=%llu decrypt_blocks=%llu encrypt_blocks=%llu\n",
             (unsigned long long)g_bf_keys, (unsigned long long)g_bf_dec_blocks, (unsigned long long)g_bf_enc_blocks);
-    fprintf(stderr, "  DirectDraw: dd_calls=%llu surface_locks=%llu presents=%llu\n",
-            (unsigned long long)g_dd_calls, (unsigned long long)g_dds_locks, (unsigned long long)g_dds_presents);
+    fprintf(stderr, "  DirectDraw: dd_calls=%llu surface_locks=%llu presents=%llu dirty_marks=%llu\n",
+            (unsigned long long)g_dd_calls, (unsigned long long)g_dds_locks, (unsigned long long)g_dds_presents, (unsigned long long)g_dds_dirty_marks);
     fprintf(stderr, "  DirectSound: ds_calls=%llu buffer_locks=%llu\n",
             (unsigned long long)g_ds_calls, (unsigned long long)g_dsb_locks);
 }
