@@ -12,7 +12,10 @@
 +0.4    move 600 360
 +0.4    screenshot ctrl_held
 +0.2    click 600 360
-+0.5    keyup Control_L
+# Relative times follow the planned schedule and can collapse when earlier steps run long.
+# The game reads Ctrl with GetAsyncKeyState while handling the click, so hold it for real.
++0      sleep 1
++0      keyup Control_L
 +0.5    screenshot fire_a
 +2      screenshot fire_b
 +2      screenshot fire_c
