@@ -28,7 +28,12 @@ final class RA2BridgeSession {
 
     private let queue = DispatchQueue(label: "com.ra2ipad.bridge", qos: .userInitiated)
     private var config: Config
+    private var pendingConfig: Config?
     private var isPolling = false
+    /// True from the moment a launch job is picked up until reportDone finishes.
+    /// Prevents polling a new job (which would overwrite match files / stats.dmp)
+    /// and defers config changes until the current job has been reported.
+    private var isMatchActive = false
 
     var onStateChange: ((State, String) -> Void)?
     var onLaunchJob: ((LaunchJob) -> Void)?
@@ -39,13 +44,19 @@ final class RA2BridgeSession {
 
     func updateConfig(_ newConfig: Config) {
         queue.async {
-            self.config = newConfig
+            if self.isMatchActive {
+                self.pendingConfig = newConfig
+                RA2HostLog.log("bridge config deferred until current match finishes")
+            } else {
+                self.config = newConfig
+                self.pendingConfig = nil
+            }
         }
     }
 
     func startPolling(timeoutSec: Int32 = 15) {
         queue.async {
-            guard !self.isPolling else { return }
+            guard !self.isPolling, !self.isMatchActive else { return }
             self.isPolling = true
             self.notify(.polling, "Waiting for match on \(self.config.host):\(self.config.port)")
             self.pollLoop(timeoutSec: timeoutSec)
@@ -54,8 +65,11 @@ final class RA2BridgeSession {
 
     func stopPolling() {
         queue.async {
+            let wasPolling = self.isPolling
             self.isPolling = false
-            self.notify(.idle, "Stopped")
+            if wasPolling && !self.isMatchActive {
+                self.notify(.idle, "Stopped")
+            }
         }
     }
 
@@ -89,18 +103,12 @@ final class RA2BridgeSession {
         }
 
         if rc == RA2_BRIDGE_OK {
-            notify(.idle, "Match reported (with stats.dmp)")
-            DispatchQueue.main.async {
-                completion?(true)
-            }
+            finishMatchCycle(state: .idle, detail: "Match reported (with stats.dmp)", ok: true, completion: completion)
             return
         }
 
         if rc == RA2_BRIDGE_NO_STATS {
-            notify(.idle, "Match reported (no stats.dmp)")
-            DispatchQueue.main.async {
-                completion?(true)
-            }
+            finishMatchCycle(state: .idle, detail: "Match reported (no stats.dmp)", ok: true, completion: completion)
             return
         }
 
@@ -122,9 +130,29 @@ final class RA2BridgeSession {
             return
         }
 
-        notify(.error, "POST /api/done failed after \(backoffSeconds.count + 1) attempts")
+        finishMatchCycle(
+            state: .error,
+            detail: "POST /api/done failed after \(backoffSeconds.count + 1) attempts",
+            ok: false,
+            completion: completion
+        )
+    }
+
+    private func finishMatchCycle(
+        state: State,
+        detail: String,
+        ok: Bool,
+        completion: ((Bool) -> Void)?
+    ) {
+        isMatchActive = false
+        if let pending = pendingConfig {
+            config = pending
+            pendingConfig = nil
+            RA2HostLog.log("bridge applied deferred config \(config.host):\(config.port)")
+        }
+        notify(state, detail)
         DispatchQueue.main.async {
-            completion?(false)
+            completion?(ok)
         }
     }
 
@@ -139,6 +167,7 @@ final class RA2BridgeSession {
 
         if rc == 1 {
             isPolling = false
+            isMatchActive = true
             let job = LaunchJob(
                 jobId: Self.cString(from: cJob.job_id),
                 commandLine: Self.cString(from: cJob.cmd),
