@@ -42,6 +42,19 @@ class SoloSuite(unittest.TestCase):
                 self.assertEqual(r["scenario"], name)
                 self.assertTrue(r["checks"], name)
             self.assertTrue(su.analyze(d, "score_screen")["checks"]["exited_after_continue"])
+            # A failed check makes the scenario fail even when the run itself was ok.
+            r = su.analyze(d, "ingame_menu")
+            self.assertIn(False, r["checks"].values())
+            self.assertTrue(r["run_ok"])
+            self.assertFalse(r["ok"])
+            self.assertIn("dialog_ingame_menu", r["failed_checks"])
+
+    def test_finalize_ok(self):
+        f = su.finalize_ok
+        self.assertTrue(f({"ok": True, "checks": {"a": True, "b": None}})["ok"])
+        self.assertFalse(f({"ok": True, "checks": {"a": True, "b": False}})["ok"])
+        self.assertFalse(f({"ok": False, "checks": {"a": True}})["ok"])
+        self.assertFalse(f({"ok": True, "checks": {}, "error": "x"})["ok"])
 
 
 if __name__ == "__main__":

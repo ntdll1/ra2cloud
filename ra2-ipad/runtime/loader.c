@@ -54,10 +54,12 @@ static void on_segv(int s, siginfo_t *si, void *uc) {
     _exit(128 + s);
 }
 
-/* SIGALRM (--max-seconds): ask the library to stop at the next yield point. */
+/* SIGALRM (--max-seconds): ask the library to stop. ra2_aot_request_stop()
+ * locks the HAL input mutex, which the interrupted thread may already hold
+ * inside PeekMessageA, so only set the stop flag here. */
 static void on_alrm(int s) {
     (void)s;
-    ra2_aot_request_stop(0);
+    ra2_aot_request_stop_async(0);
 }
 
 /* Thin-shell fallback: if ra2_aot_run() has not returned 5 seconds after a

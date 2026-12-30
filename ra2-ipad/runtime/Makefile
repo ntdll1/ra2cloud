@@ -112,6 +112,7 @@ LIB_TEST_CF = -std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -I. -I../ipad 
 
 lib-test: softfloat
 	mkdir -p $(LIB_TEST_DIR)
+	gcc $(LIB_TEST_CF) tests/test_ra2_stop_poll.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_stop_poll
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_run.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_run
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_fatal
 	gcc $(LIB_TEST_CF) tests/test_ra2_aot_coro_fatal.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_coro_fatal
@@ -119,6 +120,7 @@ lib-test: softfloat
 	gcc $(LIB_TEST_CF) tests/test_ra2_dialog.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dialog
 	gcc $(LIB_TEST_CF) tests/test_ra2_dsound.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dsound
 	gcc $(LIB_TEST_CF) tests/test_ra2_audio_wait.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_audio_wait
+	$(LIB_TEST_DIR)/test_ra2_stop_poll
 	$(LIB_TEST_DIR)/test_ra2_aot_run
 	$(LIB_TEST_DIR)/test_ra2_dsound
 	$(LIB_TEST_DIR)/test_ra2_audio_wait
@@ -133,6 +135,7 @@ lib-test: softfloat
 
 lib-test-aarch64:
 	$(MAKE) ARCH=aarch64 SF_LIB=../third_party/softfloat-3e/build/Linux-AArch64-GCC/softfloat.a lib-test-a64-build
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_stop_poll_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_aot_run_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_dsound_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_audio_wait_a64
@@ -145,6 +148,7 @@ lib-test-aarch64:
 
 lib-test-a64-build:
 	mkdir -p $(LIB_TEST_DIR)
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_stop_poll.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_stop_poll_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_dsound.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_dsound_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_audio_wait.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_audio_wait_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_aot_run.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_aot_run_a64
