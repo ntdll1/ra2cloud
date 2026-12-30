@@ -267,7 +267,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
           <button type="button" onclick="saveRelayConfig()">Save UDP Relay Settings</button>
           <span id="relayCfgMsg" class="msg" style="margin:0"></span>
         </div>
-      <div class="panel" id="relayPanel">
+      <div id="relayPanel">
         <div class="panel-title" style="margin-top:12px">Live UDP Relay Statistics (refreshes every 2 seconds)</div>
         <div class="status-line" id="relaySummary">
           <span>Listening: <strong id="rlBind">-</strong></span>
