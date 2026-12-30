@@ -34,7 +34,7 @@
 | 编号 | 操作步骤 | 预期结果 | 代码位置 | 当前状态 |
 | --- | --- | --- | --- | --- |
 | M1 | 移动鼠标；依次打开主菜单（如有）、局内菜单、游戏控制、外交菜单，最后到结算页 | 这些界面显示一个宿主光标；箭头尖端（左上角）对准实际点击的控件；系统指针隐藏，没有双光标。IDC_WAIT 时显示沙漏，其余显示箭头 | `Cursor:refresh`、`Cursor:applyShape`；`IN:ra2_input_get_host_cursor_overlay`；`aot/hal/ra2_hal_video.c:ra2_video_game_to_screen`；`Touch:pointerInteraction(_:styleFor:)`；`VC:keepCursorOverlayOnTop` | 未验证，依赖 ra2-aot `wip/aot-menu-cursor`。当前 integration 的宿主光标默认隐藏，`ra2_host.log` 会记录 `runtime exports ra2_cursor_get_state=0` |
-| M2 | 关闭菜单回到战场，把鼠标移到不同地形和单位上 | 游戏自己画光标时宿主光标隐藏；任何时刻只有一个光标 | `targets/ipad/app/Sources/Bridge/RA2CursorQuery.c:shell_cursor_provider`；`IN:ra2_input_get_host_cursor_overlay` | 未验证，依赖 ra2-aot `wip/aot-menu-cursor`；游戏自绘光标时是否总会把 ShowCursor 计数降到 0 以下也未验证 |
+| M2 | 关闭菜单回到战场，把鼠标移到不同地形和单位上 | 游戏自己画光标时宿主光标隐藏；任何时刻只有一个光标 | `IN:ra2_input_set_cursor_state_provider`（由运行时注册）；`IN:ra2_input_get_host_cursor_overlay` | 未验证，依赖 ra2-aot `wip/aot-menu-cursor`；游戏自绘光标时是否总会把 ShowCursor 计数降到 0 以下也未验证 |
 | M3 | 把鼠标移到建造栏的建筑或单位图标上 | 立即显示该项目的名称和价格 | `IN:ra2_input_mouse_move`、`IN:ra2_input_mouse_move_relative` | 未验证，依赖 ra2-aot `wip/aot-hover-tooltips` |
 | M4 | 把鼠标停在一个单位上不动约 2 秒；再移到另一个单位 | 约 2 秒后显示单位名称；移开后提示消失或更新 | `IN:ra2_input_mouse_move`、`IN:ra2_input_mouse_move_relative` | 未验证，依赖 ra2-aot `wip/aot-hover-tooltips` |
 | M5 | 锁定状态下向四个方向移动鼠标；左键、右键各点一次；按住左键拖动框选 | 方向正确；左键选择、右键下达命令或取消；可以拖动框选；以 `gcmouse.*` 为准，UIKit 的绝对位置被忽略 | `Touch:attachMouse`、`Touch:lockedButton`；`IN:ra2_input_mouse_move_relative`、`IN:ra2_input_mouse_button_at_cursor` | 已验证（较早版本：方向、左右键、拖动框选）。宿主光标未验证 |
@@ -113,6 +113,6 @@
 7. **同一批触摸混合手指和触控板时按第一个元素分类。** `Touch` 的四个触摸回调都用无序集合 `touches.first` 的类型决定整批事件的去向。若同一批同时包含直接触摸和 indirectPointer，可能把其中一类发到错误的路径。 **已在 8c27704 修复（Swift 部分未验证）。** 现在四个回调都先用 `Touch:split` 按每个触摸自己的类型分组（见 M14）。
 8. **H 键 / Home 回基地曾无效。** 文档记录 H 键消息完整送达，但回基地不生效，原因未知。见 [ra2-hal.md](ra2-hal.md)。
 9. **光标切换日志只记前 40 次。** `Cursor:refresh` 的 `[cursor]` 日志在 40 条后停止，长时间测试时后面的切换没有记录。
-10. **适配层复制了运行时结构体。** `RA2CursorQuery.c` 手写复制了 ra2-aot 的 `ra2_cursor_state_t` 布局，并以弱引用调用。若运行时改了字段顺序，需要同步修改；合入前宿主光标不会显示。Mach-O 上弱引用在符号缺失时是否为 NULL，尚未在 Apple 工具链上验证。
+10. **光标状态改为由运行时反向注册。** 原先 `RA2CursorQuery.c` 用弱引用查找运行时符号，iOS 模拟器链接失败，该文件已移除。现在由运行时在初始化时调用 `ra2_input_set_cursor_state_provider()`；运行时注册之前，宿主光标保持隐藏。运行时侧的注册由 ra2-aot 实现，未验证。
 11. **Linux 系统光标可能重影。** `targets/linux/ra2_linux_sdl2.c` 没有调用 `SDL_ShowCursor`，系统光标一直显示。此项不影响 iPad，留作对照。
 12. **结算页与 ShowCursor。** 历史修复依赖 ShowCursor 计数语义，后续改动不要修改该语义。
