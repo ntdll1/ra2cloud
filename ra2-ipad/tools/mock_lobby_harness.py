@@ -1102,7 +1102,8 @@ class LobbyState:
         payload = {
             "job_id": f"mock-{uuid.uuid4().hex[:10]}",
             "cmd": base64.b64encode((cmd or "gamemd-spawn.exe -SPAWN").encode("utf-8")).decode("ascii"),
-            "files": self.build_fixture_files(spawn_override, file_overrides, map_override=map_override),
+            "files": (self.build_fixture_files(spawn_override, file_overrides, map_override=map_override)
+                      if map_override else self.build_fixture_files(spawn_override, file_overrides)),
         }
         if target:
             payload["target"] = target
