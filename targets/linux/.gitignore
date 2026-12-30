@@ -1,0 +1,7 @@
+*.o
+*.a
+*.log
+*.ppm
+*.dmp
+test_sdl2_frontend
+aarch64/

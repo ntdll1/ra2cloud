@@ -1,0 +1,6 @@
+app/build-apple/
+app/RA2Assets/
+app/RA2iPad.xcodeproj/
+ra2-mac-bundle/
+ra2-mac-bundle.tar
+ra2-mac-bundle.tar.sha256

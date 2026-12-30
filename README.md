@@ -33,7 +33,8 @@ RA2Cloud 把鸿图对战平台（RA2OL / HTEsport 1.1.1.0）拆成可独立部�
 ├── game-client/
 │   ├── ra2ol-game, ra2ol_game_cli.py  # 对战端 CLI：init / check / run（HTTP 与 Redis）
 │   └── wine_shims_game/               # 对战端 binkw64.dll 空壳源码与预编译 i386-windows/binkw64.dll
-└── ra2-ipad/                          # iPadOS AOT 移植：runtime、ipad（HAL/宿主）、tools、fixtures
+├── aot/                               # 平台无关 AOT 移植：runtime、hal、tools、fixtures
+└── targets/                           # 平台宿主：ipad（iPadOS/Metal）、linux（SDL2）
 ```
 
 仓库不含游戏账号、`.env`、HTEsport 安装包或 HTRA2Game 游戏文件。`binkw64.dll` 是空壳，不是游戏二进制。
