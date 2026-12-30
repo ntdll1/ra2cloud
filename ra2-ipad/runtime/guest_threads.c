@@ -351,6 +351,7 @@ static void host_resume_check(void) {
 }
 
 static uint64_t g_diag_main_resume_ns = 0;
+static uint64_t g_last_throttled_ns = 0;
 
 /* RA2_LOG=diag: report long stretches between main-thread scheduling points. */
 static void diag_sched_point(void) {
@@ -453,6 +454,7 @@ void ra2_threads_init(CPU *main_cpu) {
     g_stack_alloc = 0x70000000u;
     ra2_thread_switch_count = 0;
     g_diag_main_resume_ns = 0;
+    g_last_throttled_ns = 0;
     if (!g_sched_stack) g_sched_stack = malloc(HOST_STACK_BYTES);
     ra2_ctx_init(&g_sched_ctx, g_sched_stack, HOST_STACK_BYTES, scheduler_loop, NULL);
     g_sched_ready = 1;
@@ -496,6 +498,14 @@ void ra2_thread_yield(void) {
     if (!any_other_runnable()) return;
     g_th[g_cur].state = TH_RUNNABLE;
     switch_to_scheduler();
+}
+
+/* For busy-wait loops: at most one scheduling pass every 5 ms. */
+void ra2_thread_yield_throttled(void) {
+    uint64_t now = now_ns();
+    if (now - g_last_throttled_ns < 5000000ull) return;
+    g_last_throttled_ns = now;
+    ra2_thread_yield();
 }
 
 void ra2_thread_sleep(uint32_t ms) {
