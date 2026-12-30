@@ -57,7 +57,7 @@
 - `--max-seconds` 通过 SIGALRM 调用 `ra2_aot_request_stop(0)`。
 - 停止请求发出 5 秒后 `ra2_aot_run()` 仍未返回时，watchdog 打印摘要并以 142 退出。
 - 库的负返回值映射为退出码 `128 + (-返回值)`。
-- `RA2_LOG`：不设置时静默。类别 `file,video,iat,wsock,com,thread,stats,input`，或 `all`。`input` 逐条打印鼠标（0x0200–0x020E）和键盘（0x0100–0x0109）消息。iPad 宿主默认设为 `stats,video,file,thread,input`。
+- `RA2_LOG`：不设置时静默。类别 `file,video,iat,wsock,com,thread,stats,input,diag`，或 `all`。`diag` 记录资源和对话框桩调用、`ExitProcess`、DirectSound 缓冲的创建/播放/停止/释放，以及主线程两个调度点间隔超过 200 ms 的情况。`input` 逐条打印鼠标（0x0200–0x020E）和键盘（0x0100–0x0109）消息。iPad 宿主默认设为 `stats,video,file,thread,input`。
 
 单机战场示例：
 
@@ -101,6 +101,16 @@ x86_64 AOT 在 box 上的复现没有结论，aarch64 未跑。当时框选成�
 3. x86_64 能开火：用 qemu 跑 aarch64 对比，重点查 softfloat 三角/开方、`ra2_ctx_aarch64.S`、跨架构行为不同的 UB（移位、有符号溢出、浮点转整数越界：x86 `cvttsd2si` 返回 `0x80000000`，aarch64 饱和）。这些是猜测，**未验证**。
    x86_64 也不开火：查 105mm/Cannon 弹道函数的 lift。
 4. 用同一 ini、无输入分别跑 x86_64 和 aarch64，按 `CurrentFrame`（`ra2_aot_peek_u32(0xA8ED84)`）对比状态，找首个分歧。
+
+### 静态排查（2026-12-30）
+
+- `lift_c.py` 已修复两处 x87 翻译错误，需要重新 lift。回归测试：`python3 ra2-ipad/runtime/tests/test_lift_x87.py`（需要 capstone 5.0.7）。
+  - capstone 5 把 `fxch st(i)` 报告为两个操作数 `(st(0), st(i))`，旧代码因此一律生成 `x87_fxch(c, 1)`。
+  - 不弹栈的 `ficom` 执行后，`st(0)` 被替换成比较用的整数。
+  - 游戏里是否执行到这些指令、是否就是灰熊不开炮的原因，**未验证**。
+- 运行时没有实现 Win32 对话框：`FindResourceA`/`LoadResource`/`LockResource` 和 `DialogBoxParamA` 固定返回 0，`CreateDialog*ParamA` 未实现，子窗口、`Get/SetWindowLongA`、`SetTimer` 都是桩。这可能同时导致结算页不停留，以及 ESC、TAB、右上角菜单打不开，**未验证**。
+- DirectSound 缓冲 `Release` 到 0 时不会停止或回收 HAL 缓冲；主线程只在消息泵、Sleep/Wait 和 present 处让出。两者都可能造成结束时音效重复，**未验证**。
+- iPad 宿主只在 `stopAll()` 中请求停止，正常结束时是等 `ra2_aot_run()` 自己返回。
 
 ## 其他待办
 
