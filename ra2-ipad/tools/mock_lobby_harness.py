@@ -3,23 +3,21 @@
 Local Mock Lobby HTTP Bridge + CnCNet/RA2OL UDP Tunnel Relay for RA2 iPad AOT testing.
 
 Implements the exact ra2cloud single-port HTTP bridge contract:
-  - GET  /                        -> built-in zero-dependency Web UI (light classic form)
+  - GET  /                                -> built-in zero-dependency Web UI (light classic form)
   - GET  /api/health
-  - GET  /api/launch?timeout=25   -> 204 or 200 JSON (optional gzip)
-                                     {"job_id", "cmd" (Base64), "files": {"spawn.ini", "mp.dat", "spawner.xdp"}}
+  - GET  /api/launch?timeout=25           -> 204 or 200 JSON (optional gzip)
+                                             {"job_id", "cmd" (Base64), "files": {"spawn.ini", "mp.dat", "spawner.xdp"}}
   - GET  /api/launch?timeout=25&client_id=<id>
-                                  -> directed claim: only jobs enqueued with target=<id>
-  - POST /api/done/<job_id>       -> {"rc": int, "stats_dmp": "<base64>"} (legacy "stats.dmp" accepted)
-  - GET  /api/results             -> recorded /api/done results
-  - POST /api/enqueue             -> (test helper) enqueue a launch job on demand.
-                                     Body may be raw spawn.ini (legacy) or JSON
-                                     {"target", "spawn_ini" | "spawn_ini_b64", "files", "cmd"}.
-  - GET  /api/ui/state            -> runtime config, discovered presets/maps, tunnel stats, results
-  - GET  /api/ui/preset?path=...  -> read a fixture .ini preset inside fixture_dir
-  - POST /api/ui/start            -> generate spawn.ini from match settings and enqueue immediately
-  - POST /api/ui/config           -> update runtime config (game_dir, map_name, spawn_ini,
-                                     fixture_dir, udp_host, udp_port, token)
-  - POST /api/ui/clear            -> clear queued jobs and/or recorded results
+                                          -> directed claim: only jobs enqueued with target=<id>
+  - POST /api/done/<job_id>               -> {"rc": int, "stats_dmp": "<base64>"} (legacy "stats.dmp" accepted)
+  - GET  /api/results                     -> recorded /api/done results
+  - POST /api/enqueue                     -> (test helper) enqueue a launch job on demand.
+  - GET  /api/ui/state                    -> runtime config, detected LAN IP, presets/maps, tunnel stats, results
+  - GET  /api/ui/preset?path=...          -> read a fixture .ini preset inside fixture_dir
+  - GET  /api/ui/download/<job_id>/spawn.ini -> download paired Windows spawn.ini for a 2P job
+  - POST /api/ui/start                    -> generate 1P or paired 2P spawn.ini and enqueue immediately
+  - POST /api/ui/config                   -> update runtime config
+  - POST /api/ui/clear                    -> clear queued jobs and/or recorded results
 
 Also runs a local CnCNet/RA2OL UDP tunnel relay on UDP <udp_host>:<udp_port>.
 """
@@ -93,12 +91,40 @@ WEB_UI_HTML = """<!doctype html>
   .auth-bar.show { display: flex; }
   .auth-bar input { width: 220px; }
 
+  .mode-bar {
+    display: flex;
+    gap: 0;
+    margin-bottom: 14px;
+    border: 1px solid #bbbbbb;
+    width: fit-content;
+    background: #f5f5f5;
+  }
+  .mode-bar label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    border-right: 1px solid #bbbbbb;
+    background: #f5f5f5;
+    color: #333333;
+  }
+  .mode-bar label:last-child { border-right: 0; }
+  .mode-bar label.active {
+    background: #222222;
+    color: #ffffff;
+  }
+  .mode-bar input[type="radio"] { margin: 0; }
+
   .form-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 10px 16px;
   }
   .form-grid .full { grid-column: 1 / -1; }
+  .hidden { display: none !important; }
   @media (max-width: 560px) {
     .form-grid { grid-template-columns: 1fr; }
   }
@@ -149,6 +175,16 @@ WEB_UI_HTML = """<!doctype html>
     padding-top: 12px;
     border-top: 1px solid #e5e5e5;
   }
+  .win-box {
+    display: none;
+    margin-top: 12px;
+    padding: 10px 12px;
+    background: #fafafa;
+    border: 1px solid #cccccc;
+    gap: 8px;
+    flex-direction: column;
+  }
+  .win-box.show { display: flex; }
   button {
     padding: 7px 16px;
     border: 1px solid #222222;
@@ -195,6 +231,7 @@ WEB_UI_HTML = """<!doctype html>
   th, td { text-align: left; padding: 6px 8px; border: 1px solid #dddddd; }
   th { background: #f0f0f0; color: #333333; font-weight: 600; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #efefef; padding: 1px 4px; }
 </style>
 </head>
 <body>
@@ -215,6 +252,11 @@ WEB_UI_HTML = """<!doctype html>
     <button type="button" class="sec" id="btnSaveToken">确认</button>
   </div>
 
+  <div class="mode-bar" role="radiogroup" aria-label="对局模式">
+    <label id="lblMode1p" class="active"><input type="radio" name="gmMode" value="1p" checked> 单人对电脑（1P vs AI）</label>
+    <label id="lblMode2p"><input type="radio" name="gmMode" value="2p"> 双人联机（iPad vs Win）</label>
+  </div>
+
   <div class="form-grid">
     <label class="field full">地图
       <select id="gmMap">
@@ -222,7 +264,7 @@ WEB_UI_HTML = """<!doctype html>
       </select>
     </label>
 
-    <label class="field">人数（玩家 + 电脑）
+    <label class="field only-1p">人数（玩家 + 电脑）
       <select id="gmTotalPlayers">
         <option value="2" selected>2 人（1 玩家 + 1 电脑）</option>
         <option value="3">3 人（1 玩家 + 2 电脑）</option>
@@ -234,6 +276,18 @@ WEB_UI_HTML = """<!doctype html>
       </select>
     </label>
 
+    <label class="field only-2p hidden">电脑数量（可选 AI）
+      <select id="gm2pAiCount">
+        <option value="0" selected>0（纯 1v1：iPad vs Win）</option>
+        <option value="1">1 个电脑</option>
+        <option value="2">2 个电脑</option>
+        <option value="3">3 个电脑</option>
+        <option value="4">4 个电脑</option>
+        <option value="5">5 个电脑</option>
+        <option value="6">6 个电脑</option>
+      </select>
+    </label>
+
     <label class="field">电脑难度
       <select id="gmDifficulty">
         <option value="2">简单</option>
@@ -242,7 +296,7 @@ WEB_UI_HTML = """<!doctype html>
       </select>
     </label>
 
-    <label class="field">国家
+    <label class="field"><span id="lblP1Side">国家</span>
       <select id="gmSide">
         <option value="0">美国</option>
         <option value="1" selected>韩国</option>
@@ -257,7 +311,7 @@ WEB_UI_HTML = """<!doctype html>
       </select>
     </label>
 
-    <label class="field">颜色
+    <label class="field"><span id="lblP1Color">颜色</span>
       <select id="gmColor">
         <option value="0">黄色</option>
         <option value="1" selected>红色</option>
@@ -268,6 +322,42 @@ WEB_UI_HTML = """<!doctype html>
         <option value="6">紫色</option>
         <option value="7">粉色</option>
       </select>
+    </label>
+
+    <label class="field only-2p hidden">Player2（Win）国家
+      <select id="gmP2Side">
+        <option value="0">美国</option>
+        <option value="1">韩国</option>
+        <option value="2">法国</option>
+        <option value="3">德国</option>
+        <option value="4">英国</option>
+        <option value="5">利比亚</option>
+        <option value="6" selected>伊拉克</option>
+        <option value="7">古巴</option>
+        <option value="8">苏俄</option>
+        <option value="9">尤里</option>
+      </select>
+    </label>
+
+    <label class="field only-2p hidden">Player2（Win）颜色
+      <select id="gmP2Color">
+        <option value="0">黄色</option>
+        <option value="1">红色</option>
+        <option value="2">蓝色</option>
+        <option value="3">绿色</option>
+        <option value="4">橙色</option>
+        <option value="5" selected>浅蓝</option>
+        <option value="6">紫色</option>
+        <option value="7">粉色</option>
+      </select>
+    </label>
+
+    <label class="field only-2p hidden">局域网 [Tunnel] IP
+      <input type="text" id="gmTunnelIp" placeholder="请填写本机局域网 IP（如 192.168.x.x）">
+    </label>
+
+    <label class="field only-2p hidden">UDP 中继端口
+      <input type="number" id="gmTunnelPort" min="1" max="65535" value="50000">
     </label>
 
     <label class="field">初始部队
@@ -301,6 +391,14 @@ WEB_UI_HTML = """<!doctype html>
     <button type="button" id="btnStart">开始游戏（入队）</button>
     <button type="button" class="sec" id="btnClearQueue">清空队列</button>
     <span id="mainMsg" class="msg"></span>
+  </div>
+
+  <div id="winBox" class="win-box">
+    <div class="inline">
+      <button type="button" id="btnDownloadWin">下载 Windows 份 spawn.ini</button>
+      <span id="winJobMeta" class="hint mono"></span>
+    </div>
+    <div class="hint">放到 Windows 的 <code>HTRA2Game</code> 目录后运行 <code>gamemd-spawn.exe -SPAWN</code>。</div>
   </div>
 
   <details id="advDetails">
@@ -395,9 +493,26 @@ WEB_UI_HTML = """<!doctype html>
 <script>
 const $ = id => document.getElementById(id);
 let configDirty = false;
+let tunnelEdited = false;
+let lastWinIni = "";
 
 function getToken() { return sessionStorage.getItem("ra2_mock_token") || ""; }
 function setToken(v) { sessionStorage.setItem("ra2_mock_token", v); }
+function currentMode() {
+  const el = document.querySelector('input[name="gmMode"]:checked');
+  return el ? el.value : "1p";
+}
+
+function syncModeUI() {
+  const m = currentMode();
+  $("lblMode1p").classList.toggle("active", m === "1p");
+  $("lblMode2p").classList.toggle("active", m === "2p");
+  for (const el of document.querySelectorAll(".only-1p")) el.classList.toggle("hidden", m !== "1p");
+  for (const el of document.querySelectorAll(".only-2p")) el.classList.toggle("hidden", m !== "2p");
+  $("lblP1Side").textContent = m === "2p" ? "Player1（iPad）国家" : "国家";
+  $("lblP1Color").textContent = m === "2p" ? "Player1（iPad）颜色" : "颜色";
+  if (m !== "2p") $("winBox").classList.remove("show");
+}
 
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
@@ -452,6 +567,11 @@ function renderState(s) {
   fillSelect($("gmMap"), s.maps, "默认地图（游戏目录 / Fixture 中的 mp.dat）", $("gmMap").value || c.map_name || "");
   fillSelect($("selPresetLoad"), s.presets, "-- 选择预设文件 --");
 
+  if (!tunnelEdited) {
+    if (!$("gmTunnelIp").value && c.detected_lan_ip) $("gmTunnelIp").value = c.detected_lan_ip;
+    if (c.udp_port > 0) $("gmTunnelPort").value = String(c.udp_port);
+  }
+
   if (!configDirty) {
     $("cfgGameDir").value = c.game_dir || "";
     $("cfgFixtureDir").value = c.fixture_dir || "";
@@ -503,6 +623,12 @@ async function refresh() {
   }
 }
 
+for (const el of document.querySelectorAll('input[name="gmMode"]')) {
+  el.addEventListener("change", syncModeUI);
+}
+for (const id of ["gmTunnelIp", "gmTunnelPort"]) {
+  $(id).addEventListener("input", () => { tunnelEdited = true; });
+}
 for (const id of ["cfgGameDir", "cfgFixtureDir", "cfgMap", "cfgSpawnIni", "cfgUdpHost", "cfgUdpPort", "cfgNewToken", "cfgClearToken"]) {
   $(id).addEventListener("input", () => { configDirty = true; });
 }
@@ -515,10 +641,11 @@ $("btnSaveToken").addEventListener("click", () => {
 });
 
 $("btnStart").addEventListener("click", async () => {
+  const mode = currentMode();
   setMsg($("mainMsg"), "正在生成开局并入队...");
   const payload = {
+    mode,
     map_name: $("gmMap").value,
-    total_players: Number($("gmTotalPlayers").value || 2),
     difficulty: Number($("gmDifficulty").value),
     side: Number($("gmSide").value),
     color: Number($("gmColor").value),
@@ -530,6 +657,15 @@ $("btnStart").addEventListener("click", async () => {
     target: $("enqTarget").value.trim(),
     cmd: $("enqCmd").value.trim(),
   };
+  if (mode === "1p") {
+    payload.total_players = Number($("gmTotalPlayers").value || 2);
+  } else {
+    payload.ai_players = Number($("gm2pAiCount").value || 0);
+    payload.p2_side = Number($("gmP2Side").value);
+    payload.p2_color = Number($("gmP2Color").value);
+    payload.tunnel_ip = $("gmTunnelIp").value.trim();
+    payload.tunnel_port = Number($("gmTunnelPort").value || 0);
+  }
   const r = await api("/api/ui/start", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -537,11 +673,32 @@ $("btnStart").addEventListener("click", async () => {
   });
   if (r.ok && r.data) {
     if (r.data.spawn_ini) $("enqSpawnIni").value = r.data.spawn_ini;
-    setMsg($("mainMsg"), `已入队：${r.data.job_id}` + (r.data.target ? `（target=${r.data.target}）` : ""), "ok");
+    if (mode === "2p" && r.data.win_spawn_ini) {
+      lastWinIni = r.data.win_spawn_ini;
+      $("winJobMeta").textContent = `job_id=${r.data.job_id}（iPad 份已入队，Seed=${r.data.seed}）`;
+      $("winBox").classList.add("show");
+      setMsg($("mainMsg"), `iPad 份已入队：${r.data.job_id}，请下载 Windows 份`, "ok");
+    } else {
+      $("winBox").classList.remove("show");
+      setMsg($("mainMsg"), `已入队：${r.data.job_id}` + (r.data.target ? `（target=${r.data.target}）` : ""), "ok");
+    }
     refresh();
   } else {
     setMsg($("mainMsg"), (r.data && (r.data.detail || r.data.error)) || ("入队失败 HTTP " + r.status), "err");
   }
+});
+
+$("btnDownloadWin").addEventListener("click", () => {
+  if (!lastWinIni) return;
+  const blob = new Blob([lastWinIni], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "spawn.ini";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
 $("btnClearQueue").addEventListener("click", async () => {
@@ -632,12 +789,42 @@ $("btnClearResults").addEventListener("click", async () => {
 });
 
 $("authToken").value = getToken();
+syncModeUI();
 refresh();
 setInterval(refresh, 3000);
 </script>
 </body>
 </html>
 """
+
+
+def _is_usable_lan_ipv4(ip: str) -> bool:
+    if not ip or ":" in ip:
+        return False
+    return not (ip.startswith("127.") or ip.startswith("0.") or ip.startswith("169.254."))
+
+
+def detect_lan_ip() -> str:
+    """Detect a non-loopback local IPv4 address using stdlib only; never returns 127.0.0.1."""
+    for probe in (("192.0.2.1", 80), ("8.8.8.8", 80), ("10.255.255.255", 1)):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(probe)
+            ip = s.getsockname()[0]
+            if _is_usable_lan_ipv4(ip):
+                return ip
+        except OSError:
+            pass
+        finally:
+            s.close()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if _is_usable_lan_ipv4(ip):
+                return ip
+    except OSError:
+        pass
+    return ""
 
 
 def build_skirmish_spawn_ini(params: dict) -> str:
@@ -724,6 +911,120 @@ def build_skirmish_spawn_ini(params: dict) -> str:
     return "\n".join(lines)
 
 
+def build_2p_spawn_inis(params: dict):
+    """Build paired (ipad_p1_ini, win_p2_ini, seed, game_id) for 2P LAN (iPad vs Win)."""
+    ai_players = max(0, min(6, int(params.get("ai_players", 0))))
+    total_players = 2 + ai_players
+    difficulty = max(0, min(2, int(params.get("difficulty", 1))))
+    p1_side = max(0, min(9, int(params.get("side", 1))))
+    p1_color = max(0, min(7, int(params.get("color", 1))))
+    p2_side = max(0, min(9, int(params.get("p2_side", 6))))
+    p2_color = max(0, min(7, int(params.get("p2_color", 5))))
+    unit_count = max(0, min(50, int(params.get("unit_count", 10))))
+    credits = max(0, min(1000000, int(params.get("credits", 10000))))
+    game_speed = max(0, min(6, int(params.get("game_speed", 1))))
+    superweapons = bool(params.get("superweapons", True))
+    crates = bool(params.get("crates", True))
+    tunnel_ip = str(params.get("tunnel_ip") or "").strip()
+    if not tunnel_ip:
+        raise ValueError("tunnel_ip is required for 2P LAN mode")
+    tunnel_port = int(params.get("tunnel_port", 50000))
+    if tunnel_port <= 0 or tunnel_port > 65535:
+        raise ValueError("tunnel_port must be 1..65535")
+    seed = int(params.get("seed") or random.randint(100000, 999999))
+    game_id = int(params.get("game_id") or random.randint(10000000, 99999999))
+    port1 = int(params.get("port1", 28581))
+    port2 = int(params.get("port2", 28582))
+
+    def _b(v: bool) -> str:
+        return "True" if v else "False"
+
+    ai_countries = [c for c in range(10) if c not in (p1_side, p2_side)]
+    ai_colors = [c for c in (4, 2, 3, 6, 7, 0, 1, 5) if c not in (p1_color, p2_color)]
+
+    def _render(me_name, me_side, me_color, me_port, ot_name, ot_side, ot_color, ot_port):
+        lines = [
+            "[Settings]",
+            f"Name={me_name}",
+            "Scenario=mp.dat",
+            "PlayerCount=2",
+            f"Side={me_side}",
+            "IsSpectator=False",
+            f"Color={me_color}",
+            f"AIPlayers={ai_players}",
+            f"Seed={seed}",
+            "Ra2Mode=False",
+            "ShortGame=False",
+            f"Crates={_b(crates)}",
+            "BuildOffAlly=True",
+            f"Superweapons={_b(superweapons)}",
+            "MCVRedeploy=True",
+            "MultiEngineer=False",
+            "BridgeDestroy=True",
+            "AlliesAllowed=True",
+            f"Credits={credits}",
+            f"UnitCount={unit_count}",
+            f"GameSpeed={game_speed}",
+            "GameMode=1",
+            "Bases=Yes",
+            "FogOfWar=No",
+            "SidebarHack=Yes",
+            "AttackNeutralUnits=Yes",
+            "ConnTimeout=600",
+            "ReconnectTimeout=400",
+            "disable_reconn=True",
+            "clicks=10",
+            "quick_match=False",
+            "fix_bug=False",
+            "AST=False",
+            f"GameID={game_id}",
+            "UU=63443",
+            "block_t=false",
+            "sss=False",
+            "ss=True",
+            "Protocol=1",
+            "DisableChat=False",
+            f"Port={me_port}",
+            "game_version=0",
+            "ally_repair=false",
+            "",
+            "[Other1]",
+            f"Name={ot_name}",
+            f"Side={ot_side}",
+            "IsSpectator=False",
+            f"Color={ot_color}",
+            "Ip=0.0.0.0",
+            f"Port={ot_port}",
+        ]
+        if ai_players > 0:
+            lines += ["", "[HouseHandicaps]"]
+            for i in range(3, total_players + 1):
+                lines.append(f"Multi{i}={difficulty}")
+            lines += ["", "[HouseCountries]"]
+            for idx, i in enumerate(range(3, total_players + 1)):
+                lines.append(f"Multi{i}={ai_countries[idx % len(ai_countries)]}")
+            lines += ["", "[HouseColors]"]
+            for idx, i in enumerate(range(3, total_players + 1)):
+                lines.append(f"Multi{i}={ai_colors[idx % len(ai_colors)]}")
+
+        lines += ["", "[SpawnLocations]"]
+        for i in range(1, total_players + 1):
+            lines.append(f"Multi{i}=")
+
+        lines += [
+            "",
+            "[Tunnel]",
+            f"Ip={tunnel_ip}",
+            f"Port={tunnel_port}",
+            "",
+        ]
+        return "\n".join(lines)
+
+    ipad_ini = _render("Player1", p1_side, p1_color, port1, "Player2", p2_side, p2_color, port2)
+    win_ini = _render("Player2", p2_side, p2_color, port2, "Player1", p1_side, p1_color, port1)
+    return ipad_ini, win_ini, seed, game_id
+
+
 class UDPTunnelRelay(threading.Thread):
     """Minimal CnCNet/RA2OL UDP tunnel relay (4-byte header: uint16 src_id, uint16 dst_id)."""
     def __init__(self, host: str, port: int):
@@ -734,7 +1035,7 @@ class UDPTunnelRelay(threading.Thread):
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((host, port))
         self.port = self.sock.getsockname()[1]
-        self.clients = {}  # client_id (uint16) -> (ip, port)
+        self.clients = {}
         self.packets_forwarded = 0
         self.packets_received = 0
         self.packets_dropped = 0
@@ -748,7 +1049,6 @@ class UDPTunnelRelay(threading.Thread):
 
     @staticmethod
     def _bound_udp_ports():
-        """Local UDP ports currently bound on this host, or None if unknown."""
         ports = set()
         seen = False
         for path in ("/proc/net/udp", "/proc/net/udp6"):
@@ -930,7 +1230,6 @@ class TunnelManager:
 
 
 def _find_ci(directory: str, names):
-    """Case-insensitive lookup of the first existing name inside directory."""
     if not directory or not os.path.isdir(directory):
         return None
     try:
@@ -947,7 +1246,6 @@ def _find_ci(directory: str, names):
 
 
 def _discover_presets(fixture_dir: str):
-    """Discover .ini fixture presets inside fixture_dir (max depth 2)."""
     out = []
     if not fixture_dir or not os.path.isdir(fixture_dir):
         return out
@@ -967,7 +1265,6 @@ def _discover_presets(fixture_dir: str):
 
 
 def _discover_maps(fixture_dir: str, game_dir: str):
-    """Discover candidate map files (.map, .yrm, mp.dat) without recursing deeply."""
     out = []
     seen = set()
     candidates = [
@@ -1009,11 +1306,12 @@ class LobbyState:
         self.map_name = map_name
         self.http_host = http_host
         self.http_port = http_port
-        self.jobs = queue.Queue()          # legacy untargeted FIFO
-        self.targeted = {}                 # target -> [payload, ...]
+        self.jobs = queue.Queue()
+        self.targeted = {}
         self.cond = threading.Condition()
         self.results = {}
         self.done_events = {}
+        self.win_downloads = {}  # job_id -> win spawn.ini text (bounded)
         self.lock = threading.Lock()
         if auto_enqueue:
             try:
@@ -1021,7 +1319,6 @@ class LobbyState:
             except FixtureError as e:
                 print(f"[mock] WARNING --auto-enqueue skipped: {e}", flush=True)
 
-    # ---- fixtures -------------------------------------------------------
     def _spawn_bytes(self):
         with self.lock:
             spawn_ini = self.spawn_ini
@@ -1095,7 +1392,6 @@ class LobbyState:
             raw["spawner.xdp"] = self._spawner_bytes()
         return {k: base64.b64encode(v).decode("ascii") for k, v in raw.items()}
 
-    # ---- queue ----------------------------------------------------------
     def enqueue_fixture_job(self, spawn_override: bytes = None, target: str = None,
                             file_overrides: dict = None, cmd: str = None,
                             map_override: str = ""):
@@ -1116,8 +1412,14 @@ class LobbyState:
             self.cond.notify_all()
         return payload["job_id"]
 
+    def save_win_download(self, job_id: str, ini_text: str):
+        with self.lock:
+            self.win_downloads[job_id] = ini_text
+            while len(self.win_downloads) > 64:
+                oldest = next(iter(self.win_downloads))
+                del self.win_downloads[oldest]
+
     def claim(self, client_id: str, timeout: float):
-        """Return a job for client_id (or an untargeted job when client_id is empty)."""
         deadline = time.time() + timeout
         with self.cond:
             while True:
@@ -1166,6 +1468,7 @@ class LobbyState:
                 "udp_host": tstats["udp_host"],
                 "udp_port": tstats["udp_port"],
                 "udp_running": tstats["udp_running"],
+                "detected_lan_ip": detect_lan_ip(),
                 "game_dir": self.game_dir,
                 "game_dir_exists": bool(self.game_dir and os.path.isdir(self.game_dir)),
                 "map_name": self.map_name,
@@ -1296,6 +1599,22 @@ def make_handler(state: LobbyState, tunnel):
                     "results": res_copy,
                 })
                 return
+            if parsed.path.startswith("/api/ui/download/") and parsed.path.endswith("/spawn.ini"):
+                job_id = parsed.path[len("/api/ui/download/"):-len("/spawn.ini")]
+                with state.lock:
+                    ini_text = state.win_downloads.get(job_id)
+                if ini_text is None:
+                    self._send_json(404, {"error": "download_not_found"})
+                    return
+                raw = ini_text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="spawn.ini"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if parsed.path == "/api/ui/preset":
                 qs = parse_qs(parsed.query)
                 req_path = (qs.get("path", [""])[0] or "").strip()
@@ -1349,14 +1668,44 @@ def make_handler(state: LobbyState, tunnel):
                 if not isinstance(spec, dict):
                     self._send_json(400, {"error": "start body must be a JSON object"})
                     return
-                try:
-                    ini_text = build_skirmish_spawn_ini(spec)
-                except (TypeError, ValueError) as e:
-                    self._send_json(400, {"error": f"invalid_match_settings: {e}"})
-                    return
+                mode = str(spec.get("mode") or "1p").strip().lower()
                 map_override = str(spec.get("map_name") or "").strip()
                 target = str(spec.get("target") or "").strip() or None
                 cmd = str(spec.get("cmd") or "").strip() or None
+                if mode == "2p":
+                    try:
+                        ipad_ini, win_ini, seed, game_id = build_2p_spawn_inis(spec)
+                    except (TypeError, ValueError) as e:
+                        self._send_json(400, {"error": "invalid_match_settings", "detail": str(e)})
+                        return
+                    try:
+                        job_id = state.enqueue_fixture_job(
+                            spawn_override=ipad_ini.encode("utf-8"),
+                            target=target,
+                            cmd=cmd,
+                            map_override=map_override,
+                        )
+                    except FixtureError as e:
+                        self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
+                        return
+                    state.save_win_download(job_id, win_ini)
+                    self._send_json(200, {
+                        "ok": True,
+                        "mode": "2p",
+                        "job_id": job_id,
+                        "target": target,
+                        "seed": seed,
+                        "game_id": game_id,
+                        "spawn_ini": ipad_ini,
+                        "win_spawn_ini": win_ini,
+                        "win_download_url": f"/api/ui/download/{job_id}/spawn.ini",
+                    })
+                    return
+                try:
+                    ini_text = build_skirmish_spawn_ini(spec)
+                except (TypeError, ValueError) as e:
+                    self._send_json(400, {"error": "invalid_match_settings", "detail": str(e)})
+                    return
                 try:
                     job_id = state.enqueue_fixture_job(
                         spawn_override=ini_text.encode("utf-8"),
@@ -1367,7 +1716,7 @@ def make_handler(state: LobbyState, tunnel):
                 except FixtureError as e:
                     self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
                     return
-                self._send_json(200, {"ok": True, "job_id": job_id, "target": target, "spawn_ini": ini_text})
+                self._send_json(200, {"ok": True, "mode": "1p", "job_id": job_id, "target": target, "spawn_ini": ini_text})
                 return
             if parsed.path == "/api/ui/config":
                 try:

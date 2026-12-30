@@ -101,14 +101,17 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertIn("text/html", hdrs.get("Content-Type", ""))
         html = raw.decode("utf-8")
         self.assertIn("RA2Cloud Mock Lobby", html)
-        # Zero external dependencies
         self.assertIsNone(re.search(r'<script[^>]+src=["\']https?://', html, re.I))
         self.assertIsNone(re.search(r'<link[^>]+href=["\']https?://', html, re.I))
-        # Light theme, square corners, no gradients, advanced settings collapsed in <details>
         self.assertIn("border-radius: 0", html)
         self.assertNotIn("gradient(", html.lower())
         self.assertIn('<details id="advDetails">', html)
-        for label in ("地图", "人数", "电脑难度", "国家", "颜色", "初始部队", "初始金钱", "游戏速度", "超级武器", "升级工具箱"):
+        for label in (
+            "单人对电脑（1P vs AI）", "双人联机（iPad vs Win）",
+            "地图", "人数", "电脑难度", "国家", "颜色",
+            "初始部队", "初始金钱", "游戏速度", "超级武器", "升级工具箱",
+            "下载 Windows 份 spawn.ini", "gamemd-spawn.exe -SPAWN",
+        ):
             self.assertIn(label, html)
 
         code, _, raw = http_req(f"{base}/api/ui/state")
@@ -118,8 +121,9 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertEqual(st["config"]["udp_port"], 50000)
         self.assertTrue(st["config"]["udp_running"])
         self.assertFalse(st["config"]["has_token"])
+        self.assertNotEqual(st["config"]["detected_lan_ip"], "127.0.0.1")
 
-    def test_start_match_generates_spawn_ini_and_enqueues(self):
+    def test_start_1p_and_2p_paired_spawn_ini(self):
         hport = free_port(socket.SOCK_STREAM)
         uport = free_port(socket.SOCK_DGRAM)
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,7 +144,9 @@ class MockLobbyWebTest(unittest.TestCase):
             base = f"http://127.0.0.1:{hport}"
             wait_health(base, proc)
 
+            # 1P mode
             code, _, raw = http_req(f"{base}/api/ui/start", "POST", {
+                "mode": "1p",
                 "map_name": map_a,
                 "total_players": 4,
                 "difficulty": 0,
@@ -155,27 +161,78 @@ class MockLobbyWebTest(unittest.TestCase):
             self.assertEqual(code, 200)
             res = json.loads(raw)
             self.assertTrue(res["ok"])
-
-            # Claim via /api/launch and inspect generated spawn.ini and selected map
             code, _, raw = http_req(f"{base}/api/launch?timeout=2")
             self.assertEqual(code, 200)
             job = json.loads(raw)
-            self.assertEqual(job["job_id"], res["job_id"])
             self.assertEqual(base64.b64decode(job["files"]["mp.dat"]), b"ALPHA-MAP-DATA")
-            ini = base64.b64decode(job["files"]["spawn.ini"]).decode("utf-8")
-            for expected in (
-                "AIPlayers=3",
-                "Side=8",
-                "Color=2",
-                "UnitCount=5",
-                "Credits=25000",
-                "GameSpeed=2",
-                "Superweapons=False",
-                "Crates=False",
-                "Multi2=0",
-                "Multi4=0",
+            ini1p = base64.b64decode(job["files"]["spawn.ini"]).decode("utf-8")
+            for expected in ("PlayerCount=1", "AIPlayers=3", "Side=8", "Color=2", "UnitCount=5",
+                             "Credits=25000", "GameSpeed=2", "Superweapons=False", "Crates=False",
+                             "Multi2=0", "Multi4=0"):
+                self.assertIn(expected, ini1p)
+
+            # 2P mode rejects missing tunnel_ip
+            code, _, _ = http_req(f"{base}/api/ui/start", "POST", {"mode": "2p", "tunnel_ip": ""})
+            self.assertEqual(code, 400)
+
+            # 2P mode generates paired iPad + Windows spawn.ini
+            code, _, raw = http_req(f"{base}/api/ui/start", "POST", {
+                "mode": "2p",
+                "map_name": map_a,
+                "side": 1,
+                "color": 1,
+                "p2_side": 8,
+                "p2_color": 2,
+                "ai_players": 2,
+                "difficulty": 0,
+                "unit_count": 8,
+                "credits": 15000,
+                "game_speed": 2,
+                "superweapons": True,
+                "crates": False,
+                "tunnel_ip": "192.168.1.50",
+                "tunnel_port": uport,
+            })
+            self.assertEqual(code, 200)
+            res2 = json.loads(raw)
+            self.assertEqual(res2["mode"], "2p")
+            seed = res2["seed"]
+            gid = res2["game_id"]
+
+            # Claim iPad (Player1) job from queue
+            code, _, raw = http_req(f"{base}/api/launch?timeout=2")
+            self.assertEqual(code, 200)
+            job2 = json.loads(raw)
+            self.assertEqual(job2["job_id"], res2["job_id"])
+            ipad_ini = base64.b64decode(job2["files"]["spawn.ini"]).decode("utf-8")
+
+            # Download Windows (Player2) spawn.ini via download endpoint
+            code, hdrs, raw = http_req(f"{base}{res2['win_download_url']}")
+            self.assertEqual(code, 200)
+            self.assertIn('filename="spawn.ini"', hdrs.get("Content-Disposition", ""))
+            win_ini = raw.decode("utf-8")
+            self.assertEqual(win_ini, res2["win_spawn_ini"])
+
+            # Shared fields must match identically
+            for shared in (
+                "Scenario=mp.dat", "PlayerCount=2", "AIPlayers=2",
+                f"Seed={seed}", f"GameID={gid}",
+                "UnitCount=8", "Credits=15000", "GameSpeed=2",
+                "Superweapons=True", "Crates=False",
+                "[HouseHandicaps]\nMulti3=0\nMulti4=0",
+                f"[Tunnel]\nIp=192.168.1.50\nPort={uport}",
             ):
-                self.assertIn(expected, ini)
+                self.assertIn(shared, ipad_ini)
+                self.assertIn(shared, win_ini)
+
+            # Swapped Player1/Player2 ports and [Other1]
+            self.assertIn("Name=Player1\n", ipad_ini)
+            self.assertIn("Port=28581\n", ipad_ini)
+            self.assertIn("[Other1]\nName=Player2\nSide=8\nIsSpectator=False\nColor=2\nIp=0.0.0.0\nPort=28582", ipad_ini)
+
+            self.assertIn("Name=Player2\n", win_ini)
+            self.assertIn("Port=28582\n", win_ini)
+            self.assertIn("[Other1]\nName=Player1\nSide=1\nIsSpectator=False\nColor=1\nIp=0.0.0.0\nPort=28581", win_ini)
 
     def test_ui_config_presets_auth_and_clear(self):
         hport = free_port(socket.SOCK_STREAM)
