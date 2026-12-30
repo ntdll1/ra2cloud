@@ -30,6 +30,8 @@ void ra2_threads_shutdown(void);
 void win32_close_all_handles(void);
 
 void ra2_halt_set_cpu(CPU *c);
+/* Main guest CPU during ra2_aot_run(), NULL otherwise (diagnostics only). */
+extern CPU *ra2_aot_debug_cpu;
 int  ra2_dispatch_has(uint32_t va);
 
 #endif

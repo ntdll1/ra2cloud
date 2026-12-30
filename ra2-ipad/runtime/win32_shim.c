@@ -384,7 +384,11 @@ static uint32_t alloc_static_w(CPU *c, const char *s, size_t extra_nuls) {
     return va;
 }
 
+/* Win32 cursor display counter; 0 is the default with a mouse present. */
+static int g_show_cursor_count = 0;
+
 void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
+    g_show_cursor_count = 0;
     g_heap_ptr = 0x20001000u;
     g_valloc_ptr = 0x50000000u;
     g_static_ptr = 0x7D000000u;
@@ -2302,7 +2306,12 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "SetForegroundWindow") == 0) { stdcall_ret(c, 1, 1u); return; }
         if (strcmp(sym, "GetActiveWindow") == 0) { stdcall_ret(c, 0, 0x00060001u); return; }
         if (strcmp(sym, "SetCursor") == 0) { stdcall_ret(c, 1, arg(c, 1)); return; }
-        if (strcmp(sym, "ShowCursor") == 0) { stdcall_ret(c, 1, 0u); return; }
+        if (strcmp(sym, "ShowCursor") == 0) {
+            if (arg(c, 1) != 0u) g_show_cursor_count++;
+            else g_show_cursor_count--;
+            stdcall_ret(c, 1, (uint32_t)g_show_cursor_count);
+            return;
+        }
         if (strcmp(sym, "RegisterHotKey") == 0) { stdcall_ret(c, 4, 1u); return; }
         if (strcmp(sym, "GetClientRect") == 0 || strcmp(sym, "GetWindowRect") == 0) {
             uint32_t r = arg(c, 2);
