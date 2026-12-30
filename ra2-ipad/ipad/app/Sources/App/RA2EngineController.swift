@@ -25,9 +25,11 @@ final class RA2EngineController {
     private var engineThread: Thread?
     private(set) var isHALReady = false
 
-    /// Guards engineRunning / stopRequested.
+    /// Guards engineRunning / matchActive / stopRequested.
     private let stateLock = NSCondition()
     private var engineRunning = false
+    /// True from launchMatch until reportDone completes (including retries).
+    private var matchActive = false
     private var stopRequested = false
 
     /// Optional override of the engine entry. When nil, ra2_aot_run() is used.
@@ -45,7 +47,7 @@ final class RA2EngineController {
         if assetsBlocked {
             bridge.stopPolling()
         } else {
-            bridge.startPolling()
+            startBridgePolling()
         }
     }
 
@@ -96,10 +98,16 @@ final class RA2EngineController {
 
     func startBridgePolling() {
         guard !assetsBlocked else { return }
+        stateLock.lock()
+        let canPoll = !matchActive && !stopRequested
+        stateLock.unlock()
+        guard canPoll else { return }
         bridge.startPolling()
     }
 
-    /// Applies new bridge host/port/token and restarts polling.
+    /// Applies new bridge host/port/token. While a match or its result report is
+    /// in flight, the config is deferred in RA2BridgeSession and polling is not
+    /// restarted until reportDone finishes.
     func updateBridgeConfig(host: String, port: Int32, token: String) {
         let cfg = RA2BridgeSession.Config(
             host: host,
@@ -108,6 +116,10 @@ final class RA2EngineController {
             userDir: RA2EngineController.defaultUserDirectory()
         )
         bridge.updateConfig(cfg)
+        stateLock.lock()
+        let busy = matchActive || stopRequested
+        stateLock.unlock()
+        guard !busy else { return }
         bridge.stopPolling()
         startBridgePolling()
     }
@@ -151,19 +163,31 @@ final class RA2EngineController {
             assetsBlocked = true
             bridge.stopPolling()
             onAssetProblems?(problems)
-            bridge.reportDone(jobId: job.jobId, exitCode: -1) { _ in }
+            stateLock.lock()
+            matchActive = true
+            stateLock.unlock()
+            bridge.reportDone(jobId: job.jobId, exitCode: -1) { [weak self] _ in
+                guard let self = self else { return }
+                self.stateLock.lock()
+                self.matchActive = false
+                self.stateLock.unlock()
+            }
             return
         }
 
         stateLock.lock()
-        if engineRunning || stopRequested {
+        if engineRunning || matchActive || stopRequested {
+            let wasRunning = engineRunning
+            let wasActive = matchActive
+            let wasStopping = stopRequested
             stateLock.unlock()
-            RA2HostLog.log("job \(job.jobId) rejected: engineRunning=\(engineRunning) stopRequested=\(stopRequested)")
+            RA2HostLog.log("job \(job.jobId) rejected: engineRunning=\(wasRunning) matchActive=\(wasActive) stopRequested=\(wasStopping)")
             // Always report rejected jobs so the cloud lobby does not wait forever on job_id.
             bridge.reportDone(jobId: job.jobId, exitCode: -1) { _ in }
             return
         }
         engineRunning = true
+        matchActive = true
         stateLock.unlock()
         lastEngineError = nil
 
@@ -204,6 +228,7 @@ final class RA2EngineController {
             self.bridge.reportDone(jobId: job.jobId, exitCode: reportedExitCode) { [weak self] _ in
                 guard let self = self else { return }
                 self.stateLock.lock()
+                self.matchActive = false
                 let stillStopping = self.stopRequested
                 self.stateLock.unlock()
                 if !stillStopping && !self.assetsBlocked {

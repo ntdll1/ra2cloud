@@ -1,0 +1,10 @@
+# Wine/AOT reference: natural match end with sss=False, audio recorded.
+# Abort via ESC does not show the score screen. Let the skirmish finish on its own.
+# No clicks. Runner: --until-exit --set sss=False --record --burst-fps 4
+# After stats.dmp, burst frames are kept so a score screen that stays up is visible.
+20      screenshot match_start
+60      screenshot t60
+120     screenshot t120
+180     screenshot t180
+240     screenshot t240
+300     screenshot t300

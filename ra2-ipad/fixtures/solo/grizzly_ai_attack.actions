@@ -1,0 +1,15 @@
+# Wine/AOT reference: Grizzly firing, observed by waiting for the AI.
+# Prefer select-and-click an enemy, or AI attack / return fire. Do not use Ctrl force-fire.
+# Start positions differ between runs, so this script does not click fixed tank coordinates.
+# Compare periodic screenshots for enemy units near the base and muzzle flashes / shells.
+# Status: enemy not yet confirmed in view during early scouting; firing 未验证.
+20      screenshot match_start
+22      key h
++1      screenshot base
+60      screenshot t60
+90      screenshot t90
+120     screenshot t120
+150     screenshot t150
+180     screenshot t180
+210     screenshot t210
+240     screenshot t240

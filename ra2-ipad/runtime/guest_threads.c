@@ -5,6 +5,8 @@
 #include "mem.h"
 #include "win32_shim.h"
 #include "ra2_aot_internal.h"
+#include "ra2_aot.h"
+#include "ra2_hal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -348,10 +350,26 @@ static void host_resume_check(void) {
     }
 }
 
+static uint64_t g_diag_main_resume_ns = 0;
+static uint64_t g_last_throttled_ns = 0;
+
+/* RA2_LOG=diag: report long stretches between main-thread scheduling points. */
+static void diag_sched_point(void) {
+    if (!(ra2_log_mask & RA2_LOG_DIAG) || g_cur != 0) return;
+    uint64_t now = now_ns();
+    if (g_diag_main_resume_ns && now - g_diag_main_resume_ns >= 200000000ull && ra2_threads_active() > 1)
+        fprintf(stderr, "[diag] t=%u frame=%u main thread ran %llu ms between scheduling points\n",
+                (unsigned)ra2_hal_time_ms(), (unsigned)ra2_aot_peek_u32(0x00A8ED84u),
+                (unsigned long long)((now - g_diag_main_resume_ns) / 1000000ull));
+    g_diag_main_resume_ns = now;
+}
+
 static void switch_to_scheduler(void) {
     gthread_t *self = &g_th[g_cur];
+    diag_sched_point();
     self->switches++;
     ra2_ctx_switch(&self->ctx, &g_sched_ctx);
+    if ((ra2_log_mask & RA2_LOG_DIAG) && g_cur == 0) g_diag_main_resume_ns = now_ns();
     if (g_cur == 0) host_resume_check();
     /* Resume point: a stop requested while this thread was suspended is
      * observed here, even if the thread does not pass another yield point. */
@@ -435,6 +453,8 @@ void ra2_threads_init(CPU *main_cpu) {
     g_next_tid = 0x1008u;
     g_stack_alloc = 0x70000000u;
     ra2_thread_switch_count = 0;
+    g_diag_main_resume_ns = 0;
+    g_last_throttled_ns = 0;
     if (!g_sched_stack) g_sched_stack = malloc(HOST_STACK_BYTES);
     ra2_ctx_init(&g_sched_ctx, g_sched_stack, HOST_STACK_BYTES, scheduler_loop, NULL);
     g_sched_ready = 1;
@@ -473,10 +493,19 @@ uint32_t ra2_thread_current_handle(void) { return 0xFFFFFFFEu; }
 void ra2_thread_yield(void) {
     ra2_aot_check_stop();
     if (!g_sched_ready) return;
+    diag_sched_point();
     wake_due(now_ns());
     if (!any_other_runnable()) return;
     g_th[g_cur].state = TH_RUNNABLE;
     switch_to_scheduler();
+}
+
+/* For busy-wait loops: at most one scheduling pass every 5 ms. */
+void ra2_thread_yield_throttled(void) {
+    uint64_t now = now_ns();
+    if (now - g_last_throttled_ns < 5000000ull) return;
+    g_last_throttled_ns = now;
+    ra2_thread_yield();
 }
 
 void ra2_thread_sleep(uint32_t ms) {

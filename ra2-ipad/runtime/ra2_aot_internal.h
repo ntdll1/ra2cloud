@@ -11,6 +11,10 @@ int32_t ra2_aot_stop_code(void);
  * the requested exit code (normal guest exit, not fatal). */
 void ra2_aot_check_stop(void);
 
+/* Async-signal-safe variant of ra2_aot_request_stop(): only sets the atomics
+ * and does not take the HAL input lock. */
+void ra2_aot_request_stop_async(int32_t exit_code);
+
 /* End the run from the scheduler (main thread finished / deadlock). */
 void ra2_aot_scheduler_exit(uint32_t code, int fatal, const char *reason);
 
@@ -26,6 +30,8 @@ void ra2_threads_shutdown(void);
 void win32_close_all_handles(void);
 
 void ra2_halt_set_cpu(CPU *c);
+/* Main guest CPU during ra2_aot_run(), NULL otherwise (diagnostics only). */
+extern CPU *ra2_aot_debug_cpu;
 int  ra2_dispatch_has(uint32_t va);
 
 #endif

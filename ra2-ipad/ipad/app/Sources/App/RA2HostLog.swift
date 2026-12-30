@@ -4,7 +4,7 @@ import UIKit
 /// Host diagnostics, visible in the Files app next to the RA2 folder:
 /// - Documents/ra2_host.log: host stages, timestamps, ra2_aot_run return code, heartbeat.
 /// - Documents/ra2_runtime.log: stderr/stdout (runtime RA2_LOG output: [HALT], [VIDEO] ...).
-/// - RA2_LOG defaults to "stats,video,file,thread,input" unless already set.
+/// - RA2_LOG defaults to "stats,video,file,thread,input,diag" unless already set.
 /// - The previous session is kept as *.prev.log.
 /// - A heartbeat logs frame counters, Metal draws, video size and memory every 2 s
 ///   for the first 2 minutes, then every 10 s.
@@ -39,7 +39,7 @@ enum RA2HostLog {
                 try? fm.moveItem(at: cur, to: prev)
             }
         }
-        setenv("RA2_LOG", "stats,video,file,thread,input", 0)
+        setenv("RA2_LOG", "stats,video,file,thread,input,diag", 0)
         let runtimeLog = root.appendingPathComponent("ra2_runtime.log")
         if freopen(runtimeLog.path, "a", stderr) != nil {
             setvbuf(stderr, nil, _IONBF, 0)

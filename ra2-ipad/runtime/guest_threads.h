@@ -15,6 +15,7 @@ uint32_t ra2_thread_current_tid(void);
 uint32_t ra2_thread_current_handle(void);
 
 void ra2_thread_yield(void);
+void ra2_thread_yield_throttled(void);
 void ra2_thread_sleep(uint32_t ms);
 
 uint32_t ra2_thread_create(CPU *c, uint32_t stack_size, uint32_t entry, uint32_t param,

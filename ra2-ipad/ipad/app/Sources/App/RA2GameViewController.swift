@@ -5,11 +5,16 @@ import UIKit
 ///  - RA2TouchInputView (multi-touch + external keyboard/mouse)
 ///  - Compact HUD overlay for RA2 tactical modes (Force-Attack, Force-Move,
 ///    Waypoint, Right-Click, Sell, Repair, Reset Zoom) + bridge status badge.
+private final class RA2HUDButton: UIButton {
+    override var canBecomeFocused: Bool { false }
+}
+
 final class RA2GameViewController: UIViewController {
     private let metalView = RA2MetalView(frame: .zero, device: nil)
     private let touchView = RA2TouchInputView(frame: .zero)
     private let statusLabel = UILabel()
     private let hudStack = UIStackView()
+    private var modeButtons: [(mode: ra2_input_mode_t, button: UIButton)] = []
     private let assetPanel = UIView()
     private let assetTextView = UITextView()
     private let assetRetryButton = UIButton(type: .system)
@@ -29,6 +34,7 @@ final class RA2GameViewController: UIViewController {
     // Lock the iPadOS pointer while the game is shown; RA2TouchInputView then reads
     // raw GCMouse deltas and buttons (no system cursor, no edge gestures, no rotation).
     override var prefersPointerLocked: Bool { true }
+    override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool { !assetPanel.isHidden }
     private var pointerLockObserver: NSObjectProtocol?
 
     init(bridgeHost: String = "127.0.0.1", bridgePort: Int32 = 18080, token: String = "") {
@@ -124,6 +130,7 @@ final class RA2GameViewController: UIViewController {
     @objc private func appWillResignActive() {
         touchView.releaseAllInputs()
         ra2_input_set_app_active(false)
+        updateModeButtonStyles()
     }
 
     @objc private func appDidEnterBackground() {
@@ -131,6 +138,7 @@ final class RA2GameViewController: UIViewController {
         metalView.isPaused = true
         touchView.releaseAllInputs()
         ra2_input_set_app_active(false)
+        updateModeButtonStyles()
     }
 
     @objc private func recheckAssets() {
@@ -227,6 +235,7 @@ final class RA2GameViewController: UIViewController {
         super.viewWillDisappear(animated)
         touchView.releaseAllInputs()
         ra2_input_set_app_active(false)
+        updateModeButtonStyles()
     }
 
     private func setupCanvasViews() {
@@ -264,17 +273,17 @@ final class RA2GameViewController: UIViewController {
         hudStack.alignment = .fill
         view.addSubview(hudStack)
 
-        let buttons: [(String, Selector)] = [
-            ("F-Atk",  #selector(tapForceAttack)),
-            ("F-Move", #selector(tapForceMove)),
-            ("RMB",    #selector(tapRightClickMode)),
-            ("Waypt",  #selector(tapWaypoint)),
-            ("Sell",   #selector(tapSell)),
-            ("Repair", #selector(tapRepair)),
-            ("Bridge", #selector(tapBridgeSettings))
+        let buttons: [(String, Selector, ra2_input_mode_t?)] = [
+            ("F-Atk",  #selector(tapForceAttack),    RA2_INPUT_MODE_FORCE_ATTACK),
+            ("F-Move", #selector(tapForceMove),      RA2_INPUT_MODE_FORCE_MOVE),
+            ("RMB",    #selector(tapRightClickMode), RA2_INPUT_MODE_RIGHT_CLICK),
+            ("Waypt",  #selector(tapWaypoint),       RA2_INPUT_MODE_WAYPOINT),
+            ("Sell",   #selector(tapSell),           nil),
+            ("Repair", #selector(tapRepair),         nil),
+            ("Bridge", #selector(tapBridgeSettings), nil)
         ]
-        for (title, action) in buttons {
-            let btn = UIButton(type: .system)
+        for (title, action, mode) in buttons {
+            let btn = RA2HUDButton(type: .system)
             btn.setTitle(title, for: .normal)
             btn.setTitleColor(.white, for: .normal)
             btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -285,6 +294,9 @@ final class RA2GameViewController: UIViewController {
             btn.contentEdgeInsets = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
             btn.addTarget(self, action: action, for: .touchUpInside)
             hudStack.addArrangedSubview(btn)
+            if let mode {
+                modeButtons.append((mode: mode, button: btn))
+            }
         }
 
         NSLayoutConstraint.activate([
@@ -298,14 +310,34 @@ final class RA2GameViewController: UIViewController {
         ])
     }
 
-    @objc private func tapForceAttack()    { ra2_input_set_mode(RA2_INPUT_MODE_FORCE_ATTACK, false) }
-    @objc private func tapForceMove()      { ra2_input_set_mode(RA2_INPUT_MODE_FORCE_MOVE, false) }
-    @objc private func tapRightClickMode() { ra2_input_set_mode(RA2_INPUT_MODE_RIGHT_CLICK, false) }
-    @objc private func tapWaypoint()       { ra2_input_set_mode(RA2_INPUT_MODE_WAYPOINT, false) }
+    private func toggleInputMode(_ mode: ra2_input_mode_t) {
+        let next = (ra2_input_get_mode() == mode) ? RA2_INPUT_MODE_NORMAL : mode
+        ra2_input_set_mode(next, next != RA2_INPUT_MODE_NORMAL)
+        updateModeButtonStyles()
+        touchView.becomeFirstResponder()
+    }
+
+    private func updateModeButtonStyles() {
+        let active = ra2_input_get_mode()
+        for entry in modeButtons {
+            let isOn = (entry.mode == active)
+            entry.button.backgroundColor = isOn
+                ? UIColor.systemOrange.withAlphaComponent(0.85)
+                : UIColor.black.withAlphaComponent(0.65)
+            entry.button.layer.borderColor = isOn
+                ? UIColor.white.withAlphaComponent(0.9).cgColor
+                : UIColor.white.withAlphaComponent(0.25).cgColor
+        }
+    }
+
+    @objc private func tapForceAttack()    { toggleInputMode(RA2_INPUT_MODE_FORCE_ATTACK) }
+    @objc private func tapForceMove()      { toggleInputMode(RA2_INPUT_MODE_FORCE_MOVE) }
+    @objc private func tapRightClickMode() { toggleInputMode(RA2_INPUT_MODE_RIGHT_CLICK) }
+    @objc private func tapWaypoint()       { toggleInputMode(RA2_INPUT_MODE_WAYPOINT) }
 
     @objc private func tapSell() {
-        ra2_input_key_event(UInt8(ascii: "X"), true, UInt32(UnicodeScalar("x").value))
-        ra2_input_key_event(UInt8(ascii: "X"), false, 0)
+        ra2_input_key_event(UInt8(ascii: "L"), true, UInt32(UnicodeScalar("l").value))
+        ra2_input_key_event(UInt8(ascii: "L"), false, 0)
     }
 
     @objc private func tapBridgeSettings() {

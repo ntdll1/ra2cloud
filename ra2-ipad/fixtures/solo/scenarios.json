@@ -1,0 +1,119 @@
+{
+  "common_set": [
+    "Crates=False",
+    "SpawnLocations.Multi1=0",
+    "SpawnLocations.Multi2=4"
+  ],
+  "scenarios": {
+    "ingame_menu": {
+      "title": "局内菜单",
+      "actions": "ingame_menu.actions",
+      "set": [
+        "GameSpeed=1"
+      ],
+      "max_seconds": 240,
+      "expect_dialogs": [
+        "ingame_menu",
+        "abort_confirm"
+      ],
+      "needs_points": [
+        "abort_back",
+        "resume",
+        "options_button"
+      ],
+      "expect_state": {
+        "ingame_menu": "ingame_menu",
+        "abort_confirm": "abort_confirm",
+        "resumed": null,
+        "ingame_menu_button": "ingame_menu",
+        "resumed_again": null
+      }
+    },
+    "diplomacy_menu": {
+      "title": "外交菜单",
+      "actions": "diplomacy_menu.actions",
+      "set": [
+        "GameSpeed=1"
+      ],
+      "max_seconds": 240,
+      "expect_dialogs": [
+        "diplomacy"
+      ],
+      "needs_points": [
+        "diplomacy_return",
+        "diplomacy_button"
+      ],
+      "expect_state": {
+        "diplomacy": "diplomacy",
+        "diplomacy_2s": "diplomacy",
+        "diplomacy_closed": null,
+        "diplomacy_button": "diplomacy",
+        "diplomacy_closed_again": null
+      }
+    },
+    "score_screen": {
+      "title": "结算页",
+      "actions": "score_screen.actions",
+      "set": [
+        "GameSpeed=0",
+        "HouseHandicaps.Multi2=0",
+        "ShortGame=True",
+        "Credits=1000",
+        "UnitCount=1",
+        "sss=False",
+        "SkipScoreScreen=no"
+      ],
+      "max_seconds": 600,
+      "record": true,
+      "burst_fps": 4,
+      "expect_dialogs": [
+        "score"
+      ],
+      "needs_points": [
+        "score_continue"
+      ],
+      "expect_state": {
+        "score_1s": "score",
+        "score_10s": "score"
+      }
+    },
+    "grizzly_fire": {
+      "title": "灰熊开火",
+      "actions": "grizzly_fire.actions",
+      "set": [
+        "GameSpeed=1",
+        "HouseHandicaps.Multi2=0",
+        "UnitCount=10"
+      ],
+      "max_seconds": 360,
+      "record": true,
+      "probe_fire": true,
+      "no_music": true
+    },
+    "end_audio": {
+      "title": "结束音效",
+      "actions": "end_audio.actions",
+      "set": [
+        "GameSpeed=0",
+        "HouseHandicaps.Multi2=0",
+        "ShortGame=True",
+        "Credits=1000",
+        "UnitCount=1",
+        "sss=False",
+        "SkipScoreScreen=no"
+      ],
+      "max_seconds": 600,
+      "record": true,
+      "burst_fps": 4,
+      "no_music": true
+    },
+    "h_key": {
+      "title": "H 键",
+      "actions": "h_key.actions",
+      "set": [
+        "GameSpeed=1"
+      ],
+      "max_seconds": 240
+    }
+  }
+}

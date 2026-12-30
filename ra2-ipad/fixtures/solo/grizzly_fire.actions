@@ -1,0 +1,29 @@
+# 灰熊开火: phase 1 selects the starting units and force-fires at the ground with Ctrl.
+# --probe-fire counts Cannon projectiles fired by MTNK (Grizzly) units. Phase 2 waits for
+# the AI so return fire can be seen without relying on the keyboard.
+0       wait_for frame 120 90
++2      screenshot match_start
++0.5    key h
++1      screenshot base
++0.5    drag 100 40 780 420
++0.8    screenshot selected
++0.3    mark fire_phase
++0.2    keydown Control_L
++0.4    move 600 360
++0.4    screenshot ctrl_held
++0.2    click 600 360
+# Relative times follow the planned schedule and can collapse when earlier steps run long.
+# The game reads Ctrl with GetAsyncKeyState while handling the click, so hold it for real.
++0      sleep 1
++0      keyup Control_L
++0.5    screenshot fire_a
++2      screenshot fire_b
++2      screenshot fire_c
++2      screenshot fire_d
++2      screenshot fire_e
++0.5    key s
++0.5    rclick 400 400
++1      mark ai_phase
++30     screenshot ai_30
++30     screenshot ai_60
++30     screenshot ai_end

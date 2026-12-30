@@ -537,7 +537,14 @@ int ra2_bridge_poll_launch(
     out_job->files_written = written;
     /* A launch job must deliver spawn.ini, mp.dat and spawner.xdp; a partial job
      * would otherwise start a match with stale files from the previous one. */
-    return (written == 3) ? 1 : -1;
+    if (written != 3) return -1;
+    /* Drop the previous match's stats.dmp, like game-client/ra2ol_game_cli.py,
+     * so a match that writes none cannot report the old result as its own. */
+    char stats_path[1024];
+    int n = snprintf(stats_path, sizeof(stats_path), "%s/stats.dmp", game_dir);
+    if (n <= 0 || (size_t)n >= sizeof(stats_path)) return -1;
+    if (unlink(stats_path) != 0 && errno != ENOENT) return -1;
+    return 1;
 }
 
 int ra2_bridge_post_done(

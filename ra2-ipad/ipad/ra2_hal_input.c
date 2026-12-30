@@ -3,6 +3,7 @@
 #include "ra2_hal_video.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -41,16 +42,31 @@ typedef struct {
      * centre instead of (0,0), which sits on the edge-scroll zone. */
     bool                  cursor_known;
 
+    /* Pointer lock: relative deltas accumulate in screen points so fractional
+     * deltas are not lost. The anchor is dropped whenever something else moves
+     * the game cursor (SetCursorPos, touch, absolute mouse), so the next delta
+     * starts from the HAL cursor. */
+    bool                  pointer_locked;
+    bool                  rel_anchor_valid;
+    float                 rel_sx;
+    float                 rel_sy;
+    int32_t               rel_gx;
+    int32_t               rel_gy;
+    uint32_t              set_cursor_calls;
+    uint32_t              locked_ignored_abs;
+
     /* Touch state machine */
     float                 drag_deadzone_pt;
     uint32_t              long_press_ms;
     ra2_input_mode_t      mode;
     bool                  mode_sticky;
+    uint8_t               mode_modifier_vk;
+    bool                  mouse_lmb_as_rmb;
     ra2_two_finger_mode_t two_finger_mode;
 
     ra2_touch_slot_t      touches[RA2_MAX_TOUCHES];
     bool                  dragging;
-    uint8_t               drag_modifier_vk;
+    uint8_t               drag_button;
     bool                  long_press_fired;
     bool                  tf_rdrag;      /* two-finger hold-drag is holding the right button */
 
@@ -161,6 +177,48 @@ static uint8_t modifier_vk_for_mode(ra2_input_mode_t mode) {
     }
 }
 
+static void set_mode_locked(ra2_input_mode_t mode, bool sticky, uint32_t time_ms) {
+    uint8_t old_vk = g_in.mode_modifier_vk;
+    uint8_t new_vk = modifier_vk_for_mode(mode);
+    if (old_vk && old_vk != new_vk) {
+        set_key_locked(old_vk, false, 0u, time_ms);
+        g_in.mode_modifier_vk = 0u;
+    }
+    g_in.mode        = mode;
+    g_in.mode_sticky = sticky;
+    if (new_vk && new_vk != old_vk) {
+        set_key_locked(new_vk, true, 0u, time_ms);
+        g_in.mode_modifier_vk = new_vk;
+    }
+}
+
+static void emit_host_mouse_btn_locked(uint8_t button, bool down, int32_t gx, int32_t gy, uint32_t time_ms) {
+    uint8_t effective_btn = button;
+    bool consumed_non_sticky = false;
+    if (button == 0u) {
+        if (down) {
+            if (g_in.mode == RA2_INPUT_MODE_RIGHT_CLICK) {
+                effective_btn = 1u;
+                g_in.mouse_lmb_as_rmb = true;
+            } else {
+                g_in.mouse_lmb_as_rmb = false;
+            }
+        } else {
+            if (g_in.mouse_lmb_as_rmb) {
+                effective_btn = 1u;
+                g_in.mouse_lmb_as_rmb = false;
+            }
+            if (!g_in.mode_sticky && g_in.mode != RA2_INPUT_MODE_NORMAL) {
+                consumed_non_sticky = true;
+            }
+        }
+    }
+    emit_mouse_btn_game_locked(effective_btn, down, gx, gy, time_ms);
+    if (consumed_non_sticky) {
+        set_mode_locked(RA2_INPUT_MODE_NORMAL, false, time_ms);
+    }
+}
+
 static int count_active_touches_locked(void) {
     int n = 0;
     for (int i = 0; i < RA2_MAX_TOUCHES; ++i) {
@@ -206,13 +264,17 @@ int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
     g_in.cursor_x          = 0;
     g_in.cursor_y          = 0;
     g_in.cursor_known      = false;
+    g_in.pointer_locked    = false;
+    g_in.rel_anchor_valid  = false;
     g_in.drag_deadzone_pt  = drag_deadzone_pt > 0.0f ? drag_deadzone_pt : 10.0f;
     g_in.long_press_ms     = long_press_ms ? long_press_ms : 450u;
     g_in.mode              = RA2_INPUT_MODE_NORMAL;
     g_in.mode_sticky       = false;
+    g_in.mode_modifier_vk  = 0u;
+    g_in.mouse_lmb_as_rmb  = false;
     g_in.two_finger_mode   = RA2_TWO_FINGER_NONE;
     g_in.dragging          = false;
-    g_in.drag_modifier_vk  = 0u;
+    g_in.drag_button       = 0u;
     g_in.long_press_fired  = false;
     g_in.two_finger_active = false;
     g_in.two_finger_moved  = false;
@@ -248,11 +310,16 @@ void ra2_input_tick(uint32_t now_ms) {
             int32_t gx = 0, gy = 0;
             ra2_video_screen_to_game(t->cur_x, t->cur_y, &gx, &gy);
             /* Long-press fires Force Attack (Ctrl + Left Click) */
-            set_key_locked(RA2_VK_CONTROL, true, 0u, now_ms);
+            bool press_ctrl = (g_in.mode_modifier_vk != RA2_VK_CONTROL);
+            if (press_ctrl) {
+                set_key_locked(RA2_VK_CONTROL, true, 0u, now_ms);
+            }
             emit_mouse_move_game_locked(gx, gy, now_ms);
             emit_mouse_btn_game_locked(0u, true, gx, gy, now_ms);
             emit_mouse_btn_game_locked(0u, false, gx, gy, now_ms);
-            set_key_locked(RA2_VK_CONTROL, false, 0u, now_ms);
+            if (press_ctrl) {
+                set_key_locked(RA2_VK_CONTROL, false, 0u, now_ms);
+            }
             g_in.long_press_fired = true;
         }
     }
@@ -358,6 +425,117 @@ void ra2_input_get_cursor_pos(int32_t *out_x, int32_t *out_y) {
     pthread_mutex_unlock(&g_in.lock);
 }
 
+
+/* ---- Pointer lock ------------------------------------------------------- */
+
+static void screen_size(float *sw, float *sh) {
+    ra2_viewport_t vp;
+    ra2_video_get_viewport(&vp);
+    uint32_t gw = 0, gh = 0;
+    ra2_pixel_format_t fmt;
+    ra2_video_get_size(&gw, &gh, &fmt);
+    *sw = vp.screen_width  > 0.0f ? vp.screen_width  : (float)gw;
+    *sh = vp.screen_height > 0.0f ? vp.screen_height : (float)gh;
+}
+
+/* Inverse of ra2_video_screen_to_game (pixel centre). */
+static void game_to_screen(int32_t gx, int32_t gy, float *sx, float *sy) {
+    ra2_viewport_t vp;
+    ra2_video_get_viewport(&vp);
+    uint32_t gw = 0, gh = 0;
+    ra2_pixel_format_t fmt;
+    ra2_video_get_size(&gw, &gh, &fmt);
+    float sw, sh;
+    screen_size(&sw, &sh);
+    float nfx = 0.0f, nfy = 0.0f, nfw = 1.0f, nfh = 1.0f;
+    ra2_video_get_aspect_fit_norm(&nfx, &nfy, &nfw, &nfh);
+    float zoom = vp.zoom >= 1.0f ? vp.zoom : 1.0f;
+    float u = ((float)gx + 0.5f) / (float)(gw ? gw : 1u);
+    float v = ((float)gy + 0.5f) / (float)(gh ? gh : 1u);
+    float nx = (u - 0.5f - vp.pan_x) * zoom + 0.5f;
+    float ny = (v - 0.5f - vp.pan_y) * zoom + 0.5f;
+    *sx = (nfx + nx * nfw) * sw;
+    *sy = (nfy + ny * nfh) * sh;
+}
+
+static float clampf(float v, float lo, float hi) {
+    if (hi < lo) hi = lo;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+void ra2_input_set_pointer_locked(bool locked) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.pointer_locked != locked) {
+        g_in.pointer_locked = locked;
+        g_in.rel_anchor_valid = false;
+        int32_t cx, cy;
+        cursor_locked(&cx, &cy);
+        fprintf(stderr, "[input] pointer lock -> %s cursor=(%d,%d)\n", locked ? "locked" : "unlocked", (int)cx, (int)cy);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+bool ra2_input_get_pointer_locked(void) {
+    if (!g_in.mutex_ready) {
+        return false;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    bool locked = g_in.pointer_locked;
+    pthread_mutex_unlock(&g_in.lock);
+    return locked;
+}
+
+void ra2_input_mouse_move_relative(float dx, float dy) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized && g_in.pointer_locked) {
+        int32_t cx, cy;
+        cursor_locked(&cx, &cy);
+        if (!g_in.rel_anchor_valid || g_in.rel_gx != cx || g_in.rel_gy != cy) {
+            game_to_screen(cx, cy, &g_in.rel_sx, &g_in.rel_sy);
+        }
+        float sw, sh;
+        screen_size(&sw, &sh);
+        float nx = g_in.rel_sx + dx;
+        float ny = g_in.rel_sy + dy;
+        bool clamped = nx < 0.0f || ny < 0.0f || nx > sw - 1.0f || ny > sh - 1.0f;
+        g_in.rel_sx = clampf(nx, 0.0f, sw - 1.0f);
+        g_in.rel_sy = clampf(ny, 0.0f, sh - 1.0f);
+        int32_t gx = 0, gy = 0;
+        ra2_video_screen_to_game(g_in.rel_sx, g_in.rel_sy, &gx, &gy);
+        emit_mouse_move_game_locked(gx, gy, 0u);
+        if (clamped) {
+            /* Re-anchor on the pixel centre so the clamped edge position does
+             * not shift later deltas by the sub-pixel offset. */
+            game_to_screen(gx, gy, &g_in.rel_sx, &g_in.rel_sy);
+        }
+        g_in.rel_gx = gx;
+        g_in.rel_gy = gy;
+        g_in.rel_anchor_valid = true;
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_mouse_button_at_cursor(uint8_t button, bool down) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        int32_t cx, cy;
+        cursor_locked(&cx, &cy);
+        emit_host_mouse_btn_locked(button, down, cx, cy, 0u);
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
 void ra2_input_set_cursor_pos(int32_t x, int32_t y) {
     if (!g_in.mutex_ready) {
         return;
@@ -366,6 +544,12 @@ void ra2_input_set_cursor_pos(int32_t x, int32_t y) {
     g_in.cursor_x = x;
     g_in.cursor_y = y;
     g_in.cursor_known = true;
+    g_in.rel_anchor_valid = false;
+    uint32_t n = ++g_in.set_cursor_calls;
+    if (n <= 40u || n % 200u == 0u) {
+        fprintf(stderr, "[input] SetCursorPos #%u src=SetCursorPos (%d,%d) locked=%d\n",
+                (unsigned)n, (int)x, (int)y, g_in.pointer_locked ? 1 : 0);
+    }
     pthread_mutex_unlock(&g_in.lock);
 }
 
@@ -389,8 +573,12 @@ void ra2_input_set_mode(ra2_input_mode_t mode, bool sticky) {
         return;
     }
     pthread_mutex_lock(&g_in.lock);
-    g_in.mode        = mode;
-    g_in.mode_sticky = sticky;
+    if (g_in.initialized) {
+        set_mode_locked(mode, sticky, 0u);
+    } else {
+        g_in.mode        = mode;
+        g_in.mode_sticky = sticky;
+    }
     pthread_mutex_unlock(&g_in.lock);
 }
 
@@ -456,7 +644,7 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
         int n = count_active_touches_locked();
         if (n == 1) {
             g_in.dragging          = false;
-            g_in.drag_modifier_vk  = 0u;
+            g_in.drag_button       = 0u;
             g_in.long_press_fired  = false;
             g_in.two_finger_active = false;
             g_in.two_finger_moved  = false;
@@ -466,11 +654,7 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
             if (g_in.dragging) {
                 int32_t gx, gy;
                 cursor_locked(&gx, &gy);
-                emit_mouse_btn_game_locked(0u, false, gx, gy, ev->timestamp_ms);
-                if (g_in.drag_modifier_vk) {
-                    set_key_locked(g_in.drag_modifier_vk, false, 0u, ev->timestamp_ms);
-                    g_in.drag_modifier_vk = 0u;
-                }
+                emit_mouse_btn_game_locked(g_in.drag_button, false, gx, gy, ev->timestamp_ms);
                 g_in.dragging = false;
             }
             ra2_touch_slot_t *a = NULL, *b = NULL;
@@ -505,13 +689,9 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
             if (!g_in.dragging && dist >= g_in.drag_deadzone_pt) {
                 int32_t sx = 0, sy = 0;
                 ra2_video_screen_to_game(slot->start_x, slot->start_y, &sx, &sy);
-                uint8_t mod_vk = modifier_vk_for_mode(g_in.mode);
-                if (mod_vk) {
-                    set_key_locked(mod_vk, true, 0u, ev->timestamp_ms);
-                    g_in.drag_modifier_vk = mod_vk;
-                }
+                g_in.drag_button = (g_in.mode == RA2_INPUT_MODE_RIGHT_CLICK) ? 1u : 0u;
                 emit_mouse_move_game_locked(sx, sy, ev->timestamp_ms);
-                emit_mouse_btn_game_locked(0u, true, sx, sy, ev->timestamp_ms);
+                emit_mouse_btn_game_locked(g_in.drag_button, true, sx, sy, ev->timestamp_ms);
                 g_in.dragging = true;
             }
             if (g_in.dragging) {
@@ -614,35 +794,19 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
 
             if (g_in.dragging) {
                 emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
-                emit_mouse_btn_game_locked(0u, false, gx, gy, ev->timestamp_ms);
-                if (g_in.drag_modifier_vk) {
-                    set_key_locked(g_in.drag_modifier_vk, false, 0u, ev->timestamp_ms);
-                    g_in.drag_modifier_vk = 0u;
-                }
+                emit_mouse_btn_game_locked(g_in.drag_button, false, gx, gy, ev->timestamp_ms);
                 g_in.dragging = false;
                 if (!g_in.mode_sticky && g_in.mode != RA2_INPUT_MODE_NORMAL) {
-                    g_in.mode = RA2_INPUT_MODE_NORMAL;
+                    set_mode_locked(RA2_INPUT_MODE_NORMAL, false, ev->timestamp_ms);
                 }
             } else if (!cancelled && !g_in.long_press_fired) {
                 /* Clean single-finger tap */
-                if (g_in.mode == RA2_INPUT_MODE_RIGHT_CLICK) {
-                    emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
-                    emit_mouse_btn_game_locked(1u, true, gx, gy, ev->timestamp_ms);
-                    emit_mouse_btn_game_locked(1u, false, gx, gy, ev->timestamp_ms);
-                } else {
-                    uint8_t mod_vk = modifier_vk_for_mode(g_in.mode);
-                    if (mod_vk) {
-                        set_key_locked(mod_vk, true, 0u, ev->timestamp_ms);
-                    }
-                    emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
-                    emit_mouse_btn_game_locked(0u, true, gx, gy, ev->timestamp_ms);
-                    emit_mouse_btn_game_locked(0u, false, gx, gy, ev->timestamp_ms);
-                    if (mod_vk) {
-                        set_key_locked(mod_vk, false, 0u, ev->timestamp_ms);
-                    }
-                }
+                uint8_t btn = (g_in.mode == RA2_INPUT_MODE_RIGHT_CLICK) ? 1u : 0u;
+                emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                emit_mouse_btn_game_locked(btn, true, gx, gy, ev->timestamp_ms);
+                emit_mouse_btn_game_locked(btn, false, gx, gy, ev->timestamp_ms);
                 if (!g_in.mode_sticky && g_in.mode != RA2_INPUT_MODE_NORMAL) {
-                    g_in.mode = RA2_INPUT_MODE_NORMAL;
+                    set_mode_locked(RA2_INPUT_MODE_NORMAL, false, ev->timestamp_ms);
                 }
             }
             g_in.long_press_fired = false;
@@ -670,7 +834,16 @@ void ra2_input_mouse_move(float screen_x, float screen_y) {
     int32_t gx = 0, gy = 0;
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
-    if (g_in.initialized) {
+    if (g_in.initialized && g_in.pointer_locked) {
+        /* Absolute UIKit pointer position while locked: ignore (see header). */
+        uint32_t n = ++g_in.locked_ignored_abs;
+        if (n <= 40u || n % 200u == 0u) {
+            int32_t cx, cy;
+            cursor_locked(&cx, &cy);
+            fprintf(stderr, "[input] mouse_move ignored #%u src=absolute locked=1 screen=(%d,%d) cursor=(%d,%d)\n",
+                    (unsigned)n, (int)screen_x, (int)screen_y, (int)cx, (int)cy);
+        }
+    } else if (g_in.initialized) {
         emit_mouse_move_game_locked(gx, gy, 0u);
     }
     pthread_mutex_unlock(&g_in.lock);
@@ -684,7 +857,11 @@ void ra2_input_mouse_button(uint8_t button, bool down, float screen_x, float scr
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
-        emit_mouse_btn_game_locked(button, down, gx, gy, 0u);
+        if (g_in.pointer_locked) {
+            /* Keep the HAL cursor; the passed UIKit position may be stale. */
+            cursor_locked(&gx, &gy);
+        }
+        emit_host_mouse_btn_locked(button, down, gx, gy, 0u);
     }
     pthread_mutex_unlock(&g_in.lock);
 }
@@ -697,6 +874,9 @@ void ra2_input_mouse_wheel(int32_t delta, float screen_x, float screen_y) {
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (g_in.pointer_locked) {
+            cursor_locked(&gx, &gy);
+        }
         uint32_t wp = (((uint32_t)(uint16_t)(int16_t)delta) << 16) | current_mouse_wparam_locked();
         enqueue_msg_locked(RA2_WM_MOUSEWHEEL, wp, ra2_make_lparam(gx, gy), 0u, gx, gy);
     }
@@ -718,12 +898,11 @@ void ra2_input_set_app_active(bool active) {
             for (uint8_t b = 0; b < 3u; ++b) {
                 if (g_in.key_down[btn_vk[b]]) emit_mouse_btn_game_locked(b, false, cx, cy, 0u);
             }
-            if (g_in.drag_modifier_vk) {
-                set_key_locked(g_in.drag_modifier_vk, false, 0u, 0u);
-                g_in.drag_modifier_vk = 0u;
-            }
+            set_mode_locked(RA2_INPUT_MODE_NORMAL, false, 0u);
+            g_in.mouse_lmb_as_rmb  = false;
             for (int i = 0; i < RA2_MAX_TOUCHES; ++i) g_in.touches[i].active = false;
             g_in.dragging          = false;
+            g_in.drag_button       = 0u;
             g_in.long_press_fired  = false;
             g_in.two_finger_active = false;
             g_in.two_finger_moved  = false;

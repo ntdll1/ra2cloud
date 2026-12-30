@@ -34,6 +34,8 @@ static atomic_int g_stop_requested = 0;
 static atomic_int g_stop_code = 0;
 static atomic_int g_in_use = 0;
 static int g_running = 0;
+/* Main guest CPU while ra2_aot_run() is active; read by host signal handlers. */
+CPU *ra2_aot_debug_cpu = NULL;
 
 static ra2_video_present_cb g_host_present_cb = NULL;
 static void *g_host_present_ud = NULL;
@@ -46,9 +48,13 @@ int32_t ra2_aot_stop_code(void) {
     return (int32_t)atomic_load_explicit(&g_stop_code, memory_order_acquire);
 }
 
-void ra2_aot_request_stop(int32_t exit_code) {
+void ra2_aot_request_stop_async(int32_t exit_code) {
     atomic_store_explicit(&g_stop_code, (int)exit_code, memory_order_release);
     atomic_store_explicit(&g_stop_requested, 1, memory_order_release);
+}
+
+void ra2_aot_request_stop(int32_t exit_code) {
+    ra2_aot_request_stop_async(exit_code);
     ra2_input_post_quit(exit_code);
 }
 
@@ -188,6 +194,7 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
     CPU cpu;
     memset(&cpu, 0, sizeof(cpu));
     cpu.mem = arena;
+    ra2_aot_debug_cpu = &cpu;
     x87_init(&cpu);
 
     cpu.fs_base = 0x7FF00000u;
@@ -213,7 +220,9 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
         snprintf(path_dll, sizeof(path_dll), "%s/htesport_baked.bin", cfg->baked_dir);
         if (load_bin(arena, path_exe, 0x00400000u) != 0 ||
             load_bin(arena, path_dll, 0x10000000u) != 0) {
-            munmap(arena, (size_t)1ULL << 32);
+            ra2_aot_debug_cpu = NULL;
+            ra2_aot_debug_cpu = NULL;
+    munmap(arena, (size_t)1ULL << 32);
             atomic_store_explicit(&g_in_use, 0, memory_order_release);
             return RA2_AOT_ERR_BAKED;
         }
@@ -307,6 +316,7 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
         ra2_win32_msg_t stale_msg;
         while (ra2_input_pop_message(&stale_msg)) {}
     }
+    ra2_aot_debug_cpu = NULL;
     munmap(arena, (size_t)1ULL << 32);
     atomic_store_explicit(&g_stop_requested, 0, memory_order_release);
     atomic_store_explicit(&g_in_use, 0, memory_order_release);

@@ -54,10 +54,12 @@ static void on_segv(int s, siginfo_t *si, void *uc) {
     _exit(128 + s);
 }
 
-/* SIGALRM (--max-seconds): ask the library to stop at the next yield point. */
+/* SIGALRM (--max-seconds): ask the library to stop. ra2_aot_request_stop()
+ * locks the HAL input mutex, which the interrupted thread may already hold
+ * inside PeekMessageA, so only set the stop flag here. */
 static void on_alrm(int s) {
     (void)s;
-    ra2_aot_request_stop(0);
+    ra2_aot_request_stop_async(0);
 }
 
 /* Thin-shell fallback: if ra2_aot_run() has not returned 5 seconds after a
@@ -99,7 +101,42 @@ static void *stop_fallback_watchdog(void *arg) {
     return NULL;
 }
 
+/* Print likely guest return addresses on the main guest stack: dwords in
+ * the gamemd .text range whose preceding bytes are a call instruction.
+ * Lifted code keeps no host frames for most guest calls, so this is the only
+ * way to see which guest functions a stuck main thread is nested in. */
+static void dump_guest_stack(const CPU *c) {
+    if (!c || !c->mem) return;
+    fprintf(stderr, "[GUEST] eip=0x%08x esp=0x%08x ebp=0x%08x calls=%llu\n",
+            c->eip, c->esp, c->ebp, (unsigned long long)c->call_count);
+    uint32_t sp = c->esp & ~3u;
+    int shown = 0;
+    for (uint32_t i = 0; i < 4096u && shown < 32; ++i) {
+        uint32_t a = sp + i * 4u;
+        if (a < sp) break;
+        uint32_t v;
+        memcpy(&v, c->mem + a, 4);
+        if (v < 0x00401006u || v >= 0x007e1000u) continue;
+        const uint8_t *p = c->mem + v;
+        int is_call = (p[-5] == 0xE8) ||
+                      (p[-6] == 0xFF && (p[-5] & 0x38) == 0x10) ||
+                      (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10) ||
+                      (p[-2] == 0xFF && (p[-1] & 0x38) == 0x10 && (p[-1] & 0xC0) == 0xC0);
+        if (!is_call) continue;
+        fprintf(stderr, "[GUEST] [esp+0x%x] ret=0x%08x\n", i * 4u, v);
+        ++shown;
+    }
+}
+
+/* SIGUSR1: sample the guest stack without stopping the process. */
+static void on_usr1(int s) {
+    (void)s;
+    dump_guest_stack(ra2_aot_debug_cpu);
+}
+
 static void on_sig(int s) {
+    if (!g_sig_cpu) g_sig_cpu = ra2_aot_debug_cpu;
+    dump_guest_stack(g_sig_cpu);
     if (g_sig_cpu) {
         fprintf(stderr, "\n[SIGNAL %d] eip=0x%08x calls=%llu iat=%llu frames=%llu nonblack=%llu\n",
                 s, g_sig_cpu->eip,
@@ -368,6 +405,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
     signal(SIGALRM, on_alrm);
+    signal(SIGUSR1, on_usr1);
     stack_t ss = { .ss_sp = g_altstack, .ss_size = sizeof(g_altstack), .ss_flags = 0 };
     sigaltstack(&ss, NULL);
     struct sigaction sa;

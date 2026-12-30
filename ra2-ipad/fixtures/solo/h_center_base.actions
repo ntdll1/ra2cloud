@@ -1,0 +1,13 @@
+# Wine/AOT reference: deploy MCV, scroll away, press H (center on base).
+# Coordinates are game pixels (1024x768). Compare before_h vs after_h.
+20      screenshot match_start
+22      click 415 395
++0.5    key d
++6      screenshot deployed
++1      key Left
++0.1    key Left
++0.1    key Up
++0.1    key Up
++2      screenshot before_h
++0.5    key h
++1.5    screenshot after_h

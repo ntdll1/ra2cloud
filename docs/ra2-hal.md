@@ -14,7 +14,7 @@ make -C ra2-ipad/runtime ctx-test-aarch64
 python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-run
 ```
 
-- HAL 单测共 8 项，通过时输出 `ALL 8 HAL TESTS PASSED`。`ipad` 的 `test` 还包含 `bridge-check`（编译 `ra2_bridge_client.c`）。`9e0dd38` 上 `test` 与 `cross-test` 各 8 项全过。
+- HAL 单测共 10 项，通过时输出 `ALL 10 HAL TESTS PASSED`。`ipad` 的 `test` 还包含 `bridge-check`（编译 `ra2_bridge_client.c`）。`wip/hal-fixes` 的 `43b14d6` 上 `ipad` 与 `linux_frontend` 的 `test` / `cross-test` 均全过。
 - `ctx-test` 通过时输出 `ALL CTX TESTS PASSED coroutines=3 rounds=6 checks=27`。
 - 上下文切换约定：SysV AMD64 入口 `rsp % 16 == 8`；AAPCS64 入口 `sp % 16 == 0`。x86_64 测试校验 rbx、rbp、r12–r15（XMM 是调用者保存，不校验）；aarch64 校验 x19–x28 和 d8–d15。
 - `ra2_ctx_aarch64.S` 保存 x19–x29、lr、sp、d8–d15，不碰 x18；Darwin 符号带下划线前缀。只在 Linux aarch64 + qemu 上测过，Apple 模拟器或真机上**未验证**。
@@ -33,6 +33,83 @@ python3 ra2-ipad/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-r
 `ra2_aot_run()` 运行期间不能调用 `ra2_video_set_present_callback`。iPad 壳用 `ra2_video_acquire_frame` 取帧，不受影响。
 
 结算上报：`reportDone` 把返回 0 和 -2（无 `stats.dmp` 但已 HTTP 200 上报）都视为成功；网络失败（-1）按 1s / 2s / 4s 重试 3 次。
+
+## 结算页不退出（P1）
+
+### 根因一：定时器导致消息队列无法清空
+
+- 结算页 `0x108` 的静态控件 `0x695` 有一个定时器。该定时器触发的重绘耗时超过定时器间隔，消息队列始终清不空，游戏卡在 `0x5d4d50` → `0x610ca0` 的消息循环。
+- 修复（`ff116d8`）：每次清空消息队列时，每个定时器最多触发一次。
+- 单测：`test_ra2_score_dismiss`。旧代码在嵌套消息泵里会达到循环上限。
+
+### 根因二：ShowCursor 常量桩导致死循环
+
+- 结算页关闭后，退出路径 `fn_007b9930`（`0x7b9a33`）执行 `while (ShowCursor(FALSE) >= 0)`。原来的桩恒返回 0，导致死循环（`eip=0x7b9a37`）。
+- 修复（`05c1c33`）：在 `ra2-ipad/runtime/win32_shim.c` 维护显示计数，初值为 0，`win32_init` 时清零。非零参数加一，零参数减一，返回新计数。
+- `ShowCursor` 不由 `win32_dialog.c` 处理，会回落到 `win32_shim.c`。
+- 单测：`test_ra2_showcursor`。
+
+### 实测（2026-12-30，UTC+8）
+
+| 提交 | 运行 | 结果 |
+| --- | --- | --- |
+| `9fc6978`（基线） | `base-run2` | 卡在结算页消息循环 |
+| `3b12fc0` | `p1-run2` | 通过结算页，卡在 `ShowCursor`（gdb 确认） |
+| `05c1c33` | `p1-run3` | Wine 对 x86_64，双方 exit=0，0-OOS，判 PASS；`ShowCursor` 共调用 7 次 |
+
+`05c1c33` 只实测了一局；aarch64 **未实测**。
+
+### P2：结算页表格缺字
+
+- `3b12fc0`：父窗口没有 `WS_CLIPCHILDREN` 时，`InvalidateRect` 会把失效区域传到与之相交的可见子控件。
+- 基线截图中，表格 4 行和右侧按钮都没有文字。修复后的截图尚未拿到，**未验证**。
+
+### Win32 常量桩与状态跟踪清单
+
+基于 `05c1c33`，路径相对于 `ra2-ipad/runtime/`。guest 调用点来自 `/workspace/ra2-build/lifted/*.c`，包括直接 IAT 调用和寄存器缓存的间接调用。USER32 调用先进入 `win32_dialog.c`，未处理时才回落到 `win32_shim.c`。
+
+**本节所有结论均为静态推断，未验证。** “未发现”仅指本次扫描的顶层 lifted 文件，不包括跨函数包装调用或通过 GetProcAddress 的动态调用。未实现的导入会在 `win32_shim.c:3125` 停止运行，与死循环不同。
+
+| API | 桩位置（文件:行） | 当前行为 | 正确行为 | guest 循环调用点 | 风险 | 建议改法 |
+| --- | --- | --- | --- | --- | --- | --- |
+| GetForegroundWindow | `win32_shim.c:3125`（未实现分支） | 两个文件都未处理；调用后报告未实现并停止运行 | 返回当前前台窗口 | `fn_0077dc90`，`0x77de25`：比较前台窗口与 `[0xb73550]`；若不相等，且无其他退出条件，在 `0x77de38` 跳回 `0x77dde9` | 高（停止运行 / 循环条件）；静态推断，未验证 | 在 dialog 中新增处理，返回 `g_active_hwnd`，并结合宿主前后台状态 |
+| GetTopWindow | `win32_shim.c:3125`（未实现分支） | 未实现，调用后停止运行 | `GetTopWindow(NULL)` 返回 Z 序最上面的顶层窗口 | 同一循环 `fn_0077dc90`，`0x77de15`；相等时结束循环，否则继续调用 GetForegroundWindow | 高（停止运行 / 循环条件）；静态推断，未验证 | 返回 Z 序最高的可见顶层窗口；指定父窗口时返回其子窗口 |
+| WaitForMultipleObjects | `win32_shim.c:1697` | 已知内核对象会等待；任一未知句柄立即返回成功。最多检查前 64 个句柄 | 等待对象触发或超时；无效句柄返回失败 | `fn_00787770，0x787d4c`、`fn_00788b00，0x788bfd / 0x788c13`，返回 `WAIT_TIMEOUT (0x102)` 时继续等待 | 高（循环依赖该返回值；已知对象实际会等待）；静态推断，未验证 | 保留现有等待逻辑；记录未知句柄，确认后改为返回失败 |
+| OpenMutexA / CreateMutexA | `win32_shim.c:1672`<br>`win32_shim.c:1667` | OpenMutexA 恒返回 0；CreateMutexA 每次新建互斥量并清除 `ERROR_ALREADY_EXISTS`，不记录名称 | 按名称查找已有互斥量；创建同名对象时报告已存在 | `fn_006bb9a0`，`0x6bbeef`：打开失败后创建；在 `0x6bbfa0`，若句柄为空跳回 `0x6bbeef` | 中；静态推断，未验证 | 保存命名互斥量，按名称打开；重复创建时返回已有对象并设置 `ERROR_ALREADY_EXISTS` |
+| WaitForSingleObject / WaitForSingleObjectEx | `win32_shim.c:1692`<br>`win32_shim.c:982` | 并非恒立即返回：已知对象等待或超时；未知句柄立即返回成功 | 对象触发、超时或无效句柄分别返回对应结果 | `fn_007b8610，0x7b863e` 检查超时；`fn_006bb9a0，0x6bbf10` 检查失败；均在外层流程中，不是直接重试循环 | 中；静态推断，未验证 | 记录未知句柄，确认没有依赖后改为 `WAIT_FAILED` |
+| GetMessageA | `win32_shim.c:2410` | 没有消息时立即返回 0，相当于 `WM_QUIT` | 没有消息时阻塞等待；`WM_QUIT` 返回 0，其他消息返回正值 | 未发现 IAT 调用点 | 中（潜在）；静态推断，未验证 | 无消息时让出线程并轮询，直到有消息或停止 |
+| SendMessageA / SendDlgItemMessageA | `win32_dialog.c:1292`<br>`win32_dialog.c:1307`<br>`win32_shim.c:2334` | dialog 转发给控件；默认控件过程对未支持的消息返回 0，不保存列表或组合框内容 | 列表、组合框等默认控件应保存条目并返回正确数量 | SendMessageA：`fn_00596e50，0x596e86` 等 5 处删除组合框第 0 项（`0x144`），默认过程计数恒为 0，故会退出；SendDlgItemMessageA：`fn_004e5480，0x4e556e` 位于计数循环 | 中；静态推断，未验证 | 为游戏使用的默认控件实现常用消息，或继续依赖游戏自身的子类过程 |
+| GetParent / GetWindow | `win32_dialog.c:999`<br>`win32_dialog.c:1004`<br>`win32_shim.c:2516`<br>`win32_shim.c:2517` | dialog 优先，按已登记窗口遍历；GetWindow 只支持部分命令；shim 常量回落不会生效（dialog 总会处理） | 返回实际父窗口或相邻窗口，遍历结束返回 0 | GetParent：`fn_00610ca0，0x610f4e`，非 0 且未到达目标时继续；GetWindow：`fn_00617250，0x6188c4`，向后找到 0 为止 | 中；静态推断，未验证 | 维护主窗口关系，补齐需要的 GetWindow 命令；清理无用回落 |
+| CoRegisterClassObject | `win32_shim.c:2700` | 登记表满或参数无效时仍返回成功 | 注册失败时返回错误 HRESULT | 78 处调用；未发现由此返回值控制的循环 | 中；静态推断，未验证 | 注册失败时返回错误码，必要时复用已撤销的槽位 |
+| SRW 锁 / 条件变量 | `win32_shim.c:923`<br>`win32_shim.c:930`<br>`win32_shim.c:943`<br>`win32_shim.c:947` | 获取 SRW 锁不等待；唤醒条件变量无操作；等待条件变量立即超时 | 获取锁时处理争用；条件变量等待通知或超时 | 未发现 IAT 调用点 | 中（潜在）；静态推断，未验证 | 若接入使用这些 API 的模块，基于 guest 线程调度实现 |
+| GlobalLock / GlobalUnlock | `win32_shim.c:1497`<br>`win32_shim.c:1498` | GlobalLock 返回原句柄；GlobalUnlock 恒返回 1；不维护锁定计数 | 可移动内存加锁、解锁时增减计数；解锁到 0 时 GlobalUnlock 返回 0 并设置无错误 | 未发现 IAT 调用点；动态调用未分析 | 低（当前无调用；若循环解锁则为高）；静态推断，未验证 | 按句柄记录锁定计数，解锁到 0 返回 0；初始化时清零 |
+| GetActiveWindow | `win32_shim.c:2307` | 恒返回主窗口 `0x00060001`；dialog 已维护 `g_active_hwnd`，但这里未使用 | 返回当前线程的活动窗口 | `fn_004ba770，0x4ba97d`，返回值作为参数传入；不在循环中 | 低；静态推断，未验证 | 在 dialog 中处理并返回 `g_active_hwnd` |
+| IsWindowVisible / IsWindowEnabled | `win32_dialog.c:1196`<br>`win32_dialog.c:1201`<br>`win32_shim.c:2527` | dialog 对已登记窗口返回实际状态，对未登记窗口返回 1 | 根据窗口及父窗口状态返回；无效窗口返回 0 | 各 4 处调用，如 `fn_00608070，0x6080f8 / 0x60810c`；未发现由此控制的循环 | 低；静态推断，未验证 | 单独记录主窗口的显示和启用状态；无效句柄返回 0 |
+| ShowWindow / EnableWindow | `win32_dialog.c:918`<br>`win32_dialog.c:1206`<br>`win32_shim.c:2295`<br>`win32_shim.c:2528` | ShowWindow：dialog 更新已登记窗口；主窗口回落到 shim 恒返回 1，不记录显隐。EnableWindow 对未登记窗口不保存状态 | 保存窗口状态；ShowWindow 返回先前是否可见 | ShowWindow 273 处、EnableWindow 339 处调用；部分位于计数遍历循环，未发现其返回值控制循环的情况 | 低；静态推断，未验证 | 为主窗口保存显示和启用状态 |
+| GetFocus / SetFocus | `win32_dialog.c:1227`<br>`win32_dialog.c:1217`<br>`win32_shim.c:2305` | dialog 维护 `g_focus_hwnd`；SetFocus 由 dialog 处理，shim 回落不生效 | 返回并更新当前焦点窗口 | GetFocus：`fn_00614190，0x614288 / 0x6142fd`，单次比较焦点 | 低；静态推断，未验证 | 保持 dialog 实现 |
+| SelectObject / GetStockObject | `win32_shim.c:2779`<br>`win32_shim.c:2778` | 两者恒返回 `0x00080001`，不区分 DC 或对象类型 | SelectObject 返回该 DC 原先选中的同类对象；GetStockObject 按类型返回对象 | SelectObject 9 处，如 `fn_005bc530，0x5bc5c9`；GetStockObject 5 处；均未发现循环 | 低；静态推断，未验证 | 为每个 DC 按对象类型保存当前对象，并为不同库存对象分配不同句柄 |
+| SetCursor | `win32_shim.c:2308` | 返回传入的新光标 | 保存新光标并返回之前的光标 | `fn_00777c30，0x777dcf`，返回值直接作为函数返回值；不在循环中 | 低；静态推断，未验证 | 保存当前光标句柄 |
+| GetAsyncKeyState / GetKeyState | `win32_shim.c:2534`<br>`win32_shim.c:2538` | 读取 HAL 按键状态；异步读取会清除按下标记；GetKeyState 也返回当前状态 | GetAsyncKeyState 返回当前状态；GetKeyState 反映消息队列对应的按键及切换状态 | `fn_00614b30，0x614c48`；另有 `fn_0053ec90`、`fn_0053ec70` 包装函数；未发现直接循环 | 低；静态推断，未验证 | 保持现状；需要精确同步时再让 GetKeyState 跟随已分派的键盘消息 |
+| GetTickCount / timeGetTime / QueryPerformanceCounter | `win32_shim.c:1926`<br>`win32_shim.c:2627`<br>`win32_shim.c:1920` | 读取 `CLOCK_MONOTONIC`，时间会推进 | 返回不断推进的时间 | `fn_005355d0，0x535948`：timeGetTime 与起始值之差 ≤ 1000 时继续 | 低；静态推断，未验证 | 保持现状 |
+| InterlockedIncrement / InterlockedDecrement / InterlockedExchange | `win32_shim.c:1629`<br>`win32_shim.c:1636`<br>`win32_shim.c:1643` | 更新 guest 内存并返回相应结果，但使用普通读写 | 原子地更新并返回结果 | 前两者共 219 处调用；未发现其函数内由返回值控制的循环；InterlockedExchange 未发现 IAT 调用点 | 低；静态推断，未验证 | 若引入并行宿主线程访问这些内存，改用原子操作 |
+| ReleaseMutex / ReleaseSemaphore / IUnknown::Release | `win32_shim.c:1673`<br>`win32_shim.c:1685`<br>`com_hle.c:433` | ReleaseMutex、ReleaseSemaphore 操作内核对象；COM AddRef / Release（范围外的补充参考）维护对象引用计数 | 释放锁或增加信号量；COM 引用计数递减 | ReleaseMutex 29 处，ReleaseSemaphore 未发现 IAT 调用点；未发现这些 Win32 API 的返回值控制循环 | 低；静态推断，未验证 | 保持现状 |
+| LoadLibraryA / LoadLibraryExW / FreeLibrary / GetModuleHandleA | `win32_shim.c:1418`<br>`win32_shim.c:1429`<br>`win32_shim.c:1430`<br>`win32_shim.c:1371` | 多数模块返回固定句柄；FreeLibrary 恒成功，不维护模块引用计数；未知模块名也可能返回主模块 | 区分模块并维护加载引用计数 | FreeLibrary：`fn_1004be58，0x1004be69`，按数组遍历；LoadLibraryExW：`fn_10037b42`，当前固定成功不会触发失败重试 | 低；静态推断，未验证 | 按模块记录句柄和引用计数 |
+| HeapFree / VirtualFree / GlobalFree / LocalFree / HeapCreate / HeapDestroy | `win32_shim.c:1485`<br>`win32_shim.c:1521`<br>`win32_shim.c:1496`<br>`win32_shim.c:1504`<br>`win32_shim.c:1452`<br>`win32_shim.c:1453` | 这些调用返回固定成功值，未在调用处释放内存；HeapCreate 与进程堆共用同一句柄 | 释放对应内存；独立堆应有独立生命周期 | HeapDestroy：`fn_007ac500，0x7ac5a2`，按数量遍历；其余上述 API 未发现循环 | 低；静态推断，未验证 | 长期运行前补上内存回收和独立堆管理 |
+| VirtualProtect / VirtualQuery | `win32_shim.c:1522`<br>`win32_shim.c:1528` | VirtualProtect 恒返回旧保护属性 `PAGE_EXECUTE_READWRITE`；VirtualQuery 返回固定大小的区域信息 | 返回并保存各内存页的实际保护属性 | VirtualProtect：`fn_1001dcd0，0x1001dd48`，按内存区域遍历；VirtualQuery 未发现 IAT 调用点 | 低；静态推断，未验证 | 记录内存区域和保护属性 |
+| RegOpenKeyExA / RegCreateKeyExA / RegQueryValueExA / RegSetValueExA | `win32_shim.c:2638`<br>`win32_shim.c:2639`<br>`win32_shim.c:2645`<br>`win32_shim.c:2646` | 打开和查询恒返回未找到；创建和写入报告成功但不保存 | 保存并读取注册表键值 | `fn_007741c0，0x774246`，RegOpenKeyExA 失败后递增索引继续，索引达到上限结束 | 低；静态推断，未验证 | 增加简单的注册表存储 |
+| SetCurrentDirectoryA / GetCurrentDirectoryA | `win32_shim.c:2177`<br>`win32_shim.c:2169` | 设置目录恒成功但不改变；读取恒返回 `C:\HTRA2Game` | 读取最近设置的当前目录 | 共 4 处调用；未发现循环 | 低；静态推断，未验证 | 保存当前目录，并用于解析相对路径 |
+| GetDriveTypeA / GetFileTime / GetDiskFreeSpaceExA | `win32_shim.c:2178`<br>`win32_shim.c:2090`<br>`win32_shim.c:2179` | 始终报告固定磁盘；文件时间或磁盘空间为固定值 | 返回实际驱动器类型、文件时间和磁盘空间 | GetDriveTypeA：`fn_004e6070，0x4e60f1`，按驱动器字母遍历；其余未发现循环 | 低；静态推断，未验证 | 改为读取实际文件系统信息 |
+| PeekMessageA | `win32_shim.c:2349` | 读取输入、投递消息和 dialog 合成消息；无消息返回 0 | 有匹配消息返回真，否则返回假 | `fn_0053e770，0x53e8a7`，有消息时跳回 `0x53e88b` 继续处理 | 低；静态推断，未验证 | 保持现状；定时器限制见上文 `ff116d8` |
+| TranslateMessage / TranslateAcceleratorA | `win32_shim.c:2469`<br>`win32_dialog.c:1465` | 恒返回 0；TranslateMessage 不生成字符消息，TranslateAcceleratorA 不处理快捷键 | 根据键盘消息生成字符消息或执行快捷键 | TranslateAcceleratorA：`fn_005d4d50，0x5d4e05`，按加速键表数量遍历；TranslateMessage 位于消息循环但未用返回值控制 | 低；静态推断，未验证 | 需要完整键盘输入时生成 `WM_CHAR` 并实现加速键表 |
+| OleInitialize / CoInitialize / OleUninitialize / CoUninitialize / WSAStartup / WSACleanup | `win32_shim.c:2652`<br>`win32_shim.c:2653`<br>`win32_shim.c:2788`<br>`win32_shim.c:2803` | 初始化恒返回 S_OK，清理不计数 | 维护每线程或每进程的初始化计数；重复初始化 COM 返回 S_FALSE | 未发现由返回值控制的循环 | 低；静态推断，未验证 | 添加初始化计数 |
+| SetUnhandledExceptionFilter / SetStdHandle | `win32_shim.c:1659`<br>`win32_shim.c:1016` | 前者恒返回 0；后者恒成功；均不保存新值 | 前者保存过滤器并返回旧过滤器；后者更新标准句柄 | 共 10 处调用；未发现循环 | 低；静态推断，未验证 | 保存相应过滤器或句柄 |
+| ReadConsoleW | `win32_shim.c:1010` | 返回成功，读取数量写为 0 | 等待控制台输入并返回读取的字符 | `fn_1004df73，0x1004e1ec`，单处调用 | 低；静态推断，未验证 | 若重复读取依赖输入，返回 EOF 或实际输入 |
+| DialogBoxParamA / MessageBoxA / GetMenu / ImmGetContext | `win32_shim.c:2322`<br>`win32_shim.c:2560`<br>`win32_shim.c:2490`<br>`win32_shim.c:2772` | 分别返回 0、IDOK、0、0；不运行模态对话框、不等待用户选择 | 模态对话框运行到关闭；消息框返回用户选择；其余返回实际句柄 | DialogBoxParamA 2 处；MessageBoxA 19 处；GetMenu 3 处；ImmGetContext 1 处；未发现循环 | 低；静态推断，未验证 | 如需使用，补齐模态循环；其余暂可保留 |
+| EnumProtocolsA / GetPrivateProfileStringA / GetPrivateProfileIntA | `win32_shim.c:2812`<br>`win32_shim.c:2253`<br>`win32_shim.c:2266` | EnumProtocolsA 返回 0 个协议；配置读取始终返回调用者提供的默认值 | 返回实际网络协议列表和配置文件内容 | EnumProtocolsA 1 处；两个配置读取 API 未发现 IAT 调用点 | 低；静态推断，未验证 | 需要时读取真实配置并返回协议列表 |
+| IsIconic / GetQueueStatus | 无处理 | 两个文件均未处理，IAT 中也没有这两个导入 | IsIconic 返回是否最小化；GetQueueStatus 返回消息队列状态 | 未发现 IAT 调用点 | 低；静态推断，未验证 | 暂不实现；以后需要时再接入 |
+| ShowCursor | `win32_shim.c:2309` | 已修复：维护显示计数，初值 0，`win32_init` 清零；dialog 不处理，回落到 shim | 显示加一、隐藏减一，返回新计数 | `fn_007b9930`，`0x7b9a33`：`ShowCursor(FALSE) >= 0`；`fn_007b9750`，`0x7b98fc` 和 `fn_007b9c30`，`0x7b9d4d`：`ShowCursor(TRUE) < 0` | 低（原来是高风险循环；已修复）；静态推断，未验证 | 保留 `05c1c33` 的实现 |
+
+以上仅为静态推断，未验证。另有 RegEnumKeyExA、GetExitCodeProcess 等未实现导入出现在 guest 循环中；按当前代码，调用它们会使运行时停止，而不会返回固定值。
 
 ## 资产
 
@@ -131,9 +208,19 @@ job 超时 180 分钟。
 - 右上角 Options 触摸无反应：日志中没有 y<110 的输入，推测被 iPadOS 顶边系统手势拦截。已加 `preferredScreenEdgesDeferringSystemGestures=.all`。
 - 早先一局日志中没有任何鼠标事件进入 HAL。
 
+2026-12-30 真机反馈与 `wip/hal-fixes` 修复状态：
+- 已在真机确认正常：鼠标方向、左右键点击、按住拖动框选、不触发顶/底系统手势与通知栏、Repair（`K`）按钮、键盘 `QWERKLXZFPTD` 与 `Ctrl`。
+- `Sell` 按钮：原发 `X`（散开），已改为发 `L`（出售）；Swift 真机编译与手测**未验证**。
+- 左侧模式按钮（`F-Atk` / `F-Move` / `RMB` / `Waypt`）：原实现仅对触摸生效，且在单次加锁调用内立即按下又松开修饰键（`Ctrl`/`Alt`/`Z`），游戏轮询按键或排空消息队列后已看不到按住状态，且 `Waypt` 无法跨多次点击保持 `Z`。现已改为 `ra2_input_set_mode` 激活期间持续按住对应修饰键、切出或 App 失活时释放；`RMB` 与修饰键模式同时作用于触摸点击/拖动和鼠标左键（锁定/未锁定）；iPad HUD 改为开关式高亮按钮。HAL 单测（x86_64/aarch64）已通过，Swift 真机**未验证**。
+- `TAB` 键宿主侧焦点遍历：iPadOS 15+ `UIFocusSystem` 可能在按 `Tab` 时遍历左侧 HUD `UIButton`。已将 HUD 按钮改为不可聚焦（`RA2HUDButton.canBecomeFocused = false`）并在游戏画面拦截 `shouldUpdateFocus(in:)`；真机是否消除卡顿**未验证**（若游戏内 `TAB` 触发弹窗重试也可能导致瞬时卡顿，需 runtime 侧确认）。
+- 右上角菜单按钮与 `ESC` / `TAB` / `H`：宿主与 HAL 路径均完整投递 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 及对应 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP`（已补 HAL 单测）。右上角菜单已有按下动画与音效说明点击已到达游戏；菜单不弹出的原因是运行时缺少 Win32 对话框，现已补上，见 [ra2-aot.md](ra2-aot.md)（游戏内**未验证**）。`H`（`0x48`）与已正常工作的字母键路径完全一致，原资产清单里本来就没有 `keyboardmd.ini`，`CenterBase` 只找己方建筑和基地车，原因仍未知。
+- `RMB` 在触摸下原本就会发右键，若用户当时用触摸测试，原因未找到。
+- 从领到任务到上报结束不轮询桥接，期间保存的 Bridge 配置延后生效（`3918d20`，**未验证**）。
+- 宿主默认 `RA2_LOG` 设置在 `ra2-ipad/ipad/app/Sources/App/RA2HostLog.swift:42`（`stats,video,file,thread,input,diag`）。`diag` 记录对话框桩、DirectSound 生命周期和调度间隔，需要运行时提交 `344000f`；旧运行时会忽略该类别。
+
 待真机验证（新包均未上真机）：
-1. 指针锁定 `locked=true`，GCMouse 方向正确，左右键有效，系统指针隐藏，移到屏幕边缘不拉出系统面板。
-2. 右上角 Options 触摸。
+1. `Sell`（`L`）与 `F-Atk` / `F-Move` / `RMB` / `Waypt`（含多点路径）开关高亮与触屏/鼠标操作。
+2. `TAB` 按下后宿主侧是否不再卡顿；复测右上角菜单、`ESC`、`TAB`、`H` 和结算页。
 3. `logic_fps` 数值。
 4. 双指按住拖动滚屏（`fd63704`）。
 5. 回大厅再开一局：第二局进入战场，内存不持续增长。

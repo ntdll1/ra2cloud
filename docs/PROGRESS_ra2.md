@@ -91,11 +91,28 @@ setsid nohup sh ra2-ipad/tools/regress_0oos.sh [x86_64_runner] [aarch64_runner] 
 - 顺序跑两局：Wine (p1) 对 aot-x86_64 (p2)，25 秒后投降；aot-x86_64 (p1) 对 aot-aarch64 (p2, qemu)，自然打完，超时 1200 秒。自动选空闲端口。
 - 环境变量：`RA2_MAP`、`RA2_BAKED_DIR`、`RA2_WINE_PREFIX_TEMPLATE`、`RA2_REGRESS_DIR`（工作目录，默认 `mktemp -d /tmp/regress_0oos.XXXXXX`）。
 - 每局打印一行 PASS/FAIL，最后一行 `0-OOS regression: PASS|FAIL`，PASS 时退出码 0。
+- `regress_0oos.sh` 默认给 `run_match.py` 传 `--auto-exit-score`，为 AOT 端设置 `RA2_AUTO_DISMISS_SCORE=1`（`71df6c5`，真实对局**未验证**）。
 - 约 6 到 10 分钟，要独占 CPU，不要同时跑性能测试。放后台跑，见 [env-setup.md](env-setup.md#坑)。
 
 单局判定（脚本读取 `summary.json`）：`ok` 为真、`outcome=settled`、两端退出码 0、两端 `OOSY=0`、两端 `stats.dmp` 非空、两端 `/api/done` 为 200、`udp_packets_dropped` 为 0。`run_match.py` 另外检查有转发、无 `SYNC*.TXT` / `EXCEPT.TXT`、大厅记录的回传长度与文件一致。
 
 `stats_identical=false` 正常：两端各记自己视角的统计。
+
+### 可配置的 0-OOS 回归入口
+
+仓库外的 `/workspace/ra2-qa-work/regress.sh` 丢失后，新增 `ra2-ipad/tools/regress.sh`（Bash 入口）和 `ra2-ipad/tools/regress.py`。默认运行与上面相同的两局，保留原有 `regress_0oos.sh`。
+
+```bash
+bash ra2-ipad/tools/regress.sh --dry-run
+bash ra2-ipad/tools/regress.sh --help
+setsid nohup bash ra2-ipad/tools/regress.sh [x86_64_runner] [aarch64_runner] > /tmp/regress.log 2>&1 &
+```
+
+- 默认结算等待 60 秒：结算页 30 秒（`--score-wait`）+ 退场动画 5 秒（`--exit-animation-wait`）+ 余量 25 秒（`--settle-margin`）。两端都退出时提前结束。
+- `--settle-grace` 覆盖两局的总等待时间；`--wine-settle-grace`、`--aot-settle-grace` 分别覆盖单局。
+- `--wine-repeat`、`--aot-repeat` 可增加重复次数，默认各 1 次。运行期间用文件锁防止本脚本并发运行，但仍需开跑前向团队报备并独占 CPU。
+- 工作目录不能在仓库内，也不会覆盖已有的同名对局结果。
+- 仅做了语法检查、`--help` 和 dry-run；真实对局及 60 秒默认值**未验证**。结算页自动关闭后运行时卡住，单靠延长等待不一定能解决。
 
 ## 同一大厅连续多局
 
@@ -142,7 +159,12 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 - 单人局 `GameSpeed=0` **不限帧**：Wine 下 AFPS 424–777，游戏快好几倍。之前以为的“约 30 秒倒计时自动结算”其实是一方被推平或获胜。
 - `GameSpeed=1`：Wine 下 AFPS 47，节奏正常。
 - GameSpeed 2、3、4 对应的 AFPS **未实测**（按 YR 惯例约 30、20、15 fps）。
+- 标定脚本 `ra2-ipad/tools/calib/calib.py`（`gen|speed|diff|all`，AOT 加 `--engine aot-x86_64 --runner <路径>`）基于 `run_solo.py`，只读游戏内存取帧数和 AI 属性。`scenarios/` 含 GameSpeed=0 的 `_fast` 变体。AOT 下读取内存**未验证**。
+  - 按代码 GameSpeed N 每帧 N×16 ms，1 到 4 档上限约 62.5、31.3、20.8、15.6 帧。Wine 试跑 1 档 62.5、2 档 28.3（当时机器有负载），正式测速和默认档待定。
+  - Wine 试跑确认难度编号与 fixture 标注一致：0 最难（AI 护甲 1.2、开火间隔 0.8、开局资金约 5 万），2 最简单（护甲 0.8、开火间隔 1.2）。
 - Wine 下灰熊会开炮（GameSpeed=1，Ctrl+点地面强制开火）。真机上敌我灰熊都不开炮，是 AOT 侧的问题，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮未解决)。
+- fixture 的 `spawn.ini` 写了 `sss=True`，Wine 下会把结算页入口 `0x5c9720` 改成直接返回；该补丁不在 baked 镜像里。Wine 对照结算页要加 `--set sss=False`。即使如此，从 ESC 菜单放弃后游戏约 3 秒内自行退出，不停在结算页，应使用自然结束。
+- 单人测试用 `ra2-ipad/tools/run_solo.py`（Wine 和 x86_64 AOT）。`ra2-ipad/fixtures/solo/` 中 `h_center_base_held.actions` 和 `match_end_abort.actions` 在 Wine 下跑通（AOT **未验证**），其余是停工前的草稿，**未验证**。
 - fixture 见 [skirmish README](../ra2-ipad/fixtures/skirmish/README.md)。
 
 ## Tailscale 接入方案（草案，未部署，要用户批准）
