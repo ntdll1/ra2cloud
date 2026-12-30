@@ -85,6 +85,37 @@ static void hle_cpu_mhz_005cafc0(CPU *c) {
     c->eip = pop32(c);
 }
 
+/* gamemd fn_0048d080 is the idle callback of the game's busy-wait loops. In
+ * campaign and skirmish (GameMode 0/5) it neither sleeps nor pumps messages.
+ * Several of these loops wait for audio that only the worker thread
+ * (0x004095b0) can finish, so without a yield they spin until their timeout
+ * while the looping DirectSound rings replay stale data. Yield only for those
+ * loops; every other caller keeps its previous scheduling. */
+static lifted_fn_t g_orig_0048d080;
+
+static int is_audio_wait_site(uint32_t ret_va) {
+    switch (ret_va) {
+    case 0x004070e6u: /* volume fade-out */
+    case 0x0040812eu: /* stream fade-out */
+    case 0x004f864eu: /* HouseClass: wait for speech after a win */
+    case 0x004f8777u: /* HouseClass: wait for speech after a loss */
+    case 0x0052e07bu:
+    case 0x0052e7d8u:
+    case 0x0068577fu: /* Scenario: wait for speech before the score screen */
+    case 0x00685f0bu:
+    case 0x00686534u:
+    case 0x00686683u:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void hle_idle_callback_0048d080(CPU *c) {
+    if (is_audio_wait_site(mem_r32(c, c->esp))) ra2_thread_yield_throttled();
+    g_orig_0048d080(c);
+}
+
 static lifted_fn_t hle_override(uint32_t va) {
     switch (va) {
     case 0x00409ff0u: return hle_audio_shutdown_00409ff0;
@@ -104,6 +135,10 @@ void ra2_dispatch_init(void) {
         }
         ht_va[idx] = va;
         lifted_fn_t hle = hle_override(va);
+        if (va == 0x0048d080u) {
+            g_orig_0048d080 = ra2_fn_table[i].fn;
+            hle = hle_idle_callback_0048d080;
+        }
         ht_fn[idx] = hle ? hle : ra2_fn_table[i].fn;
     }
 }
