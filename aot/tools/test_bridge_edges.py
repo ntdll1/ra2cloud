@@ -2,7 +2,7 @@
 """Edge-case regression for the lobby bridge protocol (stdlib only).
 
 Covers runtime/ra2_bridge_client.c against docker/http_bridge.py (fake in-memory
-Redis), aot/tools/mock_lobby_harness.py and small raw-socket fault servers:
+Redis), lobby/lan_lobby.py and small raw-socket fault servers:
   - 204 long-poll (empty queue) returns 0
   - 401 on missing / wrong token returns -1
   - connection refused, server closing before / in the middle of a response,
@@ -36,7 +36,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 REPO = os.path.dirname(ROOT)
-HARNESS = os.path.join(HERE, "mock_lobby_harness.py")
+HARNESS = os.path.join(REPO, "lobby", "lan_lobby.py")
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TOKEN = "edge-token"
 
@@ -452,7 +452,7 @@ def main():
         except OSError as e:
             print(f"SKIP IPv6 ::1 unavailable: {e}")
 
-        # ---- mock_lobby_harness.py: non-zero rc reporting ----
+        # ---- lobby/lan_lobby.py: non-zero rc reporting ----
         fx = os.path.join(tmp, "fx")
         os.makedirs(fx)
         shutil.copy(os.path.join(ROOT, "fixtures", "spawn_2p_sample.ini"), fx)

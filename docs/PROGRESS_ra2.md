@@ -6,7 +6,7 @@
 
 | 工具 | 作用 |
 | --- | --- |
-| `ra2-ipad/tools/mock_lobby_harness.py` | 本地 mock 大厅：HTTP 桥接 + `[Tunnel]` UDP 中继 |
+| `lobby/lan_lobby.py` | 本地 mock 大厅：HTTP 桥接 + `[Tunnel]` UDP 中继 |
 | `ra2-ipad/tools/run_match.py` | 一键跑一局双人对局并输出 JSON 验收摘要 |
 | `ra2-ipad/tools/regress_0oos.sh` | 0-OOS 回归：Wine 对 aot-x86_64，再 aot-x86_64 对 aot-aarch64 |
 | `ra2-ipad/tools/test_lobby_reuse.py` | 同一个 mock 大厅连续跑多局 |
@@ -17,7 +17,7 @@
 ## mock 大厅
 
 ```bash
-python3 ra2-ipad/tools/mock_lobby_harness.py --host 127.0.0.1 --http-port 18089 \
+python3 lobby/lan_lobby.py --host 127.0.0.1 --http-port 18089 \
   --udp-host 0.0.0.0 --udp-port 50000 --token "$TOKEN"
 ```
 

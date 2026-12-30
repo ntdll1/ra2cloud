@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Regression test for the C bridge client (runtime/ra2_bridge_client.c) against
-mock_lobby_harness.py.
+lobby/lan_lobby.py.
 
 Compiles tools/test_bridge_client.c with gcc into a temporary directory and checks:
   - the client sends the canonical "stats_dmp" field (not legacy "stats.dmp")
@@ -23,7 +23,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-HARNESS = os.path.join(HERE, "mock_lobby_harness.py")
+HARNESS = os.path.join(os.path.dirname(ROOT), "lobby", "lan_lobby.py")
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 TOKEN = "t"
 

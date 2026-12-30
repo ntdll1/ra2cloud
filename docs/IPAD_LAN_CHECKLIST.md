@@ -86,7 +86,7 @@ docker compose exec lobby tail -n 50 /var/log/ra2ol/shim_wrapper.log
 ## 5. 单人对 AI 测试（mock 大厅）
 
 - 遭遇战 fixture：`ra2-ipad/fixtures/skirmish/`，地图和 spawner 放法见该目录 README。启动命令：
-  `python3 ra2-ipad/tools/mock_lobby_harness.py --host 0.0.0.0 --http-port <port> --udp-host 0.0.0.0 --udp-port 50000 --token "$RA2OL_API_TOKEN" --fixture-dir ra2-ipad/fixtures/skirmish --game-dir ra2-ipad/fixtures/skirmish`
+  `python3 lobby/lan_lobby.py --host 0.0.0.0 --http-port <port> --udp-host 0.0.0.0 --udp-port 50000 --token "$RA2OL_API_TOKEN" --fixture-dir aot/fixtures/skirmish --game-dir aot/fixtures/skirmish`
 - 投递任务：`curl -X POST -H "Authorization: Bearer $RA2OL_API_TOKEN" --data-binary @ra2-ipad/fixtures/skirmish/spawn_1p_skirmish_normal.ini http://127.0.0.1:<port>/api/enqueue`
   - 必须用 POST，路径错了会返回 not_found。
   - 换成 `_easy.ini` 或 `_hard.ini` 就是换难度。

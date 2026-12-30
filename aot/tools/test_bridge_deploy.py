@@ -117,7 +117,7 @@ class DeploymentTest(unittest.TestCase):
             self.assertEqual(os.listdir(d), [])
 
     def test_mock_emits_canonical_base64(self):
-        spec = edges.importlib.util.spec_from_file_location("mock_lobby_harness", edges.HARNESS)
+        spec = edges.importlib.util.spec_from_file_location("lan_lobby", edges.HARNESS)
         mock = edges.importlib.util.module_from_spec(spec)
         # The harness imports no optional modules at import time.
         spec.loader.exec_module(mock)

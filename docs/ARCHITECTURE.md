@@ -112,7 +112,7 @@ Redis 队列中的 `cmd=` 行和 JSON 字段 `cmd` **都是命令行原始字节
 - 示例：`Z2FtZW1kLXNwYXduLmV4ZSAtU1BBV04=` 解码一次得到 `gamemd-spawn.exe -SPAWN`。空字符串表示没有命令行（缺字段也按空字符串转发）。
 - iPad 消费端：`ra2-ipad/runtime/ra2_bridge_client.c` 解码后写入 `ra2_launch_job_t.cmd`（最多 255 字节加 NUL），Swift 和运行时使用**已解码**的命令行。超过 255 字节或含 NUL 时，客户端在写文件前返回 -1。
 - Linux 消费端：`game-client/ra2ol_game_cli.py` 不执行收到的 `cmd`，固定启动本地 `gamemd-spawn.exe -SPAWN`。
-- 兼容旧数据：C 客户端仍接受旧 mock 的明文 `cmd`。只有字段不是合法的规范 Base64 时才按明文保留。`mock_lobby_harness.py` 现在也发送 Base64；`POST /api/enqueue` 接收明文 `cmd` 并负责编码。
+- 兼容旧数据：C 客户端仍接受旧 mock 的明文 `cmd`。只有字段不是合法的规范 Base64 时才按明文保留。`lobby/lan_lobby.py` 现在也发送 Base64；`POST /api/enqueue` 接收明文 `cmd` 并负责编码。
 
 ### 3.3 `POST /api/done/<job_id>`
 

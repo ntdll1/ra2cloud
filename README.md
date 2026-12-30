@@ -29,15 +29,31 @@ RA2Cloud 把鸿图对战平台（RA2OL / HTEsport 1.1.1.0）拆成可独立部�
 │   ├── http_bridge.py                 # /api/health、/api/launch、/api/done/<id>
 │   ├── build_fetch.sh                 # 构建期安装 HTEsport，可选拉取 HTRA2Game
 │   └── entrypoint.sh                  # 容器入口
-├── lobby/wine_shims/                  # 大厅侧 htesport.dll 空壳（支持 Redis AUTH / ACL）
+├── lobby/
+│   ├── lan_lobby.py                   # RA2 LAN Lobby and its Web UI
+│   ├── test_lan_lobby.py              # LAN lobby tests
+│   └── wine_shims/                    # 大厅侧 htesport.dll 空壳（支持 Redis AUTH / ACL）
 ├── game-client/
 │   ├── ra2ol-game, ra2ol_game_cli.py  # 对战端 CLI：init / check / run（HTTP 与 Redis）
+│   ├── ra2ol_win_client.ps1           # Windows LAN lobby client
 │   └── wine_shims_game/               # 对战端 binkw64.dll 空壳源码与预编译 i386-windows/binkw64.dll
 ├── aot/                               # 平台无关 AOT 移植：runtime、hal、tools、fixtures
 └── targets/                           # 平台宿主：ipad（iPadOS/Metal）、linux（SDL2）
 ```
 
 仓库不含游戏账号、`.env`、HTEsport 安装包或 HTRA2Game 游戏文件。`binkw64.dll` 是空壳，不是游戏二进制。
+
+## RA2 LAN Lobby
+
+Run the lobby from the repository root:
+
+```bash
+python3 lobby/lan_lobby.py --host 0.0.0.0
+```
+
+The lobby automatically detects the bundled presets in `aot/fixtures/` (including `aot/fixtures/skirmish/`), regardless of the working directory. Open `http://<LAN_IP>:16080` in a browser. For Windows players, copy `game-client/ra2ol_win_client.ps1` to the game directory and run it there.
+
+Run the lobby tests with `python3 lobby/test_lan_lobby.py`.
 
 ## 直接运行 GHCR 镜像（推荐）
 

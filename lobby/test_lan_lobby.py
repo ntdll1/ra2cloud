@@ -17,9 +17,10 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HARNESS = os.path.join(HERE, "mock_lobby_harness.py")
-WIN_PS1 = os.path.join(HERE, "ra2ol_win_client.ps1")
-FIXTURE_DIR = os.path.normpath(os.path.join(HERE, "..", "fixtures"))
+REPO = os.path.dirname(HERE)
+HARNESS = os.path.join(HERE, "lan_lobby.py")
+WIN_PS1 = os.path.join(REPO, "game-client", "ra2ol_win_client.ps1")
+FIXTURE_DIR = os.path.join(REPO, "aot", "fixtures")
 
 
 def free_port(kind=socket.SOCK_STREAM):
@@ -112,7 +113,8 @@ class MockLobbyWebTest(unittest.TestCase):
         self.assertIn('<details id="advDetails">', html)
         for label in (
             "Room Slots (1-8)", "Map", "Starting Units", "Starting Credits", "Game Settings",
-            "Superweapons", "Crates", "Start Match", "Clear Queue", "ra2ol_win_client.ps1",
+            "Superweapons", "Crates", "Start Match", "Clear Queue", "game-client/ra2ol_win_client.ps1",
+            "python3 lobby/lan_lobby.py",
         ):
             self.assertIn(label, html)
 
@@ -1051,7 +1053,7 @@ class MockLobbyPolishTest(unittest.TestCase):
         self.assertIn("<span>Online players:", bar)
 
         # "Polling Bridge" itself is displayed by the iPad client's top-left status label.
-        swift = os.path.join(HERE, "..", "..", "targets", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
+        swift = os.path.join(REPO, "targets", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
         with open(swift, "r", encoding="utf-8") as f:
             swift_text = f.read()
         self.assertIn("self?.statusLabel.text = text.trimmingCharacters(in: .whitespacesAndNewlines)", swift_text)
@@ -1194,9 +1196,36 @@ class MockLobbyPolishTest(unittest.TestCase):
         between = html.split('id="relaySaveActions"', 1)[1].split('id="relayPanel"', 1)[0]
         self.assertIn("Save UDP Relay Settings", between)
 
+    def test_default_fixtures_resolve_from_any_working_directory(self):
+        code = (
+            "import json, runpy, sys\n"
+            "m = runpy.run_path(sys.argv[1])\n"
+            "d = m['FIXTURE_DIR']\n"
+            "print(json.dumps({'fixture_dir': d, 'presets': [p['path'] for p in m['_discover_presets'](d)]}))\n"
+        )
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        env.pop("PYTHONPATH", None)
+        skirmish = os.path.join(REPO, "aot", "fixtures", "skirmish")
+        for cwd in ("/tmp" if os.path.isdir("/tmp") else self.tmp, self.tmp, HERE, REPO):
+            with self.subTest(cwd=cwd):
+                out = subprocess.run([sys.executable, "-c", code, HARNESS], cwd=cwd, env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                data = json.loads(out.stdout)
+                self.assertEqual(os.path.realpath(data["fixture_dir"]), os.path.realpath(FIXTURE_DIR))
+                presets = {os.path.realpath(p) for p in data["presets"]}
+                for fn in os.listdir(skirmish):
+                    if fn.lower().endswith(".ini"):
+                        self.assertIn(os.path.realpath(os.path.join(skirmish, fn)), presets)
+                self.assertIn(os.path.realpath(os.path.join(FIXTURE_DIR, "spawn_2p_sample.ini")), presets)
+                helped = subprocess.run([sys.executable, HARNESS, "--help"], cwd=cwd, env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+                self.assertEqual(helped.returncode, 0, helped.stderr)
+                self.assertIn("RA2 LAN Lobby", helped.stdout)
+
     def test_lobby_files_and_ui_are_english_only(self):
         cjk = re.compile("[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
-        swift = os.path.join(HERE, "..", "..", "targets", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
+        swift = os.path.join(REPO, "targets", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
         for path in (HARNESS, WIN_PS1, os.path.abspath(__file__), swift):
             with open(path, "r", encoding="utf-8") as f:
                 text = f.read()

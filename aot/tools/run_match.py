@@ -36,7 +36,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-HARNESS = HERE / "mock_lobby_harness.py"
+HARNESS = REPO / "lobby" / "lan_lobby.py"
 SAMPLE_SPAWN = REPO / "aot" / "fixtures" / "spawn_2p_sample.ini"
 
 KINDS = ("wine", "aot-x86_64", "aot-aarch64")
@@ -832,7 +832,7 @@ def main():
     ap.add_argument("--tunnel-ip", default="127.0.0.1",
                     help="[Tunnel] Ip= written to spawn.ini (Wine rewrites 127.0.0.1 to 0.0.0.127)")
     ap.add_argument("--harness-url", default="",
-                    help="reuse an already running mock_lobby_harness.py at this URL instead of "
+                    help="reuse an already running lobby/lan_lobby.py at this URL instead of "
                          "starting (and stopping) a private one; pass its --token via --token")
     ap.add_argument("--token", default="")
     ap.add_argument("--display", default="", help="use an existing X display instead of starting Xvfb")
