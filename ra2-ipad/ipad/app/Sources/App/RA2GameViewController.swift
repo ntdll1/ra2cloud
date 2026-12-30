@@ -321,7 +321,7 @@ final class RA2GameViewController: UIViewController {
             statusLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             statusLabel.heightAnchor.constraint(equalToConstant: 24),
 
-            perfLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+            perfLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
             perfLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             perfLabel.heightAnchor.constraint(equalToConstant: 22),
 
