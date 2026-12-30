@@ -5,6 +5,10 @@ import UIKit
 ///  - RA2TouchInputView (multi-touch + external keyboard/mouse)
 ///  - Compact HUD overlay for RA2 tactical modes (Force-Attack, Force-Move,
 ///    Waypoint, Right-Click, Sell, Repair, Reset Zoom) + bridge status badge.
+private final class RA2HUDButton: UIButton {
+    override var canBecomeFocused: Bool { false }
+}
+
 final class RA2GameViewController: UIViewController {
     private let metalView = RA2MetalView(frame: .zero, device: nil)
     private let touchView = RA2TouchInputView(frame: .zero)
@@ -30,6 +34,7 @@ final class RA2GameViewController: UIViewController {
     // Lock the iPadOS pointer while the game is shown; RA2TouchInputView then reads
     // raw GCMouse deltas and buttons (no system cursor, no edge gestures, no rotation).
     override var prefersPointerLocked: Bool { true }
+    override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool { !assetPanel.isHidden }
     private var pointerLockObserver: NSObjectProtocol?
 
     init(bridgeHost: String = "127.0.0.1", bridgePort: Int32 = 18080, token: String = "") {
@@ -278,7 +283,7 @@ final class RA2GameViewController: UIViewController {
             ("Bridge", #selector(tapBridgeSettings), nil)
         ]
         for (title, action, mode) in buttons {
-            let btn = UIButton(type: .system)
+            let btn = RA2HUDButton(type: .system)
             btn.setTitle(title, for: .normal)
             btn.setTitleColor(.white, for: .normal)
             btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
