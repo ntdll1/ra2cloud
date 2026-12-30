@@ -1,20 +1,39 @@
-# 联机测试
+# 项目进展与联机测试
 
 本地双人对局的工具、用法、验收标准和坑。桥接协议见 [ARCHITECTURE.md](ARCHITECTURE.md#3-http-桥接协议)，环境见 [env-setup.md](env-setup.md)。
+
+## 项目进展
+
+以下改动均已合入 `main`（截至 `f258437`）：
+
+| 改动 | 合并提交 | 内容与验证 |
+| --- | --- | --- |
+| 早期稳定版本 | `777778e` | 修复结算页、灰熊开火、结束音效和握手期间停止；用户在 iPad 真机上完成完整一局 |
+| `wip/hal-hud` | `de3aacc` | iPad 左侧 4 按钮 HUD（`F-Atk`、`F-Move`、`Home`、`Bridge`）和左上角 FPS/CPU/MEM 浮层，见 [ra2-hal.md](ra2-hal.md#当前-ipad-hud-与实时性能浮层) |
+| `wip/aot-ci-xcf` | `e0bfc12` | CI 中 `full` 只构建真机切片，并缓存 lifted/SoftFloat 静态库 |
+| `wip/ci-triggers` | `6855913` | 推送到 `main` 时按路径触发 iOS `full` 构建；Docker 大厅镜像改为手动或标签触发 |
+| `wip/hal-stubs` | `268178a` | `GetForegroundWindow`、`GetTopWindow`、命名互斥量及别名共享所有权测试 `aot/runtime/tests/test_ra2_named_mutex_shared.c` |
+| `wip/aot-present` | `e474da0` | 合并同帧 present、优化 `frame_is_nonblack`；x86_64 VSYNC=1 下 30.89 → 61.08 fps，双架构 0-OOS 通过，见 [ra2-aot.md](ra2-aot.md#渲染优化合并同帧-present) |
+| `wip/hal-dialog-r` | `76f00a4` | 修复设置页下拉列表导致的退出和下拉关闭残影，实现 ComboBox/ListBox 条目存储；双架构滑块与下拉实测、0-OOS 回归通过，见 [ra2-dialogs.md](ra2-dialogs.md#设置页修复与实局验证) |
+| `wip/lobby-web`、`wip/lobby-polish` | `dc4be49`、`99dc6e5` | 全英文 8 槽位局域网 Web 大厅、LAN 直连与 UDP 中继、Windows PowerShell 客户端 |
+| `wip/restructure` | `e3461c5` | 平台无关 AOT 整理到 `aot/`，平台宿主分别放入 `targets/linux/` 和 `targets/ipad/` |
+| `wip/move-lobby-files` | `f258437` | 局域网大厅归位到 `lobby/lan_lobby.py`，Windows 客户端归位到 `game-client/ra2ol_win_client.ps1` |
+
+新目录结构下链接真实 lifted 库的实局回归，以及较新 HUD、设置页和渲染优化在 iPad 真机上的表现，**未验证**。旧分支 `wip/aot` 已冻结，其 step2 不合入。
 
 ## 工具
 
 | 工具 | 作用 |
 | --- | --- |
-| `lobby/lan_lobby.py` | 本地 mock 大厅：HTTP 桥接 + `[Tunnel]` UDP 中继 |
-| `ra2-ipad/tools/run_match.py` | 一键跑一局双人对局并输出 JSON 验收摘要 |
-| `ra2-ipad/tools/regress_0oos.sh` | 0-OOS 回归：Wine 对 aot-x86_64，再 aot-x86_64 对 aot-aarch64 |
-| `ra2-ipad/tools/test_lobby_reuse.py` | 同一个 mock 大厅连续跑多局 |
-| `sh ra2-ipad/tools/test_bridge_all.sh` | 桥接回归：`docker/test_http_bridge_done.py`、`test_bridge_done.py`、`test_bridge_edges.py`、`test_bridge_deploy.py`。全过输出 `bridge regression: PASS` |
-| `ra2-ipad/tools/record_wine_iat.py` | 在 Wine 对局中采样实际命中的 Win32 导入函数 |
-| `ra2-ipad/runtime/ra2_bridge_client.c` | iPad 侧 C 桥接客户端；自测程序 `tools/test_bridge_client.c` |
+| `lobby/lan_lobby.py` | 8 槽位局域网大厅：Web UI + HTTP 桥接 + `[Tunnel]` UDP 中继 |
+| `aot/tools/run_match.py` | 一键跑一局双人对局并输出 JSON 验收摘要 |
+| `aot/tools/regress_0oos.sh` | 0-OOS 回归：Wine 对 aot-x86_64，再 aot-x86_64 对 aot-aarch64 |
+| `aot/tools/test_lobby_reuse.py` | 同一个 局域网大厅连续跑多局 |
+| `sh aot/tools/test_bridge_all.sh` | 桥接回归：`docker/test_http_bridge_done.py`、`test_bridge_done.py`、`test_bridge_edges.py`、`test_bridge_deploy.py`、`lobby/test_lan_lobby.py`。全过输出 `bridge regression: PASS` |
+| `aot/tools/record_wine_iat.py` | 在 Wine 对局中采样实际命中的 Win32 导入函数 |
+| `aot/runtime/ra2_bridge_client.c` | iPad 侧 C 桥接客户端；自测程序 `aot/tools/test_bridge_client.c` |
 
-## mock 大厅
+## 局域网大厅
 
 ```bash
 python3 lobby/lan_lobby.py --host 127.0.0.1 --http-port 18089 \
@@ -27,7 +46,7 @@ python3 lobby/lan_lobby.py --host 127.0.0.1 --http-port 18089 \
 - 接口：`GET /api/health`、`GET /api/launch`、`POST /api/done/<job_id>`、`GET /api/results`（已记录的结算，含 `stats_field`）、`POST /api/enqueue`（测试用，按需入队）。
 - 定向投递：`POST /api/enqueue` 发送 JSON `{"target": "p1", "spawn_ini": "...", "files": {...}}`，任务进入该 target 的队列；`GET /api/launch?client_id=p1` 只领取 p1 的任务。不带 `target` / `client_id` 时走原来的 FIFO 队列。
 - `RA2_TUNNEL_LOG=<文件>` 抽样记录中继包：前约 60 个逐包记录，之后每 200 个记 1 个。丢包统计以 `/api/health` 的计数为准。
-- 示例 spawn.ini：`ra2-ipad/fixtures/spawn_2p_sample.ini`（`Port=28581`，`[Other1] Port=28582`，`[Tunnel] 127.0.0.1:50000`，`ShortGame=False`）。单人测试不要用它，见 [IPAD_LAN_CHECKLIST.md](IPAD_LAN_CHECKLIST.md#5-单人对-ai-测试mock-大厅)。
+- 示例 spawn.ini：`aot/fixtures/spawn_2p_sample.ini`（`Port=28581`，`[Other1] Port=28582`，`[Tunnel] 127.0.0.1:50000`，`ShortGame=False`）。单人测试不要用它，见 [env-setup.md](env-setup.md#单人对-ai-测试)。
 
 ## Tunnel UDP 中继
 
@@ -36,12 +55,12 @@ python3 lobby/lan_lobby.py --host 127.0.0.1 --http-port 18089 \
 - 对端尚未注册时，包进入待发队列，保留 15 秒。
 - Wine 启动后会把 `[Tunnel] Ip=127.0.0.1` 改写成 `0.0.0.127`，游戏向 `0.0.0.127:50000` 发包。所以中继要绑 `0.0.0.0`（`--udp-host 0.0.0.0`），并保证 `lo` 上有 `0.0.0.127/32`（`sudo ip addr replace 0.0.0.127/32 dev lo`）。
 - 复用大厅时，上一局的 `client_id -> (ip, port)` 映射可能过期。中继转发前检查目标端口是否仍在 `/proc/net/udp[6]` 中绑定；过期则删除映射，包按“目标未知”进入待发队列。修复前这些包会发往上一局已退出的端口并丢失，且不计入 `udp_packets_dropped`。
-- HTTP 桥接和客户端都不改写 `[Tunnel]`。真机 iPad 必须拿到自己可达的 Tunnel 地址，不能是 `127.0.0.1`。
+- HTTP 桥接、iPad 和 Linux/Wine 客户端不改写 `[Tunnel]`；Windows 的 `game-client/ra2ol_win_client.ps1` 会在游戏目录存在 `Binkw64.dll` 时，把点分十进制的 `[Tunnel] Ip` 转成大端十进制整数。真机 iPad 必须拿到自己可达的 Tunnel 地址，不能是 `127.0.0.1`。
 
 ## run_match.py
 
 ```bash
-python3 ra2-ipad/tools/run_match.py --p1 wine --p2 aot-x86_64 \
+python3 aot/tools/run_match.py --p1 wine --p2 aot-x86_64 \
   --map /workspace/ra2-dl/ht/x_all/RA2/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
   --wine-prefix-template /workspace/ra2-dl/prefix-test2 \
   --aot-split-user-dir --aot-user-dir-args=--user-dir \
@@ -50,7 +69,7 @@ python3 ra2-ipad/tools/run_match.py --p1 wine --p2 aot-x86_64 \
   --work-dir /tmp/ra2-match-x86
 ```
 
-自动完成：前置检查；为两端建独立目录（游戏文件软链，可写配置复制，`ddraw.ini` 设 `windowed=true`、`border=false`、`devmode=true`）；生成两份 spawn.ini（同 Seed/GameID，端口 28581/28582，`[Other1]` 互指）；启动 Xvfb 与 mock 大厅；定向投递；aarch64 端先启动，`--start-delay` 后启动另一端；两端都写出 `stats.dmp` 或进程退出后结束；分别 `POST /api/done`；写 `summary.json` 并清理进程。
+自动完成：前置检查；为两端建独立目录（游戏文件软链，可写配置复制，`ddraw.ini` 设 `windowed=true`、`border=false`、`devmode=true`）；生成两份 spawn.ini（同 Seed/GameID，端口 28581/28582，`[Other1]` 互指）；启动 Xvfb 与 局域网大厅；定向投递；aarch64 端先启动，`--start-delay` 后启动另一端；两端都写出 `stats.dmp` 或进程退出后结束；分别 `POST /api/done`；写 `summary.json` 并清理进程。
 
 常用参数：
 
@@ -64,13 +83,13 @@ python3 ra2-ipad/tools/run_match.py --p1 wine --p2 aot-x86_64 \
 | `--wine-prefix-template` | `RA2_WINE_PREFIX_TEMPLATE` | 已初始化的 prefix 模板。新建 prefix 会卡在 `wineboot --init` |
 | `--map` | `RA2_MAP` | 地图文件 |
 | `--udp-port` / `--udp-bind` | `50000` / `0.0.0.0` | 中继端口与绑定地址；HTTP 只监听 127.0.0.1 |
-| `--http-port` | `0`（自动选空闲端口） | mock 大厅 HTTP 端口 |
+| `--http-port` | `0`（自动选空闲端口） | 局域网大厅 HTTP 端口 |
 | `--tunnel-ip` | `127.0.0.1` | 写入 spawn.ini 的 Tunnel 地址 |
 | `--start-delay` | `18` 秒 | 两端启动间隔。aarch64 端慢，需要较长间隔避开 15 秒待发队列过期 |
 | `--timeout` | `900` 秒 | 超时未结算 |
 | `--settle-grace` | `20` 秒 | 结算后等待 |
 | `--aot-split-user-dir`、`--aot-user-dir-args`、`--aot-user-dir-env` | 环境变量默认 `RA2_USER_DIR` | 给 AOT 端单独的可写 `user_dir` |
-| `--harness-url` | 空 | 使用外部已启动的 mock 大厅，结束时不停止它（配合 `--token`） |
+| `--harness-url` | 空 | 使用外部已启动的 局域网大厅，结束时不停止它（配合 `--token`） |
 | `--surrender-after SEC` | `0`（不投降） | 到时用 xdotool 投降 |
 | `--surrender-side` | `p1` | 哪一端投降 |
 | `--wm` | `auto` | 自建 Xvfb 且启用投降时启动 openbox（备选 xfwm4） |
@@ -85,13 +104,13 @@ python3 ra2-ipad/tools/run_match.py --p1 wine --p2 aot-x86_64 \
 ## 0-OOS 回归
 
 ```bash
-setsid nohup sh ra2-ipad/tools/regress_0oos.sh [x86_64_runner] [aarch64_runner] > regress.log 2>&1 &
+setsid nohup sh aot/tools/regress_0oos.sh [x86_64_runner] [aarch64_runner] > regress.log 2>&1 &
 ```
 
 - 顺序跑两局：Wine (p1) 对 aot-x86_64 (p2)，25 秒后投降；aot-x86_64 (p1) 对 aot-aarch64 (p2, qemu)，自然打完，超时 1200 秒。自动选空闲端口。
 - 环境变量：`RA2_MAP`、`RA2_BAKED_DIR`、`RA2_WINE_PREFIX_TEMPLATE`、`RA2_REGRESS_DIR`（工作目录，默认 `mktemp -d /tmp/regress_0oos.XXXXXX`）。
 - 每局打印一行 PASS/FAIL，最后一行 `0-OOS regression: PASS|FAIL`，PASS 时退出码 0。
-- `regress_0oos.sh` 默认给 `run_match.py` 传 `--auto-exit-score`，为 AOT 端设置 `RA2_AUTO_DISMISS_SCORE=1`（`71df6c5`，真实对局**未验证**）。
+- `regress_0oos.sh` 默认给 `run_match.py` 传 `--auto-exit-score`，为 AOT 端设置 `RA2_AUTO_DISMISS_SCORE=1`（`71df6c5`）。`wip/aot-present` 和 `wip/hal-dialog-r` 的真实双架构 0-OOS 回归已通过，双方正常退出。
 - 约 6 到 10 分钟，要独占 CPU，不要同时跑性能测试。放后台跑，见 [env-setup.md](env-setup.md#坑)。
 
 单局判定（脚本读取 `summary.json`）：`ok` 为真、`outcome=settled`、两端退出码 0、两端 `OOSY=0`、两端 `stats.dmp` 非空、两端 `/api/done` 为 200、`udp_packets_dropped` 为 0。`run_match.py` 另外检查有转发、无 `SYNC*.TXT` / `EXCEPT.TXT`、大厅记录的回传长度与文件一致。
@@ -100,12 +119,12 @@ setsid nohup sh ra2-ipad/tools/regress_0oos.sh [x86_64_runner] [aarch64_runner] 
 
 ### 可配置的 0-OOS 回归入口
 
-仓库外的 `/workspace/ra2-qa-work/regress.sh` 丢失后，新增 `ra2-ipad/tools/regress.sh`（Bash 入口）和 `ra2-ipad/tools/regress.py`。默认运行与上面相同的两局，保留原有 `regress_0oos.sh`。
+仓库外的 `/workspace/ra2-qa-work/regress.sh` 丢失后，新增 `aot/tools/regress.sh`（Bash 入口）和 `aot/tools/regress.py`。默认运行与上面相同的两局，保留原有 `regress_0oos.sh`。
 
 ```bash
-bash ra2-ipad/tools/regress.sh --dry-run
-bash ra2-ipad/tools/regress.sh --help
-setsid nohup bash ra2-ipad/tools/regress.sh [x86_64_runner] [aarch64_runner] > /tmp/regress.log 2>&1 &
+bash aot/tools/regress.sh --dry-run
+bash aot/tools/regress.sh --help
+setsid nohup bash aot/tools/regress.sh [x86_64_runner] [aarch64_runner] > /tmp/regress.log 2>&1 &
 ```
 
 - 默认结算等待 60 秒：结算页 30 秒（`--score-wait`）+ 退场动画 5 秒（`--exit-animation-wait`）+ 余量 25 秒（`--settle-margin`）。两端都退出时提前结束。
@@ -117,7 +136,7 @@ setsid nohup bash ra2-ipad/tools/regress.sh [x86_64_runner] [aarch64_runner] > /
 ## 同一大厅连续多局
 
 ```bash
-python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
+python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
   --p1 aot-x86_64 --p2 aot-x86_64 --map <官方地图> \
   --aot-split-user-dir --aot-user-dir-args=--user-dir --start-delay 5
 ```
@@ -152,20 +171,26 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 | aot-x86_64 对 aot-aarch64 | 260.0 s 自然打完结算，OOSY=0，584 包 0 丢包 |
 | 同一大厅连续 2 局（aot-x86_64 对 aot-x86_64） | 68.0 s / 64.0 s，OOSY=0，0 丢包 |
 
-新机器（`9e0dd38`）：Wine 对 Wine 39.6 s 结算，OOSY=0，0 丢包。修复后版本的回归结果见 [HANDOFF.md](HANDOFF.md#当前状态)。
+新机器（`9e0dd38`）：Wine 对 Wine 39.6 s 结算，OOSY=0，0 丢包。后续回归（均 PASS；双方正常退出、`OOSY=0`、0 丢包）：
+
+| 版本 | Wine 对 x86_64 | x86_64 对 aarch64（qemu） |
+| --- | --- | --- |
+| `777778e` | 45.6 s | 290 s |
+| `wip/aot-present` | 47.6 s，UDP 382/382 | 282.0 s，UDP 587/587 |
+| `wip/hal-dialog-r`（`d093847`） | 47.6 s，UDP 381/381 | 314.0 s，UDP 587/587 |
 
 ## 单人对 AI 的结论
 
 - 单人局 `GameSpeed=0` **不限帧**：Wine 下 AFPS 424–777，游戏快好几倍。之前以为的“约 30 秒倒计时自动结算”其实是一方被推平或获胜。
 - `GameSpeed=1`：Wine 下 AFPS 47，节奏正常。
 - GameSpeed 2、3、4 对应的 AFPS **未实测**（按 YR 惯例约 30、20、15 fps）。
-- 标定脚本 `ra2-ipad/tools/calib/calib.py`（`gen|speed|diff|all`，AOT 加 `--engine aot-x86_64 --runner <路径>`）基于 `run_solo.py`，只读游戏内存取帧数和 AI 属性。`scenarios/` 含 GameSpeed=0 的 `_fast` 变体。AOT 下读取内存**未验证**。
-  - 按代码 GameSpeed N 每帧 N×16 ms，1 到 4 档上限约 62.5、31.3、20.8、15.6 帧。Wine 试跑 1 档 62.5、2 档 28.3（当时机器有负载），正式测速和默认档待定。
+- 标定脚本 `aot/tools/calib/calib.py`（`gen|speed|diff|all`，AOT 加 `--engine aot-x86_64 --runner <路径>`）基于 `run_solo.py`，只读游戏内存取帧数和 AI 属性。`scenarios/` 含 GameSpeed=0 的 `_fast` 变体。AOT 下读取内存**未验证**。
+  - 按代码 GameSpeed N 每帧 N×16 ms，1 到 4 档上限约 62.5、31.3、20.8、15.6 帧。Wine 试跑 1 档 62.5、2 档 28.3（当时机器有负载），正式测速仍待完成。局域网 Web 大厅默认 GameSpeed=1。
   - Wine 试跑确认难度编号与 fixture 标注一致：0 最难（AI 护甲 1.2、开火间隔 0.8、开局资金约 5 万），2 最简单（护甲 0.8、开火间隔 1.2）。
-- Wine 下灰熊会开炮（GameSpeed=1，Ctrl+点地面强制开火）。真机上敌我灰熊都不开炮，是 AOT 侧的问题，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮未解决)。
+- Wine 下灰熊会开炮（GameSpeed=1，Ctrl+点地面强制开火）。早期 AOT 真机上灰熊不开炮，修复 x87 翻译后已在 iPad 真机确认正常，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮已修复)。
 - fixture 的 `spawn.ini` 写了 `sss=True`，Wine 下会把结算页入口 `0x5c9720` 改成直接返回；该补丁不在 baked 镜像里。Wine 对照结算页要加 `--set sss=False`。即使如此，从 ESC 菜单放弃后游戏约 3 秒内自行退出，不停在结算页，应使用自然结束。
-- 单人测试用 `ra2-ipad/tools/run_solo.py`（Wine 和 x86_64 AOT）。`ra2-ipad/fixtures/solo/` 中 `h_center_base_held.actions` 和 `match_end_abort.actions` 在 Wine 下跑通（AOT **未验证**），其余是停工前的草稿，**未验证**。
-- fixture 见 [skirmish README](../ra2-ipad/fixtures/skirmish/README.md)。
+- 单人测试用 `aot/tools/run_solo.py` 和 `aot/tools/run_solo_suite.py`（Wine 和 x86_64 AOT）。场景包括局内菜单、外交菜单、结算页、灰熊开火、结束音效和 H 键回基地，见 [solo README](../aot/fixtures/solo/README.md)。六个场景在 Wine 下均已跑通；早期 AOT x86_64 测试中，局内菜单、外交菜单、H 键回基地和灰熊开火均通过，结算页缺字问题随后修复。完整单人套件在当前版本上的结果**未验证**，完整运行时应独占机器，不要与 lift 并行。
+- fixture 见 [skirmish README](../aot/fixtures/skirmish/README.md)。
 
 ## Tailscale 接入方案（草案，未部署，要用户批准）
 
@@ -174,3 +199,11 @@ python3 ra2-ipad/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 - HTTP 18080/6080 和 UDP 50000 只绑定 box 的 100.x 地址，`[Tunnel] Ip` 也填 box 的 100.x。
 - 不用 Funnel/Serve，因为 iPad 客户端只支持 HTTP。
 - 用户需要注册 Tailscale、在 Mac 和 iPad 安装（iPad 允许 VPN）、配置 ACL、生成一次性的 tag auth key。auth key 只能通过环境密钥交付，不能出现在聊天或文件里。
+
+## 其他待办
+
+- 在 iPad 真机上验证当前 HUD、设置页、渲染优化和 8 槽位局域网大厅的多人对局。
+- 在当前目录结构下完整运行单人场景套件和真实 lifted 库的双架构 0-OOS 回归。
+- 继续完成 GameSpeed 2/3/4 正式标定，保留 GameSpeed=0 的 `_fast` 变体。
+- Tailscale 接入需先获得用户批准。
+- 让长时单人回归和性能测试独占 CPU，避免与编译、lift 并行。

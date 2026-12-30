@@ -1,6 +1,33 @@
 # RA2Cloud 架构说明
 
-`ntdll1/ra2cloud` 把鸿图对战平台（RA2OL / HTEsport）拆成**大厅端**与**对战端**。大厅跑在带 Wine 的 Linux 容器里；对战端只领取开局任务并启动 `gamemd-spawn.exe`，所以游戏侧可以单独移植到其他平台（例如 iPad）。
+`ntdll1/ra2cloud` 把红警 2 对战平台（RA2OL / HTEsport）拆成**大厅端**与**对战端**。大厅可以是独立的局域网服务 `lobby/lan_lobby.py`，也可以是运行原鸿图平台的 Wine Linux 容器；对战端只领取开局任务并启动游戏，所以游戏侧可以单独移植到其他平台（例如 iPad）。
+
+## 目录与模块边界
+
+| 模块 | 路径 | 职责 |
+| --- | --- | --- |
+| AOT 运行时 | `aot/runtime/` | 与平台无关的加载器、x86 转译代码执行、Win32/COM 兼容层和对话框；`ra2_bridge_client.{h,c}` 是纯 POSIX socket 实现的大厅 HTTP 桥接客户端 |
+| HAL | `aot/hal/` | 视频、音频混音、输入和单调时钟；仅依赖 C11 + POSIX（`pthread`、`clock_gettime(CLOCK_MONOTONIC)`），不依赖 Apple/UIKit/Metal/SDL |
+| AOT 工具与数据 | `aot/tools/`、`aot/fixtures/`、`aot/third_party/` | 烘焙、lift、测试工具，测试场景预设，以及本地 SoftFloat（不入库） |
+| Linux 宿主 | `targets/linux/` | 基于 HAL 和 SDL2 的桌面及无头前端 |
+| iPadOS 宿主 | `targets/ipad/` | UIKit / Metal / CoreAudio 宿主、XcodeGen 工程、`build_xcframework.sh` 和 `pack_for_mac.sh` |
+| 大厅 | `lobby/lan_lobby.py`、`lobby/wine_shims/` | 8 槽位局域网 Web 大厅及 UDP 中继；原 Docker 大厅使用的 `htesport.dll` 空壳（容器配置在 `docker/`） |
+| 桌面客户端 | `game-client/ra2ol_game_cli.py`、`game-client/ra2ol_win_client.ps1` | Linux/Wine 和 Windows 客户端 |
+
+宿主先初始化 HAL，再调用 `aot/runtime/ra2_aot.h` 中的 `ra2_aot_run()`。运行时通过 HAL 输出画面和音频、读取输入；平台相关的窗口、渲染和设备代码留在 `targets/{linux,ipad}/`。构建时通过 `-I` 传入 HAL 目录，运行时直接包含 `ra2_hal.h`。
+
+运行时合并同一逻辑帧内的多次 primary present，只向 HAL 提交一次画面，Linux 与 iPadOS 宿主共用这一层。详见 [ra2-aot.md](ra2-aot.md#渲染优化合并同帧-present)。
+
+## 局域网大厅
+
+`lobby/lan_lobby.py` 是独立的 Python 服务，提供内置英文 Web UI、8 槽位房间和 HTTP 桥接（默认 TCP `16080`）。iPad App、Windows 的 `game-client/ra2ol_win_client.ps1` 和 Linux/Wine 的 `game-client/ra2ol_game_cli.py` 轮询后自动加入房间。
+
+- Windows 客户端以 `/api/launch?target=...&name=...&timeout=...&platform=win` 注册；其他客户端也可以用 `client_id` 定向领取任务。不带标识的客户端按来源 IP 注册。
+- 主机开始对局后，大厅为每个玩家生成独立的 `spawn.ini`，并连同地图和 spawner 一起投递。
+- 默认 **LAN Direct**：玩家之间直接发送游戏 UDP 包。可选 **UDP Tunnel Relay**：游戏 UDP 包经大厅中继（默认 UDP `50000`）。
+- Windows HTPlatform 的 `Binkw64.dll` 将 `[Tunnel] Ip` 按大端十进制 `uint32` 解析。大厅可按客户端类型生成隧道地址；若收到的是点分地址且游戏目录中有 `Binkw64.dll`，Windows 客户端会先把它转换为这种十进制形式，不去改动 `[OtherN]`。
+
+局域网大厅不需要 Docker 或 Redis。下面的第 1、2 节说明大厅与游戏的解耦及原 Docker 大厅；第 3 节的 HTTP 桥接协议为两种大厅共用。
 
 ## 1. 解耦目标
 
@@ -61,7 +88,7 @@
 - `Authorization: Bearer <token>`，或
 - `X-Token: <token>`
 
-未设置令牌时不鉴权，公网部署应始终设置。iPad 接入见 [IPAD_LAN_CHECKLIST.md](IPAD_LAN_CHECKLIST.md)。
+未设置令牌时不鉴权，公网部署应始终设置。iPad 接入见 [env-setup.md](env-setup.md#7-局域网大厅与-ipad-接入)。
 
 ### 3.1 `GET /api/health`
 
@@ -110,9 +137,9 @@ Redis 队列中的 `cmd=` 行和 JSON 字段 `cmd` **都是命令行原始字节
 - 生产端：`lobby/wine_shims/htesport_shim.c` 在 `DllMain` 中读取 `GetCommandLineA()` 的原始字节（不含结尾 NUL），编码后 `RPUSH`。
 - 格式：RFC 4648 标准字母表（`A-Z a-z 0-9 + /`，`=` 补齐），单行。不用 URL-safe Base64，不转码。字节是 Wine 进程 ANSI 代码页的字节。
 - 示例：`Z2FtZW1kLXNwYXduLmV4ZSAtU1BBV04=` 解码一次得到 `gamemd-spawn.exe -SPAWN`。空字符串表示没有命令行（缺字段也按空字符串转发）。
-- iPad 消费端：`ra2-ipad/runtime/ra2_bridge_client.c` 解码后写入 `ra2_launch_job_t.cmd`（最多 255 字节加 NUL），Swift 和运行时使用**已解码**的命令行。超过 255 字节或含 NUL 时，客户端在写文件前返回 -1。
+- iPad 消费端：`aot/runtime/ra2_bridge_client.c` 解码后写入 `ra2_launch_job_t.cmd`（最多 255 字节加 NUL），Swift 和运行时使用**已解码**的命令行。超过 255 字节或含 NUL 时，客户端在写文件前返回 -1。
 - Linux 消费端：`game-client/ra2ol_game_cli.py` 不执行收到的 `cmd`，固定启动本地 `gamemd-spawn.exe -SPAWN`。
-- 兼容旧数据：C 客户端仍接受旧 mock 的明文 `cmd`。只有字段不是合法的规范 Base64 时才按明文保留。`lobby/lan_lobby.py` 现在也发送 Base64；`POST /api/enqueue` 接收明文 `cmd` 并负责编码。
+- 兼容旧数据：C 客户端仍接受旧版大厅发送的明文 `cmd`。只有字段不是合法的规范 Base64 时才按明文保留。`lobby/lan_lobby.py` 现在也发送 Base64；`POST /api/enqueue` 接收明文 `cmd` 并负责编码。
 
 ### 3.3 `POST /api/done/<job_id>`
 
@@ -125,7 +152,7 @@ Redis 队列中的 `cmd=` 行和 JSON 字段 `cmd` **都是命令行原始字节
 }
 ```
 
-- 字段名是 `stats_dmp`。桥接和 mock 也接受旧字段 `stats.dmp` 并打印 WARNING；两者都有时以 `stats_dmp` 为准。
+- 字段名是 `stats_dmp`。桥接和局域网大厅也接受旧字段 `stats.dmp` 并打印 WARNING；两者都有时以 `stats_dmp` 为准。
 - 领取完整任务后，C 客户端会删除目录里上一局留下的 `stats.dmp`（`ra2ol-game` 在开局前做同样的事），避免本局没有结算数据时上报旧结果。
 - `stats.dmp` 缺失或为空时仍返回 200，但打印 WARNING。C 客户端此时返回 `RA2_BRIDGE_NO_STATS`（-2），表示已上报但没有结算数据。
 - 请求体上限 16 MiB。JSON 不是对象、`rc` 不是整数、`stats_dmp` 非法时返回 400。
@@ -167,7 +194,7 @@ Redis 队列中的 `cmd=` 行和 JSON 字段 `cmd` **都是命令行原始字节
 
 产物安装到 `/opt/wine-10.0`，也用于编译 `htesport.dll` 空壳。Linux 对战端建议用同一版本。
 
-镜像分两层：`Dockerfile.wine` 生成 `ghcr.io/ntdll1/ra2cloud-wine:10.0`；`Dockerfile` 以 `ARG WINE_BASE_IMAGE` 为基础生成大厅镜像。详见 [README.md](../README.md#镜像拆分与-ci)。
+镜像分两层：`Dockerfile.wine` 生成 `ghcr.io/ntdll1/ra2cloud-wine:10.0`；`Dockerfile` 以 `ARG WINE_BASE_IMAGE` 为基础生成大厅镜像。详见 [env-setup.md](env-setup.md#镜像拆分与-ci)。
 
 ## 6. `binkw64.dll` 空壳
 
@@ -192,7 +219,7 @@ HTEsport 安装包由 Inno Setup 6.3.0 制作，Debian 自带的 `innoextract` 1
 
 ## 8. 把对战端移植到其他平台
 
-大厅留在 Linux 容器里，其他平台只实现游戏侧：
+大厅留在服务端（局域网大厅或 Docker 大厅），其他平台只实现游戏侧：
 
 1. 访问大厅 HTTP 入口。
 2. `GET /api/health` 确认连通与鉴权。
@@ -201,6 +228,6 @@ HTEsport 安装包由 Inno Setup 6.3.0 制作，Debian 自带的 `innoextract` 1
 5. 启动游戏，对局结束后读取 `stats.dmp`。
 6. `POST /api/done/<job_id>`，提交 `{ "rc": ..., "stats_dmp": "..." }`。
 
-对战端不需要运行 HTEsport 大厅、安装大厅 prefix、连接 Redis（除非选 Redis 模式）或了解 nginx / noVNC。Linux 参考实现是 `game-client/ra2ol-game`；iPad 实现是 `ra2-ipad/runtime/ra2_bridge_client.c`。
+对战端不需要运行 HTEsport 大厅、安装大厅 prefix、连接 Redis（除非选 Redis 模式）或了解 nginx / noVNC。Linux 参考实现是 `game-client/ra2ol_game_cli.py`；Windows 参考实现是 `game-client/ra2ol_win_client.ps1`；iPad 实现是 `aot/runtime/ra2_bridge_client.c`。
 
 游戏联机的 UDP 流量不经过 HTTP 桥接，而是按 `spawn.ini` 的 `[Tunnel]` 走，见 [PROGRESS_ra2.md](PROGRESS_ra2.md#tunnel-udp-中继)。
