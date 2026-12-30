@@ -318,11 +318,19 @@ class Lifter:
         if mn == 'ftst':
             return 'x87_ftst(c);'
         if mn == 'fxch':
+            # Capstone 5 reports fxch st(i) as two operands (st(0), st(i)).
             idx = 1
             if len(ops) == 1:
                 idx = get_st_idx(ops[0])
-                if idx is None:
+            elif len(ops) == 2:
+                a, b = get_st_idx(ops[0]), get_st_idx(ops[1])
+                if a is None or b is None or (a != 0 and b != 0):
                     return None
+                idx = b if a == 0 else a
+            elif len(ops) != 0:
+                return None
+            if idx is None:
+                return None
             return f'x87_fxch(c, {idx});'
 
         # fld
@@ -459,6 +467,9 @@ class Lifter:
             if ea and sz in (2, 4):
                 push_call = f'x87_push_i16(c, (int16_t)mem_r16(c, {ea}));' if sz == 2 else f'x87_push_i32(c, (int32_t)mem_r32(c, {ea}));'
                 # push int -> st(0)=int, st(1)=old st(0); compare st(1) vs st(0) -> fxch then fcom st(1)
+                if pop_cnt == 1:
+                    # Plain ficom must keep the original st(0): swap it back before dropping the int.
+                    return f'{{ {push_call} x87_fxch(c, 1); x87_fcom_st(c, 1, 0); x87_fxch(c, 1); x87_pop(c); }}'
                 return f'{{ {push_call} x87_fxch(c, 1); x87_fcom_st(c, 1, {pop_cnt}); }}'
 
 
