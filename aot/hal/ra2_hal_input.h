@@ -207,6 +207,37 @@ typedef struct {
  * ra2_video_game_to_screen. Thread-safe; call once per displayed frame. */
 void ra2_input_get_host_cursor_overlay(ra2_host_cursor_overlay_t *out);
 
+/* ---- Host HUD / lifecycle helpers --------------------------------------- */
+
+/* Finger touched a native host control (e.g. a HUD button): switch the last
+ * input device to TOUCH. Sends nothing to the game. No-op before init. */
+void ra2_input_note_touch(void);
+
+/* Release every pressed keyboard key (not the mouse buttons) with WM_KEYUP.
+ * For app deactivation; ra2_input_set_app_active(false) calls it too. */
+void ra2_input_release_all_keys(void);
+
+/* Current HAL cursor in view points (centre of the cursor's game pixel). */
+void ra2_input_get_cursor_screen_pos(float *out_x, float *out_y);
+
+/* Native host controls (HUD buttons) in the input view's point coordinates.
+ * The host updates them whenever layout changes. At most RA2_HUD_MAX_RECTS. */
+#define RA2_HUD_MAX_RECTS 16u
+typedef struct {
+    float x, y, w, h;
+} ra2_hud_rect_t;
+void ra2_input_set_hud_rects(const ra2_hud_rect_t *rects, uint32_t count);
+
+/* Index of the HUD rect containing (x, y) (left/top inclusive, right/bottom
+ * exclusive), or -1. Later rects win when they overlap. */
+int32_t ra2_input_hud_hit_test(float x, float y);
+
+/* Mouse button from the host while the pointer is locked. When a press lands
+ * on a HUD rect, the press and the matching release are swallowed (not sent to
+ * the game) and the HUD index is returned, so the host can trigger the button.
+ * Returns -1 when the event went to the game as usual. Thread-safe. */
+int32_t ra2_input_hud_mouse_button(uint8_t button, bool down);
+
 #ifdef __cplusplus
 }
 #endif

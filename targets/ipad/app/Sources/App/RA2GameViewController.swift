@@ -7,6 +7,15 @@ import UIKit
 ///    Home) + bridge status badge + live FPS/CPU/MEM indicator.
 private final class RA2HUDButton: UIButton {
     override var canBecomeFocused: Bool { false }
+
+    /// A finger on a HUD button switches the last input device back to touch.
+    /// Trackpad/mouse clicks (indirectPointer) do not. Nothing is sent to the game.
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if touches.contains(where: { $0.type != .indirectPointer }) {
+            ra2_input_note_touch()
+        }
+        super.touchesBegan(touches, with: event)
+    }
 }
 
 final class RA2GameViewController: UIViewController {
@@ -21,6 +30,7 @@ final class RA2GameViewController: UIViewController {
     private var perfLastUploads: UInt64 = 0
     private var perfLastGameFrame: UInt32 = 0
     private var modeButtons: [(mode: ra2_input_mode_t, button: UIButton)] = []
+    private var hudActionButtons: [UIButton] = []
     private let assetPanel = UIView()
     private let assetTextView = UITextView()
     private let assetRetryButton = UIButton(type: .system)
@@ -105,6 +115,31 @@ final class RA2GameViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         metalView.syncViewportBounds()
+        keepCursorOverlayOnTop()
+        publishHUDRects()
+    }
+
+    /// The host cursor is drawn above everything, including views added later.
+    private func keepCursorOverlayOnTop() {
+        if cursorOverlay.superview === view, view.subviews.last !== cursorOverlay {
+            view.bringSubviewToFront(cursorOverlay)
+        }
+    }
+
+    /// HUD buttons in touch-view coordinates, in hudActionButtons order, for
+    /// locked mouse hit testing in the HAL.
+    private func publishHUDRects() {
+        var rects: [ra2_hud_rect_t] = []
+        for button in hudActionButtons {
+            let r = button.convert(button.bounds, to: touchView)
+            rects.append(ra2_hud_rect_t(x: Float(r.minX), y: Float(r.minY), w: Float(r.width), h: Float(r.height)))
+        }
+        ra2_input_set_hud_rects(rects, UInt32(rects.count))
+    }
+
+    private func activateHUDButton(at index: Int) {
+        guard index >= 0, index < hudActionButtons.count else { return }
+        hudActionButtons[index].sendActions(for: .touchUpInside)
     }
 
     override func viewWillTransition(
@@ -218,6 +253,7 @@ final class RA2GameViewController: UIViewController {
         assetTextView.text = "Unable to start the game" + nl + nl + RA2Assets.importInstructions + nl + nl + lines
         assetPanel.isHidden = false
         view.bringSubviewToFront(assetPanel)
+        keepCursorOverlayOnTop()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -257,6 +293,9 @@ final class RA2GameViewController: UIViewController {
         // Above the game and the (transparent) input view; never hit-tested.
         cursorOverlay.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(cursorOverlay)
+        touchView.onHUDButtonActivated = { [weak self] index in
+            self?.activateHUDButton(at: index)
+        }
 
         NSLayoutConstraint.activate([
             metalView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -320,6 +359,7 @@ final class RA2GameViewController: UIViewController {
             btn.contentEdgeInsets = UIEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
             btn.addTarget(self, action: action, for: .touchUpInside)
             hudStack.addArrangedSubview(btn)
+            hudActionButtons.append(btn)
             if let mode {
                 modeButtons.append((mode: mode, button: btn))
             }
