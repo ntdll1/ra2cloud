@@ -187,7 +187,7 @@ function Show-SpawnIniNetwork {
     foreach ($line in ($text -split "`n")) {
         $t = $line.Trim()
         if ($t.StartsWith("[") -and $t.EndsWith("]")) { $section = $t; continue }
-        if ($section -eq "[Tunnel]" -or $section -like "`[Other*") {
+        if ($section -eq "[Tunnel]" -or $section.StartsWith("[Other", [System.StringComparison]::OrdinalIgnoreCase)) {
             if ($t) { Write-Host "[ra2ol-win]   $section $t" }
         } elseif ($section -eq "[Settings]" -and ($t -like "Port=*" -or $t -like "Name=*" -or $t -like "Protocol=*")) {
             Write-Host "[ra2ol-win]   $section $t"
