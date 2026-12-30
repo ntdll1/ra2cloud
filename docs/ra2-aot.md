@@ -109,7 +109,10 @@ x86_64 AOT 在 box 上的复现没有结论，aarch64 未跑。当时框选成�
   - 不弹栈的 `ficom` 执行后，`st(0)` 被替换成比较用的整数。
   - 游戏里是否执行到这些指令、是否就是灰熊不开炮的原因，**未验证**。
 - 运行时没有实现 Win32 对话框：`FindResourceA`/`LoadResource`/`LockResource` 和 `DialogBoxParamA` 固定返回 0，`CreateDialog*ParamA` 未实现，子窗口、`Get/SetWindowLongA`、`SetTimer` 都是桩。这可能同时导致结算页不停留，以及 ESC、TAB、右上角菜单打不开，**未验证**。
-- DirectSound 缓冲 `Release` 到 0 时不会停止或回收 HAL 缓冲；主线程只在消息泵、Sleep/Wait 和 present 处让出。两者都可能造成结束时音效重复，**未验证**。
+- 弹道求解函数 `0x48a9d0` 在 `0x48aa4e` 有一条 `fxch st(2)`，由开火路径 `0x6fed21` 经 `0x48a8d0` 调用。按旧的错误翻译模拟，高度差不大于 0 时判别式为负、求解失败。游戏内效果**未验证**。
+- DirectSound：游戏的音频通道都用约 1 秒的循环环形缓冲（4 块，每块约 240 ms），由音频线程 `0x4095b0` 补数据并在播完时停止。销毁通道（`0x402550`）前会先停止，换格式重建缓冲（`0x402720` → `0x40a340`）只在未播放时进行，所以“释放后继续播放”不太像是重复播放的原因。
+  - 音频线程只在主线程让出时运行，而主线程只在消息泵、Sleep/Wait、`SwitchToThread` 和 present 处让出。主线程长时间不让出时，环形缓冲会重播旧数据。这是否就是结束音效重复的原因，**未验证**，等 `RA2_LOG=diag` 的运行结果。
+  - `com_hle.c` 现在在缓冲 `Release` 到 0 时停止并回收 HAL 缓冲。此前每次换格式都会泄漏一个，HAL 上限 32 个用完后新缓冲没有声音。回归测试 `runtime/tests/test_ra2_dsound.c`。
 - iPad 宿主只在 `stopAll()` 中请求停止，正常结束时是等 `ra2_aot_run()` 自己返回。
 
 ## 其他待办
