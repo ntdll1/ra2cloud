@@ -247,6 +247,63 @@ static void build_synthetic_pe(CPU *c) {
 }
 
 
+static uint32_t send4(CPU *c, uint32_t h, uint32_t m, uint32_t wp, uint32_t lp) {
+    uint32_t a[4] = { h, m, wp, lp };
+    return call_u32(c, "SendMessageA", 4, a);
+}
+
+/* Template class names are reported with their registered spelling. */
+static void test_common_control_classes(CPU *c) {
+    static const char *const tmpl_names[] = { "MSCTLS_TRACKBAR32", "MSCTLS_HOTKEY32", "MSCTLS_PROGRESS32", "MyCustom" };
+    static const char *const want[] = { "msctls_trackbar32", "msctls_hotkey32", "msctls_progress32", "MyCustom" };
+    uint32_t t = SCRATCH_VA + 0x1000u;
+    memset(c->mem + t, 0, 0x400);
+    mem_w32(c, t, 0x40000000u);
+    mem_w16(c, t + 8u, 4u);
+    mem_w16(c, t + 14u, 533u); mem_w16(c, t + 16u, 369u);
+    uint32_t p = t + 24u;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        p = (p + 3u) & ~3u;
+        mem_w32(c, p, 0x50000000u);
+        mem_w16(c, p + 8u, 10u); mem_w16(c, p + 10u, (uint16_t)(10u + 30u * i));
+        mem_w16(c, p + 12u, 100u); mem_w16(c, p + 14u, 20u);
+        mem_w16(c, p + 16u, (uint16_t)(100u + i));
+        p = write_u16_str(c, p + 18u, tmpl_names[i]);
+        p = write_u16_str(c, p, "Slider1");
+        mem_w16(c, p, 0u); p += 2u;
+    }
+    uint32_t cd[5] = { BASE_VA, t, 0x00060001u, DLGPROC_VA, 0u };
+    uint32_t dlg = call_u32(c, "CreateDialogIndirectParamA", 5, cd);
+    assert(dlg != 0u);
+    uint32_t buf = SCRATCH_VA + 0x1800u, ctl[4];
+    for (uint32_t i = 0; i < 4u; ++i) {
+        uint32_t gi[2] = { dlg, 100u + i };
+        ctl[i] = call_u32(c, "GetDlgItem", 2, gi);
+        assert(ctl[i] != 0u);
+        uint32_t gc[3] = { ctl[i], buf, 64u };
+        call_u32(c, "GetClassNameA", 3, gc);
+        assert(strcmp((const char *)(c->mem + buf), want[i]) == 0);
+    }
+    /* Game trackbar proc 0x61d950 divides by max - min read from the default proc. */
+    assert(send4(c, ctl[0], 0x0401u, 0u, 0u) == 0u);
+    assert(send4(c, ctl[0], 0x0402u, 0u, 0u) == 100u);
+    send4(c, ctl[0], 0x0406u, 1u, (6u << 16) | 1u);
+    send4(c, ctl[0], 0x0405u, 1u, 9u);
+    assert(send4(c, ctl[0], 0x0401u, 0u, 0u) == 1u);
+    assert(send4(c, ctl[0], 0x0402u, 0u, 0u) == 6u);
+    assert(send4(c, ctl[0], 0x0400u, 0u, 0u) == 6u);
+    assert(send4(c, ctl[1], 0x0402u, 0u, 0u) == 0u); /* HKM_GETHOTKEY stays 0 */
+
+    strcpy((char *)(c->mem + buf), "MSCTLS_TRACKBAR32");
+    uint32_t cw[12] = { 0u, buf, 0u, 0x50000000u, 0u, 0u, 50u, 20u, dlg, 200u, BASE_VA, 0u };
+    uint32_t h2 = call_u32(c, "CreateWindowExA", 12, cw);
+    uint32_t gc2[3] = { h2, buf + 0x100u, 64u };
+    call_u32(c, "GetClassNameA", 3, gc2);
+    assert(strcmp((const char *)(c->mem + buf + 0x100u), "msctls_trackbar32") == 0);
+    assert(send4(c, h2, 0x0402u, 0u, 0u) == 100u);
+    call_u32(c, "DestroyWindow", 1, &dlg);
+}
+
 int main(void) {
     uint8_t *mem = calloc(1, 0x00500000u);
     assert(mem != NULL);
@@ -600,6 +657,8 @@ int main(void) {
         unsetenv("RA2_AUTO_DISMISS_SCORE");
         call_u32(&cpu, "DestroyWindow", 1, &hCE);
     }
+
+    test_common_control_classes(&cpu);
 
     free(mem);
     printf("DIALOG TEST PASSED\n");

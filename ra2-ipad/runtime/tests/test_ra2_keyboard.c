@@ -11,6 +11,8 @@
 
 #define IAT_TOASCII        0x007e13e4u
 #define IAT_MAPVIRTUALKEYA 0x007e13e8u
+#define IAT_GETKEYNAMETEXTA 0x007e1454u
+#define NAME_VA  0x00010300u
 #define STATE_VA 0x00010000u
 #define OUT_VA   0x00010200u
 #define STACK_VA 0x00080000u
@@ -51,6 +53,15 @@ static int toascii(uint32_t vk, int mods) {
     }
     assert(r == 1u);
     return mem_r16(&cpu, OUT_VA);
+}
+
+static const char *keyname(uint32_t lp, uint32_t size) {
+    memset(cpu.mem + NAME_VA, 0xcc, 64);
+    uint32_t a[3] = { lp, NAME_VA, size };
+    uint32_t n = call_iat(IAT_GETKEYNAMETEXTA, 3, a);
+    const char *s = (const char *)(cpu.mem + NAME_VA);
+    assert(strlen(s) == n);
+    return s;
 }
 
 int main(void) {
@@ -120,6 +131,29 @@ int main(void) {
     assert(call_iat(IAT_TOASCII, 5, no_state) == 0u);
     uint32_t key_up[5] = { 'A', 0x801e, STATE_VA, OUT_VA, 0 };
     assert(call_iat(IAT_TOASCII, 5, key_up) == 0u);
+
+    /* GetKeyNameTextA, called the way game 0x61ef70 does. */
+    assert(strcmp(keyname((mapvk('H', 0) << 16) | 0x2000001u, 32), "H") == 0);
+    assert(strcmp(keyname((mapvk(0x10, 0) << 16) | 0x2000001u, 32), "Shift") == 0);
+    assert(strcmp(keyname((mapvk(0x11, 0) << 16) | 0x2000001u, 32), "Ctrl") == 0);
+    assert(strcmp(keyname((mapvk(0x12, 0) << 16) | 0x2000001u, 32), "Alt") == 0);
+    assert(strcmp(keyname((mapvk(0x7b, 0) << 16) | 0x2000001u, 32), "F12") == 0);
+    assert(strcmp(keyname(0x1c << 16, 32), "Enter") == 0);
+    assert(strcmp(keyname(0x02 << 16, 32), "1") == 0);
+    assert(strcmp(keyname(0x00370000u, 32), "Num *") == 0);
+    assert(strcmp(keyname(0x01370000u, 32), "Prnt Scrn") == 0);
+    assert(strcmp(keyname(0xe1370000u, 32), "Prnt Scrn") == 0);
+    assert(strcmp(keyname(0x00450000u, 32), "Pause") == 0);
+    assert(strcmp(keyname(0x01450000u, 32), "Num Lock") == 0);
+    assert(strcmp(keyname(0x01460000u, 32), "Break") == 0);
+    assert(strcmp(keyname(0x01480000u, 32), "Up") == 0);
+    assert(strcmp(keyname(0x011d0000u, 32), "Right Ctrl") == 0);
+    assert(strcmp(keyname(0x031d0000u, 32), "Ctrl") == 0);
+    assert(strcmp(keyname(0x02360000u, 32), "Shift") == 0);
+    assert(strcmp(keyname(0x1d << 16, 4), "Ctr") == 0);
+    assert(strcmp(keyname(0x1d << 16, 0), "") == 0);
+    assert(strcmp(keyname(0x2000001u, 32), "") == 0);
+    for (uint32_t i = 0; i < 512u; i++) keyname(i << 16, 32);
 
     free(mem);
     printf("KEYBOARD TEST PASSED\n");

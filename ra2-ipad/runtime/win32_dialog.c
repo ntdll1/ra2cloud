@@ -106,6 +106,7 @@ typedef struct {
     uint32_t dlg_user;
     uint32_t msg_result;
     uint32_t check_state;
+    int32_t  tb_min, tb_max, tb_pos; /* msctls_trackbar32 */
     int32_t  x, y, w, h; /* screen coordinates */
     char     class_name[64];
     char     text[256];
@@ -396,6 +397,60 @@ static void atom_to_class(uint16_t ord, char *out, size_t cap) {
     snprintf(out, cap, "%s", name);
 }
 
+/* GetClassNameA reports the registered spelling of a class, not the spelling in
+ * the dialog template. The game compares these names case-sensitively. */
+static void set_class_name(ra2_win_t *w, const char *name) {
+    static const char *const known[] = {
+        "Button", "Edit", "Static", "ListBox", "ScrollBar", "ComboBox",
+        "msctls_trackbar32", "msctls_progress32", "msctls_hotkey32",
+        "msctls_updown32", "msctls_statusbar32", "SysListView32",
+        "SysTreeView32", "SysTabControl32", "SysHeader32", "tooltips_class32",
+    };
+    const char *canon = name;
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i) {
+        if (strcasecmp(known[i], name) == 0) { canon = known[i]; break; }
+    }
+    if (canon == name) {
+        for (uint32_t i = 0; i < RA2_MAX_CLASSES; ++i) {
+            if (g_classes[i].used && strcasecmp(g_classes[i].name, name) == 0) {
+                canon = g_classes[i].name;
+                break;
+            }
+        }
+    }
+    snprintf(w->class_name, sizeof(w->class_name), "%s", canon);
+    w->tb_min = 0;
+    w->tb_max = 100;
+    w->tb_pos = 0;
+}
+
+static int32_t tb_clamp(const ra2_win_t *w, int32_t v) {
+    if (v > w->tb_max) v = w->tb_max;
+    if (v < w->tb_min) v = w->tb_min;
+    return v;
+}
+
+/* Minimal trackbar state. Game proc 0x61d950 divides by the range it reads back
+ * from this proc, so the default range must be nonzero. */
+static bool trackbar_msg(ra2_win_t *w, uint32_t msg, uint32_t lp, uint32_t *ret) {
+    *ret = 0u;
+    switch (msg) {
+    case 0x0400u: *ret = (uint32_t)w->tb_pos; return true; /* TBM_GETPOS */
+    case 0x0401u: *ret = (uint32_t)w->tb_min; return true; /* TBM_GETRANGEMIN */
+    case 0x0402u: *ret = (uint32_t)w->tb_max; return true; /* TBM_GETRANGEMAX */
+    case 0x0405u: w->tb_pos = tb_clamp(w, (int32_t)lp); return true; /* TBM_SETPOS */
+    case 0x0406u: /* TBM_SETRANGE */
+        w->tb_min = (int16_t)(lp & 0xFFFFu);
+        w->tb_max = (int16_t)(lp >> 16);
+        break;
+    case 0x0407u: w->tb_min = (int32_t)lp; break; /* TBM_SETRANGEMIN */
+    case 0x0408u: w->tb_max = (int32_t)lp; break; /* TBM_SETRANGEMAX */
+    default: return false;
+    }
+    w->tb_pos = tb_clamp(w, w->tb_pos);
+    return true;
+}
+
 /* ---- Default Window / Dialog Message Dispatch --------------------------- */
 
 static uint32_t def_window_proc(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp, uint32_t lp) {
@@ -421,6 +476,10 @@ static uint32_t def_window_proc(CPU *c, ra2_win_t *w, uint32_t msg, uint32_t wp,
     }
     if (msg == W32_WM_NCHITTEST) return W32_HTCLIENT;
     if (msg == W32_WM_ERASEBKGND) return 1u;
+    if (msg >= 0x0400u && msg <= 0x0408u && strcmp(w->class_name, "msctls_trackbar32") == 0) {
+        uint32_t r;
+        if (trackbar_msg(w, msg, lp, &r)) return r;
+    }
     if (msg == W32_BM_GETCHECK) return w->check_state;
     if (msg == W32_BM_SETCHECK) { w->check_state = wp; return 0u; }
 
@@ -607,7 +666,7 @@ static uint32_t create_dialog_from_template(CPU *c, uint32_t tmpl_va, uint32_t p
         ctl->w        = dlu_to_px_x(icx);
         ctl->h        = dlu_to_px_y(icy);
         if (cls_ord) atom_to_class(cls_ord, ctl->class_name, sizeof(ctl->class_name));
-        else snprintf(ctl->class_name, sizeof(ctl->class_name), "%s", icls);
+        else set_class_name(ctl, icls);
         snprintf(ctl->text, sizeof(ctl->text), "%s", itxt);
         ctl->wndproc  = (strcasecmp(ctl->class_name, "Button") == 0)
                       ? RA2_DEF_BTNPROC_SENTINEL : RA2_DEF_CTLPROC_SENTINEL;
@@ -845,7 +904,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         ra2_win_t *p = find_win(parent);
         w->x        = (p ? p->x : 0) + rx;
         w->y        = (p ? p->y : 0) + ry;
-        if (cls_va >= 0x10000u) snprintf(w->class_name, sizeof(w->class_name), "%s", (const char *)(c->mem + cls_va));
+        if (cls_va >= 0x10000u) set_class_name(w, (const char *)(c->mem + cls_va));
         else snprintf(w->class_name, sizeof(w->class_name), "Static");
         if (txt_va) snprintf(w->text, sizeof(w->text), "%s", (const char *)(c->mem + txt_va));
         uint32_t reg_wp = lookup_registered_class(w->class_name);
