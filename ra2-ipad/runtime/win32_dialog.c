@@ -120,6 +120,7 @@ typedef struct {
     uint32_t id;
     uint32_t interval_ms;
     uint64_t next_ms;
+    uint32_t fired_epoch; /* g_poll_epoch value when this timer last fired */
 } ra2_timer_t;
 
 typedef struct {
@@ -131,6 +132,13 @@ typedef struct {
 static ra2_win_t       g_wins[RA2_MAX_WINS];
 static uint32_t        g_active_win_count = 0u;
 static ra2_timer_t     g_timers[RA2_MAX_TIMERS];
+/* Advances each time win32_dialog_poll_synthetic_msg finds nothing to return.
+ * A timer fires at most once per epoch, so a PeekMessage drain loop such as
+ * gamemd 0x5d4d50 always reaches an empty queue even when a WM_TIMER handler
+ * plus the WM_PAINT it triggers (with a throttled present) takes longer than
+ * the timer interval. Without this the score screen's exit animation looped
+ * forever on x86_64: static 0x695 WM_TIMER -> InvalidateRect -> WM_PAINT. */
+static uint32_t        g_poll_epoch = 1u;
 static uint32_t        g_active_timer_count = 0u;
 static ra2_reg_class_t g_classes[RA2_MAX_CLASSES];
 static uint32_t        g_next_hwnd        = RA2_DLG_HWND_BASE;
@@ -731,6 +739,7 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
             ra2_timer_t *t = &g_timers[i];
             if (!t->used) continue;
             if (hwnd_filter && t->hwnd != hwnd_filter) continue;
+            if (t->fired_epoch == g_poll_epoch) continue;
             if (now >= t->next_ms) {
                 if (out_hwnd) *out_hwnd = t->hwnd;
                 if (out_msg)  *out_msg  = W32_WM_TIMER;
@@ -739,6 +748,7 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
                 if (remove) {
                     uint32_t iv = t->interval_ms ? t->interval_ms : 10u;
                     t->next_ms = now + iv;
+                    t->fired_epoch = g_poll_epoch;
                 }
                 return true;
             }
@@ -759,6 +769,7 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
             return true;
         }
     }
+    ++g_poll_epoch;
     return false;
 }
 
@@ -1381,6 +1392,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
                     g_timers[i].id          = id;
                     g_timers[i].interval_ms = elapse;
                     g_timers[i].next_ms     = now + elapse;
+                    g_timers[i].fired_epoch = 0u;
                     g_active_timer_count++;
                     ret = id ? id : (i + 1u);
                     break;
