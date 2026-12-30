@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "win32_dialog.h"
+#include "win32_shim.h"
 #include "mem.h"
 #include "cpu_state.h"
 #include "ra2_log.h"
@@ -2603,6 +2604,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             int32_t ly = pty - target->y;
             uint32_t child_lp = ((uint32_t)(uint16_t)(int16_t)lx) | (((uint32_t)(uint16_t)(int16_t)ly) << 16);
             d_stdcall_ret(c, 2, 1u);
+            win32_dialog_synth_cursor_msgs(c, target->hwnd, msg, ptx, pty);
             win32_dialog_dispatch_msg(c, target->hwnd, msg, wp, child_lp);
             if (msg == W32_WM_LBUTTONUP) clear_button_press();
             return true;
@@ -2656,6 +2658,32 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
         return true;
     }
     return false;
+}
+
+bool win32_dialog_mouse_captured(void) {
+    return g_capture_hwnd != 0u || g_btn_capture_hwnd != 0u;
+}
+
+#define W32_WM_SETCURSOR 0x0020u
+
+static uint32_t cursor_msg_to_window(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (win32_dialog_is_managed_hwnd(hwnd)) return win32_dialog_dispatch_msg(c, hwnd, msg, wp, lp);
+    return win32_call_main_wndproc_msg(c, hwnd, msg, wp, lp);
+}
+
+void win32_dialog_synth_cursor_msgs(CPU *c, uint32_t hwnd, uint32_t mouse_msg,
+                                    int32_t sx, int32_t sy) {
+    if (!c || !hwnd || mouse_msg < 0x0200u || mouse_msg > 0x020Eu) return;
+    if (!win32_cursor_synth_enabled()) return;
+    if (win32_dialog_is_dead_hwnd(hwnd)) return;
+    if (!win32_cursor_synth_enter()) return;
+    uint32_t pt = ((uint32_t)(uint16_t)(int16_t)sx) | (((uint32_t)(uint16_t)(int16_t)sy) << 16);
+    uint32_t ht = cursor_msg_to_window(c, hwnd, W32_WM_NCHITTEST, 0u, pt);
+    if (!win32_dialog_mouse_captured()) {
+        uint32_t lp = (ht & 0xFFFFu) | ((mouse_msg & 0xFFFFu) << 16);
+        (void)cursor_msg_to_window(c, hwnd, W32_WM_SETCURSOR, hwnd, lp);
+    }
+    win32_cursor_synth_leave();
 }
 
 bool win32_dialog_handle_user32(CPU *c, const char *sym, uint32_t main_wndproc_va) {

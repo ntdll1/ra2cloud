@@ -387,8 +387,137 @@ static uint32_t alloc_static_w(CPU *c, const char *s, size_t extra_nuls) {
 /* Win32 cursor display counter; 0 is the default with a mouse present. */
 static int g_show_cursor_count = 0;
 
+/* ---- Cursor display state for the host (display only) -------------------
+ * LoadCursorA hands out one handle per distinct cursor resource so the host
+ * can tell IDC_ARROW from IDC_WAIT etc. SetCursor records the current handle.
+ * Apart from the SetCursor return value (previous handle, as on Win32),
+ * nothing here changes guest-visible messages or state. */
+#include <pthread.h>
+#include "ra2_aot.h"
+
+#define RA2_CURSOR_HANDLE_ARROW 0x00050002u /* legacy LoadCursorA return value */
+#define RA2_CURSOR_MAX_LOADED   32u
+#define RA2_IDC_ARROW_ID        32512u
+#define RA2_CURSOR_NAMED_BIT    0x80000000u
+
+typedef struct {
+    uint32_t handle;
+    uint32_t idc;     /* integer resource id (IDC_*), or hashed name | NAMED_BIT */
+} cursor_loaded_t;
+
+static pthread_mutex_t g_cursor_lock = PTHREAD_MUTEX_INITIALIZER;
+static cursor_loaded_t g_cursor_loaded[RA2_CURSOR_MAX_LOADED];
+static uint32_t        g_cursor_loaded_count = 0u;
+static uint32_t        g_cursor_next_handle = RA2_CURSOR_HANDLE_ARROW + 1u;
+static uint32_t        g_current_cursor = 0u;
+static ra2_aot_pointer_device_fn g_pointer_device_hook = NULL;
+
+/* Weak reference to the HAL "last input device" query (ra2-hal
+ * wip/hal-pointer-mode, merged into wip/integration). Resolves to NULL when
+ * linked against a HAL without it; then the device counts as mouse.
+ * RA2_INPUT_DEVICE_MOUSE == 1. */
+extern int ra2_input_get_last_device(void) __attribute__((weak));
+static int             g_synth_cursor_msgs = -1; /* -1 = read env on first use */
+static int             g_synth_cursor_depth = 0;
+
+/* Caller holds g_cursor_lock. */
+static uint32_t cursor_handle_idc_locked(uint32_t handle) {
+    for (uint32_t i = 0; i < g_cursor_loaded_count; ++i) {
+        if (g_cursor_loaded[i].handle == handle) return g_cursor_loaded[i].idc;
+    }
+    return 0u;
+}
+
+/* Caller holds g_cursor_lock. Returns the handle for key, allocating one. */
+static uint32_t cursor_load_locked(uint32_t key) {
+    for (uint32_t i = 0; i < g_cursor_loaded_count; ++i) {
+        if (g_cursor_loaded[i].idc == key) return g_cursor_loaded[i].handle;
+    }
+    uint32_t h = (key == RA2_IDC_ARROW_ID) ? RA2_CURSOR_HANDLE_ARROW : g_cursor_next_handle++;
+    if (g_cursor_loaded_count < RA2_CURSOR_MAX_LOADED) {
+        g_cursor_loaded[g_cursor_loaded_count].handle = h;
+        g_cursor_loaded[g_cursor_loaded_count].idc = key;
+        g_cursor_loaded_count++;
+    }
+    return h;
+}
+
+static uint32_t cursor_name_key(const char *name) {
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        hash ^= *p;
+        hash *= 16777619u;
+    }
+    return hash | RA2_CURSOR_NAMED_BIT;
+}
+
+void ra2_aot_set_pointer_device_hook(ra2_aot_pointer_device_fn fn) {
+    pthread_mutex_lock(&g_cursor_lock);
+    g_pointer_device_hook = fn;
+    pthread_mutex_unlock(&g_cursor_lock);
+}
+
+void ra2_cursor_get_state(ra2_cursor_state_t *out) {
+    if (!out) return;
+    uint32_t size = out->struct_size;
+    pthread_mutex_lock(&g_cursor_lock);
+    uint32_t handle = g_current_cursor;
+    int32_t count = g_show_cursor_count;
+    uint32_t idc = cursor_handle_idc_locked(handle);
+    ra2_aot_pointer_device_fn hook = g_pointer_device_hook;
+    pthread_mutex_unlock(&g_cursor_lock);
+    int32_t x = 0, y = 0;
+    ra2_input_get_cursor_pos(&x, &y);
+    int mouse;
+    if (hook) mouse = hook() != 0;
+    else if (ra2_input_get_last_device) mouse = ra2_input_get_last_device() == 1;
+    else mouse = 1; /* no hook and no HAL device state: treat as mouse */
+    if (idc & RA2_CURSOR_NAMED_BIT) idc = 0u; /* named resource: not a standard IDC_* */
+    memset(out, 0, sizeof(*out));
+    out->struct_size = size ? size : (uint32_t)sizeof(*out);
+    out->handle = handle;
+    out->show_count = count;
+    out->idc = idc;
+    out->x = x;
+    out->y = y;
+    out->win32_visible = (count >= 0 && handle != 0u) ? 1u : 0u;
+    out->visible = (out->win32_visible && mouse) ? 1u : 0u;
+}
+
+bool win32_cursor_synth_enabled(void) {
+    if (g_synth_cursor_msgs < 0) {
+        const char *e = getenv("RA2_SYNTH_SETCURSOR");
+        g_synth_cursor_msgs = (e && (strcmp(e, "0") == 0 || strcmp(e, "off") == 0)) ? 0 : 1;
+    }
+    return g_synth_cursor_msgs != 0;
+}
+
+void ra2_cursor_set_synth_messages(int enabled) {
+    g_synth_cursor_msgs = enabled ? 1 : 0;
+}
+
+/* Re-entrancy guard: a WM_SETCURSOR/WM_NCHITTEST handler may itself dispatch. */
+bool win32_cursor_synth_enter(void) {
+    if (g_synth_cursor_depth > 0) return false;
+    g_synth_cursor_depth++;
+    return true;
+}
+
+void win32_cursor_synth_leave(void) {
+    if (g_synth_cursor_depth > 0) g_synth_cursor_depth--;
+}
+
+uint32_t win32_call_main_wndproc_msg(CPU *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    return call_guest_wndproc(c, hwnd, msg, wp, lp);
+}
+
 void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
     g_show_cursor_count = 0;
+    pthread_mutex_lock(&g_cursor_lock);
+    /* Windows starts with the arrow cursor selected. */
+    g_current_cursor = cursor_load_locked(RA2_IDC_ARROW_ID);
+    pthread_mutex_unlock(&g_cursor_lock);
+    g_synth_cursor_depth = 0;
     g_heap_ptr = 0x20001000u;
     g_valloc_ptr = 0x50000000u;
     g_static_ptr = 0x7D000000u;
@@ -2335,7 +2464,18 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             return;
         }
         if (strcmp(sym, "LoadIconA") == 0) { stdcall_ret(c, 2, 0x00050001u); return; }
-        if (strcmp(sym, "LoadCursorA") == 0) { stdcall_ret(c, 2, 0x00050002u); return; }
+        if (strcmp(sym, "LoadCursorA") == 0) {
+            uint32_t name = arg(c, 2);
+            uint32_t h = 0u;
+            if (name != 0u) {
+                pthread_mutex_lock(&g_cursor_lock);
+                if (name < 0x10000u) h = cursor_load_locked(name);
+                else h = cursor_load_locked(cursor_name_key((const char *)(c->mem + name)));
+                pthread_mutex_unlock(&g_cursor_lock);
+            }
+            stdcall_ret(c, 2, h);
+            return;
+        }
         if (strcmp(sym, "RegisterClassA") == 0) {
             uint32_t wc_va = arg(c, 1);
             if (wc_va && !g_wndproc_va) {
@@ -2360,11 +2500,22 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "SetFocus") == 0) { stdcall_ret(c, 1, arg(c, 1)); return; }
         if (strcmp(sym, "SetForegroundWindow") == 0) { stdcall_ret(c, 1, 1u); return; }
         if (strcmp(sym, "GetActiveWindow") == 0) { stdcall_ret(c, 0, 0x00060001u); return; }
-        if (strcmp(sym, "SetCursor") == 0) { stdcall_ret(c, 1, arg(c, 1)); return; }
+        if (strcmp(sym, "SetCursor") == 0) {
+            uint32_t h = arg(c, 1);
+            pthread_mutex_lock(&g_cursor_lock);
+            uint32_t prev = g_current_cursor;
+            g_current_cursor = h;
+            pthread_mutex_unlock(&g_cursor_lock);
+            stdcall_ret(c, 1, prev);
+            return;
+        }
         if (strcmp(sym, "ShowCursor") == 0) {
+            pthread_mutex_lock(&g_cursor_lock);
             if (arg(c, 1) != 0u) g_show_cursor_count++;
             else g_show_cursor_count--;
-            stdcall_ret(c, 1, (uint32_t)g_show_cursor_count);
+            int32_t cnt = g_show_cursor_count;
+            pthread_mutex_unlock(&g_cursor_lock);
+            stdcall_ret(c, 1, (uint32_t)cnt);
             return;
         }
         if (strcmp(sym, "RegisterHotKey") == 0) { stdcall_ret(c, 4, 1u); return; }
@@ -2534,6 +2685,11 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             if ((ra2_log_mask & RA2_LOG_INPUT) && input_msg_is_traced(msg))
                 fprintf(stderr, "[input] DispatchMessageA msg=0x%04x wp=0x%08x lp=0x%08x wndproc=0x%08x\n",
                         (unsigned)msg, (unsigned)wp, (unsigned)lp, (unsigned)g_wndproc_va);
+            if (msg && msg_va && msg >= 0x0200u && msg <= 0x020Eu) {
+                win32_dialog_synth_cursor_msgs(c, hwnd, msg,
+                                               (int32_t)mem_r32(c, msg_va + 20u),
+                                               (int32_t)mem_r32(c, msg_va + 24u));
+            }
             if (msg && win32_dialog_is_managed_hwnd(hwnd)) {
                 c->eax = win32_dialog_dispatch_msg(c, hwnd, msg, wp, lp);
             } else if (win32_dialog_is_dead_hwnd(hwnd)) {

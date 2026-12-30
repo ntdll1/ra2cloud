@@ -35,4 +35,15 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
                                      bool remove, uint32_t *out_hwnd, uint32_t *out_msg,
                                      uint32_t *out_wp, uint32_t *out_lp);
 
+/* True if the game (SetCapture) or a default button proc holds mouse capture. */
+bool win32_dialog_mouse_captured(void);
+
+/* Windows sends WM_NCHITTEST and then WM_SETCURSOR to the window under the
+ * cursor before the mouse message itself. Synthesize both for hwnd before a
+ * mouse message (0x0200..0x020E) is delivered to it. sx/sy are screen (game)
+ * coordinates. WM_SETCURSOR is skipped while the mouse is captured.
+ * No-op when disabled via RA2_SYNTH_SETCURSOR=0 / ra2_cursor_set_synth_messages(0). */
+void win32_dialog_synth_cursor_msgs(CPU *c, uint32_t hwnd, uint32_t mouse_msg,
+                                    int32_t sx, int32_t sy);
+
 #endif /* RA2_WIN32_DIALOG_H */
