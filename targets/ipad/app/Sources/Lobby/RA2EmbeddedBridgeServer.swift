@@ -878,9 +878,20 @@ final class RA2EmbeddedBridgeServer: NSObject {
                 condition.broadcast()
             }
         }
+        condition.unlock()
+
+        // Notify the local iPad Host Room UI immediately upon auto-seating a headless poller
+        // (before holding the HTTP connection in the long-poll wait loop below).
+        if didMutateRoom, let snap = hostSnapForNotify {
+            updateBonjourTXTRecord(from: snap)
+            notifyStateChanged(snap)
+        }
 
         let deadline = Date().addingTimeInterval(timeout)
         var claimedJob: QueuedLaunchJob?
+        var postClaimSnap: RA2RoomStateSnapshot?
+
+        condition.lock()
         while running {
             if var list = targetedJobs[resolvedClientId], !list.isEmpty {
                 claimedJob = list.removeFirst()
@@ -901,13 +912,12 @@ final class RA2EmbeddedBridgeServer: NSObject {
 
         if claimedJob != nil {
             rev += 1
-            didMutateRoom = true
-            hostSnapForNotify = buildSnapshotLocked(forClientId: hostClientId)
+            postClaimSnap = buildSnapshotLocked(forClientId: hostClientId)
             condition.broadcast()
         }
         condition.unlock()
 
-        if didMutateRoom, let snap = hostSnapForNotify {
+        if let snap = postClaimSnap {
             updateBonjourTXTRecord(from: snap)
             notifyStateChanged(snap)
         }
