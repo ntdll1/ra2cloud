@@ -25,8 +25,16 @@
 - 启动需启动器互斥体和 `explorer /desktop=...,1024x768` 虚拟桌面。
 - 触屏停靠点：侧栏旗子区游戏坐标 (935,121)，已由 HAL 采用（宽−89, 121）。
 
-## 未完成 / 下一步
-1. 在 `gamemd-spawn.exe` 上核对上述地址并对比字节；查 HTEsport.dll / EDRAW.dll 对 ToolTipManager、0xa8f7d8、WWMouse、光标的内存补丁，以及 AOT lift 用的是哪个 exe。
-2. 单测验证 WM_TIMER 合成（fired_epoch、队列非空时是否饿死）。
-3. lift + 全量构建 + 双架构 0-OOS（基于 b7d466a 计划中，未开始）。
-4. iPad 真机按 `docs/ipad-checklist.md` 验证；H 键回基地问题未排查。
+## 阶段 2 烘焙镜像核对与根因修复结论（2026-12-31）
+
+1. **`gamemd-spawn.exe` + `HTEsport.dll` 烘焙镜像逐字节核对（2a 已验证落地）**
+   - 对比 `/workspace/HTRA2Game/gamemd-spawn.exe` 平面镜像与 `/workspace/ra2-build/baked/gamemd_baked.bin`（含 `HTEsport.dll` 68 处 `.ttopoo` 钩子 + 1 处 `DllMain` 补丁）：
+     - `WWMouseClass`（虚表 `0x007f7b2c`、实例 `[0x00887640]`、`GetHideCount` `+0x28` `0x007b89f0`、`Draw` `0x007b8a00`、`HideCursor` `0x007b9930`、`ShowCursor` `0x007b9750`、`+0x3c` `0x007b90c0`、`+0x40` `0x007b92d0`、实际 SHP 绘制 `0x007b93f0` `thiscall, ret 0xc`）全部与原版字节完全一致（`spawn_eq_baked=True`）。
+     - `HTEsport.dll` 唯一引用 `[0x00887640]` 的钩子为 `0x004f4583 -> 0x10013a80`，仅在执行 `pushal; call 0x10014660; popal` 后原样重放被覆盖的 `mov ecx, ds:[0x887640]` 并跳回 `0x004f4589`（`call [edx+0x3c]` -> `0x007b90c0` -> `0x007b93f0`）。
+     - `lifted/` 中全部 7 处光标绘制点均通过 `ra2_dispatch_call(c, 0x007b93f0u)` 进入分发器；在 `dispatch.c` 包装 `0x007b93f0` 触屏跳过绘制，既保证背景保存/恢复对称，也保持 `[this+0xc]` 隐藏计数 `>= 0`（`CCToolTip` 在 `0x00478ba0`/`0x00479050` 会检查 `+0x28` 返回值 `< 0` 时不显示提示）。
+     - `0x00a8f7d8` 在烘焙镜像中初值为 `0` 且无 `HTEsport.dll` 补丁；反汇编 `0x004ae576..0x004ae5b4` 确认该标志实为战术地图调试格子坐标 `"(%d,%d)"` 提示开关（由 `0x00537ef0` 切换），必须保持 `0`。
+2. **悬停提示（ToolTip）不显示根因与 `WM_TIMER` 修复（2b 已验证落地）**
+   - **根因 1（主因）**：`gamemd-spawn.exe` 主窗口 `WndProc`（`0x007775c0`）仅在 `WM_CREATE`（`0x0077778d`）中分配并构造 `CCToolTip`（写入 `[0x00887368]`，绑定 `hwnd = 0x00060001`）。此前 `win32_shim.c` 的主窗口 `CreateWindowExA` 未派发 `WM_NCCREATE`/`WM_CREATE`，导致 `[0x00887368]` 始终为 `NULL`，`0x005d4dbc` 从未调用 `0x00724200`。现已在主窗口 `CreateWindowExA` 补齐栈上 `CREATESTRUCTA` 及 `WM_NCCREATE`/`WM_CREATE` 派发，并修正非托管主窗口 `DefWindowProcA(WM_NCCREATE)` 返回 `1`。
+   - **根因 2（计时器与原地移动重置保护）**：
+     - `win32_dialog.c`：`SetTimer` 更新既有 `(hwnd, id)` 定时器时清零 `fired_epoch`（确保 `WM_TIMER` 回调内重设 `10000ms` 自动隐藏计时器正常生效），`win32_dialog_reset()` 重置 `g_poll_epoch = 1` 并防止自增回绕至 `0`；
+     - `win32_shim.c`：`PeekMessageA` / `GetMessageA` 增加连续非合成消息移除公平轮询窗口（避免高频输入或 `PostMessageA` 持续非空饿死 `WM_TIMER`），补齐 `GetMessageA` 合成 `WM_TIMER`/`WM_PAINT` 轮询与真实光标 `MSG.pt` 坐标，并对同整数游戏像素与同按键态的连续静止 `WM_MOUSEMOVE` 去重合并，防止亚像素 hover/触控板抖动反复重置 `0x54544950` 计时器。

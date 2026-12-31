@@ -29,6 +29,7 @@ typedef bool (*ra2_ui_poll_fn)(void);
 void win32_set_ui_poll_callback(ra2_ui_poll_fn fn);
 
 /* Synthetic WM_NCHITTEST / WM_SETCURSOR (see win32_dialog.c / DispatchMessageA). */
+bool win32_pointer_device_is_mouse(void);
 bool win32_cursor_synth_enabled(void);
 bool win32_cursor_synth_enter(void);
 void win32_cursor_synth_leave(void);

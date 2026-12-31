@@ -35,6 +35,10 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
                                      bool remove, uint32_t *out_hwnd, uint32_t *out_msg,
                                      uint32_t *out_wp, uint32_t *out_lp);
 
+/* Advance the synthetic poll epoch so timers that already fired in the current
+ * burst become eligible again on the next fairness/idle check. */
+void win32_dialog_advance_poll_epoch(void);
+
 /* True if the game (SetCapture) or a default button proc holds mouse capture. */
 bool win32_dialog_mouse_captured(void);
 

@@ -321,6 +321,7 @@ void win32_dialog_reset(void) {
     memset(g_classes, 0, sizeof(g_classes));
     g_active_win_count   = 0u;
     g_active_timer_count = 0u;
+    g_poll_epoch         = 1u;
     g_next_hwnd        = RA2_DLG_HWND_BASE;
     g_next_z           = 1u;
     g_focus_hwnd       = RA2_MAIN_HWND;
@@ -1674,6 +1675,10 @@ static uint32_t lookup_registered_class(const char *name) {
     return 0u;
 }
 
+void win32_dialog_advance_poll_epoch(void) {
+    if (++g_poll_epoch == 0u) g_poll_epoch = 1u;
+}
+
 bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32_t fmax,
                                      bool remove, uint32_t *out_hwnd, uint32_t *out_msg,
                                      uint32_t *out_wp, uint32_t *out_lp) {
@@ -1718,7 +1723,7 @@ bool win32_dialog_poll_synthetic_msg(uint32_t hwnd_filter, uint32_t fmin, uint32
             return true;
         }
     }
-    ++g_poll_epoch;
+    win32_dialog_advance_poll_epoch();
     return false;
 }
 
@@ -2292,7 +2297,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
     if (strcmp(sym, "DefWindowProcA") == 0) {
         uint32_t hwnd = d_arg(c, 1), msg = d_arg(c, 2), wp = d_arg(c, 3), lp = d_arg(c, 4);
         ra2_win_t *w = find_win(hwnd);
-        d_stdcall_ret(c, 4, 0u);
+        d_stdcall_ret(c, 4, (msg == W32_WM_NCCREATE) ? 1u : 0u);
         if (w) g_ret_val = def_window_proc(c, w, msg, wp, lp);
         return true;
     }
@@ -2393,6 +2398,7 @@ static bool handle_user32_impl(CPU *c, const char *sym, uint32_t main_wndproc_va
             if (g_timers[i].used && g_timers[i].hwnd == hwnd && g_timers[i].id == id) {
                 g_timers[i].interval_ms = elapse;
                 g_timers[i].next_ms     = now + elapse;
+                g_timers[i].fired_epoch = 0u;
                 ret = id ? id : 1u;
                 break;
             }
