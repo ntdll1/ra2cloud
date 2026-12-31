@@ -116,6 +116,27 @@ static void hle_idle_callback_0048d080(CPU *c) {
     g_orig_0048d080(c);
 }
 
+/* WWMouseClass software-cursor SHP blit (gamemd-spawn.exe 0x007b93f0, thiscall,
+ * ret 0xc; verified byte-identical in gamemd_baked.bin with zero HTEsport.dll
+ * hooks on WWMouseClass 0x7f7b2c / [0x887640]).
+ * All 7 software-cursor draw sites (Draw 0x7b8a00, save-and-draw +0x3c
+ * 0x7b90c0, ShowCursor 0x7b9750, 0x7b9540, 0x7b9a60, 0x7b9d90, 0x7ba080) invoke
+ * 0x007b93f0 via ra2_dispatch_call after saving the background, while restore
+ * (+0x40 0x7b92d0, HideCursor 0x7b9930) does not go through 0x007b93f0.
+ * Skipping 0x007b93f0 in touch mode hides the stale in-game cursor without
+ * unbalancing saved backgrounds or decrementing WWMouseClass's hide count
+ * ([this+0xc], read by +0x28 0x7b89f0 which CCToolTip checks >= 0). */
+static lifted_fn_t g_orig_007b93f0;
+
+static void hle_mouse_blit_007b93f0(CPU *c) {
+    if (!win32_pointer_device_is_mouse()) {
+        c->eip = pop32(c);
+        c->esp += 0xcu; /* callee pops 3 stack args */
+        return;
+    }
+    g_orig_007b93f0(c);
+}
+
 static lifted_fn_t hle_override(uint32_t va) {
     switch (va) {
     case 0x00409ff0u: return hle_audio_shutdown_00409ff0;
@@ -135,6 +156,10 @@ void ra2_dispatch_init(void) {
         }
         ht_va[idx] = va;
         lifted_fn_t hle = hle_override(va);
+        if (va == 0x007b93f0u) {
+            g_orig_007b93f0 = ra2_fn_table[i].fn;
+            hle = hle_mouse_blit_007b93f0;
+        }
         if (va == 0x0048d080u) {
             g_orig_0048d080 = ra2_fn_table[i].fn;
             hle = hle_idle_callback_0048d080;

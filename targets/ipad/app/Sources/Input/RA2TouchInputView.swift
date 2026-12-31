@@ -381,44 +381,49 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
 
     // MARK: - UIKey Hardware Keyboard
 
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    @discardableResult
+    func handleKeyPresses(_ presses: Set<UIPress>, down: Bool) -> Bool {
         var handled = false
         for press in presses {
             if let key = press.key, let vk = Self.win32VK(for: key.keyCode) {
-                let ch: UInt32 = key.characters.unicodeScalars.first?.value ?? 0
-                ra2_input_key_event(vk, true, ch)
+                let ch: UInt32 = down ? Self.win32Char(for: key, vk: vk) : 0
+                ra2_input_key_event(vk, down, ch)
                 handled = true
             }
         }
-        if !handled {
+        return handled
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !handleKeyPresses(presses, down: true) {
             super.pressesBegan(presses, with: event)
         }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        var handled = false
-        for press in presses {
-            if let key = press.key, let vk = Self.win32VK(for: key.keyCode) {
-                ra2_input_key_event(vk, false, 0)
-                handled = true
-            }
-        }
-        if !handled {
+        if !handleKeyPresses(presses, down: false) {
             super.pressesEnded(presses, with: event)
         }
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        var handled = false
-        for press in presses {
-            if let key = press.key, let vk = Self.win32VK(for: key.keyCode) {
-                ra2_input_key_event(vk, false, 0)
-                handled = true
-            }
-        }
-        if !handled {
+        if !handleKeyPresses(presses, down: false) {
             super.pressesCancelled(presses, with: event)
         }
+    }
+
+    private static func win32Char(for key: UIKey, vk: UInt8) -> UInt32 {
+        if vk == UInt8(RA2_VK_RETURN) { return 0x0D }
+        if vk == UInt8(RA2_VK_BACK)   { return 0x08 }
+        if vk == UInt8(RA2_VK_TAB)    { return 0x09 }
+        if vk == UInt8(RA2_VK_ESCAPE) { return 0x1B }
+        if key.modifierFlags.contains(.control) || key.modifierFlags.contains(.command) {
+            return 0
+        }
+        guard let scalar = key.characters.unicodeScalars.first else { return 0 }
+        let v = scalar.value
+        // Printable ASCII only; ignore Apple function-key PUA (0xF700...0xF8FF) and DEL (0x7F).
+        return (v >= 0x20 && v <= 0x7E) ? v : 0
     }
 
     private static func win32VK(for usage: UIKeyboardHIDUsage) -> UInt8? {
@@ -438,19 +443,48 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         if raw >= f1Raw && raw <= f12Raw {
             return UInt8(Int(RA2_VK_F1) + (raw - f1Raw))
         }
+        let kp1Raw = UIKeyboardHIDUsage.keypad1.rawValue
+        let kp9Raw = UIKeyboardHIDUsage.keypad9.rawValue
+        if raw >= kp1Raw && raw <= kp9Raw {
+            return UInt8(0x61 + (raw - kp1Raw))
+        }
         switch usage {
-        case .keyboard0:
-            return 0x30
-        case .keyboardReturnOrEnter: return UInt8(RA2_VK_RETURN)
-        case .keyboardEscape:        return UInt8(RA2_VK_ESCAPE)
+        case .keyboard0:                 return 0x30
+        case .keyboardReturnOrEnter,
+             .keypadEnter:               return UInt8(RA2_VK_RETURN)
+        case .keyboardEscape:            return UInt8(RA2_VK_ESCAPE)
         case .keyboardDeleteOrBackspace: return UInt8(RA2_VK_BACK)
-        case .keyboardTab:           return UInt8(RA2_VK_TAB)
-        case .keyboardSpacebar:      return UInt8(RA2_VK_SPACE)
-        case .keyboardDeleteForward: return UInt8(RA2_VK_DELETE)
-        case .keyboardLeftArrow:     return UInt8(RA2_VK_LEFT)
-        case .keyboardUpArrow:       return UInt8(RA2_VK_UP)
-        case .keyboardRightArrow:    return UInt8(RA2_VK_RIGHT)
-        case .keyboardDownArrow:     return UInt8(RA2_VK_DOWN)
+        case .keyboardTab:               return UInt8(RA2_VK_TAB)
+        case .keyboardSpacebar:          return UInt8(RA2_VK_SPACE)
+        case .keyboardCapsLock:          return UInt8(RA2_VK_CAPITAL)
+        case .keyboardPause:             return UInt8(RA2_VK_PAUSE)
+        case .keyboardInsert:            return UInt8(RA2_VK_INSERT)
+        case .keyboardHome:              return UInt8(RA2_VK_HOME)
+        case .keyboardPageUp:            return UInt8(RA2_VK_PRIOR)
+        case .keyboardDeleteForward:     return UInt8(RA2_VK_DELETE)
+        case .keyboardEnd:               return UInt8(RA2_VK_END)
+        case .keyboardPageDown:          return UInt8(RA2_VK_NEXT)
+        case .keyboardLeftArrow:         return UInt8(RA2_VK_LEFT)
+        case .keyboardUpArrow:           return UInt8(RA2_VK_UP)
+        case .keyboardRightArrow:        return UInt8(RA2_VK_RIGHT)
+        case .keyboardDownArrow:         return UInt8(RA2_VK_DOWN)
+        case .keypad0:                   return 0x60
+        case .keypadAsterisk:            return 0x6A
+        case .keypadPlus:                return 0x6B
+        case .keypadHyphen:              return 0x6D
+        case .keypadPeriod:              return 0x6E
+        case .keypadSlash:               return 0x6F
+        case .keyboardHyphen:            return 0xBD
+        case .keyboardEqualSign:         return 0xBB
+        case .keyboardOpenBracket:       return 0xDB
+        case .keyboardCloseBracket:      return 0xDD
+        case .keyboardBackslash:         return 0xDC
+        case .keyboardSemicolon:         return 0xBA
+        case .keyboardQuote:             return 0xDE
+        case .keyboardGraveAccentAndTilde: return 0xC0
+        case .keyboardComma:             return 0xBC
+        case .keyboardPeriod:            return 0xBE
+        case .keyboardSlash:             return 0xBF
         case .keyboardLeftShift, .keyboardRightShift:     return UInt8(RA2_VK_SHIFT)
         case .keyboardLeftControl, .keyboardRightControl: return UInt8(RA2_VK_CONTROL)
         case .keyboardLeftAlt, .keyboardRightAlt:         return UInt8(RA2_VK_MENU)

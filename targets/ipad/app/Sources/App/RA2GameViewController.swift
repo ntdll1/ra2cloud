@@ -172,6 +172,7 @@ final class RA2GameViewController: UIViewController {
         startPerfTimer()
         metalView.syncViewportBounds()
         ra2_input_set_app_active(true)
+        restoreGameKeyFocus()
         engineController.resumeAudioIfNeeded()
         if engineController.assetsBlocked && !checkingAssets {
             recheckAssets()
@@ -252,6 +253,7 @@ final class RA2GameViewController: UIViewController {
     private func showAssetProblems(_ problems: [String]) {
         if problems.isEmpty {
             assetPanel.isHidden = true
+            restoreGameKeyFocus()
             return
         }
         let nl = "\n"
@@ -435,11 +437,46 @@ final class RA2GameViewController: UIViewController {
         perfLabel.text = "  FPS \(fpsStr)  CPU \(cpuStr)  MEM \(memMB)M  "
     }
 
+    private var isGameKeyInputActive: Bool {
+        let modalActive = (presentedViewController != nil && presentedViewController?.isBeingDismissed != true)
+        return !modalActive && assetPanel.isHidden
+    }
+
+    private func restoreGameKeyFocus() {
+        if isGameKeyInputActive {
+            _ = touchView.becomeFirstResponder()
+        }
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if isGameKeyInputActive {
+            restoreGameKeyFocus()
+            if touchView.handleKeyPresses(presses, down: true) {
+                return
+            }
+        }
+        super.pressesBegan(presses, with: event)
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if isGameKeyInputActive && touchView.handleKeyPresses(presses, down: false) {
+            return
+        }
+        super.pressesEnded(presses, with: event)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if isGameKeyInputActive && touchView.handleKeyPresses(presses, down: false) {
+            return
+        }
+        super.pressesCancelled(presses, with: event)
+    }
+
     private func toggleInputMode(_ mode: ra2_input_mode_t) {
         let next = (ra2_input_get_mode() == mode) ? RA2_INPUT_MODE_NORMAL : mode
         ra2_input_set_mode(next, next != RA2_INPUT_MODE_NORMAL)
         updateModeButtonStyles()
-        touchView.becomeFirstResponder()
+        restoreGameKeyFocus()
     }
 
     private func updateModeButtonStyles() {
@@ -464,13 +501,17 @@ final class RA2GameViewController: UIViewController {
             self?.engineController.updateBridgeConfig(
                 host: values.host, port: values.port, token: values.token)
         }
+        settings.onDismiss = { [weak self] in
+            self?.restoreGameKeyFocus()
+        }
         let nav = UINavigationController(rootViewController: settings)
         nav.modalPresentationStyle = .formSheet
         present(nav, animated: true)
     }
 
     @objc private func tapHome() {
-        ra2_input_key_event(UInt8(ascii: "H"), true, UInt32(UnicodeScalar("h").value))
-        ra2_input_key_event(UInt8(ascii: "H"), false, 0)
+        ra2_input_tap_command_key(UInt8(ascii: "H"), UInt32(UnicodeScalar("h").value))
+        updateModeButtonStyles()
+        restoreGameKeyFocus()
     }
 }

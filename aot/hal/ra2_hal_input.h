@@ -44,12 +44,19 @@ extern "C" {
 #define RA2_VK_SHIFT        0x10u
 #define RA2_VK_CONTROL      0x11u
 #define RA2_VK_MENU         0x12u /* Alt */
+#define RA2_VK_PAUSE        0x13u
+#define RA2_VK_CAPITAL      0x14u
 #define RA2_VK_ESCAPE       0x1Bu
 #define RA2_VK_SPACE        0x20u
+#define RA2_VK_PRIOR        0x21u /* Page Up */
+#define RA2_VK_NEXT         0x22u /* Page Down */
+#define RA2_VK_END          0x23u
+#define RA2_VK_HOME         0x24u
 #define RA2_VK_LEFT         0x25u
 #define RA2_VK_UP           0x26u
 #define RA2_VK_RIGHT        0x27u
 #define RA2_VK_DOWN         0x28u
+#define RA2_VK_INSERT       0x2Du
 #define RA2_VK_DELETE       0x2Eu
 #define RA2_VK_F1           0x70u
 #define RA2_VK_F12          0x7Bu
@@ -218,6 +225,13 @@ void ra2_input_note_touch(void);
 /* Release every pressed keyboard key (not the mouse buttons) with WM_KEYUP.
  * For app deactivation; ra2_input_set_app_active(false) calls it too. */
 void ra2_input_release_all_keys(void);
+
+/* Tap a standalone HUD command hotkey (e.g. Home -> 'H'/'h'): atomically exits
+ * any active HUD tactical click mode (F-Atk Ctrl / F-Move Alt / Waypt Z / RMB)
+ * so WWKeyboardClass does not encode Ctrl+Key or Alt+Key, clears any stuck
+ * down state on vk so WM_KEYDOWN lParam bit 30 is 0, and queues a single
+ * press + optional WM_CHAR + release. */
+void ra2_input_tap_command_key(uint8_t vk, uint32_t char_code);
 
 /* Current HAL cursor in view points (centre of the cursor's game pixel). */
 void ra2_input_get_cursor_screen_pos(float *out_x, float *out_y);

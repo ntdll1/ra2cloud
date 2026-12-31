@@ -453,6 +453,14 @@ void ra2_aot_set_pointer_device_hook(ra2_aot_pointer_device_fn fn) {
     pthread_mutex_unlock(&g_cursor_lock);
 }
 
+bool win32_pointer_device_is_mouse(void) {
+    pthread_mutex_lock(&g_cursor_lock);
+    ra2_aot_pointer_device_fn hook = g_pointer_device_hook;
+    pthread_mutex_unlock(&g_cursor_lock);
+    if (hook) return hook() != 0;
+    return ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE;
+}
+
 void ra2_cursor_get_state(ra2_cursor_state_t *out) {
     if (!out) return;
     uint32_t size = out->struct_size;
@@ -460,13 +468,10 @@ void ra2_cursor_get_state(ra2_cursor_state_t *out) {
     uint32_t handle = g_current_cursor;
     int32_t count = g_show_cursor_count;
     uint32_t idc = cursor_handle_idc_locked(handle);
-    ra2_aot_pointer_device_fn hook = g_pointer_device_hook;
     pthread_mutex_unlock(&g_cursor_lock);
     int32_t x = 0, y = 0;
     ra2_input_get_cursor_pos(&x, &y);
-    int mouse;
-    if (hook) mouse = hook() != 0;
-    else mouse = ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE;
+    int mouse = win32_pointer_device_is_mouse() ? 1 : 0;
     if (idc & RA2_CURSOR_NAMED_BIT) idc = 0u; /* named resource: not a standard IDC_* */
     memset(out, 0, sizeof(*out));
     out->struct_size = size ? size : (uint32_t)sizeof(*out);
@@ -520,6 +525,14 @@ uint32_t win32_call_main_wndproc_msg(CPU *c, uint32_t hwnd, uint32_t msg, uint32
     return call_guest_wndproc(c, hwnd, msg, wp, lp);
 }
 
+static bool     g_last_mm_valid = false;
+static uint32_t g_last_mm_wp    = 0u;
+static uint32_t g_last_mm_lp    = 0u;
+static int32_t  g_last_mm_x     = 0;
+static int32_t  g_last_mm_y     = 0;
+static uint32_t g_non_synth_removals = 0u;
+#define RA2_SYNTH_FAIR_STREAK 8u
+
 void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
     g_show_cursor_count = 0;
     pthread_mutex_lock(&g_cursor_lock);
@@ -527,6 +540,8 @@ void win32_init(CPU *c, const char *cmdline, const char *exe_path) {
     g_current_cursor = cursor_load_locked(RA2_IDC_ARROW_ID);
     pthread_mutex_unlock(&g_cursor_lock);
     g_synth_cursor_depth = 0;
+    g_last_mm_valid = false;
+    g_non_synth_removals = 0u;
     g_heap_ptr = 0x20001000u;
     g_valloc_ptr = 0x50000000u;
     g_static_ptr = 0x7D000000u;
@@ -1593,6 +1608,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             const char *nm = name_va ? (const char *)(c->mem + name_va) : "";
             if (ra2_trace_iat) fprintf(stderr, "    LoadLibraryA(%s)\n", nm);
             if (strncasecmp(nm, "HTEsport", 8) == 0) { stdcall_ret(c, 1, 0x10000000u); return; }
+            if (strncasecmp(nm, "USER32", 6) == 0) { stdcall_ret(c, 1, 0x7E410000u); return; }
             if (strncasecmp(nm, "Bink", 4) == 0 || strncasecmp(nm, "Blowfish", 8) == 0) {
                 stdcall_ret(c, 1, 0u); return; /* optional DLLs */
             }
@@ -1611,7 +1627,9 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             /* Known optional/XP+ probes that return NULL on older systems or can be stubbed */
             if (g_proc_count < MAX_PROCS) {
                 uint32_t idx = g_proc_count++;
-                const char *dname = (hmod == 0x71AB0000u) ? "WS2_32.dll" : "KERNEL32.dll";
+                const char *dname = (hmod == 0x7E410000u) ? "USER32.dll"
+                                  : (hmod == 0x71AB0000u) ? "WS2_32.dll"
+                                  : "KERNEL32.dll";
                 strncpy(g_procs[idx].dll, dname, sizeof(g_procs[idx].dll) - 1);
                 strncpy(g_procs[idx].sym, pname, sizeof(g_procs[idx].sym) - 1);
                 stdcall_ret(c, 2, 0x7E000000u + idx * 4u);
@@ -2500,7 +2518,38 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 1, 0xC001u);
             return;
         }
-        if (strcmp(sym, "CreateWindowExA") == 0) { stdcall_ret(c, 12, 0x00060001u); return; }
+        if (strcmp(sym, "CreateWindowExA") == 0) {
+            uint32_t ex_style = arg(c, 1), cls_va = arg(c, 2), txt_va = arg(c, 3);
+            uint32_t style    = arg(c, 4), rx = arg(c, 5), ry = arg(c, 6);
+            uint32_t rw       = arg(c, 7), rh = arg(c, 8), parent = arg(c, 9);
+            uint32_t menu_id  = arg(c, 10), hinst = arg(c, 11), lp_param = arg(c, 12);
+            uint32_t hwnd     = 0x00060001u;
+            stdcall_ret(c, 12, hwnd);
+            /* gamemd-spawn.exe main WndProc (0x007775c0) constructs CCToolTip
+             * ([0x00887368]) inside WM_CREATE (0x0077778d). Dispatch WM_NCCREATE
+             * and WM_CREATE with a stack CREATESTRUCTA just like win32_dialog.c. */
+            if (g_wndproc_va) {
+                uint32_t cs_va = c->esp - 48u;
+                c->esp = cs_va;
+                mem_w32(c, cs_va +  0u, lp_param);
+                mem_w32(c, cs_va +  4u, hinst);
+                mem_w32(c, cs_va +  8u, menu_id);
+                mem_w32(c, cs_va + 12u, parent);
+                mem_w32(c, cs_va + 16u, rh);
+                mem_w32(c, cs_va + 20u, rw);
+                mem_w32(c, cs_va + 24u, ry);
+                mem_w32(c, cs_va + 28u, rx);
+                mem_w32(c, cs_va + 32u, style);
+                mem_w32(c, cs_va + 36u, txt_va);
+                mem_w32(c, cs_va + 40u, cls_va);
+                mem_w32(c, cs_va + 44u, ex_style);
+                (void)call_guest_wndproc(c, hwnd, 0x0081u /* WM_NCCREATE */, 0u, cs_va);
+                uint32_t cr = call_guest_wndproc(c, hwnd, 0x0001u /* WM_CREATE */, 0u, cs_va);
+                c->esp = cs_va + 48u;
+                c->eax = (cr == 0xFFFFFFFFu) ? 0u : hwnd;
+            }
+            return;
+        }
         if (strcmp(sym, "ShowWindow") == 0) {
             uint32_t hwnd = arg(c, 1);
             ra2_input_set_app_active(true);
@@ -2567,7 +2616,8 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             return;
         }
         if (strcmp(sym, "PeekMessageA") == 0) {
-            uint32_t msg_va = arg(c, 1), fmin = arg(c, 3), fmax = arg(c, 4), rm = arg(c, 5);
+            uint32_t msg_va = arg(c, 1), hwnd_f = arg(c, 2), fmin = arg(c, 3), fmax = arg(c, 4), rm = arg(c, 5);
+            bool do_rm = (rm & 0x0001u /* PM_REMOVE */) != 0u;
             com_hle_flush_present(c);
             ra2_thread_yield();
             if (g_ui_poll_cb) {
@@ -2575,8 +2625,58 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             } else {
                 ra2_hal_tick();
             }
+            /* Fair synthetic turn: prevent WM_TIMER / WM_PAINT starvation when
+             * input or posted messages keep arriving without emptying the queue. */
+            if (g_non_synth_removals >= RA2_SYNTH_FAIR_STREAK) {
+                uint32_t shwnd = 0u, smsg = 0u, swp = 0u, slp = 0u;
+                if (win32_dialog_poll_synthetic_msg(hwnd_f, fmin, fmax, do_rm,
+                                                    &shwnd, &smsg, &swp, &slp)) {
+                    if (do_rm) g_non_synth_removals = 0u;
+                    if (msg_va) {
+                        int32_t ptx = 0, pty = 0;
+                        ra2_input_get_cursor_pos(&ptx, &pty);
+                        mem_w32(c, msg_va + 0u, shwnd);
+                        mem_w32(c, msg_va + 4u, smsg);
+                        mem_w32(c, msg_va + 8u, swp);
+                        mem_w32(c, msg_va + 12u, slp);
+                        mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
+                        mem_w32(c, msg_va + 20u, (uint32_t)ptx);
+                        mem_w32(c, msg_va + 24u, (uint32_t)pty);
+                    }
+                    stdcall_ret(c, 5, 1u);
+                    return;
+                }
+                g_non_synth_removals = 0u;
+            }
             ra2_win32_msg_t m;
-            if (ra2_input_peek_message(&m, fmin, fmax, rm)) {
+            for (;;) {
+                if (!ra2_input_peek_message(&m, fmin, fmax, rm)) break;
+                if (m.msg == 0x0200u /* WM_MOUSEMOVE */ && g_last_mm_valid &&
+                    m.wparam == g_last_mm_wp && m.lparam == g_last_mm_lp &&
+                    m.pt_x == g_last_mm_x && m.pt_y == g_last_mm_y) {
+                    /* Coalesce stationary duplicate WM_MOUSEMOVE (e.g. sub-pixel
+                     * hover/trackpad motion at the same integer game pixel) so
+                     * ToolTipManager's 0x54544950 timer is not reset continuously. */
+                    if (!do_rm) {
+                        ra2_win32_msg_t discard;
+                        (void)ra2_input_peek_message(&discard, fmin, fmax, rm | 0x0001u);
+                    }
+                    continue;
+                }
+                if (do_rm) {
+                    if (m.msg == 0x0200u) {
+                        g_last_mm_valid = true;
+                        g_last_mm_wp    = m.wparam;
+                        g_last_mm_lp    = m.lparam;
+                        g_last_mm_x     = m.pt_x;
+                        g_last_mm_y     = m.pt_y;
+                    } else if ((m.msg >= 0x0201u && m.msg <= 0x020Eu) || m.msg == RA2_WM_ACTIVATEAPP) {
+                        g_last_mm_valid = false;
+                    }
+                    if (++g_non_synth_removals == RA2_SYNTH_FAIR_STREAK) {
+                        win32_dialog_advance_poll_epoch();
+                    }
+                }
                 INPUT_TRACE("PeekMessageA", m.msg, m.wparam, m.lparam, m.pt_x, m.pt_y);
                 if (msg_va) {
                     mem_w32(c, msg_va + 0u, 0x00060001u); /* hwnd */
@@ -2593,33 +2693,40 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             {
                 posted_msg_t pm;
                 wsock_collect_async_events();
-                if (posted_fetch(arg(c, 2), fmin, fmax, (rm & 0x0001u /* PM_REMOVE */) != 0u, &pm)) {
+                if (posted_fetch(hwnd_f, fmin, fmax, do_rm, &pm)) {
+                    if (do_rm && ++g_non_synth_removals == RA2_SYNTH_FAIR_STREAK) {
+                        win32_dialog_advance_poll_epoch();
+                    }
                     if (msg_va) {
+                        int32_t ptx = 0, pty = 0;
+                        ra2_input_get_cursor_pos(&ptx, &pty);
                         mem_w32(c, msg_va + 0u, pm.hwnd);
                         mem_w32(c, msg_va + 4u, pm.msg);
                         mem_w32(c, msg_va + 8u, pm.wp);
                         mem_w32(c, msg_va + 12u, pm.lp);
                         mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
-                        mem_w32(c, msg_va + 20u, 0u);
-                        mem_w32(c, msg_va + 24u, 0u);
+                        mem_w32(c, msg_va + 20u, (uint32_t)ptx);
+                        mem_w32(c, msg_va + 24u, (uint32_t)pty);
                     }
                     stdcall_ret(c, 5, 1u);
                     return;
                 }
             }
+            g_non_synth_removals = 0u;
             {
                 uint32_t shwnd = 0u, smsg = 0u, swp = 0u, slp = 0u;
-                if (win32_dialog_poll_synthetic_msg(arg(c, 2), fmin, fmax,
-                                                    (rm & 0x0001u /* PM_REMOVE */) != 0u,
+                if (win32_dialog_poll_synthetic_msg(hwnd_f, fmin, fmax, do_rm,
                                                     &shwnd, &smsg, &swp, &slp)) {
                     if (msg_va) {
+                        int32_t ptx = 0, pty = 0;
+                        ra2_input_get_cursor_pos(&ptx, &pty);
                         mem_w32(c, msg_va + 0u, shwnd);
                         mem_w32(c, msg_va + 4u, smsg);
                         mem_w32(c, msg_va + 8u, swp);
                         mem_w32(c, msg_va + 12u, slp);
                         mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
-                        mem_w32(c, msg_va + 20u, 0u);
-                        mem_w32(c, msg_va + 24u, 0u);
+                        mem_w32(c, msg_va + 20u, (uint32_t)ptx);
+                        mem_w32(c, msg_va + 24u, (uint32_t)pty);
                     }
                     stdcall_ret(c, 5, 1u);
                     return;
@@ -2629,14 +2736,55 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             return;
         }
         if (strcmp(sym, "GetMessageA") == 0) {
-            uint32_t msg_va = arg(c, 1);
+            uint32_t msg_va = arg(c, 1), hwnd_f = arg(c, 2), fmin = arg(c, 3), fmax = arg(c, 4);
             com_hle_flush_present(c);
             ra2_thread_yield();
             if (g_ui_poll_cb) {
                 (void)g_ui_poll_cb();
+            } else {
+                ra2_hal_tick();
+            }
+            if (g_non_synth_removals >= RA2_SYNTH_FAIR_STREAK) {
+                uint32_t shwnd = 0u, smsg = 0u, swp = 0u, slp = 0u;
+                if (win32_dialog_poll_synthetic_msg(hwnd_f, fmin, fmax, true,
+                                                    &shwnd, &smsg, &swp, &slp)) {
+                    g_non_synth_removals = 0u;
+                    if (msg_va) {
+                        int32_t ptx = 0, pty = 0;
+                        ra2_input_get_cursor_pos(&ptx, &pty);
+                        mem_w32(c, msg_va + 0u, shwnd);
+                        mem_w32(c, msg_va + 4u, smsg);
+                        mem_w32(c, msg_va + 8u, swp);
+                        mem_w32(c, msg_va + 12u, slp);
+                        mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
+                        mem_w32(c, msg_va + 20u, (uint32_t)ptx);
+                        mem_w32(c, msg_va + 24u, (uint32_t)pty);
+                    }
+                    stdcall_ret(c, 4, 1u);
+                    return;
+                }
+                g_non_synth_removals = 0u;
             }
             ra2_win32_msg_t m;
-            if (ra2_input_pop_message(&m)) {
+            for (;;) {
+                if (!ra2_input_peek_message(&m, fmin, fmax, 0x0001u /* PM_REMOVE */)) break;
+                if (m.msg == 0x0200u /* WM_MOUSEMOVE */ && g_last_mm_valid &&
+                    m.wparam == g_last_mm_wp && m.lparam == g_last_mm_lp &&
+                    m.pt_x == g_last_mm_x && m.pt_y == g_last_mm_y) {
+                    continue;
+                }
+                if (m.msg == 0x0200u) {
+                    g_last_mm_valid = true;
+                    g_last_mm_wp    = m.wparam;
+                    g_last_mm_lp    = m.lparam;
+                    g_last_mm_x     = m.pt_x;
+                    g_last_mm_y     = m.pt_y;
+                } else if ((m.msg >= 0x0201u && m.msg <= 0x020Eu) || m.msg == RA2_WM_ACTIVATEAPP) {
+                    g_last_mm_valid = false;
+                }
+                if (++g_non_synth_removals == RA2_SYNTH_FAIR_STREAK) {
+                    win32_dialog_advance_poll_epoch();
+                }
                 INPUT_TRACE("GetMessageA", m.msg, m.wparam, m.lparam, m.pt_x, m.pt_y);
                 if (msg_va) {
                     mem_w32(c, msg_va + 0u, 0x00060001u);
@@ -2653,15 +2801,41 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             {
                 posted_msg_t pm;
                 wsock_collect_async_events();
-                if (posted_fetch(arg(c, 2), arg(c, 3), arg(c, 4), 1, &pm)) {
+                if (posted_fetch(hwnd_f, fmin, fmax, 1, &pm)) {
+                    if (++g_non_synth_removals == RA2_SYNTH_FAIR_STREAK) {
+                        win32_dialog_advance_poll_epoch();
+                    }
                     if (msg_va) {
+                        int32_t ptx = 0, pty = 0;
+                        ra2_input_get_cursor_pos(&ptx, &pty);
                         mem_w32(c, msg_va + 0u, pm.hwnd);
                         mem_w32(c, msg_va + 4u, pm.msg);
                         mem_w32(c, msg_va + 8u, pm.wp);
                         mem_w32(c, msg_va + 12u, pm.lp);
                         mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
-                        mem_w32(c, msg_va + 20u, 0u);
-                        mem_w32(c, msg_va + 24u, 0u);
+                        mem_w32(c, msg_va + 20u, (uint32_t)ptx);
+                        mem_w32(c, msg_va + 24u, (uint32_t)pty);
+                    }
+                    stdcall_ret(c, 4, 1u);
+                    return;
+                }
+            }
+            g_non_synth_removals = 0u;
+            {
+                uint32_t shwnd = 0u, smsg = 0u, swp = 0u, slp = 0u;
+                win32_dialog_advance_poll_epoch();
+                if (win32_dialog_poll_synthetic_msg(hwnd_f, fmin, fmax, true,
+                                                    &shwnd, &smsg, &swp, &slp)) {
+                    if (msg_va) {
+                        int32_t ptx = 0, pty = 0;
+                        ra2_input_get_cursor_pos(&ptx, &pty);
+                        mem_w32(c, msg_va + 0u, shwnd);
+                        mem_w32(c, msg_va + 4u, smsg);
+                        mem_w32(c, msg_va + 8u, swp);
+                        mem_w32(c, msg_va + 12u, slp);
+                        mem_w32(c, msg_va + 16u, (uint32_t)ra2_hal_time_ms());
+                        mem_w32(c, msg_va + 20u, (uint32_t)ptx);
+                        mem_w32(c, msg_va + 24u, (uint32_t)pty);
                     }
                     stdcall_ret(c, 4, 1u);
                     return;
@@ -2684,6 +2858,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             return;
         }
         if (strcmp(sym, "SetCursorPos") == 0) {
+            g_last_mm_valid = false;
             ra2_input_set_cursor_pos((int32_t)arg(c, 1), (int32_t)arg(c, 2));
             stdcall_ret(c, 2, 1u);
             return;
@@ -2755,7 +2930,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "EnableWindow") == 0) { stdcall_ret(c, 2, 0u); return; }
         if (strcmp(sym, "ChildWindowFromPointEx") == 0) { stdcall_ret(c, 4, 0u); return; }
         if (strcmp(sym, "CallWindowProcA") == 0) { stdcall_ret(c, 5, 0u); return; }
-        if (strcmp(sym, "DefWindowProcA") == 0) { stdcall_ret(c, 4, 0u); return; }
+        if (strcmp(sym, "DefWindowProcA") == 0) { stdcall_ret(c, 4, (arg(c, 2) == 0x0081u) ? 1u : 0u); return; }
         if (strcmp(sym, "GetWindowLongA") == 0) { stdcall_ret(c, 2, 0u); return; }
         if (strcmp(sym, "SetWindowLongA") == 0) { stdcall_ret(c, 3, 0u); return; }
         if (strcmp(sym, "GetAsyncKeyState") == 0) {

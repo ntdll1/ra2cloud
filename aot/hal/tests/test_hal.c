@@ -1812,6 +1812,212 @@ static void test_touch_park_default_for(void) {
     ra2_video_shutdown();
 }
 
+/* Stage 2c: HUD Home / standalone command hotkeys must atomically clear sticky
+ * tactical modifiers (F-Atk Ctrl / F-Move Alt / Waypt Z) before queuing
+ * WM_KEYDOWN('H'), carry US AT Set-1 scan codes + extended bit 24 on lParam,
+ * and keep GetKeyState() synchronized per popped message across intra-frame
+ * bursts. */
+static void test_command_key_scan_codes_and_sync_key_state(void) {
+    assert(ra2_video_init(1024, 768, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 1024.0f, 768.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+
+    ra2_win32_msg_t m;
+
+    /* 1) Sticky Force-Attack (Ctrl held) + Home command key tap:
+     *    releases VK_CONTROL first so WWKeyboardClass sees unmodified 'H' (0x48),
+     *    not Ctrl+H (0x248). */
+    ra2_input_set_mode(RA2_INPUT_MODE_FORCE_ATTACK, true);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN &&
+           m.wparam == RA2_VK_CONTROL && m.lparam == 0x001D0001u);
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+
+    ra2_input_tap_command_key((uint8_t)'H', (uint32_t)'h');
+    assert(ra2_input_get_mode() == RA2_INPUT_MODE_NORMAL);
+
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP &&
+           m.wparam == RA2_VK_CONTROL && m.lparam == 0xC01D0001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN &&
+           m.wparam == (uint32_t)'H' && m.lparam == 0x00230001u);
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) == 0);
+    assert((ra2_input_get_key_state((uint8_t)'H') & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_CHAR &&
+           m.wparam == (uint32_t)'h' && m.lparam == 0x00230001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP &&
+           m.wparam == (uint32_t)'H' && m.lparam == 0xC0230001u);
+    assert(ra2_input_queue_count() == 0u);
+    assert((ra2_input_get_key_state((uint8_t)'H') & (int16_t)0x8000) == 0);
+
+    /* 2) Sticky Force-Move (Alt held) + Home command key tap. */
+    ra2_input_set_mode(RA2_INPUT_MODE_FORCE_MOVE, true);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN &&
+           m.wparam == RA2_VK_MENU && m.lparam == 0x00380001u);
+    ra2_input_tap_command_key((uint8_t)'H', (uint32_t)'h');
+    assert(ra2_input_get_mode() == RA2_INPUT_MODE_NORMAL);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP &&
+           m.wparam == RA2_VK_MENU && m.lparam == 0xC0380001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN &&
+           m.wparam == (uint32_t)'H' && (m.lparam & 0x40000000u) == 0u);
+    assert((ra2_input_get_key_state(RA2_VK_MENU) & (int16_t)0x8000) == 0);
+    drain_input_queue();
+
+    /* 3) Stuck key down state: tap_command_key releases first so WM_KEYDOWN has
+     *    bit 30 == 0 (WWKeyboardClass drops auto-repeat WM_KEYDOWN). */
+    ra2_input_key_event((uint8_t)'H', true, (uint32_t)'h');
+    drain_input_queue();
+    assert((ra2_input_get_key_state((uint8_t)'H') & (int16_t)0x8000) != 0);
+    ra2_input_tap_command_key((uint8_t)'H', (uint32_t)'h');
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP && m.wparam == (uint32_t)'H');
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN &&
+           m.wparam == (uint32_t)'H' && (m.lparam & 0x40000000u) == 0u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_CHAR && m.wparam == (uint32_t)'h');
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP && m.wparam == (uint32_t)'H');
+    assert(ra2_input_queue_count() == 0u);
+
+    /* 4) Intra-frame GetKeyState snapshot synchronization:
+     *    a) Home tap queued, then F-Atk toggled ON before the game thread pops:
+     *       WM_KEYDOWN('H') must still observe VK_CONTROL == 0 via GetKeyState. */
+    ra2_input_tap_command_key((uint8_t)'H', (uint32_t)'h');
+    ra2_input_set_mode(RA2_INPUT_MODE_FORCE_ATTACK, true);
+    assert((ra2_input_get_async_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.wparam == (uint32_t)'H');
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) == 0);
+    assert((ra2_input_get_key_state((uint8_t)'H') & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_CHAR);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP && m.wparam == (uint32_t)'H');
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.wparam == RA2_VK_CONTROL);
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+    ra2_input_set_mode(RA2_INPUT_MODE_NORMAL, false);
+    drain_input_queue();
+
+    /*    b) Fast Ctrl+1 chord queued and released within a single frame:
+     *       WM_KEYDOWN('1') must still observe VK_CONTROL held via GetKeyState. */
+    ra2_input_key_event(RA2_VK_CONTROL, true, 0u);
+    ra2_input_key_event((uint8_t)'1', true, (uint32_t)'1');
+    ra2_input_key_event((uint8_t)'1', false, 0u);
+    ra2_input_key_event(RA2_VK_CONTROL, false, 0u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.wparam == RA2_VK_CONTROL);
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN &&
+           m.wparam == (uint32_t)'1' && m.lparam == 0x00020001u);
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) != 0);
+    assert((ra2_input_get_key_state((uint8_t)'1') & (int16_t)0x8000) != 0);
+    drain_input_queue();
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) == 0);
+
+    /* 5) lParam scan codes and extended flag (bit 24):
+     *    VK_HOME (0x24 = LeftSidebarUp) is extended 0x0147, distinct from 'H' (0x48 = CenterBase). */
+    ra2_input_key_event((uint8_t)'H', true, 0u);
+    ra2_input_key_event((uint8_t)'H', true, 0u); /* repeat */
+    ra2_input_key_event((uint8_t)'H', false, 0u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.lparam == 0x00230001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.lparam == 0x40230001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP   && m.lparam == 0xC0230001u);
+
+    ra2_input_key_event(RA2_VK_HOME, true, 0u);
+    ra2_input_key_event(RA2_VK_HOME, false, 0u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN &&
+           m.wparam == RA2_VK_HOME && m.lparam == 0x01470001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP &&
+           m.wparam == RA2_VK_HOME && m.lparam == 0xC1470001u);
+
+    ra2_input_key_event(RA2_VK_UP, true, 0u);
+    ra2_input_key_event(RA2_VK_UP, false, 0u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.lparam == 0x01480001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP   && m.lparam == 0xC1480001u);
+
+    ra2_input_key_event(RA2_VK_ESCAPE, true, 0x1Bu);
+    ra2_input_key_event(RA2_VK_ESCAPE, false, 0u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYDOWN && m.lparam == 0x00010001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_CHAR    && m.lparam == 0x00010001u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_KEYUP   && m.lparam == 0xC0010001u);
+
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
+/* Stage 2a/2b coordination: RA2 ToolTipManager's WM_MOUSEMOVE handler
+ * (0x00724247) unconditionally kills & resets timer 0x54544950 on every
+ * WM_MOUSEMOVE without checking whether (x, y) changed. Stationary hover,
+ * sub-pixel micro-jitter, and idle touch park must not emit duplicate
+ * WM_MOUSEMOVE messages for the same game pixel and modifier state. */
+static void test_mousemove_dedup_for_tooltip_timer(void) {
+    assert(ra2_video_init(1024, 768, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 1194.0f, 834.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+
+    ra2_win32_msg_t m;
+    float sx = 0.0f, sy = 0.0f;
+    ra2_video_game_to_screen(512, 384, &sx, &sy);
+
+    /* 1) Unlocked UIKit hover: stationary and sub-pixel jitter within the same
+     *    game pixel queue only a single WM_MOUSEMOVE. */
+    ra2_input_mouse_move(sx, sy);
+    assert(ra2_input_queue_count() == 1u);
+    ra2_input_mouse_move(sx, sy);
+    ra2_input_mouse_move(sx + 0.15f, sy - 0.15f);
+    assert(ra2_input_queue_count() == 1u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE &&
+           m.pt_x == 512 && m.pt_y == 384);
+    /* Even after the queue drains, staying on (512, 384) emits nothing. */
+    ra2_input_mouse_move(sx - 0.10f, sy + 0.10f);
+    assert(ra2_input_queue_count() == 0u);
+
+    /* Crossing into the next game pixel emits exactly one new WM_MOUSEMOVE. */
+    float sx2 = 0.0f, sy2 = 0.0f;
+    ra2_video_game_to_screen(513, 384, &sx2, &sy2);
+    ra2_input_mouse_move(sx2, sy2);
+    assert(ra2_input_queue_count() == 1u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE &&
+           m.pt_x == 513 && m.pt_y == 384);
+
+    /* 2) Pointer-locked GCMouse relative deltas: zero and sub-pixel deltas
+     *    staying within (513, 384) emit 0 duplicate WM_MOUSEMOVE messages. */
+    ra2_input_set_pointer_locked(true);
+    ra2_input_mouse_move_relative(0.0f, 0.0f);
+    assert(ra2_input_queue_count() == 0u);
+    ra2_input_mouse_move_relative(0.15f, 0.0f);
+    ra2_input_mouse_move_relative(0.15f, -0.10f);
+    assert(ra2_input_queue_count() == 0u);
+    /* Accumulating across the pixel boundary emits 1 WM_MOUSEMOVE. */
+    ra2_input_mouse_move_relative(1.0f, 0.0f);
+    assert(ra2_input_queue_count() == 1u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE &&
+           m.pt_x == 514 && m.pt_y == 384);
+    ra2_input_set_pointer_locked(false);
+
+    /* 3) Touch park queues a single park WM_MOUSEMOVE on lift and stays silent;
+     *    subsequent mouse hover at the pre-park coordinate still emits a move
+     *    because the game last received the park coordinate (935, 121). */
+    int32_t px = 0, py = 0;
+    assert(ra2_input_touch_park_default_for(1024u, 768u, &px, &py));
+    ra2_input_set_touch_park(true, px, py);
+    float tx = 0.0f, ty = 0.0f;
+    ra2_video_game_to_screen(200, 150, &tx, &ty);
+    ra2_input_touch_event(&(ra2_touch_event_t){ 91u, RA2_TOUCH_BEGAN, tx, ty, 100u });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 91u, RA2_TOUCH_ENDED, tx, ty, 140u });
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 200 && m.pt_y == 150);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 935 && m.pt_y == 121);
+    assert(ra2_input_queue_count() == 0u);
+    ra2_input_tick(1000u);
+    assert(ra2_input_queue_count() == 0u);
+
+    ra2_input_mouse_move(tx, ty);
+    assert(ra2_input_queue_count() == 1u);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 200 && m.pt_y == 150);
+    ra2_input_mouse_move(tx, ty);
+    assert(ra2_input_queue_count() == 0u);
+
+    ra2_input_set_touch_park(false, RA2_TOUCH_PARK_UNSET, RA2_TOUCH_PARK_UNSET);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -1829,6 +2035,8 @@ int main(void) {
     RUN_TEST(test_cursor_provider_registration);
     RUN_TEST(test_touch_park);
     RUN_TEST(test_touch_park_default_for);
+    RUN_TEST(test_command_key_scan_codes_and_sync_key_state);
+    RUN_TEST(test_mousemove_dedup_for_tooltip_timer);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;
