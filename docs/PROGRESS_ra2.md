@@ -18,7 +18,8 @@
 | `wip/lobby-web`、`wip/lobby-polish` | `dc4be49`、`99dc6e5` | 全英文 8 槽位局域网 Web 大厅、LAN 直连与 UDP 中继、Windows PowerShell 客户端 |
 | `wip/restructure` | `e3461c5` | 平台无关 AOT 整理到 `aot/`，平台宿主分别放入 `targets/linux/` 和 `targets/ipad/` |
 | `wip/move-lobby-files` | `f258437`、`c7f7d40` | 局域网大厅归位到 `lobby/lan_lobby.py`，Windows 客户端归位到 `game-client/ra2ol_win_client.ps1` 并修复正则与 uint32 Tunnel IP 解析；重构后 `main` 真实 lifted 库双架构 0-OOS 与 `aot-x86_64` 单人 6 场景套件全部通过 |
-| `wip/integration` | 最新合入 | HAL 触屏/鼠标双模式、触屏抬起停靠右侧栏旗子区 `(宽-89, 121)`、iPad 鼠标模式菜单宿主光标、运行时光标状态提供器与合成 `WM_NCHITTEST`/`WM_SETCURSOR`、`docker/entrypoint.sh` `absolute_redirect off`、[ipad-checklist.md](ipad-checklist.md) 与 [aot-cursor-tooltip-handoff.md](aot-cursor-tooltip-handoff.md)，以及 `run_solo.py` X11 截屏收尾修复；双架构单测、桥接回归与双架构 0-OOS 实局回归全部通过 |
+| `wip/integration` | `0649c45` | HAL 触屏/鼠标双模式、触屏抬起停靠右侧栏旗子区 `(宽-89, 121)`、iPad 鼠标模式菜单宿主光标、运行时光标状态提供器与合成 `WM_NCHITTEST`/`WM_SETCURSOR`、`docker/entrypoint.sh` `absolute_redirect off`、[ipad-checklist.md](ipad-checklist.md) 与 [aot-cursor-tooltip-handoff.md](aot-cursor-tooltip-handoff.md)，以及 `run_solo.py` X11 截屏收尾修复；双架构单测、桥接回归与双架构 0-OOS 实局回归全部通过，iOS `full` 构建通过 |
+| `wip/aot-phase2-cursor-tooltip`、`wip/hal-phase2-home-key` | 最新合入 | 烘焙镜像逐字节核实 `WWMouseClass`（`0x007b93f0`）与 `CCToolTip`（`[0x887368]`）无 `HTEsport` 冲突、`0xa8f7d8` 保持 `0`，触屏态在 `dispatch.c` 跳过 `0x007b93f0` 软件光标绘制且不改变隐藏计数；补齐主窗口 `WM_NCCREATE`/`WM_CREATE`（初始化 `CCToolTip`）、`SetTimer` 重置 `fired_epoch`、`PeekMessageA`/`GetMessageA` 合成 `WM_TIMER` 公平轮询与 `MSG.pt`，并在 HAL 与 `win32_shim` 双端对静止同像素 `WM_MOUSEMOVE` 去重，实局验证悬停提示正常渲染；修复 iPad `Home` HUD 粘滞修饰键污染（`ra2_input_tap_command_key` + 逐消息键态快照）、`.formSheet` 关闭后 `firstResponder` 恢复及外接键盘键值/扫描码映射；双架构单测、`aot-x86_64` 单人 6 场景套件与双架构 0-OOS 实局回归全部通过 |
 
 较新 HUD、触屏/鼠标双模式光标、设置页和渲染优化在 iPad 真机上的表现待按 [ipad-checklist.md](ipad-checklist.md) 验收。旧分支 `wip/aot` 已冻结，其 step2 不合入。
 
@@ -180,7 +181,8 @@ python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 | `wip/aot-present` | 47.6 s，UDP 382/382 | 282.0 s，UDP 587/587 |
 | `wip/hal-dialog-r`（`d093847`） | 47.6 s，UDP 381/381 | 314.0 s，UDP 587/587 |
 | `main`（`c7f7d40`，重构后基线，`regress.sh`） | 45.6 s，UDP 386/386 | 296.0 s，UDP 595/595 |
-| `wip/integration`（含 `f3d1e52`，`regress.sh`） | 47.6 s，UDP 390/390 | 286.0 s，UDP 585/585 |
+| `wip/integration`（`0649c45`，`regress.sh`） | 47.6 s，UDP 390/390 | 286.0 s，UDP 585/585 |
+| `wip/phase2-integration`（`42ea36b`，`regress.sh`） | 47.6 s，UDP 374/374 | 292.0 s，UDP 586/586 |
 
 ## 单人对 AI 的结论
 
@@ -205,8 +207,7 @@ python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 
 ## 其他待办
 
-- 在 `gamemd-spawn.exe` + `HTEsport.dll` 烘焙镜像上核对 `WWMouseClass`、`ToolTipManager` 与 `0xa8f7d8` 真实地址，排查合成 `WM_TIMER` 悬停提示与 iPad 真机 `H` 键 / `Home` HUD 按钮回基地问题（见 [aot-cursor-tooltip-handoff.md](aot-cursor-tooltip-handoff.md)）。
-- 在 iPad 真机上按 [ipad-checklist.md](ipad-checklist.md) 验证当前 HUD、触屏/鼠标光标、设置页、渲染优化和 8 槽位局域网大厅的多人对局。
+- 在 iPad 真机上按 [ipad-checklist.md](ipad-checklist.md) 验证当前 HUD、触屏隐藏残留光标、悬停提示、`Home` 回基地、鼠标光标、设置页、渲染优化和 8 槽位局域网大厅的多人对局。
 - 继续完成 GameSpeed 2/3/4 正式标定，保留 GameSpeed=0 的 `_fast` 变体。
 - Tailscale 接入需先获得用户批准。
 - 让长时单人回归和性能测试独占 CPU，避免与编译、lift 并行。
