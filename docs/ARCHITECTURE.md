@@ -10,7 +10,7 @@
 | HAL | `aot/hal/` | 视频、音频混音、输入和单调时钟；仅依赖 C11 + POSIX（`pthread`、`clock_gettime(CLOCK_MONOTONIC)`），不依赖 Apple/UIKit/Metal/SDL |
 | AOT 工具与数据 | `aot/tools/`、`aot/fixtures/`、`aot/third_party/` | 烘焙、lift、测试工具，测试场景预设，以及本地 SoftFloat（不入库） |
 | Linux 宿主 | `targets/linux/` | 基于 HAL 和 SDL2 的桌面及无头前端 |
-| iPadOS 宿主 | `targets/ipad/` | UIKit / Metal / CoreAudio 宿主、XcodeGen 工程、`build_xcframework.sh` 和 `pack_for_mac.sh` |
+| iPadOS 宿主 | `targets/ipad/` | UIKit / Metal / CoreAudio 宿主、HTTP/HTTPS 双协议桥接会话（`RA2BridgeSession` / `RA2BridgeCore`）、XcodeGen 工程、`build_xcframework.sh` 和 `pack_for_mac.sh` |
 | 大厅 | `lobby/lan_lobby.py`、`lobby/wine_shims/` | 8 槽位局域网 Web 大厅及 UDP 中继；原 Docker 大厅使用的 `htesport.dll` 空壳（容器配置在 `docker/`） |
 | 桌面客户端 | `game-client/ra2ol_game_cli.py`、`game-client/ra2ol_win_client.ps1` | Linux/Wine 和 Windows 客户端 |
 
@@ -137,7 +137,7 @@ Redis 队列中的 `cmd=` 行和 JSON 字段 `cmd` **都是命令行原始字节
 - 生产端：`lobby/wine_shims/htesport_shim.c` 在 `DllMain` 中读取 `GetCommandLineA()` 的原始字节（不含结尾 NUL），编码后 `RPUSH`。
 - 格式：RFC 4648 标准字母表（`A-Z a-z 0-9 + /`，`=` 补齐），单行。不用 URL-safe Base64，不转码。字节是 Wine 进程 ANSI 代码页的字节。
 - 示例：`Z2FtZW1kLXNwYXduLmV4ZSAtU1BBV04=` 解码一次得到 `gamemd-spawn.exe -SPAWN`。空字符串表示没有命令行（缺字段也按空字符串转发）。
-- iPad 消费端：`aot/runtime/ra2_bridge_client.c` 解码后写入 `ra2_launch_job_t.cmd`（最多 255 字节加 NUL），Swift 和运行时使用**已解码**的命令行。超过 255 字节或含 NUL 时，客户端在写文件前返回 -1。
+- iPad 消费端：明文 HTTP 通道（`aot/runtime/ra2_bridge_client.c`）与 HTTPS 通道（`targets/ipad/app/Sources/Bridge/RA2BridgeCore.swift`）遵循同一契约，解码后提供最多 255 字节的命令行给 Swift 与运行时；超过 255 字节或含 NUL 时，客户端在写文件前拒绝该任务且不覆盖既有对局文件。双通道在落盘 `spawn.ini` 时均会将 `[Tunnel]` 与 `[Other1..7]` 中形如 `Ip=-<digits>` 的负有符号 32 位十进制中继地址还原为点分 IPv4 `a.b.c.d`。
 - Linux 消费端：`game-client/ra2ol_game_cli.py` 不执行收到的 `cmd`，固定启动本地 `gamemd-spawn.exe -SPAWN`。
 - 兼容旧数据：C 客户端仍接受旧版大厅发送的明文 `cmd`。只有字段不是合法的规范 Base64 时才按明文保留。`lobby/lan_lobby.py` 现在也发送 Base64；`POST /api/enqueue` 接收明文 `cmd` 并负责编码。
 
@@ -167,7 +167,7 @@ Redis 队列中的 `cmd=` 行和 JSON 字段 `cmd` **都是命令行原始字节
 { "ok": true, "job_id": "20261228_153000_42", "rc": 0 }
 ```
 
-`game-client/ra2ol_game_cli.py` 请求时发送 `Accept-Encoding: gzip`，自动解压 gzip 响应。iPad 的 C 客户端请求 `identity`，收到 gzip 响应返回 -1。
+`game-client/ra2ol_game_cli.py` 请求时发送 `Accept-Encoding: gzip`，自动解压 gzip 响应。iPad 明文 HTTP 通道（C `ra2_bridge_client.c`）请求 `identity`，收到 gzip 响应返回 -1；iPad HTTPS 通道（`Foundation.URLSession`）原生支持 TLS 1.2/1.3、SNI、ALPN/HTTP2、系统 CA 信任链与 gzip 自动解压。
 
 ## 4. 可选 Redis 传输
 
@@ -228,6 +228,6 @@ HTEsport 安装包由 Inno Setup 6.3.0 制作，Debian 自带的 `innoextract` 1
 5. 启动游戏，对局结束后读取 `stats.dmp`。
 6. `POST /api/done/<job_id>`，提交 `{ "rc": ..., "stats_dmp": "..." }`。
 
-对战端不需要运行 HTEsport 大厅、安装大厅 prefix、连接 Redis（除非选 Redis 模式）或了解 nginx / noVNC。Linux 参考实现是 `game-client/ra2ol_game_cli.py`；Windows 参考实现是 `game-client/ra2ol_win_client.ps1`；iPad 实现是 `aot/runtime/ra2_bridge_client.c`。
+对战端不需要运行 HTEsport 大厅、安装大厅 prefix、连接 Redis（除非选 Redis 模式）或了解 nginx / noVNC。Linux 参考实现是 `game-client/ra2ol_game_cli.py`；Windows 参考实现是 `game-client/ra2ol_win_client.ps1`；iPad 实现为 HTTP/HTTPS 双通道桥接（明文 HTTP 走 `aot/runtime/ra2_bridge_client.c` POSIX socket，HTTPS 走 `targets/ipad/app/Sources/Bridge/RA2BridgeSession.swift` + `RA2BridgeCore.swift` 原生 `URLSession`，可直接对接 Cloudflare Tunnel `https://*.trycloudflare.com`、公网 Nginx TLS 反代或 PaaS HTTPS 容器）。
 
 游戏联机的 UDP 流量不经过 HTTP 桥接，而是按 `spawn.ini` 的 `[Tunnel]` 走，见 [PROGRESS_ra2.md](PROGRESS_ra2.md#tunnel-udp-中继)。

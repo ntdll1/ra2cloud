@@ -75,6 +75,10 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphonesimulator --show-sdk-path
 
+      - name: Run iPad HTTPS bridge unit tests
+        run: |
+          swift targets/ipad/tests/test_bridge_https.swift
+
       - name: Install XcodeGen
         env:
           XCODEGEN_VERSION: "2.49.1"

@@ -209,12 +209,13 @@ gh workflow run ios-build.yml --ref <分支> -f mode=full -f runner=macos-15-int
 - `proxy`：回退到原始下载时使用的代理。
 
 流程（full）：
-1. 计算 lift key `ra2-lifted-v2-<16 hex>`：exe/dll 的 md5、capstone 5.0.7、6 个工具脚本的 git blob 哈希。
-2. `actions/cache` 恢复 `baked` 和 lifted C 源码。`full` 还通过 `RA2_XCFRAMEWORK_CACHE_DIR` 缓存 XCFramework 的 lifted/SoftFloat 静态库（`ra2-xcf-v1-<16 hex>`）；缓存键包含 lift key、部署目标、SDK、clang、SoftFloat 提交、`cpu_state.h`、`mem.h`、`x87_fpu.h` 和 `targets/ipad/scripts/build_xcframework.sh`。`full` 只构建 `ios-arm64` 真机切片；`stub` 构建真机和模拟器切片。
-3. 缓存未命中：依次尝试 `game_cache_url`、draft release 游戏缓存（asset 964874391，可由 `vars.RA2_GAME_CACHE_ASSET_ID` 覆盖）、原始下载（`game.7z` + HTEsport 安装包 + 9 个更新包）。校验 `gamemd-spawn.exe` md5 `4ba642ae693d31be6055ab599c9efd43`。
-4. 尝试 lifted 种子（asset 965069143，可由 `vars.RA2_LIFTED_SEED_ASSET_ID` 覆盖），`SEED_KEY.txt` 一致才使用；否则依次运行 `discover_cfg.py`、`lift_c.py`、`lift_imm.py`、`lift_missing.py`。
-5. 构建，打包前用 `codesign --force --sign - --entitlements targets/ipad/app/RA2iPad.entitlements` 做 ad-hoc 签名，让 TrollStore 保留 `extended-virtual-addressing`。
-6. 上传 artifact `RA2iPad-unsigned-full` 或 `RA2iPad-unsigned-stub`，保留 14 天。full 附带 `baked-manifest.json` 和 `baked.sha256`；baked 二进制不上传。
+1. 运行纯 `Foundation` 桥接单测 `swift targets/ipad/tests/test_bridge_https.swift`（覆盖 URL 粘贴解析、`/vnc.html` 拦截、`URLProtocol` Mock 下 HTTPS `204`/`200` 长轮询、Base64 `cmd`、缺文件原子保护、旧 `stats.dmp` 清理、`spawn.ini` 负 `int32` `[Tunnel] Ip` 点分还原、`/api/done` 重试、Bearer Header 与 `stopPolling()` 即时取消）。
+2. 计算 lift key `ra2-lifted-v2-<16 hex>`：exe/dll 的 md5、capstone 5.0.7、6 个工具脚本的 git blob 哈希。
+3. `actions/cache` 恢复 `baked` 和 lifted C 源码。`full` 还通过 `RA2_XCFRAMEWORK_CACHE_DIR` 缓存 XCFramework 的 lifted/SoftFloat 静态库（`ra2-xcf-v1-<16 hex>`）；缓存键包含 lift key、部署目标、SDK、clang、SoftFloat 提交、`cpu_state.h`、`mem.h`、`x87_fpu.h` 和 `targets/ipad/scripts/build_xcframework.sh`。`full` 只构建 `ios-arm64` 真机切片；`stub` 构建真机和模拟器切片。
+4. 缓存未命中：依次尝试 `game_cache_url`、draft release 游戏缓存（asset 964874391，可由 `vars.RA2_GAME_CACHE_ASSET_ID` 覆盖）、原始下载（`game.7z` + HTEsport 安装包 + 9 个更新包）。校验 `gamemd-spawn.exe` md5 `4ba642ae693d31be6055ab599c9efd43`。
+5. 尝试 lifted 种子（asset 965069143，可由 `vars.RA2_LIFTED_SEED_ASSET_ID` 覆盖），`SEED_KEY.txt` 一致才使用；否则依次运行 `discover_cfg.py`、`lift_c.py`、`lift_imm.py`、`lift_missing.py`。
+6. 构建，打包前用 `codesign --force --sign - --entitlements targets/ipad/app/RA2iPad.entitlements` 做 ad-hoc 签名，让 TrollStore 保留 `extended-virtual-addressing`。
+7. 上传 artifact `RA2iPad-unsigned-full` 或 `RA2iPad-unsigned-stub`，保留 14 天。full 附带 `baked-manifest.json` 和 `baked.sha256`；baked 二进制不上传。
 
 job 超时 180 分钟。XcodeGen 优先使用预装版本，否则安装固定版本 `2.49.1` 的预编译包并校验 SHA-256。
 
@@ -229,7 +230,7 @@ job 超时 180 分钟。XcodeGen 优先使用预装版本，否则安装固定�
 3. **`extended-virtual-addressing`**：运行时要为 32 位 guest 保留 4 GB 虚拟地址空间。免费 Apple ID 的描述文件不支持该 entitlement，重签时通常会被剥离，开局映射 4 GB 时可能失败。建议用付费开发者账号（App ID 勾选 Extended Virtual Addressing），或 TrollStore。经 TrollStore 安装的包在真机上已能进局；其他重签方式**未验证**。
 4. 通过“文件”App → 我的 iPad → RA2 iPad → RA2，把 11 个必需文件、三个 baked 文件平铺放入 `Documents/RA2/`；`Taunts/` 可选。baked 要与构建所用版本一致。也可先用 `pack_ipad_assets.py` 生成精简资产。
 5. 回到 App 点“重新检查”。
-6. 点游戏画面左侧 HUD 的 `Bridge`：Host 只填 IP 或主机名，Port 填大厅端口（局域网大厅默认 `16080`，Docker 大厅默认 `6080`；App 初始值 `18080` 要改），Token 存 Keychain。详见 [env-setup.md](env-setup.md#7-局域网大厅与-ipad-接入)。
+6. 点游戏画面左侧 HUD 的 `Bridge`：可选 `HTTP`（局域网大厅默认 `16080`、Docker 大厅默认 `6080`、Tailscale `100.x`）或 `HTTPS`（Cloudflare Tunnel `https://*.trycloudflare.com`、公网 TLS 反代，默认 `443`），支持在 `Host` 直接粘贴完整 `https://...` 根 URL 自动识别协议与端口（切勿带 `/vnc.html` 或 `/api/` 路径），Token 存 Keychain。详见 [env-setup.md](env-setup.md#7-局域网大厅与-ipad-接入)。
 
 ## 真机现状与待验证
 

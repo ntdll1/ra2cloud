@@ -53,12 +53,18 @@ final class RA2GameViewController: UIViewController {
     override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool { !assetPanel.isHidden }
     private var pointerLockObserver: NSObjectProtocol?
 
-    init(bridgeHost: String = "127.0.0.1", bridgePort: Int32 = 18080, token: String = "") {
+    init(
+        bridgeHost: String = "127.0.0.1",
+        bridgePort: Int32 = 18080,
+        token: String = "",
+        useHTTPS: Bool = false
+    ) {
         let cfg = RA2BridgeSession.Config(
             host: bridgeHost,
             port: bridgePort,
             token: token,
-            userDir: RA2EngineController.defaultUserDirectory()
+            userDir: RA2EngineController.defaultUserDirectory(),
+            useHTTPS: useHTTPS
         )
         self.engineController = RA2EngineController(bridgeConfig: cfg)
         super.init(nibName: nil, bundle: nil)
@@ -499,7 +505,11 @@ final class RA2GameViewController: UIViewController {
         let settings = RA2BridgeSettingsViewController()
         settings.onSave = { [weak self] values in
             self?.engineController.updateBridgeConfig(
-                host: values.host, port: values.port, token: values.token)
+                host: values.host,
+                port: values.port,
+                token: values.token,
+                useHTTPS: values.useHTTPS
+            )
         }
         settings.onDismiss = { [weak self] in
             self?.restoreGameKeyFocus()

@@ -140,15 +140,16 @@ final class RA2EngineController {
         bridge.startPolling()
     }
 
-    /// Applies new bridge host/port/token. While a match or its result report is
+    /// Applies new bridge host/port/token/protocol. While a match or its result report is
     /// in flight, the config is deferred in RA2BridgeSession and polling is not
     /// restarted until reportDone finishes.
-    func updateBridgeConfig(host: String, port: Int32, token: String) {
+    func updateBridgeConfig(host: String, port: Int32, token: String, useHTTPS: Bool = false) {
         let cfg = RA2BridgeSession.Config(
             host: host,
             port: port,
             token: token,
-            userDir: RA2EngineController.defaultUserDirectory()
+            userDir: RA2EngineController.defaultUserDirectory(),
+            useHTTPS: useHTTPS
         )
         bridge.updateConfig(cfg)
         stateLock.lock()
