@@ -20,8 +20,16 @@ Implements the exact ra2cloud single-port HTTP bridge contract:
   - POST /api/ui/start                    -> generate 1P or paired 2P spawn.ini and enqueue immediately
   - POST /api/ui/config                   -> update runtime config
   - POST /api/ui/clear                    -> clear queued jobs and/or recorded results
+  - GET  /api/room/info                   -> public room summary (discovery & direct probe)
+  - POST /api/room/join                   -> interactive guest join (auto-seat, ready=false)
+  - POST /api/room/ready                  -> guest ready toggle
+  - POST /api/room/leave                  -> guest leave room and clear slot
+  - GET  /api/room/state                  -> long-poll room state snapshot (since_rev & heartbeat)
+  - POST /api/room/update                 -> host mutation of room settings and 8 slots
+  - POST /api/room/start                  -> start match from current authoritative room state
 
-Also runs a local CnCNet/RA2OL UDP tunnel relay on UDP <udp_host>:<udp_port>.
+Also runs a local CnCNet/RA2OL UDP tunnel relay on UDP <udp_host>:<udp_port>
+and a UDP LAN room discovery responder on UDP <discovery_port> (default 16081).
 """
 import argparse
 import base64
@@ -349,6 +357,8 @@ const $ = (id) => document.getElementById(id);
 let initialized = false;
 let latestClients = [];
 let relayPort = 50000;
+let lastSyncedRoomRev = 1;
+let applyingRoomSync = false;
 const manuallyEditedSlots = Array(8).fill(false);
 const slotRoles = Array(8).fill("empty");
 const DISMISSED_STORAGE_KEY = "ra2cloud.lobby.dismissedClients";
@@ -468,7 +478,8 @@ function buildRoleOptions(sel, clients, keepValue) {
     if (!c.online && prev !== "client:" + c.client_id) continue;
     const o = document.createElement("option");
     o.value = "client:" + c.client_id;
-    o.textContent = `${c.player_id} - ${c.name}${c.online ? "" : " (offline)"}`;
+    const readySuffix = c.interactive ? (c.ready ? " [Ready]" : " [Not Ready]") : "";
+    o.textContent = `${c.player_id} - ${c.name}${readySuffix}${c.online ? "" : " (offline)"}`;
     gClients.appendChild(o);
   }
   const oDef = document.createElement("option");
@@ -550,7 +561,10 @@ function initSlots(clients) {
     tr.appendChild(tdTeam);
 
     for (const control of [sSide, sColor, sPos, sTeam]) {
-      control.onchange = () => { manuallyEditedSlots[i] = true; };
+      control.onchange = () => {
+        manuallyEditedSlots[i] = true;
+        pushRoomUpdate();
+      };
     }
     tbody.appendChild(tr);
     updateRowStyle(i);
@@ -590,6 +604,7 @@ function onSlotRoleChange(i) {
   }
   updateRowStyle(i);
   if ($("fNetMode").value === "direct") renderDirectRows();
+  pushRoomUpdate();
 }
 
 function autoFillOnlinePlayers(clients) {
@@ -642,6 +657,124 @@ const MATCH_RULES = [
   ["AttackNeutralUnits", "fAttackNeutralUnits"],
   ["DisableChat", "fDisableChat"],
 ];
+
+function collectAllSlots() {
+  const out = [];
+  for (let i = 0; i < 8; i++) {
+    const roleEl = $("slotRole_" + i);
+    const role = roleEl ? roleEl.value : "empty";
+    const base = {
+      slot: i + 1,
+      side: parseInt($("slotSide_" + i).value, 10),
+      color: parseInt($("slotColor_" + i).value, 10),
+      pos: $("slotPos_" + i).value,
+      team: parseInt($("slotTeam_" + i).value, 10),
+    };
+    if (role === "empty") {
+      out.push(Object.assign(base, { kind: "empty" }));
+    } else if (role.startsWith("client:")) {
+      const cid = role.slice(7);
+      const found = latestClients.find(c => c.client_id === cid);
+      out.push(Object.assign(base, {
+        kind: "human",
+        client_id: cid,
+        name: found ? found.name : `Player${i + 1}`,
+      }));
+    } else if (role.startsWith("ai:")) {
+      out.push(Object.assign(base, {
+        kind: "ai",
+        difficulty: parseInt(role.slice(3), 10),
+        locked: Boolean(manuallyEditedSlots[i]),
+      }));
+    }
+  }
+  return out;
+}
+
+function pushRoomUpdate() {
+  if (!initialized || applyingRoomSync) return;
+  const payload = {
+    network_mode: $("fNetMode").value || "direct",
+    tunnel_ip: $("fTunnelIp").value.trim(),
+    settings: {
+      map_name: $("fMap").value,
+      unit_count: parseInt($("fUnits").value || "10", 10),
+      credits: parseInt($("fCredits").value || "10000", 10),
+      game_speed: parseInt($("fSpeed").value || "1", 10),
+      superweapons: Boolean($("fSw").checked),
+      crates: Boolean($("fCrates").checked),
+      rules: Object.fromEntries(MATCH_RULES.map(([key, id]) => [key, Boolean($(id).checked)])),
+    },
+    slots: collectAllSlots(),
+  };
+  api("/api/room/update", "POST", payload).then(res => {
+    if (res && typeof res.rev === "number") {
+      lastSyncedRoomRev = res.rev;
+    }
+  }).catch(() => {});
+}
+
+function applyRoomSnapshot(room, clients) {
+  if (!room || typeof room.rev !== "number" || room.rev === lastSyncedRoomRev) return false;
+  applyingRoomSync = true;
+  try {
+    lastSyncedRoomRev = room.rev;
+    if (room.network_mode && $("fNetMode") && ($("fNetMode").value !== room.network_mode)) {
+      $("fNetMode").value = room.network_mode;
+      const direct = room.network_mode === "direct";
+      $("directBox").style.display = direct ? "block" : "none";
+      $("tunnelBox").style.display = direct ? "none" : "block";
+    }
+    if (typeof room.tunnel_ip === "string" && room.tunnel_ip && $("fTunnelIp")) {
+      $("fTunnelIp").value = room.tunnel_ip;
+    }
+    const rs = room.settings || {};
+    if (rs.map_name && $("fMap") && Array.from($("fMap").options).some(o => o.value === rs.map_name)) {
+      $("fMap").value = rs.map_name;
+    }
+    if (typeof rs.unit_count === "number" && $("fUnits")) $("fUnits").value = String(rs.unit_count);
+    if (typeof rs.credits === "number" && $("fCredits")) $("fCredits").value = String(rs.credits);
+    if (typeof rs.game_speed === "number" && $("fSpeed")) $("fSpeed").value = String(rs.game_speed);
+    if (typeof rs.superweapons === "boolean" && $("fSw")) $("fSw").checked = rs.superweapons;
+    if (typeof rs.crates === "boolean" && $("fCrates")) $("fCrates").checked = rs.crates;
+    const rules = rs.rules || {};
+    for (const [rkey, rid] of MATCH_RULES) {
+      if (typeof rules[rkey] === "boolean" && $(rid)) $(rid).checked = rules[rkey];
+    }
+    if (Array.isArray(room.slots) && room.slots.length === 8) {
+      for (let i = 0; i < 8; i++) {
+        const sl = room.slots[i];
+        const sRole = $("slotRole_" + i);
+        if (!sl || !sRole) continue;
+        buildRoleOptions(sRole, clients, false);
+        let targetRole = "empty";
+        if (sl.kind === "human" && sl.client_id) {
+          targetRole = "client:" + sl.client_id;
+          if (!Array.from(sRole.options).some(o => o.value === targetRole)) {
+            const o = document.createElement("option");
+            o.value = targetRole;
+            o.textContent = `${sl.player_id || "P?"} - ${sl.name || sl.client_id}`;
+            sRole.appendChild(o);
+          }
+          dismissedClients.delete(String(sl.client_id));
+        } else if (sl.kind === "ai") {
+          targetRole = "ai:" + (sl.difficulty == null ? 2 : sl.difficulty);
+        }
+        sRole.value = targetRole;
+        slotRoles[i] = targetRole;
+        if (sl.side != null) $("slotSide_" + i).value = String(sl.side);
+        if (sl.color != null) $("slotColor_" + i).value = String(sl.color);
+        if (sl.pos != null) $("slotPos_" + i).value = String(sl.pos);
+        if (sl.team != null) $("slotTeam_" + i).value = String(sl.team);
+        updateRowStyle(i);
+      }
+      if ($("fNetMode").value === "direct") renderDirectRows();
+    }
+    return true;
+  } finally {
+    applyingRoomSync = false;
+  }
+}
 
 function collectSlots() {
   const out = [];
@@ -710,17 +843,25 @@ function renderState(st) {
       : "No bundled preset directory found; enter one manually";
     $("cfgUdpHost").value = st.config.udp_host || "";
     $("cfgUdpPort").value = String(st.config.udp_port || 0);
+    for (const id of ["fMap", "fUnits", "fCredits", "fSpeed", "fSw", "fCrates", "fTunnelIp"]) {
+      if ($(id)) $(id).onchange = () => pushRoomUpdate();
+    }
+    for (const [, id] of MATCH_RULES) {
+      if ($(id)) $(id).onchange = () => pushRoomUpdate();
+    }
     initialized = true;
   } else {
     for (let i = 0; i < 8; i++) {
       buildRoleOptions($("slotRole_" + i), latestClients, true);
     }
   }
-  autoFillOnlinePlayers(latestClients);
-
   const maps = st.maps || [];
   const mapItems = maps.length ? maps.map(m => [m.path || m.name || m, displayMapLabel(m.label || m.name || m)]) : [["", "mp.dat (default)"]];
   fillSelect($("fMap"), mapItems, true);
+
+  if (!applyRoomSnapshot(st.room, latestClients)) {
+    autoFillOnlinePlayers(latestClients);
+  }
 
   const ct = $("clientTable");
   if (!latestClients.length) {
@@ -729,7 +870,10 @@ function renderState(st) {
     ct.innerHTML = "";
     for (const c of latestClients) {
       const tr = document.createElement("tr");
-      const kinds = { ipad: "iPad", windows: "Windows", client: "Client" };
+      const kinds = { ipad: "iPad", windows: "Windows", linux: "Linux", client: "Client" };
+      const onlineText = c.online
+        ? (c.interactive ? (c.ready ? "Online (Ready)" : "Online (Not Ready)") : "Online")
+        : ("Offline for " + c.last_seen_ago + " s");
       tr.innerHTML =
         '<td class="mono">' + esc(c.player_id) + '</td>' +
         '<td>' + esc(c.name) + '</td>' +
@@ -737,7 +881,7 @@ function renderState(st) {
         '<td>' + esc(Object.prototype.hasOwnProperty.call(kinds, c.kind) ? kinds[c.kind] : (c.kind || "Client")) + '</td>' +
         '<td class="mono">' + esc(c.ip) + '</td>' +
         '<td class="' + (c.online ? 'tag-on' : 'tag-off') + '">' +
-        esc(c.online ? "Online" : ("Offline for " + c.last_seen_ago + " s")) + '</td>';
+        esc(onlineText) + '</td>';
       ct.appendChild(tr);
     }
   }
@@ -774,6 +918,7 @@ function onNetModeChange() {
   $("directBox").style.display = direct ? "block" : "none";
   $("tunnelBox").style.display = direct ? "none" : "block";
   if (direct) renderDirectRows();
+  pushRoomUpdate();
 }
 
 function renderDirectRows() {
@@ -869,7 +1014,10 @@ function renderRelay(st) {
 
 function onTunnelIpSelect() {
   const v = $("fTunnelIpSelect").value.trim();
-  if (v) $("fTunnelIp").value = v;
+  if (v) {
+    $("fTunnelIp").value = v;
+    pushRoomUpdate();
+  }
 }
 
 async function startMatch() {
@@ -1561,6 +1709,82 @@ class TunnelManager:
                 self.relay = None
 
 
+class UDPDiscoveryResponder(threading.Thread):
+    """UDP LAN discovery responder on port 16081 (RA2BRIDGE_DISCOVER_V1 -> RA2BRIDGE_ROOM_V1)."""
+
+    def __init__(self, state, host: str = "0.0.0.0", port: int = 16081):
+        super().__init__(daemon=True)
+        self.state = state
+        self.host = host
+        self.requested_port = port
+        self.port = 0
+        self.sock = None
+        self.running = False
+        self.queries_received = 0
+        self.replies_sent = 0
+        if port <= 0:
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        except OSError:
+            pass
+        try:
+            sock.bind((host, port))
+        except OSError as e:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            print(f"[discovery] WARNING: UDP discovery port {host}:{port} unavailable ({e}); "
+                  "discovery responder disabled.", flush=True)
+            return
+        self.sock = sock
+        self.port = sock.getsockname()[1]
+        self.running = True
+        self.start()
+
+    def run(self):
+        self.sock.settimeout(0.5)
+        while self.running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not data or len(data) > 2048:
+                continue
+            try:
+                msg = json.loads(data.decode("utf-8"))
+            except Exception:
+                continue
+            if not isinstance(msg, dict) or msg.get("magic") != "RA2BRIDGE_DISCOVER_V1":
+                continue
+            self.queries_received += 1
+            try:
+                reply = self.state.room_info_summary(include_ok=False)
+                payload = json.dumps(reply, separators=(",", ":")).encode("utf-8")
+                if len(payload) > 1400:
+                    reply["room_name"] = str(reply.get("room_name") or "Room")[:48]
+                    reply["host_name"] = str(reply.get("host_name") or "Host")[:32]
+                    reply["map_name"] = str(reply.get("map_name") or "mp.dat")[:48]
+                    payload = json.dumps(reply, separators=(",", ":")).encode("utf-8")
+                self.sock.sendto(payload, addr)
+                self.replies_sent += 1
+            except OSError:
+                pass
+
+    def stop(self):
+        self.running = False
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+
 def _find_ci(directory: str, names):
     if not directory or not os.path.isdir(directory):
         return None
@@ -1902,16 +2126,45 @@ def build_room_spawn_inis(spec: dict):
     return entries, seed, game_id, n_humans, n_ais
 
 
+DEFAULT_SLOT_SPECS = (
+    {"slot": 1, "kind": "empty", "side": 1, "color": 1, "pos": "", "team": 0},
+    {"slot": 2, "kind": "empty", "side": 8, "color": 2, "pos": "", "team": 0},
+    {"slot": 3, "kind": "empty", "side": 2, "color": 0, "pos": "", "team": 0},
+    {"slot": 4, "kind": "empty", "side": 3, "color": 3, "pos": "", "team": 0},
+    {"slot": 5, "kind": "empty", "side": 4, "color": 4, "pos": "", "team": 0},
+    {"slot": 6, "kind": "empty", "side": 5, "color": 5, "pos": "", "team": 0},
+    {"slot": 7, "kind": "empty", "side": 6, "color": 6, "pos": "", "team": 0},
+    {"slot": 8, "kind": "ai", "difficulty": 2, "side": 7, "color": 7, "pos": "", "team": 0, "ai_locked": False},
+)
+
+
+def _normalize_client_platform(raw_platform: str, cid: str, ua: str = "", bink: str = ""):
+    plat = (raw_platform or "").strip().lower()
+    ua_low = (ua or "").lower()
+    bink_low = (bink or "").strip().lower()
+    cid_low = (cid or "").strip().lower()
+    if plat in ("win", "windows") or "powershell" in ua_low or bink_low in ("1", "true", "yes") or (
+        not plat and cid_low.startswith("win")
+    ):
+        return "win", "windows", "uint32"
+    if plat in ("ipad", "ios") or (not plat and cid_low.startswith("ipad")):
+        return "ipad", "ipad", "dotted"
+    if plat == "linux":
+        return "linux", "linux", "dotted"
+    return "client", "client", "dotted"
+
+
 class FixtureError(Exception):
     pass
 
 
 class LobbyState:
-    """Job queues and live runtime configuration."""
+    """Job queues, authoritative 8-slot room state, and live runtime configuration."""
 
     def __init__(self, token: str, fixture_dir: str, auto_enqueue: bool,
                  game_dir: str = "", map_name: str = "", spawn_ini: str = "",
-                 http_host: str = "127.0.0.1", http_port: int = 16080):
+                 http_host: str = "127.0.0.1", http_port: int = 16080,
+                 room_name: str = "RA2 LAN Room", host_name: str = "LAN Host"):
         self.token = token
         self.spawn_ini = spawn_ini
         self.fixture_dir = fixture_dir or FIXTURE_DIR
@@ -1928,6 +2181,28 @@ class LobbyState:
         self.clients = {}
         self._next_player_num = 1
         self.lock = threading.Lock()
+        self.room_cond = threading.Condition(self.lock)
+        self.room_id = f"room-{uuid.uuid4().hex[:8]}"
+        self.room_name = room_name or "RA2 LAN Room"
+        self.host_name = host_name or "LAN Host"
+        self.host_client_id = "lan-host"
+        self.room_rev = 1
+        self.room_status = "waiting"
+        self.room_network_mode = "direct"
+        self.room_tunnel_ip = ""
+        self.room_slots = [dict(s) for s in DEFAULT_SLOT_SPECS]
+        self.room_settings = {
+            "map_name": map_name or "",
+            "unit_count": 10,
+            "credits": 10000,
+            "game_speed": 1,
+            "superweapons": True,
+            "crates": True,
+            "rules": {k: default for k, (default, _, _) in ROOM_BOOLEAN_SETTINGS.items()},
+        }
+        self.dismissed_clients = set()
+        self.active_match_jobs = set()
+        self.match_settled = True
         if auto_enqueue:
             try:
                 self.enqueue_fixture_job()
@@ -1959,7 +2234,13 @@ class LobbyState:
             if os.path.isfile(map_name):
                 path = map_name
             else:
-                path = _find_ci(game_dir, [map_name])
+                path = (_find_ci(game_dir, [map_name])
+                        or _find_ci(fixture_dir, [map_name]))
+                if not path:
+                    for off_dir in OFFICIAL_MAP_DIRS:
+                        path = _find_ci(off_dir, [map_name])
+                        if path:
+                            break
             if not path:
                 raise FixtureError(f"map {map_name!r} not found (game dir {game_dir!r})")
         if not path:
@@ -2033,21 +2314,45 @@ class LobbyState:
             self.cond.notify_all()
         return payload["job_id"]
 
+    def _seat_client_locked(self, cid: str):
+        for sl in self.room_slots:
+            if sl.get("kind") == "human" and sl.get("client_id") == cid:
+                return sl, False
+        target = None
+        for sl in self.room_slots:
+            if sl.get("kind") == "empty":
+                target = sl
+                break
+        if target is None:
+            for sl in reversed(self.room_slots):
+                if sl.get("kind") == "ai" and not sl.get("ai_locked", False):
+                    target = sl
+                    break
+        if target is None:
+            return None, False
+        target.pop("difficulty", None)
+        target.pop("ai_locked", None)
+        target["kind"] = "human"
+        target["client_id"] = cid
+        return target, True
+
     def register_poll_start(self, raw_target: str, raw_name: str, client_ip: str,
-                            tunnel_ip_format: str = ""):
+                            tunnel_ip_format: str = "", raw_platform: str = "",
+                            ua: str = "", bink: str = ""):
         now = time.time()
-        with self.lock:
+        with self.room_cond:
             if raw_target:
                 cid = raw_target
                 is_default = False
-                kind = "windows" if cid.lower().startswith("win") else "client"
                 default_name = raw_name or cid
             else:
                 cid = f"ipad@{client_ip}"
                 is_default = True
-                kind = "ipad"
                 default_name = raw_name or f"iPad ({client_ip})"
+            platform, kind, inferred_fmt = _normalize_client_platform(raw_platform, cid, ua=ua, bink=bink)
+            fmt = tunnel_ip_format or inferred_fmt
             rec = self.clients.get(cid)
+            changed = False
             if rec is None:
                 pid = f"P{self._next_player_num}"
                 self._next_player_num += 1
@@ -2057,21 +2362,40 @@ class LobbyState:
                     "name": default_name,
                     "ip": client_ip,
                     "kind": kind,
+                    "platform": platform,
                     "is_default_queue": is_default,
                     "active_polls": 0,
                     "last_seen": now,
+                    "interactive": False,
+                    "auto_ready": True,
+                    "ready": True,
+                    "tunnel_ip_format": fmt,
                 }
                 self.clients[cid] = rec
+                changed = True
             else:
-                if raw_name:
+                if raw_name and rec["name"] != raw_name:
                     rec["name"] = raw_name
+                    changed = True
                 rec["ip"] = client_ip
                 rec["last_seen"] = now
+                if raw_platform or tunnel_ip_format:
+                    rec["platform"] = platform
+                    rec["kind"] = kind
+                    rec["tunnel_ip_format"] = fmt
+                elif "tunnel_ip_format" not in rec:
+                    rec["tunnel_ip_format"] = fmt
+                if not rec.get("interactive", False):
+                    rec["auto_ready"] = True
+                    rec["ready"] = True
             rec["active_polls"] += 1
-            if tunnel_ip_format:
-                rec["tunnel_ip_format"] = tunnel_ip_format
-            elif "tunnel_ip_format" not in rec:
-                rec["tunnel_ip_format"] = "uint32" if kind == "windows" else "dotted"
+            if not rec.get("interactive", False) and cid not in self.dismissed_clients:
+                _, seated_now = self._seat_client_locked(cid)
+                if seated_now:
+                    changed = True
+            if changed:
+                self.room_rev += 1
+                self.room_cond.notify_all()
             return cid
 
     def register_poll_end(self, client_id: str):
@@ -2081,6 +2405,436 @@ class LobbyState:
             if rec is not None:
                 rec["active_polls"] = max(0, rec["active_polls"] - 1)
                 rec["last_seen"] = now
+
+    def has_pending_launch(self, client_id: str) -> bool:
+        if not client_id:
+            return False
+        with self.cond:
+            if client_id == "__default__":
+                return not self.jobs.empty()
+            return bool(self.targeted.get(client_id))
+
+    def room_info_summary(self, include_ok: bool = False) -> dict:
+        with self.lock:
+            human_count = sum(1 for sl in self.room_slots if sl.get("kind") == "human")
+            ai_count = sum(1 for sl in self.room_slots if sl.get("kind") == "ai")
+            raw_map = self.room_settings.get("map_name") or self.map_name or "mp.dat"
+            short_map = os.path.basename(raw_map) or "mp.dat"
+            summary = {
+                "magic": "RA2BRIDGE_ROOM_V1",
+                "protocol_version": 1,
+                "adapter": "bridge",
+                "room_id": self.room_id,
+                "room_name": self.room_name,
+                "host_name": self.host_name,
+                "http_port": int(self.http_port),
+                "use_https": False,
+                "requires_token": bool(self.token),
+                "map_name": short_map,
+                "human_count": human_count,
+                "ai_count": ai_count,
+                "max_slots": 8,
+                "status": self.room_status,
+                "rev": int(self.room_rev),
+            }
+        if include_ok:
+            return {"ok": True, **summary}
+        return summary
+
+    def room_snapshot(self, client_id: str = "", host_header: str = "", udp_port: int = 50000) -> dict:
+        now = time.time()
+        lan_ip = detect_lan_ip(host_header=host_header)
+        with self.lock:
+            fdir = self.fixture_dir
+            gdir = self.game_dir
+        discovered = _discover_maps(fdir, gdir)
+        if discovered:
+            maps_out = [{"id": m["path"], "label": m["label"], "path": m["path"]} for m in discovered]
+        else:
+            maps_out = [{"id": "mp.dat", "label": "mp.dat", "path": "mp.dat"}]
+        pending = self.has_pending_launch(client_id) if client_id else False
+        with self.lock:
+            eff_map = self.room_settings.get("map_name") or self.map_name or maps_out[0]["id"]
+            settings_out = {
+                "map_name": eff_map,
+                "unit_count": int(self.room_settings.get("unit_count", 10)),
+                "credits": int(self.room_settings.get("credits", 10000)),
+                "game_speed": int(self.room_settings.get("game_speed", 1)),
+                "superweapons": bool(self.room_settings.get("superweapons", True)),
+                "crates": bool(self.room_settings.get("crates", True)),
+                "rules": dict(self.room_settings.get("rules") or {}),
+            }
+            slots_out = []
+            for idx, sl in enumerate(self.room_slots):
+                s_num = idx + 1
+                kind = sl.get("kind") or "empty"
+                base = {
+                    "side": int(sl.get("side", DEFAULT_SLOT_SPECS[idx]["side"])),
+                    "color": int(sl.get("color", DEFAULT_SLOT_SPECS[idx]["color"])),
+                    "pos": str(sl.get("pos", "")),
+                    "team": int(sl.get("team", 0)),
+                }
+                if kind == "human":
+                    cid = str(sl.get("client_id") or "__default__")
+                    rec = self.clients.get(cid)
+                    is_host = (cid == self.host_client_id)
+                    if rec is not None:
+                        online = rec["active_polls"] > 0 or (now - rec["last_seen"]) < CLIENT_ONLINE_TTL
+                        ready = True if is_host else bool(rec.get("ready", not rec.get("interactive", False)))
+                        name = rec["name"]
+                        pid = rec["player_id"]
+                        plat = rec.get("platform") or ("win" if rec.get("kind") == "windows" else rec.get("kind") or "client")
+                    else:
+                        online = False
+                        ready = True if is_host else True
+                        name = str(sl.get("name") or f"Player{s_num}")
+                        pid = f"P{s_num}"
+                        plat = "win" if cid.lower().startswith("win") else "client"
+                    slots_out.append({
+                        "slot": s_num,
+                        "kind": "human",
+                        "client_id": cid,
+                        "player_id": pid,
+                        "name": name,
+                        "platform": plat,
+                        "is_host": is_host,
+                        "ready": ready,
+                        "online": online,
+                        **base,
+                    })
+                elif kind == "ai":
+                    slots_out.append({
+                        "slot": s_num,
+                        "kind": "ai",
+                        "difficulty": max(0, min(2, int(sl.get("difficulty", 2)))),
+                        **base,
+                    })
+                else:
+                    slots_out.append({
+                        "slot": s_num,
+                        "kind": "empty",
+                        **base,
+                    })
+            return {
+                "ok": True,
+                "protocol_version": 1,
+                "rev": int(self.room_rev),
+                "room_id": self.room_id,
+                "room_name": self.room_name,
+                "host_name": self.host_name,
+                "host_client_id": self.host_client_id,
+                "status": self.room_status,
+                "network_mode": self.room_network_mode,
+                "detected_lan_ip": lan_ip,
+                "tunnel_ip": self.room_tunnel_ip or lan_ip,
+                "http_port": int(self.http_port),
+                "udp_port": int(udp_port),
+                "maps": maps_out,
+                "settings": settings_out,
+                "slots": slots_out,
+                "pending_launch_for_client": bool(pending),
+            }
+
+    def room_join(self, client_id: str, name: str, raw_platform: str, client_ip: str):
+        cid = (client_id or "").strip()
+        if not cid or cid == "__default__":
+            raise ValueError("client_id is required")
+        platform, kind, fmt = _normalize_client_platform(raw_platform or "ipad", cid)
+        now = time.time()
+        with self.room_cond:
+            is_seated = any(sl.get("kind") == "human" and sl.get("client_id") == cid for sl in self.room_slots)
+            if not is_seated:
+                has_empty = any(sl.get("kind") == "empty" for sl in self.room_slots)
+                has_unlocked_ai = any(sl.get("kind") == "ai" and not sl.get("ai_locked", False)
+                                      for sl in self.room_slots)
+                if not has_empty and not has_unlocked_ai:
+                    return False
+            self.dismissed_clients.discard(cid)
+            rec = self.clients.get(cid)
+            is_host = (cid == self.host_client_id)
+            if rec is None:
+                pid = f"P{self._next_player_num}"
+                self._next_player_num += 1
+                rec = {
+                    "client_id": cid,
+                    "player_id": pid,
+                    "name": (name or "").strip() or cid,
+                    "ip": client_ip,
+                    "kind": kind,
+                    "platform": platform,
+                    "is_default_queue": False,
+                    "active_polls": 0,
+                    "last_seen": now,
+                    "interactive": True,
+                    "auto_ready": False,
+                    "ready": True if is_host else False,
+                    "tunnel_ip_format": fmt,
+                }
+                self.clients[cid] = rec
+            else:
+                if (name or "").strip():
+                    rec["name"] = name.strip()
+                rec["ip"] = client_ip
+                rec["last_seen"] = now
+                rec["kind"] = kind
+                rec["platform"] = platform
+                rec["tunnel_ip_format"] = fmt
+                if not rec.get("interactive", False) or not is_seated:
+                    rec["interactive"] = True
+                    rec["auto_ready"] = False
+                    rec["ready"] = True if is_host else False
+            sl, _ = self._seat_client_locked(cid)
+            if sl is None:
+                return False
+            self.room_rev += 1
+            self.room_cond.notify_all()
+            return True
+
+    def room_set_ready(self, client_id: str, ready: bool):
+        cid = (client_id or "").strip()
+        if not cid:
+            raise ValueError("client_id is required")
+        with self.room_cond:
+            rec = self.clients.get(cid)
+            is_seated = any(sl.get("kind") == "human" and sl.get("client_id") == cid for sl in self.room_slots)
+            if rec is None and not is_seated:
+                return False
+            if rec is not None:
+                rec["last_seen"] = time.time()
+                rec["ready"] = True if cid == self.host_client_id else bool(ready)
+            self.room_rev += 1
+            self.room_cond.notify_all()
+            return True
+
+    def room_leave(self, client_id: str):
+        cid = (client_id or "").strip()
+        if not cid:
+            raise ValueError("client_id is required")
+        with self.cond:
+            self.targeted.pop(cid, None)
+        with self.room_cond:
+            for idx, sl in enumerate(self.room_slots):
+                if sl.get("kind") == "human" and sl.get("client_id") == cid:
+                    def_sl = DEFAULT_SLOT_SPECS[idx]
+                    self.room_slots[idx] = {
+                        "slot": idx + 1,
+                        "kind": "empty",
+                        "side": def_sl["side"],
+                        "color": def_sl["color"],
+                        "pos": "",
+                        "team": 0,
+                    }
+            self.clients.pop(cid, None)
+            self.dismissed_clients.discard(cid)
+            self.room_rev += 1
+            self.room_cond.notify_all()
+
+    def room_wait_state(self, client_id: str, since_rev, timeout: float, client_ip: str,
+                        host_header: str = "", udp_port: int = 50000) -> dict:
+        cid = (client_id or "").strip()
+        wait_sec = min(max(float(timeout or 0.0), 0.0), 15.0)
+        deadline = time.time() + wait_sec
+        with self.room_cond:
+            if cid and cid in self.clients:
+                self.clients[cid]["last_seen"] = time.time()
+                if client_ip:
+                    self.clients[cid]["ip"] = client_ip
+            if since_rev is not None and wait_sec > 0.0:
+                while self.room_rev == since_rev:
+                    rem = deadline - time.time()
+                    if rem <= 0:
+                        break
+                    self.room_cond.wait(rem)
+                if cid and cid in self.clients:
+                    self.clients[cid]["last_seen"] = time.time()
+        return self.room_snapshot(client_id=cid, host_header=host_header, udp_port=udp_port)
+
+    def room_update(self, spec: dict, replace_unlisted_slots: bool = False):
+        if not isinstance(spec, dict):
+            raise ValueError("update body must be a JSON object")
+        with self.room_cond:
+            if "room_name" in spec:
+                rn = str(spec.get("room_name") or "").strip()
+                if rn:
+                    self.room_name = rn[:64]
+            if "host_name" in spec:
+                hn = str(spec.get("host_name") or "").strip()
+                if hn:
+                    self.host_name = hn[:32]
+            if "host_client_id" in spec:
+                hcid = str(spec.get("host_client_id") or "").strip()
+                if hcid:
+                    self.host_client_id = hcid
+            if "network_mode" in spec:
+                nm = str(spec.get("network_mode") or "").strip().lower()
+                if nm not in ("tunnel", "direct"):
+                    raise ValueError("network_mode must be tunnel or direct")
+                self.room_network_mode = nm
+            if "tunnel_ip" in spec:
+                self.room_tunnel_ip = str(spec.get("tunnel_ip") or "").strip()
+
+            s_in = spec.get("settings")
+            if s_in is not None and not isinstance(s_in, dict):
+                raise ValueError("settings must be an object")
+            merged_settings = dict(self.room_settings)
+            merged_rules = dict(merged_settings.get("rules") or {})
+
+            for src in (spec, s_in or {}):
+                if "map_name" in src:
+                    merged_settings["map_name"] = str(src.get("map_name") or "").strip()
+                if "unit_count" in src:
+                    merged_settings["unit_count"] = max(0, min(10, int(src["unit_count"])))
+                if "credits" in src:
+                    merged_settings["credits"] = max(0, min(100000, int(src["credits"])))
+                if "game_speed" in src:
+                    merged_settings["game_speed"] = max(0, min(6, int(src["game_speed"])))
+                if "superweapons" in src:
+                    if not isinstance(src["superweapons"], bool):
+                        raise ValueError("superweapons must be a boolean")
+                    merged_settings["superweapons"] = src["superweapons"]
+                if "crates" in src:
+                    if not isinstance(src["crates"], bool):
+                        raise ValueError("crates must be a boolean")
+                    merged_settings["crates"] = src["crates"]
+
+            rules_patch = {}
+            if isinstance(s_in, dict):
+                if "rules" in s_in:
+                    if not isinstance(s_in["rules"], dict):
+                        raise ValueError("settings.rules must be an object")
+                    rules_patch.update(s_in["rules"])
+                else:
+                    known_meta = {"map_name", "unit_count", "credits", "game_speed", "superweapons", "crates", "rules"}
+                    for k, v in s_in.items():
+                        if k not in known_meta:
+                            rules_patch[k] = v
+            if "rules" in spec:
+                if not isinstance(spec["rules"], dict):
+                    raise ValueError("rules must be an object")
+                rules_patch.update(spec["rules"])
+            if rules_patch:
+                unknown = set(rules_patch) - set(ROOM_BOOLEAN_SETTINGS)
+                if unknown:
+                    raise ValueError("Unknown game settings: " + ", ".join(sorted(str(k) for k in unknown)))
+                for k, v in rules_patch.items():
+                    if not isinstance(v, bool):
+                        raise ValueError(f"settings.{k} must be a boolean")
+                    merged_rules[k] = v
+            merged_settings["rules"] = merged_rules
+
+            if "slots" in spec:
+                raw_slots = spec["slots"]
+                if not isinstance(raw_slots, list) or len(raw_slots) > 8:
+                    raise ValueError("slots must be a list of at most 8 entries")
+                prev_humans = {
+                    sl.get("client_id") for sl in self.room_slots
+                    if sl.get("kind") == "human" and sl.get("client_id")
+                }
+                if replace_unlisted_slots:
+                    next_slots = [
+                        {"slot": idx + 1, "kind": "empty", "side": DEFAULT_SLOT_SPECS[idx]["side"],
+                         "color": DEFAULT_SLOT_SPECS[idx]["color"], "pos": "", "team": 0}
+                        for idx in range(8)
+                    ]
+                else:
+                    next_slots = [dict(sl) for sl in self.room_slots]
+                for idx, item in enumerate(raw_slots):
+                    if not isinstance(item, dict):
+                        raise ValueError("each slot must be an object")
+                    s_num = int(item.get("slot", idx + 1))
+                    if s_num < 1 or s_num > 8:
+                        raise ValueError("slot number must be between 1 and 8")
+                    cur = next_slots[s_num - 1]
+                    def_sl = DEFAULT_SLOT_SPECS[s_num - 1]
+                    kind = str(item.get("kind", cur.get("kind", "empty")) or "empty").strip().lower()
+                    if kind not in ("human", "ai", "empty"):
+                        raise ValueError(f"invalid slot kind: {kind}")
+                    pos_raw = item.get("pos", cur.get("pos", ""))
+                    pos_val = "" if pos_raw in (None, "", -1, "random") else str(max(0, min(7, int(pos_raw))))
+                    side_val = max(0, min(10, int(item.get("side", cur.get("side", def_sl["side"])))))
+                    color_val = max(0, min(7, int(item.get("color", cur.get("color", def_sl["color"])))))
+                    team_val = max(0, min(4, int(item.get("team", cur.get("team", 0)) or 0)))
+                    new_sl = {
+                        "slot": s_num,
+                        "kind": kind,
+                        "side": side_val,
+                        "color": color_val,
+                        "pos": pos_val,
+                        "team": team_val,
+                    }
+                    if kind == "human":
+                        cid = str(item.get("client_id", cur.get("client_id", "__default__")) or "__default__").strip()
+                        new_sl["client_id"] = cid
+                        nm = str(item.get("name") or "").strip()
+                        if nm:
+                            new_sl["name"] = nm
+                            if cid in self.clients:
+                                self.clients[cid]["name"] = nm
+                        self.dismissed_clients.discard(cid)
+                    elif kind == "ai":
+                        diff_val = max(0, min(2, int(item.get("difficulty", cur.get("difficulty", 2)))))
+                        new_sl["difficulty"] = diff_val
+                        is_unedited_slot8 = (
+                            s_num == 8 and diff_val == 2 and side_val == 7 and color_val == 7
+                            and pos_val == "" and team_val == 0 and not item.get("locked", False)
+                            and not cur.get("ai_locked", False)
+                        )
+                        new_sl["ai_locked"] = not is_unedited_slot8
+                    next_slots[s_num - 1] = new_sl
+
+                seen_cids = set()
+                for sl in next_slots:
+                    if sl.get("kind") == "human":
+                        cid = sl.get("client_id") or "__default__"
+                        if cid != "__default__":
+                            if cid in seen_cids:
+                                raise ValueError(f"Client {cid} cannot occupy multiple slots")
+                            seen_cids.add(cid)
+                for old_cid in prev_humans - seen_cids:
+                    if old_cid and old_cid != "__default__":
+                        self.dismissed_clients.add(old_cid)
+                self.room_slots = next_slots
+
+            self.room_settings = merged_settings
+            self.room_rev += 1
+            self.room_cond.notify_all()
+
+    def check_unready_interactive_guests(self, slots) -> list:
+        unready = []
+        with self.lock:
+            for sl in slots or []:
+                if not isinstance(sl, dict) or str(sl.get("kind") or "").strip().lower() != "human":
+                    continue
+                cid = str(sl.get("client_id") or "").strip()
+                if not cid or cid == "__default__" or cid == self.host_client_id:
+                    continue
+                rec = self.clients.get(cid)
+                if rec is not None and rec.get("interactive", False) and not rec.get("ready", False):
+                    unready.append({"client_id": cid, "name": rec.get("name") or cid})
+        return unready
+
+    def mark_match_started(self, job_ids):
+        with self.room_cond:
+            self.room_status = "in_game"
+            self.active_match_jobs = set(job_ids or ())
+            self.match_settled = False
+            self.room_rev += 1
+            self.room_cond.notify_all()
+
+    def on_job_done(self, job_id: str):
+        with self.room_cond:
+            should_reset = (
+                (self.room_status == "in_game" and not self.match_settled)
+                and (not self.active_match_jobs or job_id in self.active_match_jobs)
+            )
+            if should_reset:
+                self.match_settled = True
+                self.room_status = "waiting"
+                for cid, rec in self.clients.items():
+                    if rec.get("interactive", False) and cid != self.host_client_id:
+                        rec["ready"] = False
+                self.room_rev += 1
+                self.room_cond.notify_all()
 
     def resolve_direct_ips(self, slots, overrides):
         """Fill each human slot's lan_ip for direct mode: explicit slot lan_ip, then
@@ -2155,7 +2909,11 @@ class LobbyState:
                     "name": rec["name"],
                     "ip": rec["ip"],
                     "kind": rec["kind"],
+                    "platform": rec.get("platform") or ("win" if rec["kind"] == "windows" else rec["kind"]),
                     "is_default_queue": rec["is_default_queue"],
+                    "interactive": bool(rec.get("interactive", False)),
+                    "auto_ready": bool(rec.get("auto_ready", not rec.get("interactive", False))),
+                    "ready": bool(rec.get("ready", True)),
                     "online": online,
                     "active_polls": rec["active_polls"],
                     "last_seen_ago": round(max(0.0, now - rec["last_seen"]), 1),
@@ -2165,25 +2923,34 @@ class LobbyState:
 
     def claim(self, raw_target: str, timeout: float, auto_client_id: str = ""):
         deadline = time.time() + timeout
+        claimed = None
         with self.cond:
             while True:
                 if raw_target:
                     q = self.targeted.get(raw_target)
                     if q:
-                        return q.pop(0)
+                        claimed = q.pop(0)
+                        break
                 else:
                     if auto_client_id:
                         q = self.targeted.get(auto_client_id)
                         if q:
-                            return q.pop(0)
+                            claimed = q.pop(0)
+                            break
                     try:
-                        return self.jobs.get_nowait()
+                        claimed = self.jobs.get_nowait()
+                        break
                     except queue.Empty:
                         pass
                 remaining = deadline - time.time()
                 if remaining <= 0:
-                    return None
+                    break
                 self.cond.wait(remaining)
+        if claimed is not None and hasattr(self, "room_cond"):
+            with self.room_cond:
+                self.room_rev += 1
+                self.room_cond.notify_all()
+        return claimed
 
     def clear_queues(self):
         with self.cond:
@@ -2193,6 +2960,12 @@ class LobbyState:
                 except queue.Empty:
                     break
             self.targeted.clear()
+        if hasattr(self, "room_cond"):
+            with self.room_cond:
+                if self.room_status == "in_game":
+                    self.room_status = "waiting"
+                self.room_rev += 1
+                self.room_cond.notify_all()
 
     def clear_results(self):
         with self.lock:
@@ -2312,6 +3085,87 @@ def make_handler(state: LobbyState, tunnel):
                 "udp_packets_queued_initially": ts["udp_packets_queued_initially"],
             }
 
+        def _start_room_match(self, spec: dict):
+            map_override = str(spec.get("map_name") or "").strip()
+            cmd = str(spec.get("cmd") or "").strip() or None
+            network_mode = str(spec.get("network_mode") or "direct").strip().lower()
+            spec = dict(spec)
+            if not spec.get("force"):
+                unready = state.check_unready_interactive_guests(spec.get("slots"))
+                if unready:
+                    names = ", ".join(u["name"] for u in unready)
+                    self._send_json(409, {
+                        "ok": False,
+                        "error": "players_not_ready",
+                        "not_ready": unready,
+                        "detail": f"Waiting for players to be ready: {names}",
+                    })
+                    return
+            raw_spec_for_room = dict(spec)
+            if network_mode == "direct":
+                spec["slots"] = state.resolve_direct_ips(spec.get("slots"), spec.get("direct_ips"))
+            else:
+                spec["slots"] = state.annotate_tunnel_formats(spec.get("slots"))
+            try:
+                entries, seed, game_id, n_humans, n_ais = build_room_spawn_inis(spec)
+            except (TypeError, ValueError) as e:
+                self._send_json(400, {"error": "invalid_room_settings", "detail": str(e)})
+                return
+            try:
+                state.room_update(raw_spec_for_room, replace_unlisted_slots=True)
+            except (TypeError, ValueError) as e:
+                self._send_json(400, {"error": "invalid_room_settings", "detail": str(e)})
+                return
+            if n_humans >= 2 and hasattr(tunnel, "clear_sessions"):
+                tunnel.clear_sessions()
+            jobs_out = []
+            for ent in entries:
+                cid = ent["client_id"]
+                tgt = None if (not cid or cid == "__default__") else cid
+                try:
+                    job_id = state.enqueue_fixture_job(
+                        spawn_override=ent["spawn_ini"].encode("utf-8"),
+                        target=tgt,
+                        cmd=cmd,
+                        map_override=map_override,
+                    )
+                except FixtureError as e:
+                    self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
+                    return
+                jobs_out.append({
+                    "job_id": job_id,
+                    "name": ent["name"],
+                    "target": tgt,
+                    "port": ent["port"],
+                    "spawn_ini": ent["spawn_ini"],
+                    "others": ent.get("others", []),
+                    "tunnel": ent.get("tunnel", ""),
+                    "tunnel_ip_format": ent.get("tunnel_ip_format", ""),
+                    "client_ip": ent.get("lan_ip", ""),
+                })
+            with state.lock:
+                state.last_match = {
+                    "network_mode": network_mode if network_mode in ("tunnel", "direct") else "direct",
+                    "started_at": time.time(),
+                    "players": [
+                        {k: j[k] for k in ("name", "target", "port", "others", "tunnel", "client_ip",
+                                           "tunnel_ip_format")}
+                        for j in jobs_out
+                    ],
+                }
+            state.mark_match_started([j["job_id"] for j in jobs_out])
+            print(f"[{time.strftime('%H:%M:%S')}] room start mode={network_mode} humans={n_humans}: " + "; ".join(
+                f"{j['name']} port={j['port']} tunnel={j['tunnel'] or '-'} others="
+                + ",".join(f"{o['ip']}:{o['port']}" for o in j["others"]) for j in jobs_out), flush=True)
+            self._send_json(200, {
+                "ok": True,
+                "player_count": n_humans,
+                "ai_count": n_ais,
+                "seed": seed,
+                "game_id": game_id,
+                "jobs": jobs_out,
+            })
+
         def do_GET(self):
             parsed = urlparse(self.path)
             if parsed.path in ("/", "/ui"):
@@ -2320,8 +3174,39 @@ def make_handler(state: LobbyState, tunnel):
             if parsed.path == "/api/health":
                 self._send_json(200, self._health_obj())
                 return
+            if parsed.path == "/api/room/info":
+                self._send_json(200, state.room_info_summary(include_ok=True))
+                return
             if not self._auth_ok():
                 self._send_json(401, {"error": "unauthorized"})
+                return
+            if parsed.path == "/api/room/state":
+                qs = parse_qs(parsed.query)
+                cid = (qs.get("client_id", [""])[0] or "").strip()
+                raw_since = (qs.get("since_rev", [""])[0] or "").strip()
+                since_rev = None
+                if raw_since != "":
+                    try:
+                        since_rev = int(raw_since)
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "error": "invalid_since_rev"})
+                        return
+                try:
+                    wait_timeout = float(qs.get("timeout", ["0"])[0] or "0")
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_timeout"})
+                    return
+                ts = _tunnel_stats()
+                uport = ts["udp_port"] or 50000
+                snap = state.room_wait_state(
+                    client_id=cid,
+                    since_rev=since_rev,
+                    timeout=wait_timeout,
+                    client_ip=self.client_address[0],
+                    host_header=self.headers.get("Host", ""),
+                    udp_port=uport,
+                )
+                self._send_json(200, snap)
                 return
             if parsed.path == "/api/results":
                 with state.lock:
@@ -2331,7 +3216,8 @@ def make_handler(state: LobbyState, tunnel):
             if parsed.path == "/api/ui/state":
                 ts = _tunnel_stats()
                 cfg = state.config_snapshot(tunnel if isinstance(tunnel, TunnelManager) else None)
-                lan_ips = list_lan_ips(host_header=self.headers.get("Host", ""))
+                host_hdr = self.headers.get("Host", "")
+                lan_ips = list_lan_ips(host_header=host_hdr)
                 cfg["detected_lan_ips"] = lan_ips
                 cfg["detected_lan_ip"] = lan_ips[0]["ip"] if lan_ips else ""
                 if not isinstance(tunnel, TunnelManager):
@@ -2355,6 +3241,7 @@ def make_handler(state: LobbyState, tunnel):
                     "health": health,
                     "results": res_copy,
                     "last_match": state.last_match_snapshot(),
+                    "room": state.room_snapshot(host_header=host_hdr, udp_port=ts["udp_port"] or 50000),
                 })
                 return
             if parsed.path == "/api/ui/preset":
@@ -2394,7 +3281,10 @@ def make_handler(state: LobbyState, tunnel):
                     fmt = "uint32"
                 elif plat in ("ipad", "ios"):
                     fmt = "dotted"
-                auto_cid = state.register_poll_start(raw_target, raw_name, self.client_address[0], fmt)
+                auto_cid = state.register_poll_start(
+                    raw_target, raw_name, self.client_address[0], fmt,
+                    raw_platform=plat, ua=ua, bink=bink,
+                )
                 try:
                     job = state.claim(raw_target, timeout, auto_client_id=auto_cid)
                 finally:
@@ -2414,6 +3304,123 @@ def make_handler(state: LobbyState, tunnel):
                 return
             clen = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(clen) if clen > 0 else b"{}"
+            if parsed.path == "/api/room/join":
+                try:
+                    spec = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": f"bad_json: {e}"})
+                    return
+                if not isinstance(spec, dict):
+                    self._send_json(400, {"ok": False, "error": "join body must be a JSON object"})
+                    return
+                cid = str(spec.get("client_id") or "").strip()
+                name = str(spec.get("name") or "").strip()
+                plat = str(spec.get("platform") or "ipad").strip()
+                try:
+                    seated = state.room_join(cid, name, plat, self.client_address[0])
+                except ValueError as e:
+                    self._send_json(400, {"ok": False, "error": "invalid_join", "detail": str(e)})
+                    return
+                if not seated:
+                    self._send_json(409, {"ok": False, "error": "room_full"})
+                    return
+                ts = _tunnel_stats()
+                self._send_json(200, state.room_snapshot(
+                    client_id=cid,
+                    host_header=self.headers.get("Host", ""),
+                    udp_port=ts["udp_port"] or 50000,
+                ))
+                return
+            if parsed.path == "/api/room/ready":
+                try:
+                    spec = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": f"bad_json: {e}"})
+                    return
+                if not isinstance(spec, dict) or not isinstance(spec.get("ready"), bool):
+                    self._send_json(400, {"ok": False, "error": "ready must be a boolean"})
+                    return
+                cid = str(spec.get("client_id") or "").strip()
+                try:
+                    ok = state.room_set_ready(cid, spec["ready"])
+                except ValueError as e:
+                    self._send_json(400, {"ok": False, "error": "invalid_ready", "detail": str(e)})
+                    return
+                if not ok:
+                    self._send_json(404, {"ok": False, "error": "client_not_in_room"})
+                    return
+                ts = _tunnel_stats()
+                self._send_json(200, state.room_snapshot(
+                    client_id=cid,
+                    host_header=self.headers.get("Host", ""),
+                    udp_port=ts["udp_port"] or 50000,
+                ))
+                return
+            if parsed.path == "/api/room/leave":
+                try:
+                    spec = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": f"bad_json: {e}"})
+                    return
+                if not isinstance(spec, dict):
+                    self._send_json(400, {"ok": False, "error": "leave body must be a JSON object"})
+                    return
+                cid = str(spec.get("client_id") or "").strip()
+                try:
+                    state.room_leave(cid)
+                except ValueError as e:
+                    self._send_json(400, {"ok": False, "error": "invalid_leave", "detail": str(e)})
+                    return
+                self._send_json(200, {"ok": True})
+                return
+            if parsed.path == "/api/room/update":
+                try:
+                    spec = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": f"bad_json: {e}"})
+                    return
+                try:
+                    state.room_update(spec, replace_unlisted_slots=False)
+                except (TypeError, ValueError) as e:
+                    self._send_json(400, {"ok": False, "error": "invalid_room_update", "detail": str(e)})
+                    return
+                ts = _tunnel_stats()
+                self._send_json(200, state.room_snapshot(
+                    host_header=self.headers.get("Host", ""),
+                    udp_port=ts["udp_port"] or 50000,
+                ))
+                return
+            if parsed.path == "/api/room/start":
+                try:
+                    overrides = json.loads(body.decode("utf-8")) if body.strip() else {}
+                except Exception as e:
+                    self._send_json(400, {"ok": False, "error": f"bad_json: {e}"})
+                    return
+                if not isinstance(overrides, dict):
+                    self._send_json(400, {"ok": False, "error": "start body must be a JSON object"})
+                    return
+                ts = _tunnel_stats()
+                snap = state.room_snapshot(
+                    host_header=self.headers.get("Host", ""),
+                    udp_port=ts["udp_port"] or 50000,
+                )
+                rs = snap["settings"]
+                start_spec = {
+                    "slots": [sl for sl in snap["slots"] if sl["kind"] in ("human", "ai")],
+                    "map_name": rs["map_name"],
+                    "unit_count": rs["unit_count"],
+                    "credits": rs["credits"],
+                    "game_speed": rs["game_speed"],
+                    "superweapons": rs["superweapons"],
+                    "crates": rs["crates"],
+                    "settings": rs["rules"],
+                    "network_mode": snap["network_mode"],
+                    "tunnel_ip": snap["tunnel_ip"],
+                    "tunnel_port": ts["udp_port"] or 50000,
+                }
+                start_spec.update(overrides)
+                self._start_room_match(start_spec)
+                return
             if parsed.path == "/api/ui/start":
                 try:
                     spec = json.loads(body.decode("utf-8")) if body.strip() else {}
@@ -2426,65 +3433,7 @@ def make_handler(state: LobbyState, tunnel):
                 map_override = str(spec.get("map_name") or "").strip()
                 cmd = str(spec.get("cmd") or "").strip() or None
                 if "slots" in spec:
-                    network_mode = str(spec.get("network_mode") or "direct").strip().lower()
-                    spec = dict(spec)
-                    if network_mode == "direct":
-                        spec["slots"] = state.resolve_direct_ips(spec.get("slots"), spec.get("direct_ips"))
-                    else:
-                        spec["slots"] = state.annotate_tunnel_formats(spec.get("slots"))
-                    try:
-                        entries, seed, game_id, n_humans, n_ais = build_room_spawn_inis(spec)
-                    except (TypeError, ValueError) as e:
-                        self._send_json(400, {"error": "invalid_room_settings", "detail": str(e)})
-                        return
-                    if n_humans >= 2 and hasattr(tunnel, "clear_sessions"):
-                        tunnel.clear_sessions()
-                    jobs_out = []
-                    for ent in entries:
-                        cid = ent["client_id"]
-                        tgt = None if (not cid or cid == "__default__") else cid
-                        try:
-                            job_id = state.enqueue_fixture_job(
-                                spawn_override=ent["spawn_ini"].encode("utf-8"),
-                                target=tgt,
-                                cmd=cmd,
-                                map_override=map_override,
-                            )
-                        except FixtureError as e:
-                            self._send_json(503, {"error": "fixture_unavailable", "detail": str(e)})
-                            return
-                        jobs_out.append({
-                            "job_id": job_id,
-                            "name": ent["name"],
-                            "target": tgt,
-                            "port": ent["port"],
-                            "spawn_ini": ent["spawn_ini"],
-                            "others": ent.get("others", []),
-                            "tunnel": ent.get("tunnel", ""),
-                            "tunnel_ip_format": ent.get("tunnel_ip_format", ""),
-                            "client_ip": ent.get("lan_ip", ""),
-                        })
-                    with state.lock:
-                        state.last_match = {
-                            "network_mode": network_mode if network_mode in ("tunnel", "direct") else "direct",
-                            "started_at": time.time(),
-                            "players": [
-                                {k: j[k] for k in ("name", "target", "port", "others", "tunnel", "client_ip",
-                                                   "tunnel_ip_format")}
-                                for j in jobs_out
-                            ],
-                        }
-                    print(f"[{time.strftime('%H:%M:%S')}] room start mode={network_mode} humans={n_humans}: " + "; ".join(
-                        f"{j['name']} port={j['port']} tunnel={j['tunnel'] or '-'} others="
-                        + ",".join(f"{o['ip']}:{o['port']}" for o in j["others"]) for j in jobs_out), flush=True)
-                    self._send_json(200, {
-                        "ok": True,
-                        "player_count": n_humans,
-                        "ai_count": n_ais,
-                        "seed": seed,
-                        "game_id": game_id,
-                        "jobs": jobs_out,
-                    })
+                    self._start_room_match(spec)
                     return
                 mode = str(spec.get("mode") or "1p").strip().lower()
                 target = str(spec.get("target") or "").strip() or None
@@ -2666,6 +3615,7 @@ def make_handler(state: LobbyState, tunnel):
                         "ok": ok,
                         "reason": reason,
                     }
+                state.on_job_done(job_id)
                 if not ok:
                     print(f"[{time.strftime('%H:%M:%S')}] RESULT FAIL job_id={job_id} rc={rc} "
                           f"stats_len={len(stats_bytes)} reason={reason}", flush=True)
@@ -2691,6 +3641,12 @@ def main():
                     help="bind address for the UDP tunnel (default: --host). Wine rewrites "
                          "[Tunnel] Ip=127.0.0.1 to 0.0.0.127 in spawn.ini, so use 0.0.0.0 to receive those packets. "
                          "LOCAL TESTING ONLY: do not run on a publicly reachable machine.")
+    ap.add_argument("--discovery-port", type=int, default=16081,
+                    help="UDP LAN discovery responder port (default: 16081; 0 to disable)")
+    ap.add_argument("--room-name", default="RA2 LAN Room",
+                    help="display name advertised in LAN room discovery (default: RA2 LAN Room)")
+    ap.add_argument("--host-name", default="LAN Host",
+                    help="host player/server display name advertised in LAN room discovery")
     ap.add_argument("--token", default="")
     ap.add_argument("--fixture-dir", default=FIXTURE_DIR,
                     help="optional preset directory (default: bundled aot/fixtures, including aot/fixtures/skirmish)")
@@ -2712,13 +3668,17 @@ def main():
     udp_host = args.udp_host or args.host
     tunnel = TunnelManager(udp_host, args.udp_port)
     state = LobbyState(args.token, args.fixture_dir, args.auto_enqueue, args.game_dir, args.map,
-                       args.spawn_ini, http_host=args.host, http_port=args.http_port)
+                       args.spawn_ini, http_host=args.host, http_port=args.http_port,
+                       room_name=args.room_name, host_name=args.host_name)
     srv = ThreadingHTTPServer((args.host, args.http_port), make_handler(state, tunnel))
     actual_port = srv.server_address[1]
     state.http_port = actual_port
+    disc_host = args.host if UDPTunnelRelay._is_loopback_ip(args.host) else "0.0.0.0"
+    discovery = UDPDiscoveryResponder(state, host=disc_host, port=args.discovery_port)
     print(f"RA2 LAN Lobby listening on http://{args.host}:{actual_port} "
           f"(Web UI: http://{args.host}:{actual_port}/ ; "
           f"UDP tunnel: {udp_host}:{tunnel.port if tunnel.port else 'disabled'}; "
+          f"UDP discovery: {disc_host}:{discovery.port if discovery.running else 'disabled'}; "
           f"default spawn.ini: {args.spawn_ini or os.path.join(args.fixture_dir, 'spawn_2p_sample.ini')})",
           flush=True)
     try:
@@ -2726,6 +3686,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        discovery.stop()
         tunnel.stop()
         srv.server_close()
 
