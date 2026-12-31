@@ -22,7 +22,14 @@
 | `wip/aot-phase2-cursor-tooltip`、`wip/hal-phase2-home-key` | `18930f6` | 烘焙镜像逐字节核实 `WWMouseClass`（`0x007b93f0`）与 `CCToolTip`（`[0x887368]`）无 `HTEsport` 冲突、`0xa8f7d8` 保持 `0`，触屏态在 `dispatch.c` 跳过 `0x007b93f0` 软件光标绘制且不改变隐藏计数；补齐主窗口 `WM_NCCREATE`/`WM_CREATE`（初始化 `CCToolTip`）、`SetTimer` 重置 `fired_epoch`、`PeekMessageA`/`GetMessageA` 合成 `WM_TIMER` 公平轮询与 `MSG.pt`，并在 HAL 与 `win32_shim` 双端对静止同像素 `WM_MOUSEMOVE` 去重，实局验证悬停提示正常渲染；修复 iPad `Home` HUD 粘滞修饰键污染（`ra2_input_tap_command_key` + 逐消息键态快照）、`.formSheet` 关闭后 `firstResponder` 恢复及外接键盘键值/扫描码映射；双架构单测、`aot-x86_64` 单人 6 场景套件、双架构 0-OOS 实局回归与 iOS `full` IPA 构建（`#52921164876`）全部通过 |
 | `wip/aot-phase3-calib`、`wip/hal-phase3-ipad-checklist`、`wip/lobby-phase3-tailscale-doc` | `7c57967` | 独占 CPU 完成 `Wine` 与 `aot-x86_64` 双引擎 `GameSpeed 0..4` 帧率及 `0..2` AI 难度正式标定并验证 AOT 4 GiB `/proc/<pid>/mem` 只读采样；刷新 [ipad-checklist.md](ipad-checklist.md) 与 [ra2-hal.md](ra2-hal.md) 至 `18930f6` 基线；归档跨网段接入方案草案 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md)（未部署，待用户批准） |
 | `wip/aot-docker-bridge-runner`、`wip/lobby-docker-live-test` | `7947e61` | `ra2_aot_runner` 原生 `--bridge-host`/`--bridge-port` 标志与双架构 Docker HTTP 桥接驱动 `aot/tools/run_aot_bridge.py`、`game-client/ra2ol_win_client.ps1` 支持 `-WineBin`/`RA2OL_API_TOKEN`/有符号 32 位 `[Tunnel] Ip` 点分还原（保持 Windows PowerShell 5.1 零回归）、`docker/fwd_proxy.py` 多代理列表容灾；完成鸿图 Docker 大厅桥接单端 4 形态（Wine Python、Wine PS1、`x86_64` AOT、`qemu-aarch64` ARM64 AOT）与双账号公网实网联机（原版未拦截客户端分别对战 Wine PS1、`x86_64` AOT、`qemu-aarch64` ARM64 AOT，含负 16 位隧道端口与 3 分钟 `8880` 帧跨架构长局）7/7 全部 `OOSY=0` 正常结算回传通过 |
-| `wip/ipad-https-bridge` | 最新合入 | iPad 客户端支持 HTTP/HTTPS 双协议 Bridge：设置页新增 `Protocol`（`HTTP` \| `HTTPS`）分段选择与完整 `https://...` / `http://...` 根 URL 粘贴自动解析（拦截 `/vnc.html` 与 `/api/` 误填链接）；`useHTTPS=false` 保持 C POSIX socket 明文直连（局域网 / Tailscale `100.x` 零 ATS 回归），`useHTTPS=true` 走原生 `Foundation.URLSession`（TLS 1.2/1.3、SNI、ALPN/HTTP2、系统 CA 与 gzip 自动解压，`stopPolling()` 即时 `cancel()`）；双通道共用 `spawn.ini` `[Tunnel]`/`[Other1..7]` 负有符号 32 位 `Ip` 点分 IPv4 还原；新增纯 `Foundation` `URLProtocol` 单测 `targets/ipad/tests/test_bridge_https.swift` 并接入 `ios-build.yml` |
+| `wip/ipad-https-bridge` | `c450a5e` | iPad 客户端支持 HTTP/HTTPS 双协议 Bridge：设置页新增 `Protocol`（`HTTP` \| `HTTPS`）分段选择与完整 `https://...` / `http://...` 根 URL 粘贴自动解析（拦截 `/vnc.html` 与 `/api/` 误填链接）；`useHTTPS=false` 保持 C POSIX socket 明文直连（局域网 / Tailscale `100.x` 零 ATS 回归），`useHTTPS=true` 走原生 `Foundation.URLSession`（TLS 1.2/1.3、SNI、ALPN/HTTP2、系统 CA 与 gzip 自动解压，`stopPolling()` 即时 `cancel()`）；双通道共用 `spawn.ini` `[Tunnel]`/`[Other1..7]` 负有符号 32 位 `Ip` 点分 IPv4 还原；新增纯 `Foundation` `URLProtocol` 单测 `targets/ipad/tests/test_bridge_https.swift` 并接入 `ios-build.yml`，iOS `full` IPA 构建（`#52989681551`）通过 |
+
+### 特性分支进展（`feat/ipad-lan-lobby`，独立分支，未合入 `main`）
+
+| 改动 | 分支提交 | 内容与验证 |
+| --- | --- | --- |
+| 协议规范与桌面端房间/发现协议（`wip/lobby-room-protocol`、`wip/lobby-ps1-room-sort`） | `ed34b4e`、`860ad88`、`9e5d584` | 制定跨平台 [ipad-lan-lobby-protocol.md](ipad-lan-lobby-protocol.md)（Bridge Room & Discovery Protocol v1）；`lobby/lan_lobby.py` 新增 UDP `16081` 发现应答器（`RA2BRIDGE_DISCOVER_V1` → `RA2BRIDGE_ROOM_V1`，端口冲突优雅降级）、权威 8 槽位 `/api/room/{info,join,ready,leave,state,update,start}`、`since_rev` 秒级唤醒、交互式从机准备门控（`409 players_not_ready`）、Windows `platform=win` 无头轮询自动入座就绪（`auto_ready=true`）及 `/api/done/<job_id>` 赛后状态重置（与内置 Web UI 双向同步）；`game-client/ra2ol_win_client.ps1` 支持 `-Discover` / 省略 `-Server` / `-Server auto` / `-RoomIndex` UDP `16081` 自动发现房间并按 `RoomName`/`Url`/`RoomId` 稳定升序排序；`lobby/test_lan_lobby.py`（`18/18`）与 `sh aot/tools/test_bridge_all.sh` 全绿通过 |
+| iPad 原生双层局域网大厅与多适配器协议栈（`wip/ipad-native-lobby`） | `1aafb93`、`bab96a1` | `targets/ipad/app/Sources/Lobby/` 实现可插拔 `RA2LobbyProtocolAdapter` + `RA2LobbyAdapterRegistry`（默认 `bridge`，预留 `cncnet`/`hongtu`/`lanbowan`/`battlenet`/`ipx_udp`）、1:1 对齐 `lan_lobby.py` 的 `RA2SpawnIniBuilder`（含 `platform=win` 大端 `uint32` `[Tunnel] Ip`）、内嵌 POSIX `RA2UDPTunnelRelay`（`!HH` 转发与 15s 缓存）与多线程 `RA2EmbeddedBridgeServer`（HTTP `16080` + UDP `16081` + Bonjour `_ra2bridge._tcp.`）、`RA2BridgeLobbyAdapter`（Bonjour + UDP 广播/`/24` 单播探测 + POSIX HTTP/URLSession HTTPS），以及横屏双层 `RA2LANHallViewController`（局域网大厅）与 `RA2RoomViewController`（主客共用 8 槽位 + 13 规则房间页，仅主机可改设置开局、从机只读同步与准备）；衔接 `RA2GameViewController`（大厅态释放指针锁定、新增 `Lobby` HUD 按钮、纯英文 `assetPanel` 按钮、局内后台保持主机服务与 UDP 中继存活、赛后自动回房）；本地双架构 `aot/hal`（`19/19`）、`targets/linux` 与 macOS CI `stub`（Run `#53002686505`：`test_bridge_https.swift` `41/41`、`test_ipad_lobby.swift` `42/42`、Simulator/Device `xcodebuild`）全部通过 |
 
 较新 HUD、触屏/鼠标双模式光标、设置页和渲染优化在 iPad 真机上的表现待按 [ipad-checklist.md](ipad-checklist.md) 验收。旧分支 `wip/aot` 已冻结，其 step2 不合入。
 
@@ -30,7 +37,7 @@
 
 | 工具 | 作用 |
 | --- | --- |
-| `lobby/lan_lobby.py` | 8 槽位局域网大厅：Web UI + HTTP 桥接 + `[Tunnel]` UDP 中继 |
+| `lobby/lan_lobby.py` | 8 槽位局域网大厅：Web UI + Bridge Room & Discovery Protocol v1（`/api/room/*` + UDP `16081` 发现）+ HTTP 桥接 + `[Tunnel]` UDP 中继 |
 | `aot/tools/run_match.py` | 一键跑一局双人对局并输出 JSON 验收摘要 |
 | `aot/tools/regress_0oos.sh` | 0-OOS 回归：Wine 对 aot-x86_64，再 aot-x86_64 对 aot-aarch64 |
 | `aot/tools/test_lobby_reuse.py` | 同一个 局域网大厅连续跑多局 |
@@ -39,6 +46,7 @@
 | `aot/tools/record_wine_iat.py` | 在 Wine 对局中采样实际命中的 Win32 导入函数 |
 | `aot/runtime/ra2_bridge_client.c` | iPad 明文 HTTP 侧 C 桥接客户端；自测程序 `aot/tools/test_bridge_client.c` |
 | `targets/ipad/tests/test_bridge_https.swift` | iPad HTTPS `URLSession`、URL 粘贴解析与 `spawn.ini` 负 `int32` `[Tunnel] Ip` 还原单测（macOS CI 执行 `swift targets/ipad/tests/test_bridge_https.swift`） |
+| `targets/ipad/tests/test_ipad_lobby.swift` | iPad 原生局域网大厅多适配器注册表、`RA2SpawnIniBuilder`、`RA2UDPTunnelRelay` 及内嵌 Bridge 主客房间同步/发现/混编发车/赛后重置单测（macOS CI 编译运行，42/42） |
 
 ## 局域网大厅
 
