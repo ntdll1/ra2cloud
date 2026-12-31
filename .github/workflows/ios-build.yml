@@ -79,6 +79,10 @@ jobs:
         run: |
           swift targets/ipad/tests/test_bridge_https.swift
 
+      - name: Run iPad native LAN lobby unit tests
+        run: |
+          swift targets/ipad/tests/test_ipad_lobby.swift
+
       - name: Install XcodeGen
         env:
           XCODEGEN_VERSION: "2.49.1"

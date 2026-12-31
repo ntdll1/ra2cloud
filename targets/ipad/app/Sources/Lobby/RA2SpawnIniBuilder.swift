@@ -1,0 +1,360 @@
+import Foundation
+
+/// Generates per-player `spawn.ini` files with 1:1 field and ordering parity against
+/// `build_room_spawn_inis` in `lobby/lan_lobby.py` and `docs/ipad-lan-lobby-protocol.md` Section 4.
+enum RA2SpawnIniBuilder {
+    static let baseGamePort: Int = 28581
+    static let allyKeys: [String] = [
+        "HouseAllyOne",
+        "HouseAllyTwo",
+        "HouseAllyThree",
+        "HouseAllyFour",
+        "HouseAllyFive",
+        "HouseAllySix",
+        "HouseAllySeven"
+    ]
+
+    struct Spec {
+        var slots: [RA2RoomSlot]
+        var settings: RA2RoomMatchSettings
+        var networkMode: RA2LobbyNetworkMode
+        var tunnelIP: String
+        var tunnelPort: Int32 = 50000
+        var seed: Int? = nil
+        var gameId: Int? = nil
+    }
+
+    struct PeerSummary: Equatable {
+        let name: String
+        let ip: String
+        let port: Int
+    }
+
+    struct PlayerEntry: Equatable {
+        let clientId: String
+        let name: String
+        let port: Int
+        let spawnIni: String
+        let lanIP: String
+        let others: [PeerSummary]
+        let tunnel: String
+        let tunnelIPFormat: String
+    }
+
+    struct BuildResult: Equatable {
+        let entries: [PlayerEntry]
+        let seed: Int
+        let gameId: Int
+        let humanCount: Int
+        let aiCount: Int
+    }
+
+    private struct NormalizedHouse {
+        let isHuman: Bool
+        let clientId: String
+        let name: String
+        let side: Int
+        let color: Int
+        let pos: String
+        let team: Int
+        let port: Int
+        let lanIP: String
+        let tunnelIPFormat: String
+        let difficulty: Int
+    }
+
+    /// Strips any character outside `[A-Za-z0-9_-]`, applies fallback if empty, and caps to 16 chars.
+    static func sanitizePlayerName(_ raw: String?, fallback: String) -> String {
+        let input = raw ?? ""
+        var allowed = [UInt8]()
+        allowed.reserveCapacity(16)
+        for b in input.utf8 {
+            let isUpper = (b >= 0x41 && b <= 0x5A)
+            let isLower = (b >= 0x61 && b <= 0x7A)
+            let isDigit = (b >= 0x30 && b <= 0x39)
+            let isDashOrUnder = (b == 0x2D || b == 0x5F)
+            if isUpper || isLower || isDigit || isDashOrUnder {
+                allowed.append(b)
+            }
+        }
+        let cleaned = String(bytes: allowed, encoding: .ascii) ?? ""
+        let chosen = cleaned.isEmpty ? fallback : cleaned
+        return String(chosen.prefix(16))
+    }
+
+    /// Converts dotted IPv4 (`192.168.1.190`) to big-endian unsigned 32-bit decimal string (`"3232235966"`),
+    /// required by Windows `Binkw64.dll` in `[Tunnel] Ip=`.
+    static func dottedIPv4ToUInt32Decimal(_ ip: String) -> String? {
+        guard let octets = RA2LANInterfaceEnumerator.parseIPv4Octets(ip) else {
+            return nil
+        }
+        let val = RA2LANInterfaceEnumerator.octetsToUInt32(octets)
+        return String(val)
+    }
+
+    static func isValidDirectIPv4(_ ip: String) -> Bool {
+        guard let octets = RA2LANInterfaceEnumerator.parseIPv4Octets(ip) else {
+            return false
+        }
+        return !(octets.0 == 0 && octets.1 == 0 && octets.2 == 0 && octets.3 == 0)
+    }
+
+    static func buildRoomSpawnInis(_ spec: Spec) throws -> BuildResult {
+        var humans: [RA2RoomSlot] = []
+        var ais: [RA2RoomSlot] = []
+        var seenClients: Set<String> = []
+
+        for slot in spec.slots {
+            switch slot.kind {
+            case .empty:
+                continue
+            case .human:
+                let cid = (slot.clientId ?? "__default__").trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedCid = cid.isEmpty ? "__default__" : cid
+                if resolvedCid != "__default__" {
+                    if seenClients.contains(resolvedCid) {
+                        throw RA2LobbyError.invalidConfiguration("玩家 \(resolvedCid) 不能同时占用多个槽位。")
+                    }
+                    seenClients.insert(resolvedCid)
+                }
+                humans.append(slot)
+            case .ai:
+                ais.append(slot)
+            }
+        }
+
+        let nHumans = humans.count
+        let nAIs = ais.count
+        if nHumans < 1 {
+            throw RA2LobbyError.invalidConfiguration("房间内至少需要 1 名真人玩家。")
+        }
+        if nHumans + nAIs < 2 {
+            throw RA2LobbyError.invalidConfiguration("至少需要 2 名参战方（真人或电脑）；单人测试请保留至少 1 个电脑槽位。")
+        }
+        if nHumans + nAIs > 8 {
+            throw RA2LobbyError.invalidConfiguration("参战总人数（真人 + 电脑）不能超过 8。")
+        }
+
+        let tunnelIP = spec.tunnelIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tunnelPort = Int(spec.tunnelPort)
+        if nHumans >= 2 && spec.networkMode == .tunnel {
+            if tunnelIP.isEmpty {
+                throw RA2LobbyError.invalidConfiguration("UDP 中继联机模式需要有效的本机局域网 IP。")
+            }
+            if tunnelPort < 1 || tunnelPort > 65535 {
+                throw RA2LobbyError.invalidConfiguration("UDP 中继端口必须在 1..65535 之间。")
+            }
+        }
+
+        let seed = spec.seed ?? Int.random(in: 10_000...999_999)
+        let gameId = spec.gameId ?? Int.random(in: 10_000_000...99_999_999)
+        let unitCount = min(max(spec.settings.unitCount, 0), 10)
+        let credits = min(max(spec.settings.credits, 0), 100_000)
+        let gameSpeed = min(max(spec.settings.gameSpeed, 0), 6)
+        let rules = spec.settings.rules
+
+        func tf(_ v: Bool) -> String { v ? "True" : "False" }
+        func yn(_ v: Bool) -> String { v ? "Yes" : "No" }
+
+        var normHumans: [NormalizedHouse] = []
+        normHumans.reserveCapacity(nHumans)
+        for (idx, h) in humans.enumerated() {
+            let cidRaw = (h.clientId ?? "__default__").trimmingCharacters(in: .whitespacesAndNewlines)
+            let cid = cidRaw.isEmpty ? "__default__" : cidRaw
+            let platLower = (h.platform ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let explicitFmt = (h.tunnelIPFormat ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let fmt: String
+            if explicitFmt == "uint32" || explicitFmt == "dotted" {
+                fmt = explicitFmt
+            } else if platLower == "win" || platLower == "windows" || cid.lowercased().hasPrefix("win") {
+                fmt = "uint32"
+            } else {
+                fmt = "dotted"
+            }
+
+            normHumans.append(NormalizedHouse(
+                isHuman: true,
+                clientId: cid,
+                name: sanitizePlayerName(h.name, fallback: "Player\(idx + 1)"),
+                side: min(max(h.side, 0), 10),
+                color: min(max(h.color, 0), 7),
+                pos: RA2RoomSlot.normalizePos(h.pos),
+                team: min(max(h.team, 0), 4),
+                port: baseGamePort + idx,
+                lanIP: (h.lanIP ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                tunnelIPFormat: fmt,
+                difficulty: 1
+            ))
+        }
+
+        var normAIs: [NormalizedHouse] = []
+        normAIs.reserveCapacity(nAIs)
+        for (idx, a) in ais.enumerated() {
+            normAIs.append(NormalizedHouse(
+                isHuman: false,
+                clientId: "",
+                name: "",
+                side: min(max(a.side, 0), 10),
+                color: min(max(a.color, 0), 7),
+                pos: RA2RoomSlot.normalizePos(a.pos),
+                team: min(max(a.team, 0), 4),
+                port: 0,
+                lanIP: "",
+                tunnelIPFormat: "dotted",
+                difficulty: min(max(a.difficulty ?? 1, 0), 2)
+            ))
+            _ = idx
+        }
+
+        let isDirect = (spec.networkMode == .direct && nHumans >= 2)
+        if isDirect {
+            for h in normHumans {
+                if !isValidDirectIPv4(h.lanIP) {
+                    throw RA2LobbyError.invalidConfiguration(
+                        "局域网直连模式需要玩家 \(h.name) (\(h.clientId)) 的有效局域网 IPv4 地址。"
+                    )
+                }
+            }
+        }
+
+        var entries: [PlayerEntry] = []
+        entries.reserveCapacity(nHumans)
+
+        for (myIdx, me) in normHumans.enumerated() {
+            let others = normHumans.enumerated().compactMap { $0.offset == myIdx ? nil : $0.element }
+            let orderedHouses = [me] + others + normAIs
+
+            var lines: [String] = [
+                "[Settings]",
+                "Name=\(me.name)",
+                "Scenario=mp.dat",
+                "PlayerCount=\(nHumans)",
+                "Side=\(me.side)",
+                "IsSpectator=False",
+                "Color=\(me.color)",
+                "AIPlayers=\(nAIs)",
+                "Seed=\(seed)",
+                "Ra2Mode=\(tf(rules.ra2Mode))",
+                "ShortGame=\(tf(rules.shortGame))",
+                "Crates=\(tf(spec.settings.crates))",
+                "BuildOffAlly=\(tf(rules.buildOffAlly))",
+                "Superweapons=\(tf(spec.settings.superweapons))",
+                "MCVRedeploy=\(tf(rules.mcvRedeploy))",
+                "MultiEngineer=\(tf(rules.multiEngineer))",
+                "BridgeDestroy=\(tf(rules.bridgeDestroy))",
+                "AlliesAllowed=\(tf(rules.alliesAllowed))",
+                "Credits=\(credits)",
+                "UnitCount=\(unitCount)",
+                "GameSpeed=\(gameSpeed)",
+                "GameMode=1",
+                "Bases=\(yn(rules.bases))",
+                "FogOfWar=\(yn(rules.fogOfWar))",
+                "SidebarHack=Yes",
+                "AttackNeutralUnits=\(yn(rules.attackNeutralUnits))",
+                "ConnTimeout=600",
+                "ReconnectTimeout=400",
+                "disable_reconn=True",
+                "clicks=10",
+                "quick_match=False",
+                "fix_bug=False",
+                "AST=False",
+                "GameID=\(gameId)",
+                "UU=63443",
+                "block_t=false",
+                "sss=True",
+                "ss=True",
+                "Protocol=1",
+                "DisableChat=\(tf(rules.disableChat))",
+                "Port=\(me.port)",
+                "game_version=0",
+                "ally_repair=false"
+            ]
+
+            for (offset, oh) in others.enumerated() {
+                let oidx = offset + 1
+                lines += [
+                    "",
+                    "[Other\(oidx)]",
+                    "Name=\(oh.name)",
+                    "Side=\(oh.side)",
+                    "IsSpectator=False",
+                    "Color=\(oh.color)",
+                    "Ip=\(isDirect ? oh.lanIP : "0.0.0.0")",
+                    "Port=\(oh.port)"
+                ]
+            }
+
+            if nAIs > 0 {
+                lines += ["", "[HouseHandicaps]"]
+                for (aidx, ai) in normAIs.enumerated() {
+                    lines.append("Multi\(nHumans + 1 + aidx)=\(ai.difficulty)")
+                }
+                lines += ["", "[HouseCountries]"]
+                for (aidx, ai) in normAIs.enumerated() {
+                    lines.append("Multi\(nHumans + 1 + aidx)=\(ai.side)")
+                }
+                lines += ["", "[HouseColors]"]
+                for (aidx, ai) in normAIs.enumerated() {
+                    lines.append("Multi\(nHumans + 1 + aidx)=\(ai.color)")
+                }
+            }
+
+            for (hidx, house) in orderedHouses.enumerated() where house.team > 0 {
+                let allyIndices = orderedHouses.enumerated().compactMap { (oidx, other) -> Int? in
+                    (oidx != hidx && other.team == house.team) ? oidx : nil
+                }
+                if !allyIndices.isEmpty {
+                    lines += ["", "[Multi\(hidx + 1)_Alliances]"]
+                    for (k, aindex) in allyIndices.prefix(allyKeys.count).enumerated() {
+                        lines.append("\(allyKeys[k])=\(aindex)")
+                    }
+                }
+            }
+
+            lines += ["", "[SpawnLocations]"]
+            for (hidx, house) in orderedHouses.enumerated() {
+                lines.append("Multi\(hidx + 1)=\(house.pos)")
+            }
+
+            var tunnelIPWritten = tunnelIP
+            var tunnelFmt = "dotted"
+            if nHumans >= 2 && !isDirect {
+                if me.tunnelIPFormat == "uint32",
+                   let converted = dottedIPv4ToUInt32Decimal(tunnelIP)
+                {
+                    tunnelIPWritten = converted
+                    tunnelFmt = "uint32"
+                }
+                lines += [
+                    "",
+                    "[Tunnel]",
+                    "Ip=\(tunnelIPWritten)",
+                    "Port=\(tunnelPort)"
+                ]
+            }
+
+            let iniText = lines.joined(separator: "\r\n") + "\r\n"
+            let peers = others.map {
+                PeerSummary(name: $0.name, ip: isDirect ? $0.lanIP : "0.0.0.0", port: $0.port)
+            }
+            entries.append(PlayerEntry(
+                clientId: me.clientId,
+                name: me.name,
+                port: me.port,
+                spawnIni: iniText,
+                lanIP: me.lanIP,
+                others: peers,
+                tunnel: (isDirect || nHumans < 2) ? "" : "\(tunnelIPWritten):\(tunnelPort)",
+                tunnelIPFormat: (isDirect || nHumans < 2) ? "" : tunnelFmt
+            ))
+        }
+
+        return BuildResult(
+            entries: entries,
+            seed: seed,
+            gameId: gameId,
+            humanCount: nHumans,
+            aiCount: nAIs
+        )
+    }
+}

@@ -209,7 +209,9 @@ gh workflow run ios-build.yml --ref <分支> -f mode=full -f runner=macos-15-int
 - `proxy`：回退到原始下载时使用的代理。
 
 流程（full）：
-1. 运行纯 `Foundation` 桥接单测 `swift targets/ipad/tests/test_bridge_https.swift`（覆盖 URL 粘贴解析、`/vnc.html` 拦截、`URLProtocol` Mock 下 HTTPS `204`/`200` 长轮询、Base64 `cmd`、缺文件原子保护、旧 `stats.dmp` 清理、`spawn.ini` 负 `int32` `[Tunnel] Ip` 点分还原、`/api/done` 重试、Bearer Header 与 `stopPolling()` 即时取消）。
+1. 运行纯 `Foundation` 桥接与原生局域网大厅双单测套件：
+   - `swift targets/ipad/tests/test_bridge_https.swift`（覆盖 URL 粘贴解析、`/vnc.html` 拦截、`URLProtocol` Mock 下 HTTPS `204`/`200` 长轮询、Base64 `cmd`、缺文件原子保护、旧 `stats.dmp` 清理、`spawn.ini` 负 `int32` `[Tunnel] Ip` 点分还原、`/api/done` 重试、Bearer Header 与 `stopPolling()` 即时取消）；
+   - `swift targets/ipad/tests/test_ipad_lobby.swift`（覆盖多适配器注册表、`RA2SpawnIniBuilder` 13 项规则/联盟/位置与 Windows `uint32` `[Tunnel] Ip`、`RA2UDPTunnelRelay` `!HH` 转发与 15s 未注册缓存队列，以及 `RA2EmbeddedBridgeServer` <-> `RA2BridgeLobbyAdapter` UDP `16081` 发现、准备门控、`since_rev` 实时同步、三端混编开局与 `/api/done` 赛后重置）。
 2. 计算 lift key `ra2-lifted-v2-<16 hex>`：exe/dll 的 md5、capstone 5.0.7、6 个工具脚本的 git blob 哈希。
 3. `actions/cache` 恢复 `baked` 和 lifted C 源码。`full` 还通过 `RA2_XCFRAMEWORK_CACHE_DIR` 缓存 XCFramework 的 lifted/SoftFloat 静态库（`ra2-xcf-v1-<16 hex>`）；缓存键包含 lift key、部署目标、SDK、clang、SoftFloat 提交、`cpu_state.h`、`mem.h`、`x87_fpu.h` 和 `targets/ipad/scripts/build_xcframework.sh`。`full` 只构建 `ios-arm64` 真机切片；`stub` 构建真机和模拟器切片。
 4. 缓存未命中：依次尝试 `game_cache_url`、draft release 游戏缓存（asset 964874391，可由 `vars.RA2_GAME_CACHE_ASSET_ID` 覆盖）、原始下载（`game.7z` + HTEsport 安装包 + 9 个更新包）。校验 `gamemd-spawn.exe` md5 `4ba642ae693d31be6055ab599c9efd43`。
@@ -230,7 +232,9 @@ job 超时 180 分钟。XcodeGen 优先使用预装版本，否则安装固定�
 3. **`extended-virtual-addressing`**：运行时要为 32 位 guest 保留 4 GB 虚拟地址空间。免费 Apple ID 的描述文件不支持该 entitlement，重签时通常会被剥离，开局映射 4 GB 时可能失败。建议用付费开发者账号（App ID 勾选 Extended Virtual Addressing），或 TrollStore。经 TrollStore 安装的包在真机上已能进局；其他重签方式**未验证**。
 4. 通过“文件”App → 我的 iPad → RA2 iPad → RA2，把 11 个必需文件、三个 baked 文件平铺放入 `Documents/RA2/`；`Taunts/` 可选。baked 要与构建所用版本一致。也可先用 `pack_ipad_assets.py` 生成精简资产。
 5. 回到 App 点“重新检查”。
-6. 点游戏画面左侧 HUD 的 `Bridge`：可选 `HTTP`（局域网大厅默认 `16080`、Docker 大厅默认 `6080`、Tailscale `100.x`）或 `HTTPS`（Cloudflare Tunnel `https://*.trycloudflare.com`、公网 TLS 反代，默认 `443`），支持在 `Host` 直接粘贴完整 `https://...` 根 URL 自动识别协议与端口（切勿带 `/vnc.html` 或 `/api/` 路径），Token 存 Keychain。详见 [env-setup.md](env-setup.md#7-局域网大厅与-ipad-接入)。
+6. 启动后默认进入**原生双层局域网大厅**（`RA2LANHallViewController` → `RA2RoomViewController`，见 [ipad-lan-lobby-protocol.md](ipad-lan-lobby-protocol.md)）：
+   - **局域网主客联机**：主机点“创建房间”（内嵌开启 HTTP `16080`、UDP `16081` 发现、Bonjour `_ra2bridge._tcp.` 与 UDP `50000` 隧道中继），其他 iPad 自动发现或输 `IP:16080` 加入，Windows 真机可通过 `ra2ol_win_client.ps1 -Discover`（或 `-Server http://<IP>:16080`）自动入槽；
+   - **外部云桥接模式**：点大厅右上角“外部云桥接”切至待机画布（随时可点左侧 HUD 的 `Lobby` 返回局域网大厅），再点左侧 HUD 的 `Bridge`：可选 `HTTP`（局域网大厅默认 `16080`、Docker 大厅默认 `6080`、Tailscale `100.x`）或 `HTTPS`（Cloudflare Tunnel `https://*.trycloudflare.com`、公网 TLS 反代，默认 `443`），支持在 `Host` 直接粘贴完整 `https://...` 根 URL 自动识别协议与端口（切勿带 `/vnc.html` 或 `/api/` 路径），Token 存 Keychain。详见 [env-setup.md](env-setup.md#7-局域网大厅与-ipad-接入)。
 
 ## 真机现状与待验证
 
@@ -264,7 +268,7 @@ job 超时 180 分钟。XcodeGen 优先使用预装版本，否则安装固定�
 
 基础 HUD 与性能浮层来自 `wip/hal-hud`（`b5d4527`，在 `de3aacc` 合入 `main`），后续触屏/鼠标双模式光标、触屏抬起停靠、`Home` 热键与 `.formSheet` 焦点修复已在 `0649c45` 与 `18930f6` 合入 `main`（阶段 1 iOS `full` CI [#52907673287](https://github.com/ntdll1/ra2cloud/actions/runs/52907673287) 已通过，阶段 2 `18930f6` iOS `full` CI 为 [#52921164876](https://github.com/ntdll1/ra2cloud/actions/runs/52921164876)）。
 
-- **左侧按钮栏**：保留 4 个按钮：`F-Atk`、`F-Move`、`Home`、`Bridge`（`targets/ipad/app/Sources/App/RA2GameViewController.swift`）。其中 `Home` 调用 `ra2_input_tap_command_key('H', 'h')`，原子退出 `F-Atk`/`F-Move` 粘滞模式、刷新按钮高亮并恢复 `touchView` 的 `firstResponder`；`Bridge` `.formSheet` 关闭（Save / Cancel / 下拉手势）后同样自动恢复 `touchView` 焦点，且 `RA2GameViewController` 兜底转发非弹窗态的外接键盘按键。
+- **左侧按钮栏**：保留 5 个按钮：`F-Atk`、`F-Move`、`Home`、`Lobby`、`Bridge`（`targets/ipad/app/Sources/App/RA2GameViewController.swift`）。其中 `Lobby` 在待机状态下从外部云桥接画布切回原生局域网大厅（对局运行期间自动禁用防误触）；`Home` 调用 `ra2_input_tap_command_key('H', 'h')`，原子退出 `F-Atk`/`F-Move` 粘滞模式、刷新按钮高亮并恢复 `touchView` 的 `firstResponder`；`Bridge` `.formSheet` 关闭（Save / Cancel / 下拉手势）后同样自动恢复 `touchView` 焦点，且 `RA2GameViewController` 兜底转发非弹窗态的外接键盘按键。
 - **触屏/鼠标双模式与停靠/去重**：iPad 宿主默认 `RA2_INPUT_DEVICE_TOUCH`，全部手指抬起后将光标停靠至右侧栏旗子区 `(宽-89, 121)`（1024×768 下为 `(935, 121)`）；鼠标模式下当运行时 `win32_visible` 为真时由 `RA2HostCursorOverlayView` 绘制菜单宿主光标；HAL 对同整数游戏像素与同按键掩码的静止/亚像素 `WM_MOUSEMOVE` 源头去重，避免重置 `CCToolTip` 的 `0x54544950` 悬停计时器。
 - **实时性能浮层（FPS / CPU / MEM）**：
   - `targets/ipad/app/Sources/Bridge/RA2ShellDiag.h` + `targets/ipad/app/Sources/Bridge/RA2AOTShim.c`：`ra2_shell_diag_t` 新增 `double cpu_percent`，通过 Mach `task_threads` + `thread_info(THREAD_BASIC_INFO)` 汇总非空闲线程 CPU 占用（逐项 `mach_port_deallocate` 并 `vm_deallocate` 防止端口/内存泄漏），内存复用已有的 `task_info(TASK_VM_INFO)` `phys_footprint`（回退 `resident`）。
