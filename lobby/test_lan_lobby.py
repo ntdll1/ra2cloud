@@ -1681,7 +1681,8 @@ class BridgeRoomAndDiscoveryProtocolTest(unittest.TestCase):
         _, _, res2_raw = http_req(f"{base2}/api/results")
         self.assertTrue(json.loads(res2_raw)["results"][job2_id]["ok"])
 
-        # Case 3: Multi-room discovery with -Server auto and interactive prompt stdin ("2\n").
+        # Case 3: Multi-room discovery with reversed probe order (Bravo probed before Alpha),
+        #         -Server auto, and interactive prompt stdin ("2\n") -> deterministic RoomName/Url sort.
         code_q3, _, q3_raw = http_req(f"{base2}/api/enqueue", "POST", {
             "target": "win-disc-3",
             "spawn_ini": "[Settings]\r\nName=WinDisc3\r\n",
@@ -1693,7 +1694,7 @@ class BridgeRoomAndDiscoveryProtocolTest(unittest.TestCase):
             [
                 pwsh, "-NoLogo", "-NoProfile", "-File", WIN_PS1,
                 "-Server", "auto",
-                "-DiscoveryHost", f"127.0.0.1:{dport1},127.0.0.1:{dport2}",
+                "-DiscoveryHost", f"127.0.0.1:{dport2},127.0.0.1:{dport1}",
                 "-DiscoveryTimeoutMs", "300",
                 "-Target", "win-disc-3",
                 "-Name", "WinDisc3",
@@ -1708,6 +1709,9 @@ class BridgeRoomAndDiscoveryProtocolTest(unittest.TestCase):
             timeout=15,
         )
         self.assertEqual(run3.returncode, 0, run3.stdout + "\n" + run3.stderr)
+        self.assertIn("[1] Alpha Room", run3.stdout)
+        self.assertIn("[2] Bravo Room", run3.stdout)
+        self.assertLess(run3.stdout.index("[1] Alpha Room"), run3.stdout.index("[2] Bravo Room"))
         self.assertIn("Selected room [2]: Bravo Room", run3.stdout)
         _, _, res3_raw = http_req(f"{base2}/api/results")
         self.assertTrue(json.loads(res3_raw)["results"][job3_id]["ok"])

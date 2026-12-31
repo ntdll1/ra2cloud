@@ -216,7 +216,15 @@ function Find-LanRooms {
     foreach ($k in $order) {
         $result += $roomsByKey[$k]
     }
-    return $result
+    if ($result.Count -gt 1) {
+        $result = @(
+            $result | Sort-Object -Property `
+                @{ Expression = { [string]$_["RoomName"] } }, `
+                @{ Expression = { [string]$_["Url"] } }, `
+                @{ Expression = { [string]$_["RoomId"] } }
+        )
+    }
+    return @($result)
 }
 
 function Select-DiscoveredRoom {
