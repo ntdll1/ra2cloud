@@ -17,6 +17,8 @@ echo "== bridge protocol edge cases =="
 PYTHONDONTWRITEBYTECODE=1 python3 "$HERE/test_bridge_edges.py" || rc=1
 echo "== bridge deployment and cmd encoding =="
 PYTHONDONTWRITEBYTECODE=1 python3 "$HERE/test_bridge_deploy.py" || rc=1
+echo "== dual-arch AOT bridge runner =="
+PYTHONDONTWRITEBYTECODE=1 python3 "$HERE/test_aot_bridge_runner.py" || rc=1
 echo "== LAN lobby Web UI =="
 PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/lobby/test_lan_lobby.py" || rc=1
 if [ "$rc" -eq 0 ]; then echo "bridge regression: PASS"; else echo "bridge regression: FAIL"; fi

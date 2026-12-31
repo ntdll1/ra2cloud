@@ -7,6 +7,7 @@
 #include "win32_shim.h"
 #include "ra2_aot.h"
 #include "ra2_aot_internal.h"
+#include "ra2_bridge_client.h"
 #include "com_hle.h"
 #include "ra2_hal.h"
 #ifdef RA2_USE_SDL2
@@ -311,6 +312,10 @@ int main(int argc, char **argv) {
     const char *game_dir = (env_game && env_game[0]) ? env_game : ".";
     const char *env_user = getenv("RA2_USER_DIR");
     const char *user_dir = (env_user && env_user[0]) ? env_user : NULL;
+    const char *bridge_host = NULL;
+    int bridge_port = 0;
+    const char *bridge_token_env = "RA2OL_API_TOKEN";
+    int bridge_wait_sec = 300;
     unsigned int max_seconds = 0;
     ra2_log_init();
     if (ra2_log_mask & RA2_LOG_IAT) ra2_trace_iat = 1;
@@ -355,6 +360,14 @@ int main(int argc, char **argv) {
             ra2_host_dump_last_frame = argv[++i];
         } else if (strcmp(argv[i], "--max-seconds") == 0 && i + 1 < argc) {
             max_seconds = (unsigned int)atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--bridge-host") == 0 && i + 1 < argc) {
+            bridge_host = argv[++i];
+        } else if (strcmp(argv[i], "--bridge-port") == 0 && i + 1 < argc) {
+            bridge_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--bridge-token-env") == 0 && i + 1 < argc) {
+            bridge_token_env = argv[++i];
+        } else if (strcmp(argv[i], "--bridge-wait") == 0 && i + 1 < argc) {
+            bridge_wait_sec = atoi(argv[++i]);
         }
     }
 
@@ -376,6 +389,52 @@ int main(int argc, char **argv) {
         ra2_hal_shutdown();
         munmap(arena, (size_t)1ULL << 32);
         return rc;
+    }
+
+    int bridge_active = (bridge_host && bridge_host[0] && bridge_port > 0);
+    ra2_bridge_cfg_t bridge_cfg;
+    ra2_launch_job_t bridge_job;
+    const char *bridge_dir = (user_dir && user_dir[0]) ? user_dir : game_dir;
+    memset(&bridge_cfg, 0, sizeof(bridge_cfg));
+    memset(&bridge_job, 0, sizeof(bridge_job));
+    if (bridge_active) {
+        if (user_dir && user_dir[0]) mkdir(user_dir, 0700);
+        snprintf(bridge_cfg.host, sizeof(bridge_cfg.host), "%s", bridge_host);
+        bridge_cfg.port = bridge_port;
+        const char *tok = (bridge_token_env && bridge_token_env[0]) ? getenv(bridge_token_env) : NULL;
+        if (tok && tok[0]) snprintf(bridge_cfg.token, sizeof(bridge_cfg.token), "%s", tok);
+        struct timespec ts_start, ts_now;
+        clock_gettime(CLOCK_MONOTONIC, &ts_start);
+        int got_job = 0;
+        for (;;) {
+            int slice = 25;
+            if (bridge_wait_sec > 0) {
+                clock_gettime(CLOCK_MONOTONIC, &ts_now);
+                int elapsed = (int)(ts_now.tv_sec - ts_start.tv_sec);
+                int rem = bridge_wait_sec - elapsed;
+                if (rem <= 0) break;
+                if (rem < slice) slice = rem;
+            }
+            int prc = ra2_bridge_poll_launch(&bridge_cfg, slice, bridge_dir, &bridge_job);
+            if (prc == 1) {
+                got_job = 1;
+                break;
+            }
+            if (prc < 0) {
+                fprintf(stderr, "[BRIDGE] poll error on %s:%d; retrying in 2s...\n", bridge_host, bridge_port);
+                sleep(2);
+            }
+        }
+        if (!got_job) {
+            fprintf(stderr, "[BRIDGE] Timed out waiting for launch job from %s:%d\n", bridge_host, bridge_port);
+            ra2_hal_shutdown();
+            return 2;
+        }
+        fprintf(stderr, "[BRIDGE] Claimed job_id=%s (%d files written to %s)\n",
+                bridge_job.job_id, bridge_job.files_written, bridge_dir);
+        if (!cmdline && bridge_job.cmd[0] && strcasestr(bridge_job.cmd, "-SPAWN") != NULL) {
+            cmdline = bridge_job.cmd;
+        }
     }
 
 #ifdef RA2_USE_SDL2
@@ -449,5 +508,18 @@ int main(int argc, char **argv) {
     }
 #endif
     ra2_hal_shutdown();
-    return rc < 0 ? 128 + (-rc) : (rc & 0xFF);
+    int exit_status = rc < 0 ? 128 + (-rc) : (rc & 0xFF);
+    if (bridge_active) {
+        static const unsigned int backoffs[4] = { 0u, 1u, 2u, 4u };
+        int drc = RA2_BRIDGE_ERR;
+        for (int att = 0; att < 4; att++) {
+            if (backoffs[att] > 0u) sleep(backoffs[att]);
+            drc = ra2_bridge_post_done(&bridge_cfg, bridge_job.job_id, exit_status, bridge_dir);
+            if (drc == RA2_BRIDGE_OK || drc == RA2_BRIDGE_NO_STATS) break;
+        }
+        fprintf(stderr, "[BRIDGE] Reported job_id=%s exit=%d post_done_rc=%d\n",
+                bridge_job.job_id, exit_status, drc);
+        if (drc == RA2_BRIDGE_ERR && exit_status == 0) exit_status = 3;
+    }
+    return exit_status;
 }
