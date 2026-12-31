@@ -20,7 +20,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         let vc = RA2GameViewController(
             bridgeHost: settings.host,
             bridgePort: settings.port,
-            token: settings.token
+            token: settings.token,
+            useHTTPS: settings.useHTTPS
         )
         gameViewController = vc
         win.rootViewController = vc

@@ -21,7 +21,8 @@
 | `wip/integration` | `0649c45` | HAL 触屏/鼠标双模式、触屏抬起停靠右侧栏旗子区 `(宽-89, 121)`、iPad 鼠标模式菜单宿主光标、运行时光标状态提供器与合成 `WM_NCHITTEST`/`WM_SETCURSOR`、`docker/entrypoint.sh` `absolute_redirect off`、[ipad-checklist.md](ipad-checklist.md) 与 [aot-cursor-tooltip-handoff.md](aot-cursor-tooltip-handoff.md)，以及 `run_solo.py` X11 截屏收尾修复；双架构单测、桥接回归与双架构 0-OOS 实局回归全部通过，iOS `full` 构建通过 |
 | `wip/aot-phase2-cursor-tooltip`、`wip/hal-phase2-home-key` | `18930f6` | 烘焙镜像逐字节核实 `WWMouseClass`（`0x007b93f0`）与 `CCToolTip`（`[0x887368]`）无 `HTEsport` 冲突、`0xa8f7d8` 保持 `0`，触屏态在 `dispatch.c` 跳过 `0x007b93f0` 软件光标绘制且不改变隐藏计数；补齐主窗口 `WM_NCCREATE`/`WM_CREATE`（初始化 `CCToolTip`）、`SetTimer` 重置 `fired_epoch`、`PeekMessageA`/`GetMessageA` 合成 `WM_TIMER` 公平轮询与 `MSG.pt`，并在 HAL 与 `win32_shim` 双端对静止同像素 `WM_MOUSEMOVE` 去重，实局验证悬停提示正常渲染；修复 iPad `Home` HUD 粘滞修饰键污染（`ra2_input_tap_command_key` + 逐消息键态快照）、`.formSheet` 关闭后 `firstResponder` 恢复及外接键盘键值/扫描码映射；双架构单测、`aot-x86_64` 单人 6 场景套件、双架构 0-OOS 实局回归与 iOS `full` IPA 构建（`#52921164876`）全部通过 |
 | `wip/aot-phase3-calib`、`wip/hal-phase3-ipad-checklist`、`wip/lobby-phase3-tailscale-doc` | `7c57967` | 独占 CPU 完成 `Wine` 与 `aot-x86_64` 双引擎 `GameSpeed 0..4` 帧率及 `0..2` AI 难度正式标定并验证 AOT 4 GiB `/proc/<pid>/mem` 只读采样；刷新 [ipad-checklist.md](ipad-checklist.md) 与 [ra2-hal.md](ra2-hal.md) 至 `18930f6` 基线；归档跨网段接入方案草案 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md)（未部署，待用户批准） |
-| `wip/aot-docker-bridge-runner`、`wip/lobby-docker-live-test` | 最新合入 | `ra2_aot_runner` 原生 `--bridge-host`/`--bridge-port` 标志与双架构 Docker HTTP 桥接驱动 `aot/tools/run_aot_bridge.py`、`game-client/ra2ol_win_client.ps1` 支持 `-WineBin`/`RA2OL_API_TOKEN`/有符号 32 位 `[Tunnel] Ip` 点分还原（保持 Windows PowerShell 5.1 零回归）、`docker/fwd_proxy.py` 多代理列表容灾；完成鸿图 Docker 大厅桥接单端 4 形态（Wine Python、Wine PS1、`x86_64` AOT、`qemu-aarch64` ARM64 AOT）与双账号公网实网联机（原版未拦截客户端分别对战 Wine PS1、`x86_64` AOT、`qemu-aarch64` ARM64 AOT，含负 16 位隧道端口与 3 分钟 `8880` 帧跨架构长局）7/7 全部 `OOSY=0` 正常结算回传通过 |
+| `wip/aot-docker-bridge-runner`、`wip/lobby-docker-live-test` | `7947e61` | `ra2_aot_runner` 原生 `--bridge-host`/`--bridge-port` 标志与双架构 Docker HTTP 桥接驱动 `aot/tools/run_aot_bridge.py`、`game-client/ra2ol_win_client.ps1` 支持 `-WineBin`/`RA2OL_API_TOKEN`/有符号 32 位 `[Tunnel] Ip` 点分还原（保持 Windows PowerShell 5.1 零回归）、`docker/fwd_proxy.py` 多代理列表容灾；完成鸿图 Docker 大厅桥接单端 4 形态（Wine Python、Wine PS1、`x86_64` AOT、`qemu-aarch64` ARM64 AOT）与双账号公网实网联机（原版未拦截客户端分别对战 Wine PS1、`x86_64` AOT、`qemu-aarch64` ARM64 AOT，含负 16 位隧道端口与 3 分钟 `8880` 帧跨架构长局）7/7 全部 `OOSY=0` 正常结算回传通过 |
+| `wip/ipad-https-bridge` | 最新合入 | iPad 客户端支持 HTTP/HTTPS 双协议 Bridge：设置页新增 `Protocol`（`HTTP` \| `HTTPS`）分段选择与完整 `https://...` / `http://...` 根 URL 粘贴自动解析（拦截 `/vnc.html` 与 `/api/` 误填链接）；`useHTTPS=false` 保持 C POSIX socket 明文直连（局域网 / Tailscale `100.x` 零 ATS 回归），`useHTTPS=true` 走原生 `Foundation.URLSession`（TLS 1.2/1.3、SNI、ALPN/HTTP2、系统 CA 与 gzip 自动解压，`stopPolling()` 即时 `cancel()`）；双通道共用 `spawn.ini` `[Tunnel]`/`[Other1..7]` 负有符号 32 位 `Ip` 点分 IPv4 还原；新增纯 `Foundation` `URLProtocol` 单测 `targets/ipad/tests/test_bridge_https.swift` 并接入 `ios-build.yml` |
 
 较新 HUD、触屏/鼠标双模式光标、设置页和渲染优化在 iPad 真机上的表现待按 [ipad-checklist.md](ipad-checklist.md) 验收。旧分支 `wip/aot` 已冻结，其 step2 不合入。
 
@@ -36,7 +37,8 @@
 | `aot/tools/run_aot_bridge.py` | 双架构（`x86_64` / `qemu-aarch64`）对接 Docker 大厅 HTTP 桥接（`/api/launch` 领单、独立 `--user-dir` 运行、`stats.dmp` 校验与 `/api/done` 回传） |
 | `sh aot/tools/test_bridge_all.sh` | 桥接回归：`docker/test_http_bridge_done.py`、`test_bridge_done.py`、`test_bridge_edges.py`、`test_bridge_deploy.py`、`test_aot_bridge_runner.py`、`lobby/test_lan_lobby.py`。全过输出 `bridge regression: PASS` |
 | `aot/tools/record_wine_iat.py` | 在 Wine 对局中采样实际命中的 Win32 导入函数 |
-| `aot/runtime/ra2_bridge_client.c` | iPad 侧 C 桥接客户端；自测程序 `aot/tools/test_bridge_client.c` |
+| `aot/runtime/ra2_bridge_client.c` | iPad 明文 HTTP 侧 C 桥接客户端；自测程序 `aot/tools/test_bridge_client.c` |
+| `targets/ipad/tests/test_bridge_https.swift` | iPad HTTPS `URLSession`、URL 粘贴解析与 `spawn.ini` 负 `int32` `[Tunnel] Ip` 还原单测（macOS CI 执行 `swift targets/ipad/tests/test_bridge_https.swift`） |
 
 ## 局域网大厅
 
@@ -60,7 +62,7 @@ python3 lobby/lan_lobby.py --host 127.0.0.1 --http-port 18089 \
 - 对端尚未注册时，包进入待发队列，保留 15 秒。
 - Wine 启动后会把 `[Tunnel] Ip=127.0.0.1` 改写成 `0.0.0.127`，游戏向 `0.0.0.127:50000` 发包。所以中继要绑 `0.0.0.0`（`--udp-host 0.0.0.0`），并保证 `lo` 上有 `0.0.0.127/32`（`sudo ip addr replace 0.0.0.127/32 dev lo`）。
 - 复用大厅时，上一局的 `client_id -> (ip, port)` 映射可能过期。中继转发前检查目标端口是否仍在 `/proc/net/udp[6]` 中绑定；过期则删除映射，包按“目标未知”进入待发队列。修复前这些包会发往上一局已退出的端口并丢失，且不计入 `udp_packets_dropped`。
-- HTTP 桥接、iPad 和 Linux/Wine 客户端不改写 `[Tunnel]`；Windows 的 `game-client/ra2ol_win_client.ps1` 会在游戏目录存在 `Binkw64.dll` 时，把点分十进制的 `[Tunnel] Ip` 转成大端十进制整数。真机 iPad 必须拿到自己可达的 Tunnel 地址，不能是 `127.0.0.1`。
+- HTTP 桥接服务端不改写 `[Tunnel]`；Windows 的 `game-client/ra2ol_win_client.ps1` 会在游戏目录存在 `Binkw64.dll` 时把点分十进制的 `[Tunnel] Ip` 转成大端十进制整数，而在 `binkw64=builtin` 空壳模式、Linux AOT `run_aot_bridge.py` 以及 iPad `RA2BridgeSession`（HTTP 与 HTTPS 双通道）下，会将鸿图云中继下发的负有符号 32 位 `[Tunnel]` / `[Other1..7]` `Ip`（首字节 `>=128`）按无符号大端 32 位还原为点分 IPv4，规避 Darwin/POSIX `inet_addr` 对负号字符串返回 `INADDR_NONE`。真机 iPad 必须拿到自己可达的 Tunnel 地址，不能是 `127.0.0.1`。
 
 ## run_match.py
 
@@ -162,7 +164,13 @@ python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 - 启动任务必须写出 `spawn.ini`、`mp.dat`、`spawner.xdp` 三个文件才返回 1；缺文件时已写出的部分会留在目录里。
 - `job_id` 只接受 `[A-Za-z0-9_.-]{1,128}`。
 - 返回值：`stats.dmp` 缺失或为空时仍上报，返回 `RA2_BRIDGE_NO_STATS`（-2）。
-- SIGPIPE：Linux 用 `MSG_NOSIGNAL`，Darwin 设 `SO_NOSIGPIPE`。Darwin 分支未在 Apple 工具链上编译，**未验证**。
+- SIGPIPE：Linux 用 `MSG_NOSIGNAL`，Darwin 设 `SO_NOSIGPIPE`。
+
+iPad `RA2BridgeSession`（`targets/ipad/app/Sources/Bridge/`）在此基础上提供 HTTP/HTTPS 双通道：
+
+- `useHTTPS == false`（默认，持久化于 `UserDefaults` `"ra2_bridge_https"`）：继续调用上述 C `ra2_bridge_client.c` POSIX socket 直连，不开启 `NSAllowsArbitraryLoads`，确保局域网与 Tailscale `100.x` CGNAT 明文 HTTP 零 ATS 拦截回归。
+- `useHTTPS == true`：使用原生 `Foundation.URLSession`（`ephemeral`、零缓存/零 Cookie），原生支持 Cloudflare Tunnel `https://*.trycloudflare.com`、公网 Nginx TLS 反代与 PaaS 容器（TLS 1.2/1.3、SNI、ALPN/HTTP2、系统 CA 信任链与 gzip 自动解压）；`stopPolling()` 立即 `cancel()` 当前 in-flight `URLSessionDataTask` 并静默消化取消态 `NSURLErrorCancelled`。
+- 双通道均严格校验 `job_id`、解码 RFC 4648 Base64 `cmd`（兼容明文回退，拒绝 `\0` 或 `>255` 字节）、原子写入非空 `spawn.ini` / `mp.dat` / `spawner.xdp` 并清理旧 `stats.dmp`，同时原地将 `spawn.ini` `[Tunnel]` 与 `[Other1..7]` 的负 `int32` `Ip` 还原为点分 IPv4。
 
 ## 参考实测
 
@@ -207,7 +215,7 @@ python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 详细衔接点、ACL、端口隔离与前置核查见 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md)。核心要点：
 - Windows/Mac、iPad、box 三端装 Tailscale，box 打 `tag:ra2-box`（本机 `/dev/net/tun` 与 `CAP_NET_ADMIN` 内核条件已就绪，未安装部署）。
 - 自建多端大厅 `lobby/lan_lobby.py` 的 HTTP `16080` 与 UDP `50000`（及按需启用的 `docker/` `6080`，须配强 `VNC_PASSWORD`）只绑定 box 的 `100.x` 地址；开局时切 `UDP Tunnel Relay` 并在下拉框选 `100.x` 地址。
-- 不用 Funnel/Serve，因为 iPad 客户端直接走明文 HTTP（`Bridge` 页独立填写纯 IP `Host`、`Port=16080` 与 `Token`）。
+- 在 Tailscale 私网内不用 Funnel/Serve，iPad `Bridge` 页保持 `HTTP` 模式填写纯 `100.x` IP、`Port=16080` 与 `Token` 即可走 POSIX socket 明文直连；若通过公网 Cloudflare Tunnel（`https://*.trycloudflare.com`）或 TLS 反代暴露 Docker 大厅，则无需 Tailscale，直接在 iPad `Bridge` 页切换 `HTTPS`（或粘贴完整 `https://...` 根地址，自动填 `443`）连接。
 - 用户需要注册 Tailscale、在桌面端和 iPad 安装（iPad 允许 VPN）、配置 ACL、生成一次性的 Ephemeral `tag:ra2-box` auth key。auth key 只能通过环境密钥交付，不能出现在聊天或文件里。
 
 ## 其他待办

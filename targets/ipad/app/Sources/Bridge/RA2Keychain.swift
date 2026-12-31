@@ -45,19 +45,22 @@ enum RA2Keychain {
 }
 
 /// Bridge connection settings.
-/// host/port live in UserDefaults; the token lives in the Keychain.
+/// host/port/useHTTPS live in UserDefaults; the token lives exclusively in the Keychain.
 /// A token previously stored in UserDefaults is migrated once and then removed.
 enum RA2BridgeSettings {
     static let hostKey = "ra2_bridge_host"
     static let portKey = "ra2_bridge_port"
+    static let httpsKey = "ra2_bridge_https"
     static let legacyTokenKey = "ra2_bridge_token"
-    static let defaultHost = "127.0.0.1"
-    static let defaultPort: Int32 = 18080
+    static let defaultHost = RA2BridgeEndpointParser.defaultHost
+    static let defaultPort: Int32 = RA2BridgeEndpointParser.defaultHTTPPort
+    static let defaultHTTPSPort: Int32 = RA2BridgeEndpointParser.defaultHTTPSPort
 
-    struct Values {
+    struct Values: Equatable {
         var host: String
         var port: Int32
         var token: String
+        var useHTTPS: Bool = false
     }
 
     static func migrateLegacyTokenIfNeeded() {
@@ -70,46 +73,32 @@ enum RA2BridgeSettings {
     }
 
     static func validateHost(_ raw: String) -> (host: String?, error: String?) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return (nil, "Host must not be empty.")
-        }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || trimmed.contains("://") {
-            return (
-                nil,
-                "Remove http:// or https:// and enter only the hostname or IP (plain HTTP over LAN or tunnel)."
-            )
-        }
-        if trimmed.contains("/") || trimmed.contains("?") || trimmed.contains("#")
-            || trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
-        {
-            return (nil, "Enter only the hostname or IP without paths, query strings, or spaces.")
-        }
-        if !trimmed.hasPrefix("[") && trimmed.filter({ $0 == ":" }).count == 1 {
-            return (nil, "Enter the port in the Port field instead of Host.")
-        }
-        if trimmed.utf8.count >= 256 {
-            return (nil, "Host is too long (max 255 bytes).")
-        }
-        return (trimmed, nil)
+        return RA2BridgeEndpointParser.validatePlainHost(raw)
     }
 
     static func load() -> Values {
         migrateLegacyTokenIfNeeded()
         let defaults = UserDefaults.standard
+        let useHTTPS = defaults.bool(forKey: httpsKey)
         let storedHost = defaults.string(forKey: hostKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let host = storedHost.flatMap { $0.isEmpty ? nil : $0 } ?? defaultHost
         let storedPort = defaults.integer(forKey: portKey)
-        let port = (storedPort > 0 && storedPort <= 65535) ? Int32(storedPort) : defaultPort
-        return Values(host: host, port: port, token: RA2Keychain.readToken() ?? "")
+        let fallbackPort: Int32 = useHTTPS ? defaultHTTPSPort : defaultPort
+        let port = (storedPort > 0 && storedPort <= 65535) ? Int32(storedPort) : fallbackPort
+        return Values(
+            host: host,
+            port: port,
+            token: RA2Keychain.readToken() ?? "",
+            useHTTPS: useHTTPS
+        )
     }
 
     static func save(_ values: Values) {
         let defaults = UserDefaults.standard
         defaults.set(values.host, forKey: hostKey)
         defaults.set(Int(values.port), forKey: portKey)
+        defaults.set(values.useHTTPS, forKey: httpsKey)
         if values.token.isEmpty {
             RA2Keychain.deleteToken()
         } else {
