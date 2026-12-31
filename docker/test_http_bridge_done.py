@@ -305,12 +305,188 @@ class FwdProxyAndPs1ClientTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class ConfigurePrefixFontsTest(unittest.TestCase):
+    SCRIPT = os.path.join(HERE, "configure_prefix_fonts.py")
+    YAHEI_CN_ESC = r"\x5fae\x8f6f\x96c5\x9ed1"
+
+    def test_configure_prefix_fonts_idempotent_yahei_cn_mapping(self):
+        sample_reg = (
+            "WINE REGISTRY Version 2\n"
+            ";; All keys relative to REGISTRY\\\\Machine\n\n"
+            "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts] 1700000000\n"
+            "\"Arial (TrueType)\"=\"arial.ttf\"\n\n"
+            "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes] 1700000000\n"
+            "\"Microsoft YaHei\"=\"SimSun\"\n"
+            "\"微软雅黑\"=\"Noto Sans CJK SC\"\n"
+            "\"MS Shell Dlg\"=\"SimSun\"\n\n"
+            "[Software\\\\OtherKey] 1700000000\n"
+            "\"Keep\"=\"1\"\n"
+        )
+        tmp = tempfile.mkdtemp(prefix="ra2-fontcfg-test-")
+        try:
+            reg_path = os.path.join(tmp, "system.reg")
+            with open(reg_path, "w", encoding="utf-8") as f:
+                f.write(sample_reg)
+
+            res1 = subprocess.run([sys.executable, self.SCRIPT, tmp], capture_output=True, text=True, check=True)
+            self.assertIn("fonts configured", res1.stdout)
+            with open(reg_path, "r", encoding="utf-8") as f:
+                after_first = f.read()
+
+            # Run a second time to verify strict idempotency.
+            subprocess.run([sys.executable, self.SCRIPT, tmp], capture_output=True, text=True, check=True)
+            with open(reg_path, "r", encoding="utf-8") as f:
+                after_second = f.read()
+
+            self.assertEqual(after_first, after_second)
+            self.assertEqual(after_second.count(f'"{self.YAHEI_CN_ESC}"="WenQuanYi Zen Hei"'), 1)
+            self.assertNotIn('"微软雅黑"=', after_second)
+            for noto_key in ("SimSun", "NSimSun", "Tahoma", "MS Shell Dlg 2", "Microsoft YaHei"):
+                self.assertEqual(after_second.count(f'"{noto_key}"="Noto Sans CJK SC"'), 1, noto_key)
+            self.assertIn('"MS Shell Dlg"="SimSun"', after_second)
+            self.assertEqual(after_second.count('"WenQuanYi Zen Hei (TrueType)"='), 1)
+            self.assertEqual(after_second.count('"WenQuanYi Micro Hei (TrueType)"='), 1)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @staticmethod
+    def _read_ttc_12pt_line_height(path):
+        import struct
+        with open(path, "rb") as f:
+            hdr = f.read(16)
+            off0 = struct.unpack_from(">I", hdr, 12)[0] if hdr[:4] == b"ttcf" else 0
+            f.seek(off0 + 4)
+            num_tables = struct.unpack(">H", f.read(2))[0]
+            f.seek(off0 + 12)
+            tables = {}
+            for _ in range(num_tables):
+                tag, _, toff, tlen = struct.unpack(">4sIII", f.read(16))
+                tables[tag.decode("latin1")] = (toff, tlen)
+            f.seek(tables["head"][0] + 18)
+            upm = struct.unpack(">H", f.read(2))[0]
+            f.seek(tables["hhea"][0] + 4)
+            asc, desc, gap = struct.unpack(">hhh", f.read(6))
+            return 16.0 * (asc - desc + gap) / upm
+
+    def test_yahei_cn_12pt_linelimit_23px_metrics_and_wine_gdiplus(self):
+        zenhei_ttc = "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"
+        if os.path.isfile(zenhei_ttc):
+            zh_h = self._read_ttc_12pt_line_height(zenhei_ttc)
+            self.assertLessEqual(zh_h, 23.0, f"WenQuanYi Zen Hei 12pt height {zh_h}px must fit in 23px cell")
+
+        for noto_ttc in (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        ):
+            if os.path.isfile(noto_ttc):
+                noto_h = self._read_ttc_12pt_line_height(noto_ttc)
+                self.assertGreater(noto_h, 23.0)
+
+        wine = "/opt/wine-10.0/bin/wine"
+        winegcc = "/opt/wine-10.0/bin/winegcc"
+        wineserver = "/opt/wine-10.0/bin/wineserver"
+        base_pfx = "/workspace/ra2-dl/prefix-test2"
+        if not (os.path.isfile(wine) and os.path.isfile(winegcc)
+                and os.path.isfile(zenhei_ttc) and os.path.isdir(base_pfx)):
+            return
+
+        c_src = r"""
+#include <windows.h>
+#include <stdio.h>
+typedef int GpStatus;
+typedef void GpBitmap, GpGraphics, GpFontFamily, GpFont, GpBrush, GpStringFormat;
+typedef struct { float X, Y, Width, Height; } RectF;
+typedef struct { ULONG GdiplusVersion; void *Cb; BOOL NoThread; BOOL NoCodecs; } StartupIn;
+GpStatus __stdcall GdiplusStartup(ULONG_PTR*, const StartupIn*, void*);
+GpStatus __stdcall GdipCreateBitmapFromScan0(int, int, int, int, BYTE*, GpBitmap**);
+GpStatus __stdcall GdipGetImageGraphicsContext(GpBitmap*, GpGraphics**);
+GpStatus __stdcall GdipCreateFontFamilyFromName(const WCHAR*, void*, GpFontFamily**);
+GpStatus __stdcall GdipGetFamilyName(const GpFontFamily*, WCHAR*, LANGID);
+GpStatus __stdcall GdipCreateFont(const GpFontFamily*, float, INT, int, GpFont**);
+GpStatus __stdcall GdipGetFontHeight(const GpFont*, const GpGraphics*, float*);
+GpStatus __stdcall GdipCreateSolidFill(DWORD, GpBrush**);
+GpStatus __stdcall GdipCreateStringFormat(INT, LANGID, GpStringFormat**);
+GpStatus __stdcall GdipSetStringFormatLineAlign(GpStringFormat*, int);
+GpStatus __stdcall GdipDrawString(GpGraphics*, const WCHAR*, INT, const GpFont*, const RectF*, const GpStringFormat*, const GpBrush*);
+
+int main(void) {
+    ULONG_PTR tok = 0; StartupIn in = {1, NULL, FALSE, FALSE};
+    GdiplusStartup(&tok, &in, NULL);
+    BYTE px[600 * 40 * 4];
+    memset(px, 0, sizeof(px));
+    GpBitmap *bmp = NULL; GpGraphics *g = NULL; GpFontFamily *ff = NULL;
+    GpFont *font = NULL; GpBrush *br = NULL; GpStringFormat *sf = NULL;
+    GdipCreateBitmapFromScan0(600, 40, 600 * 4, 0x26200A, px, &bmp);
+    GdipGetImageGraphicsContext(bmp, &g);
+    const WCHAR yahei_cn[] = {0x5FAE, 0x8F6F, 0x96C5, 0x9ED1, 0};
+    GpStatus st = GdipCreateFontFamilyFromName(yahei_cn, NULL, &ff);
+    if (st != 0 || !ff) { printf("ERR_FAMILY=%d\n", st); return 2; }
+    WCHAR actual_w[64] = {0};
+    GdipGetFamilyName(ff, actual_w, 0);
+    char actual[128] = {0};
+    WideCharToMultiByte(CP_UTF8, 0, actual_w, -1, actual, sizeof(actual), NULL, NULL);
+    float fh = 0.0f;
+    GdipCreateFont(ff, 12.0f, 0, 3, &font);
+    GdipGetFontHeight(font, g, &fh);
+    GdipCreateSolidFill(0xFFFFFFFF, &br);
+    GdipCreateStringFormat(0x3000, 0, &sf);
+    GdipSetStringFormatLineAlign(sf, 1);
+    RectF r = {6.0f, 6.0f, 568.0f, 23.0f};
+    const WCHAR txt[] = {0x706B, 0x7EBF, 0x51B2, 0x7A81, L' ', L'[', L'2', L']', 0};
+    GdipDrawString(g, txt, -1, font, &r, sf, br);
+    int lit = 0;
+    for (int i = 0; i < (int)sizeof(px); i += 4) if (px[i] || px[i + 1] || px[i + 2]) lit++;
+    printf("FAMILY=%s HEIGHT=%.3f PIXELS=%d\n", actual, fh, lit);
+    return (fh <= 23.0f && lit > 0) ? 0 : 3;
+}
+"""
+        tmp = tempfile.mkdtemp(prefix="ra2-gdip-unit-")
+        pfx = os.path.join(tmp, "pfx")
+        os.makedirs(os.path.join(pfx, "dosdevices"), exist_ok=True)
+        try:
+            c_file = os.path.join(tmp, "gdip_chk.c")
+            out_bin = os.path.join(tmp, "gdip_chk")
+            with open(c_file, "w", encoding="utf-8") as f:
+                f.write(c_src)
+            subprocess.run([winegcc, c_file, "-lgdiplus", "-o", out_bin],
+                           capture_output=True, text=True, check=True, timeout=20)
+
+            for reg_name in ("system.reg", "user.reg", "userdef.reg"):
+                src_reg = os.path.join(base_pfx, reg_name)
+                if os.path.isfile(src_reg):
+                    shutil.copy2(src_reg, os.path.join(pfx, reg_name))
+            with open(os.path.join(pfx, ".update-timestamp"), "w", encoding="ascii") as f:
+                f.write("disable\n")
+            os.symlink(os.path.join(base_pfx, "drive_c"), os.path.join(pfx, "drive_c"))
+            os.symlink("../drive_c", os.path.join(pfx, "dosdevices", "c:"))
+            os.symlink("/", os.path.join(pfx, "dosdevices", "z:"))
+
+            subprocess.run([sys.executable, self.SCRIPT, pfx],
+                           capture_output=True, text=True, check=True, timeout=10)
+
+            env = dict(os.environ, WINEPREFIX=pfx, WINEDEBUG="-all",
+                       WINEDLLOVERRIDES="mscoree,mshtml=", LANG="zh_CN.UTF-8", DISPLAY="")
+            res = subprocess.run([wine, out_bin + ".exe.so"],
+                                 env=env, capture_output=True, text=True, timeout=25)
+            self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+            self.assertIn("FAMILY=WenQuanYi Zen Hei", res.stdout)
+            m = re.search(r"HEIGHT=([0-9.]+)\s+PIXELS=(\d+)", res.stdout)
+            self.assertIsNotNone(m, res.stdout)
+            self.assertLessEqual(float(m.group(1)), 23.0)
+            self.assertGreater(int(m.group(2)), 0)
+        finally:
+            subprocess.run([wineserver, "-k"], env=dict(os.environ, WINEPREFIX=pfx),
+                           capture_output=True, timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     loader = unittest.TestLoader()
     suite = unittest.TestSuite([
         loader.loadTestsFromTestCase(DoneFieldTest),
         loader.loadTestsFromName("test_auth_required", DoneAuthTest),
         loader.loadTestsFromTestCase(FwdProxyAndPs1ClientTest),
+        loader.loadTestsFromTestCase(ConfigurePrefixFontsTest),
     ])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     sys.exit(0 if result.wasSuccessful() else 1)
