@@ -267,23 +267,40 @@ def wait_x_ready(display: str, timeout: float = 10.0) -> bool:
 
 
 def xdotool_surrender(display: str) -> bool:
-    """Surrender cleanly via ESC -> Abort -> Quit at 1024x768 inside Xvfb."""
+    """Surrender cleanly via ESC -> Abort -> Quit at 1024x768 game coords inside Xvfb."""
     xdo = shutil.which("xdotool")
     if not xdo:
         return False
     env = dict(os.environ, DISPLAY=display)
     try:
-        res = subprocess.run([xdo, "search", "--name", "Red Alert 2"], env=env,
+        res = subprocess.run([xdo, "search", "--onlyvisible", "--name", "Red Alert 2"], env=env,
                              capture_output=True, text=True, timeout=5)
         wids = [w.strip() for w in res.stdout.splitlines() if w.strip()]
+        wx, wy, ww, wh = 0, 0, 1024, 768
         if wids:
             wid = wids[-1]
             subprocess.run([xdo, "windowactivate", "--sync", wid], env=env, timeout=5, check=False)
+            if shutil.which("xwininfo"):
+                info = subprocess.run(["xwininfo", "-id", wid], env=env,
+                                      capture_output=True, text=True, timeout=5).stdout
+                def _f(pat, dflt):
+                    m = re.search(pat + r":\s+(-?\d+)", info)
+                    return int(m.group(1)) if m else dflt
+                wx = _f("Absolute upper-left X", 0)
+                wy = _f("Absolute upper-left Y", 0)
+                ww = max(200, _f("Width", 1024))
+                wh = max(150, _f("Height", 768))
+
+        def map_pt(gx: int, gy: int) -> tuple[str, str]:
+            return str(int(round(wx + gx * ww / 1024.0))), str(int(round(wy + gy * wh / 768.0)))
+
         subprocess.run([xdo, "key", "Escape"], env=env, timeout=5, check=False)
-        time.sleep(1.0)
-        subprocess.run([xdo, "mousemove", "--sync", "935", "338", "click", "1"], env=env, timeout=5, check=False)
-        time.sleep(1.0)
-        subprocess.run([xdo, "mousemove", "--sync", "935", "238", "click", "1"], env=env, timeout=5, check=False)
+        time.sleep(1.2)
+        ax, ay = map_pt(935, 338)
+        subprocess.run([xdo, "mousemove", "--sync", ax, ay, "click", "1"], env=env, timeout=5, check=False)
+        time.sleep(1.2)
+        qx, qy = map_pt(935, 238)
+        subprocess.run([xdo, "mousemove", "--sync", qx, qy, "click", "1"], env=env, timeout=5, check=False)
         return True
     except Exception as e:
         log(f"xdotool_surrender warning: {e}")
