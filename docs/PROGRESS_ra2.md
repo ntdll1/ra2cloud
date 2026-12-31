@@ -20,7 +20,8 @@
 | `wip/move-lobby-files` | `f258437`、`c7f7d40` | 局域网大厅归位到 `lobby/lan_lobby.py`，Windows 客户端归位到 `game-client/ra2ol_win_client.ps1` 并修复正则与 uint32 Tunnel IP 解析；重构后 `main` 真实 lifted 库双架构 0-OOS 与 `aot-x86_64` 单人 6 场景套件全部通过 |
 | `wip/integration` | `0649c45` | HAL 触屏/鼠标双模式、触屏抬起停靠右侧栏旗子区 `(宽-89, 121)`、iPad 鼠标模式菜单宿主光标、运行时光标状态提供器与合成 `WM_NCHITTEST`/`WM_SETCURSOR`、`docker/entrypoint.sh` `absolute_redirect off`、[ipad-checklist.md](ipad-checklist.md) 与 [aot-cursor-tooltip-handoff.md](aot-cursor-tooltip-handoff.md)，以及 `run_solo.py` X11 截屏收尾修复；双架构单测、桥接回归与双架构 0-OOS 实局回归全部通过，iOS `full` 构建通过 |
 | `wip/aot-phase2-cursor-tooltip`、`wip/hal-phase2-home-key` | `18930f6` | 烘焙镜像逐字节核实 `WWMouseClass`（`0x007b93f0`）与 `CCToolTip`（`[0x887368]`）无 `HTEsport` 冲突、`0xa8f7d8` 保持 `0`，触屏态在 `dispatch.c` 跳过 `0x007b93f0` 软件光标绘制且不改变隐藏计数；补齐主窗口 `WM_NCCREATE`/`WM_CREATE`（初始化 `CCToolTip`）、`SetTimer` 重置 `fired_epoch`、`PeekMessageA`/`GetMessageA` 合成 `WM_TIMER` 公平轮询与 `MSG.pt`，并在 HAL 与 `win32_shim` 双端对静止同像素 `WM_MOUSEMOVE` 去重，实局验证悬停提示正常渲染；修复 iPad `Home` HUD 粘滞修饰键污染（`ra2_input_tap_command_key` + 逐消息键态快照）、`.formSheet` 关闭后 `firstResponder` 恢复及外接键盘键值/扫描码映射；双架构单测、`aot-x86_64` 单人 6 场景套件、双架构 0-OOS 实局回归与 iOS `full` IPA 构建（`#52921164876`）全部通过 |
-| `wip/aot-phase3-calib`、`wip/hal-phase3-ipad-checklist`、`wip/lobby-phase3-tailscale-doc` | 最新合入 | 独占 CPU 完成 `Wine` 与 `aot-x86_64` 双引擎 `GameSpeed 0..4` 帧率及 `0..2` AI 难度正式标定并验证 AOT 4 GiB `/proc/<pid>/mem` 只读采样；刷新 [ipad-checklist.md](ipad-checklist.md) 与 [ra2-hal.md](ra2-hal.md) 至 `18930f6` 基线；归档跨网段接入方案草案 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md)（未部署，待用户批准） |
+| `wip/aot-phase3-calib`、`wip/hal-phase3-ipad-checklist`、`wip/lobby-phase3-tailscale-doc` | `7c57967` | 独占 CPU 完成 `Wine` 与 `aot-x86_64` 双引擎 `GameSpeed 0..4` 帧率及 `0..2` AI 难度正式标定并验证 AOT 4 GiB `/proc/<pid>/mem` 只读采样；刷新 [ipad-checklist.md](ipad-checklist.md) 与 [ra2-hal.md](ra2-hal.md) 至 `18930f6` 基线；归档跨网段接入方案草案 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md)（未部署，待用户批准） |
+| `wip/aot-docker-bridge-runner`、`wip/lobby-docker-live-test` | 最新合入 | `ra2_aot_runner` 原生 `--bridge-host`/`--bridge-port` 标志与双架构 Docker HTTP 桥接驱动 `aot/tools/run_aot_bridge.py`、`game-client/ra2ol_win_client.ps1` 支持 `-WineBin`/`RA2OL_API_TOKEN`/有符号 32 位 `[Tunnel] Ip` 点分还原（保持 Windows PowerShell 5.1 零回归）、`docker/fwd_proxy.py` 多代理列表容灾；完成鸿图 Docker 大厅桥接单端 4 形态（Wine Python、Wine PS1、`x86_64` AOT、`qemu-aarch64` ARM64 AOT）与双账号公网实网联机（原版未拦截客户端分别对战 Wine PS1、`x86_64` AOT、`qemu-aarch64` ARM64 AOT，含负 16 位隧道端口与 3 分钟 `8880` 帧跨架构长局）7/7 全部 `OOSY=0` 正常结算回传通过 |
 
 较新 HUD、触屏/鼠标双模式光标、设置页和渲染优化在 iPad 真机上的表现待按 [ipad-checklist.md](ipad-checklist.md) 验收。旧分支 `wip/aot` 已冻结，其 step2 不合入。
 
@@ -32,7 +33,8 @@
 | `aot/tools/run_match.py` | 一键跑一局双人对局并输出 JSON 验收摘要 |
 | `aot/tools/regress_0oos.sh` | 0-OOS 回归：Wine 对 aot-x86_64，再 aot-x86_64 对 aot-aarch64 |
 | `aot/tools/test_lobby_reuse.py` | 同一个 局域网大厅连续跑多局 |
-| `sh aot/tools/test_bridge_all.sh` | 桥接回归：`docker/test_http_bridge_done.py`、`test_bridge_done.py`、`test_bridge_edges.py`、`test_bridge_deploy.py`、`lobby/test_lan_lobby.py`。全过输出 `bridge regression: PASS` |
+| `aot/tools/run_aot_bridge.py` | 双架构（`x86_64` / `qemu-aarch64`）对接 Docker 大厅 HTTP 桥接（`/api/launch` 领单、独立 `--user-dir` 运行、`stats.dmp` 校验与 `/api/done` 回传） |
+| `sh aot/tools/test_bridge_all.sh` | 桥接回归：`docker/test_http_bridge_done.py`、`test_bridge_done.py`、`test_bridge_edges.py`、`test_bridge_deploy.py`、`test_aot_bridge_runner.py`、`lobby/test_lan_lobby.py`。全过输出 `bridge regression: PASS` |
 | `aot/tools/record_wine_iat.py` | 在 Wine 对局中采样实际命中的 Win32 导入函数 |
 | `aot/runtime/ra2_bridge_client.c` | iPad 侧 C 桥接客户端；自测程序 `aot/tools/test_bridge_client.c` |
 
