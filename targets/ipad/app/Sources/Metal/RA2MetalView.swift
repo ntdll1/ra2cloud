@@ -14,6 +14,8 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
     private var gameTexture: MTLTexture?
     private var lastFrameSeq: UInt64 = 0
     private var uploadCount = 0
+    /// Called every draw before the HAL tick, to follow game resolution changes.
+    var onBeforeFrame: (() -> Void)?
 
     override init(frame frameRect: CGRect, device: MTLDevice?) {
         super.init(frame: frameRect, device: device ?? MTLCreateSystemDefaultDevice())
@@ -81,6 +83,7 @@ final class RA2MetalView: MTKView, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        onBeforeFrame?()
         ra2_hal_tick()
 
         guard let dev = device,

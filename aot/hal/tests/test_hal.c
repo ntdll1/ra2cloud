@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -967,6 +968,850 @@ static void test_input_hud_modes_and_keys(void) {
     ra2_video_shutdown();
 }
 
+/* Last input device: touch -> mouse (unlocked and locked) -> touch, events that
+ * must not switch, default/re-init behaviour, and concurrent readers. */
+static void touch_began(uint64_t id, float x, float y) {
+    ra2_touch_event_t ev = { id, RA2_TOUCH_BEGAN, x, y, 0u };
+    ra2_input_touch_event(&ev);
+}
+static void touch_end(uint64_t id, float x, float y) {
+    ra2_touch_event_t ev = { id, RA2_TOUCH_ENDED, x, y, 10u };
+    ra2_input_touch_event(&ev);
+}
+
+static atomic_int  g_conc_stop = 0;
+static atomic_int  g_conc_bad = 0;
+
+static void *device_reader_thread(void *arg) {
+    (void)arg;
+    uint32_t last_gen = ra2_input_get_device_generation();
+    while (!atomic_load(&g_conc_stop)) {
+        uint32_t g = ra2_input_get_device_generation();
+        ra2_input_device_t d = ra2_input_get_last_device();
+        if (g < last_gen || (d != RA2_INPUT_DEVICE_TOUCH && d != RA2_INPUT_DEVICE_MOUSE)) {
+            atomic_store(&g_conc_bad, 1);
+        }
+        last_gen = g;
+    }
+    return NULL;
+}
+
+static void *device_writer_thread(void *arg) {
+    uintptr_t id = (uintptr_t)arg;
+    for (int i = 0; i < 20000; ++i) {
+        if ((i + (int)id) % 2 == 0) {
+            if (i % 4 == 0) ra2_input_mouse_move_relative(1.0f, 0.0f);
+            else ra2_input_mouse_button_at_cursor(0u, true);
+            ra2_input_mouse_button_at_cursor(0u, false);
+        } else {
+            touch_began(100u + id, 50.0f, 50.0f);
+            touch_end(100u + id, 50.0f, 50.0f);
+        }
+    }
+    return NULL;
+}
+
+static void test_input_last_device(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+
+    /* HAL default (no host call) is MOUSE. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+
+    /* iPad host: default TOUCH, before or after init. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == 0u);
+    uint32_t gen = 0u;
+
+    /* Unlocked: absolute mouse move -> MOUSE. */
+    assert(!ra2_input_get_pointer_locked());
+    ra2_input_mouse_move(100.0f, 100.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+    /* Same position again: zero motion, no change, no generation bump. */
+    ra2_input_mouse_move(100.0f, 100.0f);
+    assert(ra2_input_get_device_generation() == gen);
+    ra2_input_mouse_move(140.0f, 120.0f);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Events that must not switch. */
+    ra2_input_set_pointer_locked(true);
+    ra2_input_set_pointer_locked(false);
+    ra2_input_set_cursor_pos(10, 10);
+    ra2_input_key_event('A', true, 'a');
+    ra2_input_key_event('A', false, 0u);
+    ra2_input_mouse_move_relative(5.0f, 5.0f); /* ignored while unlocked */
+    ra2_input_set_app_active(false);
+    ra2_input_set_app_active(true);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Finger press -> TOUCH immediately; finger lift does not change it. */
+    touch_began(1u, 200.0f, 200.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+    touch_end(1u, 200.0f, 200.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    drain_input_queue();
+
+    /* Mouse click (unlocked) -> MOUSE; its release keeps MOUSE. */
+    ra2_input_mouse_button(0u, true, 300.0f, 300.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_mouse_button(0u, false, 300.0f, 300.0f);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Finger press -> TOUCH. */
+    touch_began(2u, 210.0f, 210.0f);
+    touch_end(2u, 210.0f, 210.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+
+    /* Same absolute position as before the finger press still counts as mouse. */
+    ra2_input_mouse_move(140.0f, 120.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+
+    /* Locked: absolute UIKit positions are ignored and do not switch. */
+    touch_began(3u, 220.0f, 220.0f);
+    touch_end(3u, 220.0f, 220.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_set_pointer_locked(true);
+    ra2_input_mouse_move(500.0f, 400.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Locked: zero relative delta does not switch; non-zero does. */
+    ra2_input_mouse_move_relative(0.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    ra2_input_mouse_move_relative(3.0f, -2.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+
+    /* Locked: finger press -> TOUCH; click at cursor -> MOUSE. */
+    touch_began(4u, 230.0f, 230.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+    touch_end(4u, 230.0f, 230.0f);
+    ra2_input_mouse_button_at_cursor(1u, true);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_mouse_button_at_cursor(1u, false);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Locked: finger press -> TOUCH; wheel -> MOUSE; zero wheel does not. */
+    touch_began(5u, 240.0f, 240.0f);
+    touch_end(5u, 240.0f, 240.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_mouse_wheel(0, 0.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    ra2_input_mouse_wheel(120, 0.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_get_device_generation() == ++gen);
+
+    /* Button release while in touch mode (e.g. synthesized on unlock) keeps TOUCH. */
+    touch_began(6u, 250.0f, 250.0f);
+    touch_end(6u, 250.0f, 250.0f);
+    assert(ra2_input_get_device_generation() == ++gen);
+    ra2_input_mouse_button_at_cursor(0u, false);
+    ra2_input_set_pointer_locked(false);
+    ra2_input_mouse_button(0u, false, 10.0f, 10.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == gen);
+
+    /* Touch move/end without a new press does not switch. */
+    ra2_input_mouse_move(160.0f, 160.0f);
+    assert(ra2_input_get_device_generation() == ++gen);
+    {
+        ra2_touch_event_t mv = { 77u, RA2_TOUCH_MOVED, 1.0f, 1.0f, 0u };
+        ra2_input_touch_event(&mv);
+    }
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+
+    /* Invalid default ignored. */
+    ra2_input_set_default_device((ra2_input_device_t)7);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+
+    /* Re-init restores the default (TOUCH) and resets the generation. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == 0u);
+
+    /* Concurrent writers and lock-free readers. */
+    ra2_input_set_pointer_locked(true);
+    {
+        pthread_t rd[3], wr[3];
+        atomic_store(&g_conc_stop, 0);
+        atomic_store(&g_conc_bad, 0);
+        for (int i = 0; i < 3; ++i) assert(pthread_create(&rd[i], NULL, device_reader_thread, NULL) == 0);
+        for (int i = 0; i < 3; ++i) assert(pthread_create(&wr[i], NULL, device_writer_thread, (void *)(uintptr_t)i) == 0);
+        for (int i = 0; i < 3; ++i) pthread_join(wr[i], NULL);
+        atomic_store(&g_conc_stop, 1);
+        for (int i = 0; i < 3; ++i) pthread_join(rd[i], NULL);
+        assert(!atomic_load(&g_conc_bad));
+        ra2_input_device_t d = ra2_input_get_last_device();
+        assert(d == RA2_INPUT_DEVICE_TOUCH || d == RA2_INPUT_DEVICE_MOUSE);
+    }
+    ra2_input_set_pointer_locked(false);
+
+    /* Leave global default as the HAL default for any later test. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
+/* Menu coordinate chain and host fallback cursor overlay. */
+static ra2_cursor_display_state_t g_fake_cursor;
+static bool g_fake_cursor_available = true;
+
+static bool fake_cursor_provider(ra2_cursor_display_state_t *out) {
+    if (!g_fake_cursor_available) return false;
+    *out = g_fake_cursor;
+    return true;
+}
+
+static void test_menu_coordinates_and_host_cursor(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    /* iPad Pro 11" landscape 1194x834: 800x600 fit -> scale 1.39, fit 1112x834, bars x in [0,41). */
+    ra2_viewport_t vp = { 1194.0f, 834.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+
+    /* Round trip: every sampled game pixel -> screen -> game returns itself,
+     * with letterbox, and with zoom 2x + pan. */
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) ra2_video_adjust_zoom_pan(2.0f, 0.1f, -0.1f);
+        for (int32_t gy = 0; gy < 600; gy += 37) {
+            for (int32_t gx = 0; gx < 800; gx += 41) {
+                float sx = 0, sy = 0;
+                ra2_video_game_to_screen(gx, gy, &sx, &sy);
+                int32_t rx = -1, ry = -1;
+                ra2_video_screen_to_game(sx, sy, &rx, &ry);
+                assert(rx == gx && ry == gy);
+            }
+        }
+    }
+    ra2_video_reset_viewport();
+    vp.zoom = 1.0f; vp.pan_x = 0.0f; vp.pan_y = 0.0f;
+    ra2_video_set_viewport(&vp);
+
+    /* Known points: game (0,0) centre is half a pixel inside the fit rect. */
+    float sx = 0, sy = 0;
+    ra2_video_game_to_screen(0, 0, &sx, &sy);
+    assert(fabsf(sx - (41.0f + 0.5f * 1.39f)) < 0.01f);
+    assert(fabsf(sy - 0.5f * 1.39f) < 0.01f);
+    ra2_video_game_to_screen(400, 300, &sx, &sy);
+    int32_t gx = -1, gy = -1;
+    ra2_video_screen_to_game(sx, sy, &gx, &gy);
+    assert(gx == 400 && gy == 300);
+    assert(fabsf(sx - 597.0f) < 0.8f && fabsf(sy - 417.0f) < 0.8f);
+
+    /* Unlocked absolute mouse: view point -> game coordinate in the message. */
+    ra2_win32_msg_t m;
+    ra2_input_mouse_move(41.0f + 139.0f, 139.0f); /* 100 px, 100 px into the fit area */
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(m.pt_x == 100 && m.pt_y == 100);
+    ra2_input_mouse_button(0, true, 597.0f, 417.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && m.pt_x == 400 && m.pt_y == 300);
+    ra2_input_mouse_button(0, false, 597.0f, 417.0f);
+    drain_input_queue();
+
+    /* Locked relative motion with letterbox: deltas are view points, scaled by 1/1.39. */
+    ra2_input_set_pointer_locked(true);
+    ra2_input_set_cursor_pos(400, 300);
+    ra2_input_mouse_move_relative(13.9f, -13.9f);
+    int32_t cx = 0, cy = 0;
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 410 && cy == 290);
+    /* Push far past the left/top: clamps to game (0,0) and stays there. */
+    ra2_input_mouse_move_relative(-5000.0f, -5000.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 0 && cy == 0);
+    /* After clamping, a small move back in responds immediately (re-anchored
+     * on the edge pixel, not stuck out in the letterbox bar). */
+    ra2_input_mouse_move_relative(13.9f, 13.9f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 10 && cy == 10);
+    /* Push past right/bottom: clamps to (799, 599); small move back responds. */
+    ra2_input_mouse_move_relative(9000.0f, 9000.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 799 && cy == 599);
+    ra2_input_mouse_move_relative(-13.9f, -13.9f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 789 && cy == 589);
+    drain_input_queue();
+
+    /* Host cursor overlay. */
+    ra2_host_cursor_overlay_t o;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible); /* no provider: hidden */
+
+    ra2_input_set_cursor_state_provider(fake_cursor_provider);
+    g_fake_cursor_available = true;
+    g_fake_cursor.idc = RA2_IDC_ARROW;
+    g_fake_cursor.show_count = 0;
+    g_fake_cursor.win32_visible = true;
+    ra2_input_get_cursor_pos(&g_fake_cursor.game_x, &g_fake_cursor.game_y);
+
+    /* Touch mode (iPad default): never draw. */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_input_set_pointer_locked(true);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+
+    /* Mouse mode + should_show: draw at the mapped position. */
+    ra2_input_mouse_move_relative(5.0f, 5.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_get_cursor_pos(&g_fake_cursor.game_x, &g_fake_cursor.game_y);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.visible);
+    assert(o.idc == RA2_IDC_ARROW);
+    float ex = 0, ey = 0;
+    ra2_video_game_to_screen(g_fake_cursor.game_x, g_fake_cursor.game_y, &ex, &ey);
+    assert(fabsf(o.screen_x - ex) < 1e-3f && fabsf(o.screen_y - ey) < 1e-3f);
+    assert(o.screen_x > 41.0f && o.screen_x < 1153.0f);
+
+    /* Game hides the system cursor (draws its own): no host cursor. */
+    g_fake_cursor.show_count = -1;
+    g_fake_cursor.win32_visible = false;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+    g_fake_cursor.show_count = 0;
+    g_fake_cursor.win32_visible = true;
+    g_fake_cursor.idc = RA2_IDC_WAIT;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.visible && o.idc == RA2_IDC_WAIT);
+
+    /* Finger press -> touch mode: hidden immediately. */
+    ra2_touch_event_t tb = { 1u, RA2_TOUCH_BEGAN, 300.0f, 300.0f, 0u };
+    ra2_input_touch_event(&tb);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+
+    /* Provider reports unavailable: hidden even in mouse mode. */
+    ra2_input_mouse_move_relative(2.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    g_fake_cursor_available = false;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+
+    ra2_input_set_cursor_state_provider(NULL);
+    ra2_input_set_pointer_locked(false);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
+/* iPad fixes: HUD hit testing for the locked host cursor, finger-on-HUD note,
+ * and releasing keyboard keys on deactivation. */
+static void test_ipad_hud_and_key_release(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_win32_msg_t m;
+
+    /* Hit test: left/top inclusive, right/bottom exclusive, later rect wins, empty list. */
+    ra2_input_set_hud_rects(NULL, 0);
+    assert(ra2_input_hud_hit_test(10.0f, 10.0f) == -1);
+    ra2_hud_rect_t rects[3] = {
+        { 10.0f, 10.0f, 20.0f, 10.0f },
+        { 10.0f, 30.0f, 20.0f, 10.0f },
+        { 25.0f, 15.0f, 20.0f, 10.0f }, /* overlaps rect 0 */
+    };
+    ra2_input_set_hud_rects(rects, 3);
+    assert(ra2_input_hud_hit_test(10.0f, 10.0f) == 0);
+    assert(ra2_input_hud_hit_test(24.9f, 19.9f) == 0);
+    assert(ra2_input_hud_hit_test(30.0f, 12.0f) == -1);
+    assert(ra2_input_hud_hit_test(26.0f, 16.0f) == 2);
+    assert(ra2_input_hud_hit_test(15.0f, 20.0f) == -1);
+    assert(ra2_input_hud_hit_test(15.0f, 35.0f) == 1);
+    assert(ra2_input_hud_hit_test(9.9f, 15.0f) == -1);
+
+    /* Cursor screen position is the centre of the cursor pixel (1:1 viewport). */
+    ra2_input_set_cursor_pos(100, 50);
+    float sx = 0, sy = 0;
+    ra2_input_get_cursor_screen_pos(&sx, &sy);
+    assert(fabsf(sx - 100.5f) < 0.01f && fabsf(sy - 50.5f) < 0.01f);
+
+    /* Locked left press on a HUD rect: swallowed, index returned, nothing queued. */
+    ra2_hud_rect_t hud[2] = { { 90.0f, 40.0f, 30.0f, 20.0f }, { 90.0f, 70.0f, 30.0f, 20.0f } };
+    ra2_input_set_hud_rects(hud, 2);
+    ra2_input_set_pointer_locked(true);
+    drain_input_queue();
+    assert(ra2_input_hud_mouse_button(0, true) == 0);
+    assert(ra2_input_queue_count() == 0);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_hud_mouse_button(0, false) == -1);
+    assert(ra2_input_queue_count() == 0); /* paired release swallowed */
+
+    /* Press outside HUD goes to the game, and so does its release. */
+    ra2_input_set_cursor_pos(400, 300);
+    assert(ra2_input_hud_mouse_button(0, true) == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_hud_mouse_button(0, false) == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+
+    /* Right button on a HUD rect is not routed to the HUD. */
+    ra2_input_set_cursor_pos(100, 50);
+    assert(ra2_input_hud_mouse_button(1, true) == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONDOWN);
+    assert(ra2_input_hud_mouse_button(1, false) == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_RBUTTONUP);
+
+    /* Press outside, drag onto HUD, release: the release still reaches the game. */
+    ra2_input_set_cursor_pos(400, 300);
+    assert(ra2_input_hud_mouse_button(0, true) == -1);
+    ra2_input_set_cursor_pos(100, 80);
+    assert(ra2_input_hud_mouse_button(0, false) == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+
+    /* Press on HUD, move away, release: release is swallowed, no stray button-up. */
+    ra2_input_set_cursor_pos(100, 50);
+    assert(ra2_input_hud_mouse_button(0, true) == 0);
+    ra2_input_set_cursor_pos(400, 300);
+    assert(ra2_input_hud_mouse_button(0, false) == -1);
+    assert(ra2_input_queue_count() == 0);
+
+    /* Unlocked: no HUD routing. */
+    ra2_input_set_pointer_locked(false);
+    ra2_input_set_cursor_pos(100, 50);
+    assert(ra2_input_hud_mouse_button(0, true) == -1);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_hud_mouse_button(0, false) == -1);
+    drain_input_queue();
+
+    /* Finger on a HUD button: device -> TOUCH, no message to the game. */
+    ra2_input_mouse_move_relative(0.0f, 0.0f);
+    ra2_input_set_pointer_locked(true);
+    ra2_input_mouse_move_relative(4.0f, 0.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    drain_input_queue();
+    uint32_t gen = ra2_input_get_device_generation();
+    ra2_input_note_touch();
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_get_device_generation() == gen + 1u);
+    assert(ra2_input_queue_count() == 0);
+    ra2_input_note_touch(); /* already touch: no generation bump */
+    assert(ra2_input_get_device_generation() == gen + 1u);
+
+    /* Key release on deactivation. */
+    ra2_input_key_event(RA2_VK_LEFT, true, 0u);
+    ra2_input_key_event(RA2_VK_SHIFT, true, 0u);
+    ra2_input_key_event('A', true, 'a');
+    ra2_input_mouse_button_at_cursor(0, true);
+    drain_input_queue();
+    ra2_input_set_app_active(false);
+    assert((ra2_input_get_key_state(RA2_VK_LEFT) & (int16_t)0x8000) == 0);
+    assert((ra2_input_get_key_state(RA2_VK_SHIFT) & (int16_t)0x8000) == 0);
+    assert((ra2_input_get_key_state('A') & (int16_t)0x8000) == 0);
+    int ups = 0, btn_ups = 0;
+    while (ra2_input_pop_message(&m)) {
+        if (m.msg == RA2_WM_KEYUP) ups++;
+        if (m.msg == RA2_WM_LBUTTONUP) btn_ups++;
+    }
+    assert(ups == 3);
+    assert(btn_ups == 1); /* mouse button still released by the existing path */
+    ra2_input_set_app_active(true);
+    drain_input_queue();
+
+    /* Explicit release keeps mouse buttons untouched. */
+    ra2_input_key_event(RA2_VK_UP, true, 0u);
+    ra2_input_key_event(RA2_VK_CONTROL, true, 0u);
+    ra2_input_mouse_button_at_cursor(1, true);
+    drain_input_queue();
+    ra2_input_release_all_keys();
+    assert((ra2_input_get_key_state(RA2_VK_UP) & (int16_t)0x8000) == 0);
+    assert((ra2_input_get_key_state(RA2_VK_CONTROL) & (int16_t)0x8000) == 0);
+    assert((ra2_input_get_key_state(RA2_VK_RBUTTON) & (int16_t)0x8000) != 0);
+    ups = 0;
+    while (ra2_input_pop_message(&m)) {
+        if (m.msg == RA2_WM_KEYUP) ups++;
+        assert(m.msg != RA2_WM_RBUTTONUP);
+    }
+    assert(ups == 2);
+    ra2_input_mouse_button_at_cursor(1, false);
+    drain_input_queue();
+
+    ra2_input_set_hud_rects(NULL, 0);
+    ra2_input_set_pointer_locked(false);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
+/* Mouse/keyboard messages queued without an event timestamp get MSG.time
+ * from the monotonic clock; touch messages keep their own timestamp.
+ * (Unverified whether MSG.time matters for hover tooltips.) */
+static void test_input_message_time(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_win32_msg_t m;
+
+    uint32_t t0 = ra2_hal_time_ms();
+    ra2_input_mouse_move(100.0f, 100.0f);
+    ra2_input_mouse_button(0, true, 100.0f, 100.0f);
+    ra2_input_mouse_button(0, false, 100.0f, 100.0f);
+    ra2_input_mouse_wheel(120, 100.0f, 100.0f);
+    ra2_input_key_event(RA2_VK_SHIFT, true, 0);
+    ra2_input_key_event(RA2_VK_SHIFT, false, 0);
+    uint32_t t1 = ra2_hal_time_ms();
+    int n = 0;
+    while (ra2_input_pop_message(&m)) {
+        assert(m.time_ms >= t0 && m.time_ms <= t1);
+        n++;
+    }
+    assert(n >= 6);
+
+    /* Touch keeps the supplied timestamp. */
+    ra2_input_touch_event(&(ra2_touch_event_t){ 7, RA2_TOUCH_BEGAN, 100.0f, 200.0f, 10 });
+    ra2_input_touch_event(&(ra2_touch_event_t){ 7, RA2_TOUCH_ENDED, 102.0f, 201.0f, 60 });
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.time_ms == 60);
+    while (ra2_input_pop_message(&m)) { }
+
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
+/* Arbitrary neutral test position; the HAL itself has no default target. */
+#define TEST_PARK_X 700
+#define TEST_PARK_Y 200
+
+/* Touch park: after a touch gesture the cursor is moved to the chosen point by a queued
+ * WM_MOUSEMOVE, GetCursorPos keeps the touch point until that move is consumed,
+ * the next touch restores the cursor first, and mouse activity cancels it. */
+static void park_setup(bool enabled) {
+    ra2_input_set_touch_park(enabled, TEST_PARK_X, TEST_PARK_Y);
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    drain_input_queue();
+}
+
+static void park_tap(uint64_t id, float x, float y) {
+    touch_began(id, x, y);
+    touch_end(id, x, y);
+}
+
+static void test_touch_park(void) {
+    ra2_win32_msg_t m;
+    int32_t cx = 0, cy = 0;
+
+    /* Disabled by default: nothing queued after the tap. */
+    ra2_input_set_touch_park(false, TEST_PARK_X, TEST_PARK_Y);
+    assert(!ra2_input_get_touch_park(NULL, NULL));
+    park_setup(false);
+    park_tap(1u, 200.0f, 150.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    assert(ra2_input_queue_count() == 0u);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 200 && cy == 150);
+
+    /* Enabled: park move queued; cursor stays at the touch until consumed. */
+    park_setup(true);
+    assert(ra2_input_get_touch_park(NULL, NULL));
+    park_tap(1u, 200.0f, 150.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 200 && m.pt_y == 150);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    /* Peek does not consume. */
+    assert(ra2_input_peek_message(&m, 0u, 0u, 0u) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(m.pt_x == TEST_PARK_X && m.pt_y == TEST_PARK_Y);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 200 && cy == 150);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == TEST_PARK_X && m.pt_y == TEST_PARK_Y);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == TEST_PARK_X && cy == TEST_PARK_Y);
+    assert(ra2_input_queue_count() == 0u);
+
+    /* Next touch: move back to the new touch point before anything else. */
+    touch_began(2u, 300.0f, 250.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 300 && m.pt_y == 250);
+    assert(ra2_input_queue_count() == 0u);
+    touch_end(2u, 300.0f, 250.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 300 && m.pt_y == 250);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == TEST_PARK_X);
+    assert(ra2_input_queue_count() == 0u);
+
+    /* Next touch begins before the park move was consumed: park is dropped. */
+    park_tap(3u, 100.0f, 100.0f);
+    drain_input_queue(); /* consume the tap and its park move */
+    park_tap(4u, 120.0f, 110.0f);
+    /* Previous park was consumed by the drain: restore to the touch first. */
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 120 && m.pt_y == 110);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 120);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    assert(ra2_input_queue_count() == 1u); /* park pending */
+    touch_began(5u, 500.0f, 400.0f);
+    /* Park dropped, cursor never left (120,110); no restore needed. */
+    assert(ra2_input_queue_count() == 0u);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 120 && cy == 110);
+    touch_end(5u, 500.0f, 400.0f);
+    drain_input_queue();
+
+    /* Mouse activity cancels a pending park. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    drain_input_queue();
+    park_tap(2u, 210.0f, 160.0f);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 209); /* restore */
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONUP);
+    assert(ra2_input_queue_count() == 1u);
+    ra2_input_mouse_move(50.0f, 60.0f);
+    assert(ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == 50 && m.pt_y == 59);
+    assert(ra2_input_queue_count() == 0u);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 50 && cy == 59);
+
+    /* Mouse button after the park was consumed: cursor returns to the touch. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    drain_input_queue();
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == TEST_PARK_X && cy == TEST_PARK_Y);
+    ra2_input_set_pointer_locked(true);
+    ra2_input_mouse_button_at_cursor(0u, true);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 200 && cy == 150);
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_LBUTTONDOWN && m.pt_x == 200 && m.pt_y == 150);
+    ra2_input_mouse_button_at_cursor(0u, false);
+    ra2_input_set_pointer_locked(false);
+    drain_input_queue();
+
+    /* Disabling cancels a pending park; setting survives re-init. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    assert(ra2_input_queue_count() == 4u);
+    ra2_input_set_touch_park(false, TEST_PARK_X, TEST_PARK_Y);
+    assert(ra2_input_queue_count() == 3u);
+    ra2_input_set_touch_park(true, TEST_PARK_X, TEST_PARK_Y);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    assert(ra2_input_get_touch_park(NULL, NULL));
+    park_tap(1u, 200.0f, 150.0f);
+    assert(ra2_input_queue_count() == 4u);
+
+    /* Drag end parks too. */
+    drain_input_queue();
+    touch_began(7u, 100.0f, 100.0f);
+    ra2_touch_event_t mv = { 7u, RA2_TOUCH_MOVED, 160.0f, 140.0f, 5u };
+    ra2_input_touch_event(&mv);
+    touch_end(7u, 160.0f, 140.0f);
+    while (ra2_input_queue_count() > 1u) assert(ra2_input_pop_message(&m));
+    assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE && m.pt_x == TEST_PARK_X && m.pt_y == TEST_PARK_Y);
+
+    /* Clamping and edge margin: four edges and four corners. */
+    park_setup(true);
+    {
+        const int32_t M = RA2_TOUCH_PARK_EDGE_MARGIN;
+        const int32_t R = 800 - 1 - M;
+        const int32_t B = 600 - 1 - M;
+        assert(M >= 16);
+        const int32_t cases[][4] = {
+            { 0,         300,      M,    300     }, /* left */
+            { 799,       300,      R,    300     }, /* right */
+            { 400,       0,        400,  M       }, /* top */
+            { 400,       599,      400,  B       }, /* bottom */
+            { 0,         0,        M,    M       }, /* top-left */
+            { 799,       0,        R,    M       }, /* top-right */
+            { 0,         599,      M,    B       }, /* bottom-left */
+            { 799,       599,      R,    B       }, /* bottom-right */
+            { -1,        -1,       M,    M       },
+            { INT32_MIN + 1, INT32_MAX, M, B     },
+            { INT32_MAX, INT32_MIN + 1, R, M     },
+            { M - 1,     M - 1,    M,    M       },
+            { M,         M,        M,    M       }, /* boundary: unchanged */
+            { R,         B,        R,    B       }, /* boundary: unchanged */
+            { R + 1,     B + 1,    R,    B       },
+            { TEST_PARK_X, TEST_PARK_Y, TEST_PARK_X, TEST_PARK_Y }
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            park_setup(true);
+            ra2_input_set_touch_park(true, cases[i][0], cases[i][1]);
+            int32_t px = 0, py = 0;
+            assert(ra2_input_get_touch_park(&px, &py));
+            assert(px == cases[i][2] && py == cases[i][3]);
+            park_tap(1u, 200.0f, 150.0f);
+            assert(ra2_input_queue_count() == 4u);
+            for (int k = 0; k < 3; ++k) assert(ra2_input_pop_message(&m));
+            assert(ra2_input_pop_message(&m) && m.msg == RA2_WM_MOUSEMOVE);
+            assert(m.pt_x == cases[i][2] && m.pt_y == cases[i][3]);
+            assert(m.lparam == ra2_make_lparam(cases[i][2], cases[i][3]));
+            ra2_input_get_cursor_pos(&cx, &cy);
+            assert(cx == cases[i][2] && cy == cases[i][3]);
+        }
+    }
+
+    /* Resolution change re-clamps, including an already queued park move. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    assert(ra2_video_set_mode(640, 480, RA2_PIXFMT_RGB565) == 0);
+    {
+        int32_t px = 0, py = 0;
+        assert(ra2_input_get_touch_park(&px, &py));
+        assert(px == 640 - 1 - RA2_TOUCH_PARK_EDGE_MARGIN && py == TEST_PARK_Y);
+        assert(ra2_input_peek_message(&m, RA2_WM_MOUSEMOVE, RA2_WM_MOUSEMOVE, RA2_PM_REMOVE));
+        drain_input_queue();
+        ra2_input_get_cursor_pos(&cx, &cy);
+        assert(cx == px && cy == py);
+    }
+    assert(ra2_video_set_mode(800, 600, RA2_PIXFMT_RGB565) == 0);
+
+    /* Enabled without coordinates: treated as disabled, cancels pending park. */
+    {
+        const int32_t U = RA2_TOUCH_PARK_UNSET;
+        const int32_t missing[][2] = { { U, U }, { U, TEST_PARK_Y }, { TEST_PARK_X, U } };
+        for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
+            park_setup(true);
+            park_tap(1u, 200.0f, 150.0f);
+            assert(ra2_input_queue_count() == 4u);
+            ra2_input_set_touch_park(true, missing[i][0], missing[i][1]);
+            int32_t px = 0, py = 0;
+            assert(!ra2_input_get_touch_park(&px, &py));
+            assert(px == U && py == U);
+            assert(ra2_input_queue_count() == 3u);
+            drain_input_queue();
+            park_tap(2u, 200.0f, 150.0f);
+            assert(ra2_input_queue_count() == 3u);
+            drain_input_queue();
+            ra2_input_get_cursor_pos(&cx, &cy);
+            assert(cx == 200 && cy == 150);
+        }
+    }
+
+    /* Locked relative movement after parking starts at the last touch point. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    drain_input_queue();
+    ra2_input_set_pointer_locked(true);
+    ra2_input_mouse_move_relative(20.0f, 0.0f);
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx >= 218 && cx <= 222 && cy >= 148 && cy <= 152);
+    assert(ra2_input_queue_count() == 1u); /* only the mouse's own move */
+    drain_input_queue();
+    ra2_input_set_pointer_locked(false);
+
+    /* SetCursorPos cancels a pending park. */
+    park_setup(true);
+    park_tap(1u, 200.0f, 150.0f);
+    ra2_input_set_cursor_pos(300, 300);
+    assert(ra2_input_queue_count() == 3u);
+    drain_input_queue();
+    ra2_input_get_cursor_pos(&cx, &cy);
+    assert(cx == 300 && cy == 300);
+
+    ra2_input_set_touch_park(false, TEST_PARK_X, TEST_PARK_Y);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
+/* Reverse registration: with no provider the host cursor is hidden; once the
+ * runtime registers one, it is visible in mouse mode when win32_visible. */
+static bool reg_provider(ra2_cursor_display_state_t *out) {
+    out->idc = RA2_IDC_ARROW;
+    out->game_x = 400;
+    out->game_y = 300;
+    out->show_count = 0;
+    out->win32_visible = true;
+    return true;
+}
+
+static void test_cursor_provider_registration(void) {
+    assert(ra2_video_init(800, 600, RA2_PIXFMT_RGB565) == 0);
+    ra2_viewport_t vp = { 800.0f, 600.0f, 1.0f, 0.0f, 0.0f };
+    ra2_video_set_viewport(&vp);
+    ra2_input_set_cursor_state_provider(NULL);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_host_cursor_overlay_t o;
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+
+    ra2_input_set_cursor_state_provider(reg_provider);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.visible && o.game_x == 400 && o.game_y == 300);
+
+    /* Registration survives HAL re-init. */
+    assert(ra2_input_init(10.0f, 450u) == 0);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(o.visible);
+
+    ra2_input_set_cursor_state_provider(NULL);
+    ra2_input_get_host_cursor_overlay(&o);
+    assert(!o.visible);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
+static void test_touch_park_default_for(void) {
+    const uint32_t sizes[][2] = {
+        { 1024u, 768u },   /* Wine baseline */
+        { 800u,  600u },   /* minimum */
+        { 1280u, 720u },
+        { 1920u, 1080u },
+        { 800u,  1024u },
+        { 1600u, 600u }
+    };
+    const int32_t want_x[] = { 935, 711, 1191, 1831, 711, 1511 };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        int32_t x = 0, y = 0;
+        assert(ra2_input_touch_park_default_for(sizes[i][0], sizes[i][1], &x, &y));
+        assert(x == want_x[i] && y == 121);
+    }
+    assert(ra2_input_touch_park_default_for(1024u, 768u, NULL, NULL));
+
+    const uint32_t small[][2] = {
+        { 0u, 0u }, { 640u, 480u }, { 799u, 600u }, { 800u, 599u },
+        { 799u, 768u }, { 1024u, 599u }, { UINT32_MAX, 768u }
+    };
+    for (size_t i = 0; i < sizeof(small) / sizeof(small[0]); ++i) {
+        int32_t x = 0, y = 0;
+        assert(!ra2_input_touch_park_default_for(small[i][0], small[i][1], &x, &y));
+        assert(x == RA2_TOUCH_PARK_UNSET && y == RA2_TOUCH_PARK_UNSET);
+    }
+    assert(!ra2_input_touch_park_default_for(640u, 480u, NULL, NULL));
+
+    /* The suggested point is usable as a park target without being clamped. */
+    park_setup(false);
+    assert(ra2_video_set_mode(1024u, 768u, RA2_PIXFMT_RGB565) == 0);
+    int32_t x = 0, y = 0;
+    assert(ra2_input_touch_park_default_for(1024u, 768u, &x, &y));
+    ra2_input_set_touch_park(true, x, y);
+    int32_t px = 0, py = 0;
+    assert(ra2_input_get_touch_park(&px, &py));
+    assert(px == 935 && py == 121);
+
+    ra2_input_set_touch_park(false, RA2_TOUCH_PARK_UNSET, RA2_TOUCH_PARK_UNSET);
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
+    ra2_input_shutdown();
+    ra2_video_shutdown();
+}
+
 int main(void) {
     RUN_TEST(test_video_formats_and_present);
     RUN_TEST(test_video_held_frames_and_concurrency);
@@ -977,6 +1822,13 @@ int main(void) {
     RUN_TEST(test_input_touch_keyboard_and_peek);
     RUN_TEST(test_input_pointer_lock_single_source);
     RUN_TEST(test_input_hud_modes_and_keys);
+    RUN_TEST(test_input_last_device);
+    RUN_TEST(test_menu_coordinates_and_host_cursor);
+    RUN_TEST(test_ipad_hud_and_key_release);
+    RUN_TEST(test_input_message_time);
+    RUN_TEST(test_cursor_provider_registration);
+    RUN_TEST(test_touch_park);
+    RUN_TEST(test_touch_park_default_for);
     RUN_TEST(test_monotonic_clock);
     printf("ALL %d HAL TESTS PASSED\n", g_tests_passed);
     return 0;

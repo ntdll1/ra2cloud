@@ -1,10 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ra2_hal_input.h"
 #include "ra2_hal_video.h"
+#include "ra2_hal.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #define RA2_INPUT_QUEUE_CAP 512u
@@ -78,9 +80,81 @@ typedef struct {
     float                 tf_prev_cy;
     float                 tf_prev_dist;
     uint32_t              tf_last_ms;
+
+    /* Last absolute mouse/hover position, for zero-motion detection. */
+    bool                  abs_mouse_seen;
+    float                 abs_mouse_x;
+    float                 abs_mouse_y;
+
+    /* Touch park (see ra2_input_set_touch_park). q_park marks the queued park
+     * WM_MOUSEMOVE in parallel with queue[]; kept in sync on every removal. */
+    uint8_t               q_park[RA2_INPUT_QUEUE_CAP];
+    bool                  park_pending;   /* park move queued, not yet consumed */
+    bool                  parked;         /* park move consumed; cursor is away */
+    int32_t               park_from_x;    /* touch position the park moved away from */
+    int32_t               park_from_y;
 } ra2_input_state_t;
 
+/* Touch park is a host option that survives shutdown/re-init, like the default
+ * device. Off unless the host enables it and supplies coordinates. The host's
+ * coordinates are kept as given and clamped to the current framebuffer size
+ * whenever they are used. */
+static pthread_mutex_t g_park_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool    g_touch_park = false;
+static int32_t g_touch_park_x = RA2_TOUCH_PARK_UNSET;
+static int32_t g_touch_park_y = RA2_TOUCH_PARK_UNSET;
+
 static ra2_input_state_t g_in;
+static void release_all_keys_locked(void);
+static ra2_hud_rect_t  g_hud_rects[RA2_HUD_MAX_RECTS];
+static uint32_t        g_hud_rect_count = 0u;
+static pthread_mutex_t g_hud_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Buttons whose press was swallowed by a HUD hit: bit b set while held. */
+static uint8_t         g_hud_swallowed = 0u;
+
+/* Last input device. Kept outside g_in so readers never take g_in.lock and
+ * work before the mutex exists. The default survives shutdown/re-init. */
+static atomic_int      g_default_device = RA2_INPUT_DEVICE_MOUSE;
+static atomic_int      g_last_device    = RA2_INPUT_DEVICE_MOUSE;
+static atomic_uint     g_device_generation = 0u;
+
+/* Caller holds g_in.lock (or the mutex does not exist yet). */
+static void park_cancel_pending_locked(void);
+static void park_mouse_takeover_locked(void);
+
+static void note_device_locked(ra2_input_device_t dev) {
+    if (dev == RA2_INPUT_DEVICE_MOUSE && g_in.initialized) {
+        park_mouse_takeover_locked();
+    }
+    if (atomic_load_explicit(&g_last_device, memory_order_relaxed) != (int)dev) {
+        /* Publish the device before the generation so a reader that sees a new
+         * generation also sees the new device. */
+        atomic_store_explicit(&g_last_device, (int)dev, memory_order_release);
+        atomic_fetch_add_explicit(&g_device_generation, 1u, memory_order_release);
+    }
+}
+
+ra2_input_device_t ra2_input_get_last_device(void) {
+    return (ra2_input_device_t)atomic_load_explicit(&g_last_device, memory_order_acquire);
+}
+
+uint32_t ra2_input_get_device_generation(void) {
+    return atomic_load_explicit(&g_device_generation, memory_order_acquire);
+}
+
+void ra2_input_set_default_device(ra2_input_device_t dev) {
+    if (dev != RA2_INPUT_DEVICE_TOUCH && dev != RA2_INPUT_DEVICE_MOUSE) {
+        return;
+    }
+    atomic_store_explicit(&g_default_device, (int)dev, memory_order_release);
+    if (g_in.mutex_ready) {
+        pthread_mutex_lock(&g_in.lock);
+        note_device_locked(dev);
+        pthread_mutex_unlock(&g_in.lock);
+    } else {
+        note_device_locked(dev);
+    }
+}
 
 static uint32_t current_mouse_wparam_locked(void) {
     uint32_t wp = 0u;
@@ -108,14 +182,21 @@ static void cursor_locked(int32_t *x, int32_t *y) {
 static void enqueue_msg_locked(uint32_t msg, uint32_t wparam, uint32_t lparam, uint32_t time_ms, int32_t x, int32_t y) {
     if (g_in.q_count >= RA2_INPUT_QUEUE_CAP) {
         /* Drop oldest message on overflow */
+        if (g_in.q_park[g_in.q_head]) {
+            g_in.park_pending = false; /* never delivered: cursor stays put */
+        }
         g_in.q_head = (g_in.q_head + 1u) % RA2_INPUT_QUEUE_CAP;
         g_in.q_count--;
     }
     uint32_t tail = (g_in.q_head + g_in.q_count) % RA2_INPUT_QUEUE_CAP;
+    g_in.q_park[tail]        = 0u;
     g_in.queue[tail].msg     = msg;
     g_in.queue[tail].wparam  = wparam;
     g_in.queue[tail].lparam  = lparam;
-    g_in.queue[tail].time_ms = time_ms;
+    /* MSG.time: callers without an event timestamp pass 0; stamp those with
+     * the monotonic clock so mouse/keyboard messages carry a real time
+     * (unverified whether this matters for hover tooltips). */
+    g_in.queue[tail].time_ms = time_ms ? time_ms : ra2_hal_time_ms();
     g_in.queue[tail].pt_x    = x;
     g_in.queue[tail].pt_y    = y;
     g_in.q_count++;
@@ -261,6 +342,9 @@ int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
     memset(g_in.key_pressed, 0, sizeof(g_in.key_pressed));
     memset(g_in.key_toggle,  0, sizeof(g_in.key_toggle));
     memset(g_in.touches,     0, sizeof(g_in.touches));
+    memset(g_in.q_park,      0, sizeof(g_in.q_park));
+    g_in.park_pending      = false;
+    g_in.parked            = false;
     g_in.cursor_x          = 0;
     g_in.cursor_y          = 0;
     g_in.cursor_known      = false;
@@ -278,9 +362,51 @@ int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
     g_in.long_press_fired  = false;
     g_in.two_finger_active = false;
     g_in.two_finger_moved  = false;
+    g_in.abs_mouse_seen    = false;
+    g_in.abs_mouse_x       = 0.0f;
+    g_in.abs_mouse_y       = 0.0f;
+    atomic_store_explicit(&g_last_device,
+                          atomic_load_explicit(&g_default_device, memory_order_acquire),
+                          memory_order_release);
+    atomic_store_explicit(&g_device_generation, 0u, memory_order_release);
+    pthread_mutex_lock(&g_hud_lock);
+    g_hud_swallowed = 0u;
+    pthread_mutex_unlock(&g_hud_lock);
     g_in.initialized       = true;
     pthread_mutex_unlock(&g_in.lock);
     return 0;
+}
+
+static int32_t park_clamp_axis(int32_t v, uint32_t size) {
+    int32_t lo = RA2_TOUCH_PARK_EDGE_MARGIN;
+    int32_t hi = (int32_t)size - 1 - RA2_TOUCH_PARK_EDGE_MARGIN;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+/* Clamp to the current framebuffer. Returns false when the framebuffer is too
+ * small to keep the edge margin (or video has no size yet). */
+static bool park_clamp_to_screen(int32_t *x, int32_t *y) {
+    uint32_t w = 0, h = 0;
+    ra2_video_get_size(&w, &h, NULL);
+    uint32_t min = 2u * (uint32_t)RA2_TOUCH_PARK_EDGE_MARGIN + 1u;
+    if (w < min || h < min) {
+        return false;
+    }
+    *x = park_clamp_axis(*x, w);
+    *y = park_clamp_axis(*y, h);
+    return true;
+}
+
+/* Effective park target for the current framebuffer. */
+static bool park_target(int32_t *x, int32_t *y) {
+    pthread_mutex_lock(&g_park_cfg_lock);
+    bool on = g_touch_park;
+    *x = g_touch_park_x;
+    *y = g_touch_park_y;
+    pthread_mutex_unlock(&g_park_cfg_lock);
+    return on && park_clamp_to_screen(x, y);
 }
 
 void ra2_input_shutdown(void) {
@@ -352,9 +478,23 @@ bool ra2_input_peek_message(ra2_win32_msg_t *out_msg, uint32_t filter_min, uint3
     }
 
     uint32_t match_idx = (g_in.q_head + match_offset) % RA2_INPUT_QUEUE_CAP;
+    if (g_in.q_park[match_idx]) {
+        /* The framebuffer may have changed size since the park was queued. */
+        int32_t tx = 0, ty = 0;
+        if (park_target(&tx, &ty)) {
+            g_in.queue[match_idx].pt_x = tx;
+            g_in.queue[match_idx].pt_y = ty;
+            g_in.queue[match_idx].lparam = ra2_make_lparam(tx, ty);
+        } else {
+            park_cancel_pending_locked();
+            pthread_mutex_unlock(&g_in.lock);
+            return ra2_input_peek_message(out_msg, filter_min, filter_max, remove_flags);
+        }
+    }
     *out_msg = g_in.queue[match_idx];
 
     if (remove_flags & RA2_PM_REMOVE) {
+        bool was_park = g_in.q_park[match_idx] != 0u;
         if (match_offset == 0u) {
             g_in.q_head = (g_in.q_head + 1u) % RA2_INPUT_QUEUE_CAP;
         } else {
@@ -363,9 +503,18 @@ bool ra2_input_peek_message(ra2_win32_msg_t *out_msg, uint32_t filter_min, uint3
                 uint32_t dst = (g_in.q_head + i) % RA2_INPUT_QUEUE_CAP;
                 uint32_t src = (g_in.q_head + i + 1u) % RA2_INPUT_QUEUE_CAP;
                 g_in.queue[dst] = g_in.queue[src];
+                g_in.q_park[dst] = g_in.q_park[src];
             }
         }
         g_in.q_count--;
+        if (was_park && g_in.park_pending) {
+            /* The game consumed the park move: the cursor is now away. */
+            g_in.park_pending = false;
+            g_in.parked = true;
+            g_in.cursor_x = out_msg->pt_x;
+            g_in.cursor_y = out_msg->pt_y;
+            g_in.cursor_known = true;
+        }
     }
 
     pthread_mutex_unlock(&g_in.lock);
@@ -496,6 +645,9 @@ void ra2_input_mouse_move_relative(float dx, float dy) {
     }
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized && g_in.pointer_locked) {
+        if (dx != 0.0f || dy != 0.0f) {
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
         int32_t cx, cy;
         cursor_locked(&cx, &cy);
         if (!g_in.rel_anchor_valid || g_in.rel_gx != cx || g_in.rel_gy != cy) {
@@ -529,6 +681,11 @@ void ra2_input_mouse_button_at_cursor(uint8_t button, bool down) {
     }
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (down) {
+            /* Presses only: releases synthesized on lock changes/disconnects
+             * must not switch the device. */
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
         int32_t cx, cy;
         cursor_locked(&cx, &cy);
         emit_host_mouse_btn_locked(button, down, cx, cy, 0u);
@@ -541,6 +698,10 @@ void ra2_input_set_cursor_pos(int32_t x, int32_t y) {
         return;
     }
     pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        park_cancel_pending_locked();
+        g_in.parked = false;
+    }
     g_in.cursor_x = x;
     g_in.cursor_y = y;
     g_in.cursor_known = true;
@@ -611,6 +772,114 @@ ra2_two_finger_mode_t ra2_input_get_two_finger_mode(void) {
     return m;
 }
 
+/* ---- Touch park ---------------------------------------------------------- */
+
+bool ra2_input_touch_park_default_for(uint32_t game_w, uint32_t game_h, int32_t *x, int32_t *y) {
+    bool ok = game_w >= 800u && game_w <= (uint32_t)INT32_MAX && game_h >= 600u;
+    if (x) *x = ok ? (int32_t)(game_w - 89u) : RA2_TOUCH_PARK_UNSET;
+    if (y) *y = ok ? 121 : RA2_TOUCH_PARK_UNSET;
+    return ok;
+}
+
+
+void ra2_input_set_touch_park(bool enabled, int32_t game_x, int32_t game_y) {
+    bool on = enabled && game_x != RA2_TOUCH_PARK_UNSET && game_y != RA2_TOUCH_PARK_UNSET;
+    bool locked = false;
+    if (g_in.mutex_ready) {
+        pthread_mutex_lock(&g_in.lock);
+        locked = true;
+    }
+    pthread_mutex_lock(&g_park_cfg_lock);
+    g_touch_park = on;
+    g_touch_park_x = on ? game_x : RA2_TOUCH_PARK_UNSET;
+    g_touch_park_y = on ? game_y : RA2_TOUCH_PARK_UNSET;
+    pthread_mutex_unlock(&g_park_cfg_lock);
+    if (locked) {
+        if (!on && g_in.initialized) {
+            park_cancel_pending_locked();
+        }
+        pthread_mutex_unlock(&g_in.lock);
+    }
+}
+
+bool ra2_input_get_touch_park(int32_t *x, int32_t *y) {
+    pthread_mutex_lock(&g_park_cfg_lock);
+    bool on = g_touch_park;
+    int32_t tx = g_touch_park_x;
+    int32_t ty = g_touch_park_y;
+    pthread_mutex_unlock(&g_park_cfg_lock);
+    if (on) {
+        (void)park_clamp_to_screen(&tx, &ty);
+    }
+    if (x) *x = tx;
+    if (y) *y = ty;
+    return on;
+}
+
+/* Caller holds g_in.lock. Remove the queued park move, if still queued. */
+static void park_cancel_pending_locked(void) {
+    if (!g_in.park_pending) {
+        return;
+    }
+    for (uint32_t i = 0; i < g_in.q_count; ++i) {
+        uint32_t idx = (g_in.q_head + i) % RA2_INPUT_QUEUE_CAP;
+        if (!g_in.q_park[idx]) {
+            continue;
+        }
+        for (uint32_t j = i; j + 1u < g_in.q_count; ++j) {
+            uint32_t dst = (g_in.q_head + j) % RA2_INPUT_QUEUE_CAP;
+            uint32_t src = (g_in.q_head + j + 1u) % RA2_INPUT_QUEUE_CAP;
+            g_in.queue[dst] = g_in.queue[src];
+            g_in.q_park[dst] = g_in.q_park[src];
+        }
+        g_in.q_count--;
+        break;
+    }
+    g_in.park_pending = false;
+}
+
+/* Caller holds g_in.lock. Mouse activity takes over: drop a pending park; if
+ * already parked, restore the last touch point without queuing a message, so
+ * locked relative mouse movement starts from the last touch point. */
+static void park_mouse_takeover_locked(void) {
+    park_cancel_pending_locked();
+    if (g_in.parked) {
+        g_in.parked = false;
+        g_in.cursor_x = g_in.park_from_x;
+        g_in.cursor_y = g_in.park_from_y;
+    }
+}
+
+/* Caller holds g_in.lock. A touch gesture finished: queue a move to the park
+ * position without moving the reported cursor yet. */
+static void park_schedule_locked(uint32_t time_ms) {
+    int32_t tx = 0, ty = 0;
+    if (!g_in.cursor_known || !park_target(&tx, &ty)) {
+        return;
+    }
+    if (ra2_input_get_last_device() != RA2_INPUT_DEVICE_TOUCH) {
+        return;
+    }
+    park_cancel_pending_locked();
+    cursor_locked(&g_in.park_from_x, &g_in.park_from_y);
+    g_in.parked = false;
+    enqueue_msg_locked(RA2_WM_MOUSEMOVE, current_mouse_wparam_locked(),
+                       ra2_make_lparam(tx, ty), time_ms, tx, ty);
+    uint32_t tail = (g_in.q_head + g_in.q_count - 1u) % RA2_INPUT_QUEUE_CAP;
+    g_in.q_park[tail] = 1u;
+    g_in.park_pending = true;
+}
+
+/* Caller holds g_in.lock. Before a new touch gesture: if the cursor is parked,
+ * move it back to this touch point first. */
+static void park_restore_locked(int32_t gx, int32_t gy, uint32_t time_ms) {
+    park_cancel_pending_locked();
+    if (g_in.parked) {
+        g_in.parked = false;
+        emit_mouse_move_game_locked(gx, gy, time_ms);
+    }
+}
+
 void ra2_input_touch_event(const ra2_touch_event_t *ev) {
     if (!ev || !g_in.mutex_ready) {
         return;
@@ -622,6 +891,12 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
     }
 
     if (ev->phase == RA2_TOUCH_BEGAN) {
+        /* Finger press: back to touch immediately. Indirect-pointer (mouse)
+         * touches never reach here; the iPad host routes them as mouse. */
+        note_device_locked(RA2_INPUT_DEVICE_TOUCH);
+        /* The next absolute mouse position counts as motion even if it equals
+         * the last mouse position seen before the finger press. */
+        g_in.abs_mouse_seen = false;
         ra2_touch_slot_t *slot = find_touch_locked(ev->touch_id);
         if (!slot) {
             for (int i = 0; i < RA2_MAX_TOUCHES; ++i) {
@@ -643,6 +918,9 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
 
         int n = count_active_touches_locked();
         if (n == 1) {
+            int32_t pgx = 0, pgy = 0;
+            ra2_video_screen_to_game(ev->screen_x, ev->screen_y, &pgx, &pgy);
+            park_restore_locked(pgx, pgy, ev->timestamp_ms);
             g_in.dragging          = false;
             g_in.drag_button       = 0u;
             g_in.long_press_fired  = false;
@@ -811,6 +1089,9 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
             }
             g_in.long_press_fired = false;
         }
+        if (remaining == 0) {
+            park_schedule_locked(ev->timestamp_ms);
+        }
     }
 
     pthread_mutex_unlock(&g_in.lock);
@@ -844,6 +1125,12 @@ void ra2_input_mouse_move(float screen_x, float screen_y) {
                     (unsigned)n, (int)screen_x, (int)screen_y, (int)cx, (int)cy);
         }
     } else if (g_in.initialized) {
+        if (!g_in.abs_mouse_seen || screen_x != g_in.abs_mouse_x || screen_y != g_in.abs_mouse_y) {
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
+        g_in.abs_mouse_seen = true;
+        g_in.abs_mouse_x = screen_x;
+        g_in.abs_mouse_y = screen_y;
         emit_mouse_move_game_locked(gx, gy, 0u);
     }
     pthread_mutex_unlock(&g_in.lock);
@@ -857,6 +1144,9 @@ void ra2_input_mouse_button(uint8_t button, bool down, float screen_x, float scr
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (down) {
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
         if (g_in.pointer_locked) {
             /* Keep the HAL cursor; the passed UIKit position may be stale. */
             cursor_locked(&gx, &gy);
@@ -874,6 +1164,9 @@ void ra2_input_mouse_wheel(int32_t delta, float screen_x, float screen_y) {
     ra2_video_screen_to_game(screen_x, screen_y, &gx, &gy);
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
+        if (delta != 0) {
+            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        }
         if (g_in.pointer_locked) {
             cursor_locked(&gx, &gy);
         }
@@ -899,6 +1192,8 @@ void ra2_input_set_app_active(bool active) {
                 if (g_in.key_down[btn_vk[b]]) emit_mouse_btn_game_locked(b, false, cx, cy, 0u);
             }
             set_mode_locked(RA2_INPUT_MODE_NORMAL, false, 0u);
+            /* Keys released while the app is inactive never report their release. */
+            release_all_keys_locked();
             g_in.mouse_lmb_as_rmb  = false;
             for (int i = 0; i < RA2_MAX_TOUCHES; ++i) g_in.touches[i].active = false;
             g_in.dragging          = false;
@@ -911,4 +1206,140 @@ void ra2_input_set_app_active(bool active) {
         enqueue_msg_locked(RA2_WM_ACTIVATEAPP, active ? 1u : 0u, 0u, 0u, cx, cy);
     }
     pthread_mutex_unlock(&g_in.lock);
+}
+
+/* ---- Host fallback cursor ------------------------------------------------ */
+
+static _Atomic(ra2_cursor_state_provider_fn) g_cursor_provider = NULL;
+
+void ra2_input_set_cursor_state_provider(ra2_cursor_state_provider_fn fn) {
+    atomic_store_explicit(&g_cursor_provider, fn, memory_order_release);
+}
+
+void ra2_input_get_host_cursor_overlay(ra2_host_cursor_overlay_t *out) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    ra2_cursor_state_provider_fn fn = atomic_load_explicit(&g_cursor_provider, memory_order_acquire);
+    if (!fn) {
+        return;
+    }
+    ra2_cursor_display_state_t st;
+    memset(&st, 0, sizeof(st));
+    if (!fn(&st)) {
+        return;
+    }
+    out->idc    = st.idc;
+    out->game_x = st.game_x;
+    out->game_y = st.game_y;
+    ra2_video_game_to_screen(st.game_x, st.game_y, &out->screen_x, &out->screen_y);
+    out->visible = st.win32_visible &&
+                   ra2_input_get_last_device() == RA2_INPUT_DEVICE_MOUSE;
+}
+
+/* ---- Host HUD / lifecycle helpers --------------------------------------- */
+
+void ra2_input_note_touch(void) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        note_device_locked(RA2_INPUT_DEVICE_TOUCH);
+        g_in.abs_mouse_seen = false;
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+/* Caller holds g_in.lock. */
+static void release_all_keys_locked(void) {
+    for (uint32_t vk = 0; vk < 256u; ++vk) {
+        if (vk == RA2_VK_LBUTTON || vk == RA2_VK_RBUTTON || vk == RA2_VK_MBUTTON) {
+            continue; /* mouse buttons are released separately */
+        }
+        if (g_in.key_down[vk]) {
+            set_key_locked((uint8_t)vk, false, 0u, 0u);
+        }
+    }
+}
+
+void ra2_input_release_all_keys(void) {
+    if (!g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        release_all_keys_locked();
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_get_cursor_screen_pos(float *out_x, float *out_y) {
+    int32_t cx = 0, cy = 0;
+    ra2_input_get_cursor_pos(&cx, &cy);
+    ra2_video_game_to_screen(cx, cy, out_x, out_y);
+}
+
+
+void ra2_input_set_hud_rects(const ra2_hud_rect_t *rects, uint32_t count) {
+    pthread_mutex_lock(&g_hud_lock);
+    if (!rects) count = 0u;
+    if (count > RA2_HUD_MAX_RECTS) count = RA2_HUD_MAX_RECTS;
+    for (uint32_t i = 0; i < count; ++i) g_hud_rects[i] = rects[i];
+    g_hud_rect_count = count;
+    pthread_mutex_unlock(&g_hud_lock);
+}
+
+int32_t ra2_input_hud_hit_test(float x, float y) {
+    int32_t hit = -1;
+    pthread_mutex_lock(&g_hud_lock);
+    for (uint32_t i = 0; i < g_hud_rect_count; ++i) {
+        const ra2_hud_rect_t *r = &g_hud_rects[i];
+        if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h) {
+            hit = (int32_t)i;
+        }
+    }
+    pthread_mutex_unlock(&g_hud_lock);
+    return hit;
+}
+
+int32_t ra2_input_hud_mouse_button(uint8_t button, bool down) {
+    if (button > 2u) {
+        return -1;
+    }
+    uint8_t bit = (uint8_t)(1u << button);
+    if (down) {
+        /* Only the left button activates HUD buttons. */
+        if (button != 0u || !ra2_input_get_pointer_locked()) {
+            ra2_input_mouse_button_at_cursor(button, true);
+            return -1;
+        }
+        float sx = 0.0f, sy = 0.0f;
+        ra2_input_get_cursor_screen_pos(&sx, &sy);
+        int32_t hit = ra2_input_hud_hit_test(sx, sy);
+        if (hit >= 0) {
+            pthread_mutex_lock(&g_hud_lock);
+            g_hud_swallowed |= bit;
+            pthread_mutex_unlock(&g_hud_lock);
+            /* A HUD click is mouse activity. */
+            if (g_in.mutex_ready) {
+                pthread_mutex_lock(&g_in.lock);
+                if (g_in.initialized) note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+                pthread_mutex_unlock(&g_in.lock);
+            }
+            return hit;
+        }
+        ra2_input_mouse_button_at_cursor(button, true);
+        return -1;
+    }
+    pthread_mutex_lock(&g_hud_lock);
+    bool swallowed = (g_hud_swallowed & bit) != 0u;
+    g_hud_swallowed &= (uint8_t)~bit;
+    pthread_mutex_unlock(&g_hud_lock);
+    if (swallowed) {
+        return -1; /* paired release swallowed; nothing to trigger */
+    }
+    ra2_input_mouse_button_at_cursor(button, false);
+    return -1;
 }

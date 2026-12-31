@@ -27,6 +27,11 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     /// UIKit clears event.buttonMask when a button is released, so the release
     /// must use the button remembered at press time.
     private var pointerButtonsDown: Int = 0
+    /// Called with the HUD rect index when a locked left-button press lands on a
+    /// HUD button (the press and its release are swallowed by the HAL).
+    var onHUDButtonActivated: ((Int) -> Void)?
+    /// Called before forwarding finger touches, to follow game resolution changes.
+    var onBeforeTouch: (() -> Void)?
 
     override var canBecomeFirstResponder: Bool { true }
 
@@ -151,13 +156,28 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         let bit = 1 << Int(button)
         if pressed { gcButtonsDown |= bit } else { gcButtonsDown &= ~bit }
         diag("gcmouse.button\(button)", "src=gcmouse pressed=\(pressed) \(cursorText())")
+        if button == 0 {
+            // Locked: the host cursor is the only pointer. A left press on a HUD
+            // button triggers it instead of reaching the game.
+            let hit = ra2_input_hud_mouse_button(button, pressed)
+            if pressed && hit >= 0 {
+                diag("gcmouse.hud", "hit=\(hit) \(cursorText())")
+                onHUDButtonActivated?(Int(hit))
+            }
+            return
+        }
         ra2_input_mouse_button_at_cursor(button, pressed)
     }
 
     private func releaseGCButtons(reason: String) {
         guard gcButtonsDown != 0 else { return }
         for button in 0..<3 where gcButtonsDown & (1 << button) != 0 {
-            ra2_input_mouse_button_at_cursor(UInt8(button), false)
+            if button == 0 {
+                // Goes through the HUD router so a swallowed press gets its paired release swallowed too.
+                _ = ra2_input_hud_mouse_button(0, false)
+            } else {
+                ra2_input_mouse_button_at_cursor(UInt8(button), false)
+            }
         }
         RA2HostLog.log("[ptr] gcmouse release held=\(gcButtonsDown) reason=\(reason) \(cursorText())")
         gcButtonsDown = 0
@@ -196,6 +216,7 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
     // MARK: - Direct Multi-Touch -> ra2_input_touch_event
 
     private func dispatchTouches(_ touches: Set<UITouch>, phase: ra2_touch_phase_t) {
+        onBeforeTouch?()
         let nowMs = ra2_hal_time_ms()
         for touch in touches {
             let pt = touch.location(in: self)
@@ -210,71 +231,90 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         }
     }
 
+    /// Splits a mixed batch by touch type: indirectPointer is a trackpad/mouse
+    /// click, everything else (direct, pencil, indirect) is treated as a finger.
+    private static func split(_ touches: Set<UITouch>) -> (pointer: Set<UITouch>, finger: Set<UITouch>) {
+        var pointer: Set<UITouch> = []
+        var finger: Set<UITouch> = []
+        for t in touches {
+            if t.type == .indirectPointer { pointer.insert(t) } else { finger.insert(t) }
+        }
+        return (pointer, finger)
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         becomeFirstResponder()
         diagTouches("began", touches, event)
-        // If indirect pointer (external mouse/trackpad click), route directly as mouse button
-        if let first = touches.first, first.type == .indirectPointer {
+        let (pointer, finger) = Self.split(touches)
+        // Indirect pointer (external mouse/trackpad click): route as mouse button
+        if let first = pointer.first {
             if pointerLocked {
                 diag("indirectPointer.began.ignored", "src=indirectPointer locked=true \(cursorText())")
-                return
+            } else {
+                let pt = first.location(in: self)
+                hoverPoint = pt
+                var mask = Self.pointerMask(event)
+                if mask == 0 { mask = 1 } // no mask reported: treat as left button
+                let pressed = mask & ~pointerButtonsDown
+                pointerButtonsDown |= mask
+                if pressed & 1 != 0 { ra2_input_mouse_button(0, true, Float(pt.x), Float(pt.y)) }
+                if pressed & 2 != 0 { ra2_input_mouse_button(1, true, Float(pt.x), Float(pt.y)) }
             }
-            let pt = first.location(in: self)
-            hoverPoint = pt
-            var mask = Self.pointerMask(event)
-            if mask == 0 { mask = 1 } // no mask reported: treat as left button
-            let pressed = mask & ~pointerButtonsDown
-            pointerButtonsDown |= mask
-            if pressed & 1 != 0 { ra2_input_mouse_button(0, true, Float(pt.x), Float(pt.y)) }
-            if pressed & 2 != 0 { ra2_input_mouse_button(1, true, Float(pt.x), Float(pt.y)) }
-            return
         }
-        dispatchTouches(touches, phase: RA2_TOUCH_BEGAN)
+        if !finger.isEmpty {
+            dispatchTouches(finger, phase: RA2_TOUCH_BEGAN)
+        }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         diagTouches("moved", touches, event)
-        if let first = touches.first, first.type == .indirectPointer {
+        let (pointer, finger) = Self.split(touches)
+        if let first = pointer.first {
             let pt = first.location(in: self)
             if pointerLocked {
                 diag("indirectPointer.moved.ignored", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=true \(cursorText())")
-                return
+            } else {
+                diag("indirectPointer.moved", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=false")
+                ra2_input_mouse_move(Float(pt.x), Float(pt.y))
             }
-            diag("indirectPointer.moved", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=false")
-            ra2_input_mouse_move(Float(pt.x), Float(pt.y))
-            return
         }
-        dispatchTouches(touches, phase: RA2_TOUCH_MOVED)
+        if !finger.isEmpty {
+            dispatchTouches(finger, phase: RA2_TOUCH_MOVED)
+        }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         diagTouches("ended", touches, event)
-        if let first = touches.first, first.type == .indirectPointer {
+        let (pointer, finger) = Self.split(touches)
+        if let first = pointer.first {
             let pt = first.location(in: self)
             if pointerLocked {
                 // Do not adopt the UIKit pointer position or release GCMouse buttons.
                 diag("indirectPointer.ended.ignored", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=true \(cursorText())")
-                return
+            } else {
+                hoverPoint = pt
+                releasePointerButtons(stillDown: Self.pointerMask(event), at: pt, source: "indirectPointer.ended")
             }
-            hoverPoint = pt
-            releasePointerButtons(stillDown: Self.pointerMask(event), at: pt, source: "indirectPointer.ended")
-            return
         }
-        dispatchTouches(touches, phase: RA2_TOUCH_ENDED)
+        if !finger.isEmpty {
+            dispatchTouches(finger, phase: RA2_TOUCH_ENDED)
+        }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         diagTouches("cancelled", touches, event)
-        if let first = touches.first, first.type == .indirectPointer {
+        let (pointer, finger) = Self.split(touches)
+        if let first = pointer.first {
             if pointerLocked {
                 let pt = first.location(in: self)
                 diag("indirectPointer.cancelled.ignored", "src=indirectPointer pt=(\(Int(pt.x)),\(Int(pt.y))) locked=true \(cursorText())")
-                return
+            } else {
+                releasePointerButtons(stillDown: 0, at: first.location(in: self), source: "indirectPointer.cancelled")
             }
-            releasePointerButtons(stillDown: 0, at: first.location(in: self), source: "indirectPointer.cancelled")
-            return
         }
-        dispatchTouches(touches, phase: RA2_TOUCH_CANCELLED)
+        if !finger.isEmpty {
+            dispatchTouches(finger, phase: RA2_TOUCH_CANCELLED)
+        }
     }
 
     // MARK: - Indirect pointer buttons
@@ -314,6 +354,9 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         let pt = recognizer.location(in: self)
         diag("hover.state\(recognizer.state.rawValue)", "src=hover pt=(\(Int(pt.x)),\(Int(pt.y))) locked=\(pointerLocked)")
         if pointerLocked { return }
+        // Late hover ended/cancelled (e.g. after a finger press) is not mouse
+        // activity and must not switch the last input device back to mouse.
+        if recognizer.state == .ended || recognizer.state == .cancelled { return }
         hoverPoint = pt
         ra2_input_mouse_move(Float(pt.x), Float(pt.y))
     }
@@ -325,7 +368,13 @@ final class RA2TouchInputView: UIView, UIPointerInteractionDelegate {
         if pointerLocked { return }
         if abs(dy) >= 4.0 {
             let delta: Int32 = dy > 0 ? 120 : -120
-            ra2_input_mouse_wheel(delta, Float(hoverPoint.x), Float(hoverPoint.y))
+            // Use the HAL cursor, not hoverPoint: after hover ended/cancelled or a
+            // finger touch, hoverPoint can be stale, while the HAL cursor is where
+            // the game sees the pointer (hover moves, touches and SetCursorPos).
+            var sx: Float = 0
+            var sy: Float = 0
+            ra2_input_get_cursor_screen_pos(&sx, &sy)
+            ra2_input_mouse_wheel(delta, sx, sy)
             recognizer.setTranslation(.zero, in: self)
         }
     }

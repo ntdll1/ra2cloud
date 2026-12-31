@@ -142,6 +142,151 @@ void ra2_input_mouse_move_relative(float dx, float dy);
 /* Button event at the current HAL cursor (no coordinate change). */
 void ra2_input_mouse_button_at_cursor(uint8_t button, bool down);
 
+/* Last input device ("pointer mode"). Thread-safe: readers are lock-free atomics
+ * and may be called from any thread (including the AOT thread). Writers run
+ * under the input lock. The generation increases by 1 on every device change,
+ * so the runtime can detect switches by comparing generations.
+ *
+ * Switches to MOUSE: a non-zero relative mouse delta while pointer-locked, an
+ * absolute mouse move / hover whose position changed, a mouse button press,
+ * a non-zero wheel. Switches to TOUCH: a finger press (RA2_TOUCH_BEGAN).
+ * Does not switch: button releases, zero motion, absolute mouse positions
+ * ignored while locked, relative deltas ignored while unlocked, pointer lock
+ * changes, SetCursorPos, keyboard, app activation.
+ *
+ * Default when the host never calls ra2_input_set_default_device(): MOUSE.
+ * The iPad host sets TOUCH. ra2_input_init() (also via ra2_hal_init) restores
+ * the last device to the default and resets the generation to 0. */
+typedef enum {
+    RA2_INPUT_DEVICE_TOUCH = 0,
+    RA2_INPUT_DEVICE_MOUSE = 1
+} ra2_input_device_t;
+
+ra2_input_device_t ra2_input_get_last_device(void);
+uint32_t           ra2_input_get_device_generation(void);
+/* Sets the platform default and applies it immediately (before or after init).
+ * Values other than TOUCH/MOUSE are ignored. */
+void               ra2_input_set_default_device(ra2_input_device_t dev);
+
+/* ---- Host fallback cursor (menu pointer drawn by the host) -------------- */
+
+/* Standard Win32 cursor resource ids reported by the runtime. */
+#define RA2_IDC_ARROW 32512u
+#define RA2_IDC_WAIT  32514u
+
+/* Cursor display state supplied by the runtime (aot-menu-cursor:
+ * ra2_cursor_get_state). The runtime adapts its own struct into this one. */
+typedef struct {
+    uint32_t idc;         /* RA2_IDC_ARROW, RA2_IDC_WAIT, ...; 0 = unknown/named */
+    int32_t  game_x;      /* game coordinates, same as GetCursorPos */
+    int32_t  game_y;
+    int32_t  show_count;  /* ShowCursor display count */
+    bool     win32_visible; /* runtime's "system cursor should be visible":
+                             * show_count >= 0 and cursor handle non-NULL */
+} ra2_cursor_display_state_t;
+
+/* Returns false when no state is available (then the overlay stays hidden).
+ * May be called from any thread; must not call back into HAL cursor queries. */
+typedef bool (*ra2_cursor_state_provider_fn)(ra2_cursor_display_state_t *out);
+
+/* Register the cursor-state provider. The runtime calls this during its
+ * initialization (reverse registration: the host does not look up runtime
+ * symbols). NULL unregisters. While no provider is registered, the host
+ * cursor overlay stays hidden. Thread-safe. */
+void ra2_input_set_cursor_state_provider(ra2_cursor_state_provider_fn fn);
+
+typedef struct {
+    bool     visible;   /* draw the host cursor this frame */
+    float    screen_x;  /* hotspot (top-left of the arrow) in view points */
+    float    screen_y;
+    uint32_t idc;       /* shape to draw; 0 = unknown, draw the arrow */
+    int32_t  game_x;
+    int32_t  game_y;
+} ra2_host_cursor_overlay_t;
+
+/* visible = provider available && last input device == MOUSE && win32_visible.
+ * Position comes from the provider (game coordinates) mapped through
+ * ra2_video_game_to_screen. Thread-safe; call once per displayed frame. */
+void ra2_input_get_host_cursor_overlay(ra2_host_cursor_overlay_t *out);
+
+/* ---- Host HUD / lifecycle helpers --------------------------------------- */
+
+/* Finger touched a native host control (e.g. a HUD button): switch the last
+ * input device to TOUCH. Sends nothing to the game. No-op before init. */
+void ra2_input_note_touch(void);
+
+/* Release every pressed keyboard key (not the mouse buttons) with WM_KEYUP.
+ * For app deactivation; ra2_input_set_app_active(false) calls it too. */
+void ra2_input_release_all_keys(void);
+
+/* Current HAL cursor in view points (centre of the cursor's game pixel). */
+void ra2_input_get_cursor_screen_pos(float *out_x, float *out_y);
+
+/* Native host controls (HUD buttons) in the input view's point coordinates.
+ * The host updates them whenever layout changes. At most RA2_HUD_MAX_RECTS. */
+#define RA2_HUD_MAX_RECTS 16u
+typedef struct {
+    float x, y, w, h;
+} ra2_hud_rect_t;
+void ra2_input_set_hud_rects(const ra2_hud_rect_t *rects, uint32_t count);
+
+/* Index of the HUD rect containing (x, y) (left/top inclusive, right/bottom
+ * exclusive), or -1. Later rects win when they overlap. */
+int32_t ra2_input_hud_hit_test(float x, float y);
+
+/* Mouse button from the host while the pointer is locked. When a press lands
+ * on a HUD rect, the press and the matching release are swallowed (not sent to
+ * the game) and the HUD index is returned, so the host can trigger the button.
+ * Returns -1 when the event went to the game as usual. Thread-safe. */
+int32_t ra2_input_hud_mouse_button(uint8_t button, bool down);
+
+/* ---- Touch park ---------------------------------------------------------- */
+
+/* Minimum distance in game pixels between the park position and each of the
+ * four framebuffer edges, to avoid triggering the game's edge scrolling. */
+#define RA2_TOUCH_PARK_EDGE_MARGIN 16
+
+/* Pass for a coordinate that is not known. Enabling without coordinates
+ * leaves parking disabled. */
+#define RA2_TOUCH_PARK_UNSET INT32_MIN
+
+/* Optional, off by default, with no default position. Enable parking at the
+ * host-supplied game coordinates (game_x, game_y), which should be a neutral
+ * area such as a non-button part of the sidebar. The HAL does not enable
+ * parking by itself; see ra2_input_touch_park_default_for() for the suggested
+ * iPad target. Coordinates are clamped to the framebuffer, at least
+ * RA2_TOUCH_PARK_EDGE_MARGIN pixels from every edge. If enabled is false or
+ * either coordinate is RA2_TOUCH_PARK_UNSET, parking is disabled.
+ *
+ * When enabled, after a touch gesture ends (all fingers lifted, touch mode)
+ * the HAL queues a WM_MOUSEMOVE to the park position, so hover
+ * highlights/tooltips from the last touch do not stick. Until the game
+ * consumes that message, ra2_input_get_cursor_pos() still reports the last
+ * touch position; afterwards it reports the park position. When the next
+ * touch begins, a WM_MOUSEMOVE to the new touch point is queued first. A
+ * pending park is cancelled when the device switches to mouse, when
+ * SetCursorPos runs, or when parking is disabled. If the mouse takes over
+ * after parking, the cursor silently returns to the last touch position so
+ * locked relative movement continues from there.
+ *
+ * Thread-safe; may be called before init. The setting survives
+ * ra2_input_init(). */
+void ra2_input_set_touch_park(bool enabled, int32_t game_x, int32_t game_y);
+/* Returns whether parking is enabled and writes the clamped game coordinates
+ * to x and y (either may be NULL). Writes RA2_TOUCH_PARK_UNSET when disabled.
+ * Before video initialization the coordinates are returned as given. */
+bool ra2_input_get_touch_park(int32_t *x, int32_t *y);
+
+/* Suggested park position: the flag area at the top of the sidebar.
+ * Source: ra2-aot's Wine baseline at 1024x768, where (935, 121) showed no
+ * tooltip and no edge scrolling after 3 seconds. The sidebar is attached to the
+ * right edge, so other resolutions are derived as (game_w - 89, 121); those
+ * other resolutions are unverified. Pure function; does not enable parking.
+ * Returns true only when game_w >= 800 and game_h >= 600. Otherwise returns
+ * false (do not enable parking) and writes RA2_TOUCH_PARK_UNSET. x and y may
+ * be NULL. */
+bool ra2_input_touch_park_default_for(uint32_t game_w, uint32_t game_h, int32_t *x, int32_t *y);
+
 #ifdef __cplusplus
 }
 #endif

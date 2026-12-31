@@ -4,7 +4,7 @@
 
 ## 项目进展
 
-以下改动均已合入 `main`（截至 `f258437`）：
+以下改动均已合入 `main`：
 
 | 改动 | 合并提交 | 内容与验证 |
 | --- | --- | --- |
@@ -17,9 +17,10 @@
 | `wip/hal-dialog-r` | `76f00a4` | 修复设置页下拉列表导致的退出和下拉关闭残影，实现 ComboBox/ListBox 条目存储；双架构滑块与下拉实测、0-OOS 回归通过，见 [ra2-dialogs.md](ra2-dialogs.md#设置页修复与实局验证) |
 | `wip/lobby-web`、`wip/lobby-polish` | `dc4be49`、`99dc6e5` | 全英文 8 槽位局域网 Web 大厅、LAN 直连与 UDP 中继、Windows PowerShell 客户端 |
 | `wip/restructure` | `e3461c5` | 平台无关 AOT 整理到 `aot/`，平台宿主分别放入 `targets/linux/` 和 `targets/ipad/` |
-| `wip/move-lobby-files` | `f258437` | 局域网大厅归位到 `lobby/lan_lobby.py`，Windows 客户端归位到 `game-client/ra2ol_win_client.ps1` |
+| `wip/move-lobby-files` | `f258437`、`c7f7d40` | 局域网大厅归位到 `lobby/lan_lobby.py`，Windows 客户端归位到 `game-client/ra2ol_win_client.ps1` 并修复正则与 uint32 Tunnel IP 解析；重构后 `main` 真实 lifted 库双架构 0-OOS 与 `aot-x86_64` 单人 6 场景套件全部通过 |
+| `wip/integration` | 最新合入 | HAL 触屏/鼠标双模式、触屏抬起停靠右侧栏旗子区 `(宽-89, 121)`、iPad 鼠标模式菜单宿主光标、运行时光标状态提供器与合成 `WM_NCHITTEST`/`WM_SETCURSOR`、`docker/entrypoint.sh` `absolute_redirect off`、[ipad-checklist.md](ipad-checklist.md) 与 [aot-cursor-tooltip-handoff.md](aot-cursor-tooltip-handoff.md)，以及 `run_solo.py` X11 截屏收尾修复；双架构单测、桥接回归与双架构 0-OOS 实局回归全部通过 |
 
-新目录结构下链接真实 lifted 库的实局回归，以及较新 HUD、设置页和渲染优化在 iPad 真机上的表现，**未验证**。旧分支 `wip/aot` 已冻结，其 step2 不合入。
+较新 HUD、触屏/鼠标双模式光标、设置页和渲染优化在 iPad 真机上的表现待按 [ipad-checklist.md](ipad-checklist.md) 验收。旧分支 `wip/aot` 已冻结，其 step2 不合入。
 
 ## 工具
 
@@ -131,7 +132,7 @@ setsid nohup bash aot/tools/regress.sh [x86_64_runner] [aarch64_runner] > /tmp/r
 - `--settle-grace` 覆盖两局的总等待时间；`--wine-settle-grace`、`--aot-settle-grace` 分别覆盖单局。
 - `--wine-repeat`、`--aot-repeat` 可增加重复次数，默认各 1 次。运行期间用文件锁防止本脚本并发运行，但仍需开跑前向团队报备并独占 CPU。
 - 工作目录不能在仓库内，也不会覆盖已有的同名对局结果。
-- 仅做了语法检查、`--help` 和 dry-run；真实对局及 60 秒默认值**未验证**。结算页自动关闭后运行时卡住，单靠延长等待不一定能解决。
+- 真实双架构对局及 60 秒默认结算等待已在重构后 `main`（`c7f7d40`）和 `wip/integration` 上实测验证通过，两端自动关闭结算页退出后脚本立即正常收尾。
 
 ## 同一大厅连续多局
 
@@ -178,6 +179,8 @@ python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 | `777778e` | 45.6 s | 290 s |
 | `wip/aot-present` | 47.6 s，UDP 382/382 | 282.0 s，UDP 587/587 |
 | `wip/hal-dialog-r`（`d093847`） | 47.6 s，UDP 381/381 | 314.0 s，UDP 587/587 |
+| `main`（`c7f7d40`，重构后基线，`regress.sh`） | 45.6 s，UDP 386/386 | 296.0 s，UDP 595/595 |
+| `wip/integration`（含 `f3d1e52`，`regress.sh`） | 47.6 s，UDP 390/390 | 286.0 s，UDP 585/585 |
 
 ## 单人对 AI 的结论
 
@@ -189,7 +192,7 @@ python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
   - Wine 试跑确认难度编号与 fixture 标注一致：0 最难（AI 护甲 1.2、开火间隔 0.8、开局资金约 5 万），2 最简单（护甲 0.8、开火间隔 1.2）。
 - Wine 下灰熊会开炮（GameSpeed=1，Ctrl+点地面强制开火）。早期 AOT 真机上灰熊不开炮，修复 x87 翻译后已在 iPad 真机确认正常，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮已修复)。
 - fixture 的 `spawn.ini` 写了 `sss=True`，Wine 下会把结算页入口 `0x5c9720` 改成直接返回；该补丁不在 baked 镜像里。Wine 对照结算页要加 `--set sss=False`。即使如此，从 ESC 菜单放弃后游戏约 3 秒内自行退出，不停在结算页，应使用自然结束。
-- 单人测试用 `aot/tools/run_solo.py` 和 `aot/tools/run_solo_suite.py`（Wine 和 x86_64 AOT）。场景包括局内菜单、外交菜单、结算页、灰熊开火、结束音效和 H 键回基地，见 [solo README](../aot/fixtures/solo/README.md)。六个场景在 Wine 下均已跑通；早期 AOT x86_64 测试中，局内菜单、外交菜单、H 键回基地和灰熊开火均通过，结算页缺字问题随后修复。完整单人套件在当前版本上的结果**未验证**，完整运行时应独占机器，不要与 lift 并行。
+- 单人测试用 `aot/tools/run_solo.py` 和 `aot/tools/run_solo_suite.py`（Wine 和 x86_64 AOT）。场景包括局内菜单、外交菜单、结算页、灰熊开火、结束音效和 H 键回基地，见 [solo README](../aot/fixtures/solo/README.md)。六个场景在 Wine 与重构后 `main`（`c7f7d40`）的 `aot-x86_64` 上均已 6/6 跑通（修复 `run_solo.py` 在无 ImageMagick `import` 环境下先停 `Xvfb` 后调 `XCloseDisplay` 导致 `libX11` XIO 提前退出的问题后），`wip/integration` 合入后复测 `h_key` 同样通过。完整运行时应独占机器，不要与 lift 并行。
 - fixture 见 [skirmish README](../aot/fixtures/skirmish/README.md)。
 
 ## Tailscale 接入方案（草案，未部署，要用户批准）
@@ -202,8 +205,8 @@ python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 
 ## 其他待办
 
-- 在 iPad 真机上验证当前 HUD、设置页、渲染优化和 8 槽位局域网大厅的多人对局。
-- 在当前目录结构下完整运行单人场景套件和真实 lifted 库的双架构 0-OOS 回归。
+- 在 `gamemd-spawn.exe` + `HTEsport.dll` 烘焙镜像上核对 `WWMouseClass`、`ToolTipManager` 与 `0xa8f7d8` 真实地址，排查合成 `WM_TIMER` 悬停提示与 iPad 真机 `H` 键 / `Home` HUD 按钮回基地问题（见 [aot-cursor-tooltip-handoff.md](aot-cursor-tooltip-handoff.md)）。
+- 在 iPad 真机上按 [ipad-checklist.md](ipad-checklist.md) 验证当前 HUD、触屏/鼠标光标、设置页、渲染优化和 8 槽位局域网大厅的多人对局。
 - 继续完成 GameSpeed 2/3/4 正式标定，保留 GameSpeed=0 的 `_fast` 变体。
 - Tailscale 接入需先获得用户批准。
 - 让长时单人回归和性能测试独占 CPU，避免与编译、lift 并行。

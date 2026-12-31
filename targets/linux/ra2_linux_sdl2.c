@@ -286,6 +286,8 @@ int ra2_linux_sdl2_start(const ra2_linux_sdl2_config_t *cfg) {
     g_sdl.presented_count = 0;
     g_sdl.quit_requested = false;
     g_sdl.running = true;
+    /* Linux default input device is the mouse (also the HAL default). */
+    ra2_input_set_default_device(RA2_INPUT_DEVICE_MOUSE);
     ra2_input_set_app_active(true);
     return 0;
 }
