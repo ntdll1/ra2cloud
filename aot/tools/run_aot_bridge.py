@@ -266,7 +266,7 @@ def wait_x_ready(display: str, timeout: float = 10.0) -> bool:
     return False
 
 
-def xdotool_surrender(display: str) -> bool:
+def xdotool_surrender(display: str, multiplayer: bool = False) -> bool:
     """Surrender cleanly via ESC -> Abort -> Quit at 1024x768 game coords inside Xvfb."""
     xdo = shutil.which("xdotool")
     if not xdo:
@@ -278,29 +278,37 @@ def xdotool_surrender(display: str) -> bool:
         wids = [w.strip() for w in res.stdout.splitlines() if w.strip()]
         wx, wy, ww, wh = 0, 0, 1024, 768
         if wids:
-            wid = wids[-1]
-            subprocess.run([xdo, "windowactivate", "--sync", wid], env=env, timeout=5, check=False)
+            best = (0, 0, 1024, 768, wids[-1])
             if shutil.which("xwininfo"):
-                info = subprocess.run(["xwininfo", "-id", wid], env=env,
-                                      capture_output=True, text=True, timeout=5).stdout
-                def _f(pat, dflt):
-                    m = re.search(pat + r":\s+(-?\d+)", info)
-                    return int(m.group(1)) if m else dflt
-                wx = _f("Absolute upper-left X", 0)
-                wy = _f("Absolute upper-left Y", 0)
-                ww = max(200, _f("Width", 1024))
-                wh = max(150, _f("Height", 768))
+                for cand in wids:
+                    info = subprocess.run(["xwininfo", "-id", cand], env=env,
+                                          capture_output=True, text=True, timeout=5).stdout
+                    def _f(pat, dflt):
+                        m = re.search(pat + r":\s+(-?\d+)", info)
+                        return int(m.group(1)) if m else dflt
+                    cx = _f("Absolute upper-left X", 0)
+                    cy = _f("Absolute upper-left Y", 0)
+                    cw = max(200, _f("Width", 1024))
+                    ch = max(150, _f("Height", 768))
+                    if cy >= best[1]:
+                        best = (cx, cy, cw, ch, cand)
+            wx, wy, ww, wh, wid = best
+            subprocess.run([xdo, "windowactivate", "--sync", wid], env=env, timeout=5, check=False)
 
         def map_pt(gx: int, gy: int) -> tuple[str, str]:
             return str(int(round(wx + gx * ww / 1024.0))), str(int(round(wy + gy * wh / 768.0)))
 
         subprocess.run([xdo, "key", "Escape"], env=env, timeout=5, check=False)
         time.sleep(1.2)
-        ax, ay = map_pt(935, 338)
-        subprocess.run([xdo, "mousemove", "--sync", ax, ay, "click", "1"], env=env, timeout=5, check=False)
+        abort_pt = (938, 264) if multiplayer else (935, 338)
+        quit_pt = (938, 239) if multiplayer else (935, 238)
+        ax, ay = map_pt(*abort_pt)
+        subprocess.run([xdo, "mousemove", "--sync", ax, ay, "mousedown", "1", "sleep", "0.2", "mouseup", "1"],
+                       env=env, timeout=5, check=False)
         time.sleep(1.2)
-        qx, qy = map_pt(935, 238)
-        subprocess.run([xdo, "mousemove", "--sync", qx, qy, "click", "1"], env=env, timeout=5, check=False)
+        qx, qy = map_pt(*quit_pt)
+        subprocess.run([xdo, "mousemove", "--sync", qx, qy, "mousedown", "1", "sleep", "0.2", "mouseup", "1"],
+                       env=env, timeout=5, check=False)
         return True
     except Exception as e:
         log(f"xdotool_surrender warning: {e}")
@@ -483,7 +491,8 @@ def run_once(a) -> tuple[int, dict]:
                             and not a.headless_dummy
                         ):
                             log(f"triggering scripted surrender at frame={fr} (+{a.surrender_after}s in-game)")
-                            surrendered = xdotool_surrender(display)
+                            is_mp = bool(spawn_audit.get("tunnel_present") or spawn_audit.get("others_count"))
+                            surrendered = xdotool_surrender(display, multiplayer=is_mp)
                     except OSError:
                         pass
             time.sleep(0.5)
