@@ -19,7 +19,8 @@
 | `wip/restructure` | `e3461c5` | 平台无关 AOT 整理到 `aot/`，平台宿主分别放入 `targets/linux/` 和 `targets/ipad/` |
 | `wip/move-lobby-files` | `f258437`、`c7f7d40` | 局域网大厅归位到 `lobby/lan_lobby.py`，Windows 客户端归位到 `game-client/ra2ol_win_client.ps1` 并修复正则与 uint32 Tunnel IP 解析；重构后 `main` 真实 lifted 库双架构 0-OOS 与 `aot-x86_64` 单人 6 场景套件全部通过 |
 | `wip/integration` | `0649c45` | HAL 触屏/鼠标双模式、触屏抬起停靠右侧栏旗子区 `(宽-89, 121)`、iPad 鼠标模式菜单宿主光标、运行时光标状态提供器与合成 `WM_NCHITTEST`/`WM_SETCURSOR`、`docker/entrypoint.sh` `absolute_redirect off`、[ipad-checklist.md](ipad-checklist.md) 与 [aot-cursor-tooltip-handoff.md](aot-cursor-tooltip-handoff.md)，以及 `run_solo.py` X11 截屏收尾修复；双架构单测、桥接回归与双架构 0-OOS 实局回归全部通过，iOS `full` 构建通过 |
-| `wip/aot-phase2-cursor-tooltip`、`wip/hal-phase2-home-key` | 最新合入 | 烘焙镜像逐字节核实 `WWMouseClass`（`0x007b93f0`）与 `CCToolTip`（`[0x887368]`）无 `HTEsport` 冲突、`0xa8f7d8` 保持 `0`，触屏态在 `dispatch.c` 跳过 `0x007b93f0` 软件光标绘制且不改变隐藏计数；补齐主窗口 `WM_NCCREATE`/`WM_CREATE`（初始化 `CCToolTip`）、`SetTimer` 重置 `fired_epoch`、`PeekMessageA`/`GetMessageA` 合成 `WM_TIMER` 公平轮询与 `MSG.pt`，并在 HAL 与 `win32_shim` 双端对静止同像素 `WM_MOUSEMOVE` 去重，实局验证悬停提示正常渲染；修复 iPad `Home` HUD 粘滞修饰键污染（`ra2_input_tap_command_key` + 逐消息键态快照）、`.formSheet` 关闭后 `firstResponder` 恢复及外接键盘键值/扫描码映射；双架构单测、`aot-x86_64` 单人 6 场景套件与双架构 0-OOS 实局回归全部通过 |
+| `wip/aot-phase2-cursor-tooltip`、`wip/hal-phase2-home-key` | `18930f6` | 烘焙镜像逐字节核实 `WWMouseClass`（`0x007b93f0`）与 `CCToolTip`（`[0x887368]`）无 `HTEsport` 冲突、`0xa8f7d8` 保持 `0`，触屏态在 `dispatch.c` 跳过 `0x007b93f0` 软件光标绘制且不改变隐藏计数；补齐主窗口 `WM_NCCREATE`/`WM_CREATE`（初始化 `CCToolTip`）、`SetTimer` 重置 `fired_epoch`、`PeekMessageA`/`GetMessageA` 合成 `WM_TIMER` 公平轮询与 `MSG.pt`，并在 HAL 与 `win32_shim` 双端对静止同像素 `WM_MOUSEMOVE` 去重，实局验证悬停提示正常渲染；修复 iPad `Home` HUD 粘滞修饰键污染（`ra2_input_tap_command_key` + 逐消息键态快照）、`.formSheet` 关闭后 `firstResponder` 恢复及外接键盘键值/扫描码映射；双架构单测、`aot-x86_64` 单人 6 场景套件、双架构 0-OOS 实局回归与 iOS `full` IPA 构建（`#52921164876`）全部通过 |
+| `wip/aot-phase3-calib`、`wip/hal-phase3-ipad-checklist`、`wip/lobby-phase3-tailscale-doc` | 最新合入 | 独占 CPU 完成 `Wine` 与 `aot-x86_64` 双引擎 `GameSpeed 0..4` 帧率及 `0..2` AI 难度正式标定并验证 AOT 4 GiB `/proc/<pid>/mem` 只读采样；刷新 [ipad-checklist.md](ipad-checklist.md) 与 [ra2-hal.md](ra2-hal.md) 至 `18930f6` 基线；归档跨网段接入方案草案 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md)（未部署，待用户批准） |
 
 较新 HUD、触屏/鼠标双模式光标、设置页和渲染优化在 iPad 真机上的表现待按 [ipad-checklist.md](ipad-checklist.md) 验收。旧分支 `wip/aot` 已冻结，其 step2 不合入。
 
@@ -186,28 +187,29 @@ python3 aot/tools/test_lobby_reuse.py --work-dir /tmp/ra2-reuse -- \
 
 ## 单人对 AI 的结论
 
-- 单人局 `GameSpeed=0` **不限帧**：Wine 下 AFPS 424–777，游戏快好几倍。之前以为的“约 30 秒倒计时自动结算”其实是一方被推平或获胜。
-- `GameSpeed=1`：Wine 下 AFPS 47，节奏正常。
-- GameSpeed 2、3、4 对应的 AFPS **未实测**（按 YR 惯例约 30、20、15 fps）。
-- 标定脚本 `aot/tools/calib/calib.py`（`gen|speed|diff|all`，AOT 加 `--engine aot-x86_64 --runner <路径>`）基于 `run_solo.py`，只读游戏内存取帧数和 AI 属性。`scenarios/` 含 GameSpeed=0 的 `_fast` 变体。AOT 下读取内存**未验证**。
-  - 按代码 GameSpeed N 每帧 N×16 ms，1 到 4 档上限约 62.5、31.3、20.8、15.6 帧。Wine 试跑 1 档 62.5、2 档 28.3（当时机器有负载），正式测速仍待完成。局域网 Web 大厅默认 GameSpeed=1。
-  - Wine 试跑确认难度编号与 fixture 标注一致：0 最难（AI 护甲 1.2、开火间隔 0.8、开局资金约 5 万），2 最简单（护甲 0.8、开火间隔 1.2）。
+- 单人局 `GameSpeed=0` **不限帧**：20s 稳态采样下 `Wine` 实测 `679.4` fps、`aot-x86_64` 实测 `228.7` fps，游戏快好几倍。之前以为的“约 30 秒倒计时自动结算”其实是一方被推平或获胜。快速回归用的 `GameSpeed=0` 变体保留于 `aot/tools/calib/scenarios/spawn_1p_skirmish_fast.ini`。
+- `GameSpeed` `1..4` 档每帧等待 `N×16 ms`（理论上限 `62.50 / 31.25 / 20.83 / 15.62` 逻辑 fps），独占 CPU 下 `calib.py speed`（`SDL_RENDER_VSYNC=0`，20s 窗口）双引擎正式标定结果完全吻合：
+  - `GameSpeed=1`（`16 ms/帧`，局域网 Web 大厅默认值）：`Wine` `62.50` fps，`aot-x86_64` `62.50` fps。
+  - `GameSpeed=2`（`32 ms/帧`）：`Wine` `31.25` fps，`aot-x86_64` `31.25` fps。
+  - `GameSpeed=3`（`48 ms/帧`）：`Wine` `20.85` fps，`aot-x86_64` `20.80` fps。
+  - `GameSpeed=4`（`64 ms/帧`）：`Wine` `15.65` fps，`aot-x86_64` `15.60` fps。
+- 标定脚本 `aot/tools/calib/calib.py`（`gen|speed|diff|all`，AOT 加 `--engine aot-x86_64`）基于 `run_solo.py`，通过 `/proc/<pid>/mem`（`os.pread`）只读采样游戏帧数与 AI 属性；AOT 4 GiB 匿名地址空间特征定位（`0x8332E8 == "GameSpeed\0"`）已在实局中 100% 验证通过。
+- `calib.py diff` 在 `Wine` 与 `aot-x86_64` 双引擎下确认难度编号与 fixture 标注完全一致：`0 = Hard`（AI 护甲 `1.2`、开火间隔 `0.8`、建造时间 `1.28`/rules `0.8`、开局资金 `50000`），`1 = Normal`（护甲 `1.0`、开火间隔 `1.0`、建造时间 `1.6`、开局资金 `10000`），`2 = Easy`（护甲 `0.8`、开火间隔 `1.2`、建造时间 `1.6`、开局资金 `10000`）。
 - Wine 下灰熊会开炮（GameSpeed=1，Ctrl+点地面强制开火）。早期 AOT 真机上灰熊不开炮，修复 x87 翻译后已在 iPad 真机确认正常，见 [ra2-aot.md](ra2-aot.md#灰熊坦克不开炮已修复)。
 - fixture 的 `spawn.ini` 写了 `sss=True`，Wine 下会把结算页入口 `0x5c9720` 改成直接返回；该补丁不在 baked 镜像里。Wine 对照结算页要加 `--set sss=False`。即使如此，从 ESC 菜单放弃后游戏约 3 秒内自行退出，不停在结算页，应使用自然结束。
-- 单人测试用 `aot/tools/run_solo.py` 和 `aot/tools/run_solo_suite.py`（Wine 和 x86_64 AOT）。场景包括局内菜单、外交菜单、结算页、灰熊开火、结束音效和 H 键回基地，见 [solo README](../aot/fixtures/solo/README.md)。六个场景在 Wine 与重构后 `main`（`c7f7d40`）的 `aot-x86_64` 上均已 6/6 跑通（修复 `run_solo.py` 在无 ImageMagick `import` 环境下先停 `Xvfb` 后调 `XCloseDisplay` 导致 `libX11` XIO 提前退出的问题后），`wip/integration` 合入后复测 `h_key` 同样通过。完整运行时应独占机器，不要与 lift 并行。
+- 单人测试用 `aot/tools/run_solo.py` 和 `aot/tools/run_solo_suite.py`（Wine 和 x86_64 AOT）。场景包括局内菜单、外交菜单、结算页、灰熊开火、结束音效和 H 键回基地，见 [solo README](../aot/fixtures/solo/README.md)。六个场景在 Wine、重构后 `main`（`c7f7d40`）以及阶段 2 合入后（`18930f6`）的 `aot-x86_64` 上均 6/6 跑通。完整运行时应独占机器，不要与 lift 并行。
 - fixture 见 [skirmish README](../aot/fixtures/skirmish/README.md)。
 
 ## Tailscale 接入方案（草案，未部署，要用户批准）
 
-旧机器上的 `/workspace/ra2docs/P3_TUNNEL_PLAN.md` 已丢失。已知要点：
-- Mac、iPad、box 三端装 Tailscale，box 打 `tag:ra2-box`。
-- HTTP 18080/6080 和 UDP 50000 只绑定 box 的 100.x 地址，`[Tunnel] Ip` 也填 box 的 100.x。
-- 不用 Funnel/Serve，因为 iPad 客户端只支持 HTTP。
-- 用户需要注册 Tailscale、在 Mac 和 iPad 安装（iPad 允许 VPN）、配置 ACL、生成一次性的 tag auth key。auth key 只能通过环境密钥交付，不能出现在聊天或文件里。
+详细衔接点、ACL、端口隔离与前置核查见 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md)。核心要点：
+- Windows/Mac、iPad、box 三端装 Tailscale，box 打 `tag:ra2-box`（本机 `/dev/net/tun` 与 `CAP_NET_ADMIN` 内核条件已就绪，未安装部署）。
+- 自建多端大厅 `lobby/lan_lobby.py` 的 HTTP `16080` 与 UDP `50000`（及按需启用的 `docker/` `6080`，须配强 `VNC_PASSWORD`）只绑定 box 的 `100.x` 地址；开局时切 `UDP Tunnel Relay` 并在下拉框选 `100.x` 地址。
+- 不用 Funnel/Serve，因为 iPad 客户端直接走明文 HTTP（`Bridge` 页独立填写纯 IP `Host`、`Port=16080` 与 `Token`）。
+- 用户需要注册 Tailscale、在桌面端和 iPad 安装（iPad 允许 VPN）、配置 ACL、生成一次性的 Ephemeral `tag:ra2-box` auth key。auth key 只能通过环境密钥交付，不能出现在聊天或文件里。
 
 ## 其他待办
 
-- 在 iPad 真机上按 [ipad-checklist.md](ipad-checklist.md) 验证当前 HUD、触屏隐藏残留光标、悬停提示、`Home` 回基地、鼠标光标、设置页、渲染优化和 8 槽位局域网大厅的多人对局。
-- 继续完成 GameSpeed 2/3/4 正式标定，保留 GameSpeed=0 的 `_fast` 变体。
-- Tailscale 接入需先获得用户批准。
+- 在 iPad 真机上使用 `18930f6` 构建的 `RA2iPad-unsigned-full` IPA（[#52921164876](https://github.com/ntdll1/ra2cloud/actions/runs/52921164876)），按 [ipad-checklist.md](ipad-checklist.md) 验证当前 HUD、触屏隐藏残留光标、悬停提示、`Home` 回基地、鼠标光标、设置页、渲染优化和 8 槽位局域网大厅的多人对局。
+- Tailscale 跨网段接入需先获得用户审阅 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md) 并明确批准后实施。
 - 让长时单人回归和性能测试独占 CPU，避免与编译、lift 并行。
