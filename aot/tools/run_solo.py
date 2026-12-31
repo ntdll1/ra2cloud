@@ -1299,6 +1299,13 @@ class Solo:
             self.monitor()
             s["game_exit_code_before_cleanup"] = self.game.poll()
             s["stats_seen"] = self.stats_seen
+        if self.xcap is not None:
+            xvfb_dead = any(name == "xvfb" and p.poll() is not None for name, p, _ in self.procs)
+            if xvfb_dead:
+                self.xcap.d = None
+            else:
+                self.xcap.close()
+            self.xcap = None
         # stop only processes we started
         for name, p, lf in reversed(self.procs):
             if name == "parec":
