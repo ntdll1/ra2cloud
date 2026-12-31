@@ -17,9 +17,11 @@ param(
 
     [string]$Target = "",
 
-    [string]$Token = "",
+    [string]$Token = $env:RA2OL_API_TOKEN,
 
     [string]$GameDir = (Get-Location).Path,
+
+    [string]$WineBin = $env:RA2OL_WINE_BIN,
 
     [int]$PollTimeout = 25,
 
@@ -28,6 +30,18 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$isLinuxHost = [bool](Get-Variable -Name IsLinux -ValueOnly -ErrorAction SilentlyContinue)
+if (-not $WineBin -and $isLinuxHost) {
+    if (Test-Path -LiteralPath "/opt/wine-10.0/bin/wine" -PathType Leaf) {
+        $WineBin = "/opt/wine-10.0/bin/wine"
+    } else {
+        $wineCmd = Get-Command "wine" -ErrorAction SilentlyContinue
+        if ($wineCmd) {
+            $WineBin = $wineCmd.Source
+        }
+    }
+}
 
 $Server = $Server.TrimEnd("/")
 if (-not $Name) {
@@ -114,6 +128,44 @@ function Send-DoneReport {
             Write-Warning "[ra2ol-win] /api/done/$JobId attempt $attempt failed: $($_.Exception.Message)"
             Start-Sleep -Seconds 2
         }
+    }
+}
+
+function Convert-TunnelIpForWineStub {
+    param([string]$Path)
+    # Under Linux/Wine with binkw64=builtin (empty stub via WINEDLLPATH), Windows Binkw64.dll
+    # does not run to rewrite integer [Tunnel] Ip= back to dotted IPv4. Normalize signed/unsigned
+    # 32-bit integer [Tunnel] Ip= values to dotted IPv4 while preserving already-dotted IPv4.
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $text = $latin1.GetString($bytes)
+    $lines = $text -split "(?<=`n)"
+    $inTunnel = $false
+    $changed = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $body = $line.TrimEnd("`r", "`n")
+        $eol = $line.Substring($body.Length)
+        $t = $body.Trim()
+        if ($t.StartsWith("[") -and $t.EndsWith("]")) {
+            $inTunnel = ($t -ieq "[Tunnel]")
+            continue
+        }
+        if (-not $inTunnel) { continue }
+        $m = [regex]::Match($body, '^(\s*Ip\s*=\s*)(-?\d+)(\s*)$', 'IgnoreCase')
+        if (-not $m.Success) { continue }
+        $val = [int64]0
+        if (-not [int64]::TryParse($m.Groups[2].Value, [ref]$val)) { continue }
+        if ($val -lt ([int64]-2147483648) -or $val -gt ([int64]4294967295)) { continue }
+        $u = [int64]($val -band ([int64]4294967295))
+        $dotted = "{0}.{1}.{2}.{3}" -f ([int](($u -shr 24) -band 255)), ([int](($u -shr 16) -band 255)), ([int](($u -shr 8) -band 255)), ([int]($u -band 255))
+        $lines[$i] = $m.Groups[1].Value + $dotted + $m.Groups[3].Value + $eol
+        $changed = $true
+        Write-Host "[ra2ol-win] [Tunnel] Ip=$($m.Groups[2].Value) -> Ip=$dotted (dotted IPv4 for Wine binkw64 stub)"
+    }
+    if ($changed) {
+        [IO.File]::WriteAllBytes($Path, $latin1.GetBytes(($lines -join "")))
     }
 }
 
@@ -239,9 +291,10 @@ function Test-TunnelUdp {
         return
     }
     $tip = $ipm.Groups[1].Value
-    if ($tip -match '^\d+$') {
-        $u = [uint64]$tip
-        if ($u -le 4294967295) {
+    if ($tip -match '^-?\d+$') {
+        $parsedTip = [int64]0
+        if ([int64]::TryParse($tip, [ref]$parsedTip) -and $parsedTip -ge ([int64]-2147483648) -and $parsedTip -le ([int64]4294967295)) {
+            $u = [int64]($parsedTip -band ([int64]4294967295))
             $tip = "{0}.{1}.{2}.{3}" -f ([int](($u -shr 24) -band 255)), ([int](($u -shr 16) -band 255)), ([int](($u -shr 8) -band 255)), ([int]($u -band 255))
         }
     }
@@ -305,8 +358,8 @@ while ($true) {
 
     # Wait briefly if a previous gamemd-spawn.exe instance is still shutting down
     for ($w = 0; $w -lt 10; $w++) {
-        $prev = Get-Process -Name "gamemd-spawn" -ErrorAction SilentlyContinue
-        if (-not $prev) { break }
+        $prev = @(Get-Process -Name "gamemd-spawn", "gamemd-spawn.exe" -ErrorAction SilentlyContinue)
+        if ($prev.Count -eq 0) { break }
         Write-Warning "[ra2ol-win] Previous gamemd-spawn.exe still exiting, waiting..."
         Start-Sleep -Milliseconds 500
     }
@@ -341,7 +394,11 @@ while ($true) {
     Write-Host "[ra2ol-win] Wrote $written file(s) to $GameDir ($($sizes -join ', '))"
     $spawnPath = Join-Path $GameDir "spawn.ini"
     Show-SpawnIniNetwork -Path $spawnPath -Stage "after write"
-    Convert-TunnelIpForBinkw64 -Path $spawnPath -GameDir $GameDir
+    if ($WineBin -and $env:WINEDLLPATH) {
+        Convert-TunnelIpForWineStub -Path $spawnPath
+    } else {
+        Convert-TunnelIpForBinkw64 -Path $spawnPath -GameDir $GameDir
+    }
     Show-SpawnIniNetwork -Path $spawnPath -Stage "before launch"
     Test-TunnelUdp -Path $spawnPath
 
@@ -349,27 +406,55 @@ while ($true) {
     $parts = Split-CommandLine -CmdLine $cmdLine
     $exeName = $parts[0]
     $exeArgs = $parts[1]
+    if ($isLinuxHost -and $exeName -match '^[A-Za-z]:\\') {
+        $exeName = ($exeName -split '[\\/]')[-1]
+    }
     $exePath = Join-Path $GameDir $exeName
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         $exePath = $exeName
     }
 
-    Write-Host "[ra2ol-win] Launching: $exePath $exeArgs"
+    if ($WineBin) {
+        Write-Host "[ra2ol-win] Launching via Wine ($WineBin): $exePath $exeArgs"
+    } else {
+        Write-Host "[ra2ol-win] Launching: $exePath $exeArgs"
+    }
     $exitCode = -1
     try {
-        $spArgs = @{
-            FilePath = $exePath
-            WorkingDirectory = $GameDir
-            Wait = $true
-            PassThru = $true
-        }
-        if ($exeArgs) {
-            $spArgs["ArgumentList"] = $exeArgs
-        }
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $proc = Start-Process @spArgs
+        if ($WineBin) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $WineBin
+            $psi.WorkingDirectory = $GameDir
+            $psi.UseShellExecute = $false
+            $wineArgTokens = @($exePath)
+            if ($exeArgs) {
+                $wineArgTokens += @($exeArgs -split '\s+' | Where-Object { $_ -ne "" })
+            }
+            if ($psi.PSObject.Properties.Match("ArgumentList").Count -gt 0) {
+                foreach ($tok in $wineArgTokens) {
+                    [void]$psi.ArgumentList.Add([string]$tok)
+                }
+            } else {
+                $psi.Arguments = (($wineArgTokens | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' ')
+            }
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $proc.WaitForExit()
+            $exitCode = [int]$proc.ExitCode
+        } else {
+            $spArgs = @{
+                FilePath = $exePath
+                WorkingDirectory = $GameDir
+                Wait = $true
+                PassThru = $true
+            }
+            if ($exeArgs) {
+                $spArgs["ArgumentList"] = $exeArgs
+            }
+            $proc = Start-Process @spArgs
+            $exitCode = [int]$proc.ExitCode
+        }
         $sw.Stop()
-        $exitCode = [int]$proc.ExitCode
         $elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
         Write-Host "[ra2ol-win] Game exited: rc=$exitCode elapsed=${elapsedSec}s"
         if ($elapsedSec -lt 2.0) {

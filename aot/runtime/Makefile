@@ -39,7 +39,7 @@ ifeq ($(USE_SDL2),1)
 endif
 
 CTX_SRCS ?= ra2_ctx_ucontext.c
-RT_SRCS  := loader.c dispatch.c x87_fpu.c win32_shim.c win32_dialog.c com_hle.c blowfish.c guest_threads.c ra2_log.c ra2_aot.c ra2_fs.c $(CTX_SRCS)
+RT_SRCS  := loader.c dispatch.c x87_fpu.c win32_shim.c win32_dialog.c com_hle.c blowfish.c guest_threads.c ra2_log.c ra2_aot.c ra2_fs.c ra2_bridge_client.c $(CTX_SRCS)
 HAL_SRCS := $(HAL_DIR)/ra2_hal.c $(HAL_DIR)/ra2_hal_video.c $(HAL_DIR)/ra2_hal_audio.c $(HAL_DIR)/ra2_hal_input.c
 SDL_SRCS := $(if $(filter 1,$(USE_SDL2)),$(LINUX_DIR)/ra2_linux_sdl2.c,)
 

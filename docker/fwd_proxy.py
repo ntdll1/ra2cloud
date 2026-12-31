@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import os
 import base64
+import re
 import ssl
 import struct
 import sys
@@ -68,7 +69,9 @@ class ProxyForwarder:
     def get_proxies(self):
         items = []
         if self.args.proxy:
-            items.append(self.args.proxy.strip())
+            for tok in re.split(r"[,\s]+", self.args.proxy.strip()):
+                if tok:
+                    items.append(tok)
         if self.args.proxies:
             with open(self.args.proxies, "r", encoding="utf-8") as f:
                 for line in f:
