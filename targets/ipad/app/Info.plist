@@ -42,8 +42,12 @@
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_ra2bridge._tcp</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Used to connect to the local RA2 lobby bridge and multiplayer UDP relay.</string>
+    <string>Used to discover and host RA2 LAN rooms and connect to the multiplayer lobby bridge and UDP relay.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
