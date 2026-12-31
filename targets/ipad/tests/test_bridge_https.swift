@@ -452,7 +452,7 @@ private func testCommandLineWireContract() {
         "Base64 cmd containing NUL byte is rejected"
     )
     let longB64 = Data(repeating: 0x41, count: 256).base64EncodedString()
-    let longPlain = String(repeating: "x", count: 256)
+    let longPlain = "gamemd-spawn.exe -SPAWN " + String(repeating: "x", count: 240)
     check(
         RA2BridgeWireContract.decodeCommandLine(longB64) == nil &&
         RA2BridgeWireContract.decodeCommandLine(longPlain) == nil,
