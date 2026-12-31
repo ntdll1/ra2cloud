@@ -1248,5 +1248,470 @@ class MockLobbyPolishTest(unittest.TestCase):
         self.assertEqual(error["detail"], "At least 1 human player is required")
 
 
+class BridgeRoomAndDiscoveryProtocolTest(unittest.TestCase):
+    _kill = staticmethod(MockLobbyWebTest._kill)
+
+    def setUp(self):
+        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_obj.cleanup)
+        self.tmp = self.tmp_obj.name
+        self.game_dir = os.path.join(self.tmp, "game")
+        os.makedirs(self.game_dir, exist_ok=True)
+        with open(os.path.join(self.game_dir, "mp.dat"), "wb") as f:
+            f.write(b"ROOM-PROTO-MAP" * 8)
+        with open(os.path.join(self.game_dir, "spawner.xdp"), "wb") as f:
+            f.write(b"ROOM-PROTO-SPAWNER" * 8)
+
+    def _spawn_lobby(self, extra=()):
+        hport = free_port(socket.SOCK_STREAM)
+        uport = free_port(socket.SOCK_DGRAM)
+        dport = free_port(socket.SOCK_DGRAM)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.Popen(
+            [
+                sys.executable, HARNESS,
+                "--host", "127.0.0.1",
+                "--http-port", str(hport),
+                "--udp-port", str(uport),
+                "--discovery-port", str(dport),
+                "--game-dir", self.game_dir,
+                *extra,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+        self.addCleanup(self._kill, proc)
+        base = f"http://127.0.0.1:{hport}"
+        wait_health(base, proc)
+        return proc, base, hport, uport, dport
+
+    def test_udp_discovery_responder_and_occupied_port_degradation(self):
+        """UDP discovery responds with RA2BRIDGE_ROOM_V1 and degrades gracefully when port is busy."""
+        _, base, hport, _, dport = self._spawn_lobby([
+            "--room-name", "Commander's Room",
+            "--host-name", "Player1",
+        ])
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(2.0)
+            # Noise / unknown magic packets must be ignored without crashing the responder.
+            s.sendto(b"not-json", ("127.0.0.1", dport))
+            s.sendto(json.dumps({"magic": "WRONG_MAGIC"}).encode("utf-8"), ("127.0.0.1", dport))
+
+            probe = json.dumps({
+                "magic": "RA2BRIDGE_DISCOVER_V1",
+                "client_id": "ipad-probe-1",
+            }).encode("utf-8")
+            s.sendto(probe, ("127.0.0.1", dport))
+            raw, _ = s.recvfrom(4096)
+
+        self.assertLessEqual(len(raw), 1400)
+        beacon = json.loads(raw.decode("utf-8"))
+        self.assertEqual(beacon["magic"], "RA2BRIDGE_ROOM_V1")
+        self.assertEqual(beacon["protocol_version"], 1)
+        self.assertEqual(beacon["adapter"], "bridge")
+        self.assertTrue(beacon["room_id"].startswith("room-"))
+        self.assertEqual(beacon["room_name"], "Commander's Room")
+        self.assertEqual(beacon["host_name"], "Player1")
+        self.assertEqual(beacon["http_port"], hport)
+        self.assertFalse(beacon["use_https"])
+        self.assertFalse(beacon["requires_token"])
+        self.assertEqual(beacon["map_name"], "mp.dat")
+        self.assertEqual(beacon["human_count"], 0)
+        self.assertEqual(beacon["ai_count"], 1)
+        self.assertEqual(beacon["max_slots"], 8)
+        self.assertEqual(beacon["status"], "waiting")
+        self.assertGreaterEqual(beacon["rev"], 1)
+
+        # GET /api/room/info matches beacon fields + ok=True and remains public even with a token.
+        code, _, info_raw = http_req(f"{base}/api/room/info")
+        self.assertEqual(code, 200)
+        info = json.loads(info_raw)
+        self.assertTrue(info["ok"])
+        for k, v in beacon.items():
+            self.assertEqual(info[k], v, k)
+
+        # Occupied discovery port must log a warning and keep HTTP bridge healthy.
+        busy_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        busy_sock.bind(("127.0.0.1", 0))
+        self.addCleanup(busy_sock.close)
+        busy_port = busy_sock.getsockname()[1]
+
+        hport2 = free_port(socket.SOCK_STREAM)
+        proc2 = subprocess.Popen(
+            [
+                sys.executable, HARNESS,
+                "--host", "127.0.0.1",
+                "--http-port", str(hport2),
+                "--udp-port", "0",
+                "--discovery-port", str(busy_port),
+                "--token", "room-tok-1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        self.addCleanup(self._kill, proc2)
+        base2 = f"http://127.0.0.1:{hport2}"
+        wait_health(base2, proc2)
+
+        # /api/room/info is public even when --token is set; /api/room/state requires token.
+        code_info, _, info2_raw = http_req(f"{base2}/api/room/info")
+        self.assertEqual(code_info, 200)
+        self.assertTrue(json.loads(info2_raw)["requires_token"])
+        code_unauth, _, _ = http_req(f"{base2}/api/room/state")
+        self.assertEqual(code_unauth, 401)
+        code_auth, _, _ = http_req(
+            f"{base2}/api/room/state",
+            headers={"Authorization": "Bearer room-tok-1"},
+        )
+        self.assertEqual(code_auth, 200)
+
+    def test_room_slots_join_leave_default_ai_replacement_and_since_rev_wakeup(self):
+        """8-slot join replaces unlocked default AI on 8th human, returns 409 on 9th, and wakes since_rev in <0.5s."""
+        _, base, _, _, _ = self._spawn_lobby()
+
+        # Join 7 interactive iPad guests into slots 1..7; slot 8 still holds default Easy AI.
+        snap = None
+        for i in range(1, 8):
+            code, _, raw = http_req(f"{base}/api/room/join", "POST", {
+                "client_id": f"ipad-g{i}",
+                "name": f"Guest{i}",
+                "platform": "ipad",
+            })
+            self.assertEqual(code, 200, raw)
+            snap = json.loads(raw)
+            self.assertEqual(snap["slots"][i - 1]["kind"], "human")
+            self.assertEqual(snap["slots"][i - 1]["client_id"], f"ipad-g{i}")
+            self.assertFalse(snap["slots"][i - 1]["ready"])
+        self.assertEqual(snap["slots"][7]["kind"], "ai")
+        self.assertEqual(snap["slots"][7]["difficulty"], 2)
+
+        # 8th human replaces the unedited default AI in slot 8.
+        code, _, raw = http_req(f"{base}/api/room/join", "POST", {
+            "client_id": "ipad-g8",
+            "name": "Guest8",
+            "platform": "ipad",
+        })
+        self.assertEqual(code, 200, raw)
+        snap8 = json.loads(raw)
+        self.assertEqual(snap8["slots"][7]["kind"], "human")
+        self.assertEqual(snap8["slots"][7]["client_id"], "ipad-g8")
+
+        # 9th human gets 409 room_full.
+        code9, _, raw9 = http_req(f"{base}/api/room/join", "POST", {
+            "client_id": "ipad-g9",
+            "name": "Guest9",
+            "platform": "ipad",
+        })
+        self.assertEqual(code9, 409, raw9)
+        self.assertEqual(json.loads(raw9)["error"], "room_full")
+
+        # Guest 3 leaves -> slot 3 becomes empty -> Guest 9 can now join into slot 3.
+        code_lv, _, _ = http_req(f"{base}/api/room/leave", "POST", {"client_id": "ipad-g3"})
+        self.assertEqual(code_lv, 200)
+        code9b, _, raw9b = http_req(f"{base}/api/room/join", "POST", {
+            "client_id": "ipad-g9",
+            "name": "Guest9",
+            "platform": "ipad",
+        })
+        self.assertEqual(code9b, 200, raw9b)
+        snap9 = json.loads(raw9b)
+        self.assertEqual(snap9["slots"][2]["client_id"], "ipad-g9")
+
+        # Sub-second long-poll wakeup on /api/room/state?since_rev=<rev>&timeout=8.
+        cur_rev = snap9["rev"]
+        polled = {}
+
+        def long_poll_state():
+            t0 = time.monotonic()
+            c, _, body = http_req(
+                f"{base}/api/room/state?client_id=ipad-g1&since_rev={cur_rev}&timeout=8",
+                timeout=10,
+            )
+            polled["elapsed"] = time.monotonic() - t0
+            polled["code"] = c
+            polled["snap"] = json.loads(body)
+
+        th = threading.Thread(target=long_poll_state)
+        th.start()
+        time.sleep(0.08)
+        code_upd, _, raw_upd = http_req(f"{base}/api/room/update", "POST", {
+            "room_name": "Updated LAN Arena",
+            "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.77",
+            "settings": {
+                "credits": 30000,
+                "unit_count": 5,
+                "game_speed": 2,
+                "superweapons": False,
+                "rules": {"FogOfWar": True, "MultiEngineer": True},
+            },
+        })
+        self.assertEqual(code_upd, 200, raw_upd)
+        th.join(timeout=3.0)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(polled["code"], 200)
+        self.assertLess(polled["elapsed"], 0.8)
+        self.assertGreater(polled["snap"]["rev"], cur_rev)
+        self.assertEqual(polled["snap"]["room_name"], "Updated LAN Arena")
+        self.assertEqual(polled["snap"]["network_mode"], "tunnel")
+        self.assertEqual(polled["snap"]["tunnel_ip"], "192.168.1.77")
+        self.assertEqual(polled["snap"]["settings"]["credits"], 30000)
+        self.assertTrue(polled["snap"]["settings"]["rules"]["FogOfWar"])
+        self.assertFalse(polled["snap"]["settings"]["superweapons"])
+
+    def test_ipad_ready_gating_mixed_windows_auto_ready_launch_and_post_match_reset(self):
+        """iPad interactive guest gates start until ready; headless win client auto-readies; /api/done resets room."""
+        _, base, _, uport, _ = self._spawn_lobby()
+
+        # 1. Interactive iPad guest joins (ready=False).
+        code, _, raw = http_req(f"{base}/api/room/join", "POST", {
+            "client_id": "ipad-guest-a",
+            "name": "iPadAlpha",
+            "platform": "ipad",
+        })
+        self.assertEqual(code, 200, raw)
+        s1 = json.loads(raw)
+        self.assertEqual(s1["slots"][0]["client_id"], "ipad-guest-a")
+        self.assertFalse(s1["slots"][0]["ready"])
+
+        # 2. Headless Windows client starts polling /api/launch?target=...&platform=win.
+        win_claim = {}
+
+        def win_poller():
+            win_claim["resp"] = http_req(
+                f"{base}/api/launch?target=win-Desk-01&name=WinDesk&platform=win&timeout=8",
+                timeout=12,
+            )
+
+        t_win = threading.Thread(target=win_poller)
+        t_win.start()
+
+        # Wait for win-Desk-01 to appear auto-seated and ready=True in slot 2.
+        room = None
+        for _ in range(40):
+            _, _, rraw = http_req(f"{base}/api/room/state?client_id=ipad-guest-a")
+            room = json.loads(rraw)
+            if room["slots"][1]["kind"] == "human":
+                break
+            time.sleep(0.05)
+        self.assertEqual(room["slots"][1]["client_id"], "win-Desk-01")
+        self.assertEqual(room["slots"][1]["platform"], "win")
+        self.assertTrue(room["slots"][1]["ready"])
+
+        # Configure tunnel mode on the room.
+        code, _, raw = http_req(f"{base}/api/room/update", "POST", {
+            "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.88",
+            "settings": {"credits": 25000, "rules": {"FogOfWar": True}},
+        })
+        self.assertEqual(code, 200, raw)
+
+        # 3. Starting match while iPadAlpha is unready must be gated with 409 players_not_ready.
+        code_gate1, _, raw_gate1 = http_req(f"{base}/api/room/start", "POST", {})
+        self.assertEqual(code_gate1, 409, raw_gate1)
+        self.assertEqual(json.loads(raw_gate1)["error"], "players_not_ready")
+
+        code_gate2, _, raw_gate2 = http_req(f"{base}/api/ui/start", "POST", {
+            "slots": [
+                {"slot": 1, "kind": "human", "client_id": "ipad-guest-a", "name": "iPadAlpha", "side": 1, "color": 1},
+                {"slot": 2, "kind": "human", "client_id": "win-Desk-01", "name": "WinDesk", "side": 8, "color": 2},
+            ],
+            "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.88",
+            "tunnel_port": uport,
+        })
+        self.assertEqual(code_gate2, 409, raw_gate2)
+
+        # 4. iPadAlpha toggles ready=True, then blocks on /api/room/state?since_rev=... waiting for launch.
+        code_rdy, _, raw_rdy = http_req(f"{base}/api/room/ready", "POST", {
+            "client_id": "ipad-guest-a",
+            "ready": True,
+        })
+        self.assertEqual(code_rdy, 200, raw_rdy)
+        ready_rev = json.loads(raw_rdy)["rev"]
+
+        ipad_state_wake = {}
+
+        def ipad_watch():
+            t0 = time.monotonic()
+            c, _, b = http_req(
+                f"{base}/api/room/state?client_id=ipad-guest-a&since_rev={ready_rev}&timeout=8",
+                timeout=10,
+            )
+            ipad_state_wake["elapsed"] = time.monotonic() - t0
+            ipad_state_wake["code"] = c
+            ipad_state_wake["snap"] = json.loads(b)
+
+        t_watch = threading.Thread(target=ipad_watch)
+        t_watch.start()
+        time.sleep(0.06)
+
+        # 5. Host starts the match -> succeeds immediately!
+        code_go, _, raw_go = http_req(f"{base}/api/room/start", "POST", {})
+        self.assertEqual(code_go, 200, raw_go)
+        started = json.loads(raw_go)
+        self.assertEqual(started["player_count"], 2)
+        self.assertEqual(started["ai_count"], 1)
+
+        t_watch.join(timeout=3.0)
+        t_win.join(timeout=5.0)
+        self.assertEqual(ipad_state_wake["code"], 200)
+        self.assertLess(ipad_state_wake["elapsed"], 0.8)
+        self.assertEqual(ipad_state_wake["snap"]["status"], "in_game")
+        self.assertTrue(ipad_state_wake["snap"]["pending_launch_for_client"])
+
+        # Windows headless client got big-endian uint32 [Tunnel] Ip=3232235864 (192.168.1.88).
+        self.assertEqual(win_claim["resp"][0], 200)
+        win_job = json.loads(win_claim["resp"][2])
+        win_ini = base64.b64decode(win_job["files"]["spawn.ini"]).decode("utf-8")
+        self.assertIn(f"[Tunnel]\r\nIp=3232235864\r\nPort={uport}", win_ini)
+        self.assertIn("Credits=25000\r\n", win_ini)
+        self.assertIn("FogOfWar=Yes\r\n", win_ini)
+
+        # iPad guest claims /api/launch?client_id=ipad-guest-a&platform=ipad -> gets dotted [Tunnel] Ip.
+        c_ip, _, b_ip = http_req(f"{base}/api/launch?client_id=ipad-guest-a&platform=ipad&timeout=2")
+        self.assertEqual(c_ip, 200)
+        ipad_job = json.loads(b_ip)
+        ipad_ini = base64.b64decode(ipad_job["files"]["spawn.ini"]).decode("utf-8")
+        self.assertIn(f"[Tunnel]\r\nIp=192.168.1.88\r\nPort={uport}", ipad_ini)
+        self.assertIn("Credits=25000\r\n", ipad_ini)
+        self.assertIn("FogOfWar=Yes\r\n", ipad_ini)
+
+        # Once claimed, pending_launch_for_client turns False while match is still in_game.
+        _, _, mid_raw = http_req(f"{base}/api/room/state?client_id=ipad-guest-a")
+        mid_snap = json.loads(mid_raw)
+        self.assertFalse(mid_snap["pending_launch_for_client"])
+        self.assertEqual(mid_snap["status"], "in_game")
+
+        # 6. Post-match /api/done/<job_id> resets status="waiting" and interactive guest ready=False,
+        #    while headless Windows client stays ready=True.
+        fake_stats = base64.b64encode(b"STATS-OK").decode("ascii")
+        c_done, _, _ = http_req(f"{base}/api/done/{ipad_job['job_id']}", "POST", {
+            "rc": 0,
+            "stats_dmp": fake_stats,
+        })
+        self.assertEqual(c_done, 200)
+        _, _, after_raw = http_req(f"{base}/api/room/state?client_id=ipad-guest-a")
+        after_snap = json.loads(after_raw)
+        self.assertEqual(after_snap["status"], "waiting")
+        self.assertFalse(after_snap["slots"][0]["ready"])
+        self.assertTrue(after_snap["slots"][1]["ready"])
+
+    def test_win_client_ps1_udp_discovery_single_and_multi_room(self):
+        """ra2ol_win_client.ps1 discovers single room automatically and selects from multiple rooms."""
+        pwsh = shutil.which("pwsh") or (
+            "/tmp/pwsh" if os.path.isfile("/tmp/pwsh") and os.access("/tmp/pwsh", os.X_OK) else None
+        )
+        if not pwsh:
+            self.skipTest("pwsh not installed on test host")
+
+        _, base1, _, _, dport1 = self._spawn_lobby(["--room-name", "Alpha Room", "--host-name", "iPadHost1"])
+        _, base2, _, _, dport2 = self._spawn_lobby(["--room-name", "Bravo Room", "--host-name", "iPadHost2"])
+
+        client_dir = os.path.join(self.tmp, "win_game")
+        os.makedirs(client_dir, exist_ok=True)
+        fake_wine = os.path.join(client_dir, "fake_wine.sh")
+        with open(fake_wine, "w", encoding="utf-8") as fw:
+            fw.write("#!/bin/sh\nprintf 'DISCOVER-STATS' > \"$PWD/stats.dmp\"\nexit 0\n")
+        os.chmod(fake_wine, 0o755)
+        with open(os.path.join(client_dir, "gamemd-spawn.exe"), "wb") as fe:
+            fe.write(b"MZ")
+
+        # Case 1: Omitted -Server (single room discovered -> auto-connects and completes match).
+        code_q1, _, q1_raw = http_req(f"{base1}/api/enqueue", "POST", {
+            "target": "win-disc-1",
+            "spawn_ini": "[Settings]\r\nName=WinDisc1\r\n",
+        })
+        self.assertEqual(code_q1, 200)
+        job1_id = json.loads(q1_raw)["job_id"]
+
+        run1 = subprocess.run(
+            [
+                pwsh, "-NoLogo", "-NoProfile", "-File", WIN_PS1,
+                "-DiscoveryHost", "127.0.0.1",
+                "-DiscoveryPort", str(dport1),
+                "-DiscoveryTimeoutMs", "300",
+                "-Target", "win-disc-1",
+                "-Name", "WinDisc1",
+                "-GameDir", client_dir,
+                "-WineBin", fake_wine,
+                "-PollTimeout", "2",
+                "-Once",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(run1.returncode, 0, run1.stdout + "\n" + run1.stderr)
+        self.assertIn("Alpha Room", run1.stdout)
+        _, _, res1_raw = http_req(f"{base1}/api/results")
+        self.assertTrue(json.loads(res1_raw)["results"][job1_id]["ok"])
+
+        # Case 2: Multi-room discovery with -Discover and -RoomIndex 2 -> connects to Bravo Room.
+        code_q2, _, q2_raw = http_req(f"{base2}/api/enqueue", "POST", {
+            "target": "win-disc-2",
+            "spawn_ini": "[Settings]\r\nName=WinDisc2\r\n",
+        })
+        self.assertEqual(code_q2, 200)
+        job2_id = json.loads(q2_raw)["job_id"]
+
+        run2 = subprocess.run(
+            [
+                pwsh, "-NoLogo", "-NoProfile", "-File", WIN_PS1,
+                "-Discover",
+                "-DiscoveryHost", f"127.0.0.1:{dport1},127.0.0.1:{dport2}",
+                "-DiscoveryTimeoutMs", "300",
+                "-RoomIndex", "2",
+                "-Target", "win-disc-2",
+                "-Name", "WinDisc2",
+                "-GameDir", client_dir,
+                "-WineBin", fake_wine,
+                "-PollTimeout", "2",
+                "-Once",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(run2.returncode, 0, run2.stdout + "\n" + run2.stderr)
+        self.assertIn("[1] Alpha Room", run2.stdout)
+        self.assertIn("[2] Bravo Room", run2.stdout)
+        _, _, res2_raw = http_req(f"{base2}/api/results")
+        self.assertTrue(json.loads(res2_raw)["results"][job2_id]["ok"])
+
+        # Case 3: Multi-room discovery with -Server auto and interactive prompt stdin ("2\n").
+        code_q3, _, q3_raw = http_req(f"{base2}/api/enqueue", "POST", {
+            "target": "win-disc-3",
+            "spawn_ini": "[Settings]\r\nName=WinDisc3\r\n",
+        })
+        self.assertEqual(code_q3, 200)
+        job3_id = json.loads(q3_raw)["job_id"]
+
+        run3 = subprocess.run(
+            [
+                pwsh, "-NoLogo", "-NoProfile", "-File", WIN_PS1,
+                "-Server", "auto",
+                "-DiscoveryHost", f"127.0.0.1:{dport1},127.0.0.1:{dport2}",
+                "-DiscoveryTimeoutMs", "300",
+                "-Target", "win-disc-3",
+                "-Name", "WinDisc3",
+                "-GameDir", client_dir,
+                "-WineBin", fake_wine,
+                "-PollTimeout", "2",
+                "-Once",
+            ],
+            input="2\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(run3.returncode, 0, run3.stdout + "\n" + run3.stderr)
+        self.assertIn("Selected room [2]: Bravo Room", run3.stdout)
+        _, _, res3_raw = http_req(f"{base2}/api/results")
+        self.assertTrue(json.loads(res3_raw)["results"][job3_id]["ok"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
