@@ -43,8 +43,8 @@ class RunAotBridgeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "spawn.ini"
             sp.write_bytes(
-                b"[Settings]\r\nName=gua2\r\nScenario=mp.dat\r\nGameID=9988\r\nPort=28581\r\n"
-                b"[Other1]\r\nName=maj1a\r\nSide=2\r\nIp=0.0.0.0\r\nPort=28582\r\n"
+                b"[Settings]\r\nName=PlayerA\r\nScenario=mp.dat\r\nGameID=9988\r\nPort=28581\r\n"
+                b"[Other1]\r\nName=PlayerB\r\nSide=2\r\nIp=0.0.0.0\r\nPort=28582\r\n"
                 b"[Tunnel]\r\nIp=-1062731330\r\nPort=50000\r\n"
             )
             audit = rab.audit_and_fix_spawn_ini(sp)
@@ -70,8 +70,8 @@ class RunAotBridgeTest(unittest.TestCase):
                         self.skipTest(f"runner not present: {runner}")
                     job_id = f"job_{arch}_01"
                     spawn_bytes = (
-                        b"[Settings]\r\nName=gua2\r\nScenario=mp.dat\r\nGameID=12345\r\nGameSpeed=1\r\nPort=28581\r\n"
-                        b"[Other1]\r\nName=maj1a\r\nSide=1\r\nIp=0.0.0.0\r\nPort=28582\r\n"
+                        b"[Settings]\r\nName=PlayerA\r\nScenario=mp.dat\r\nGameID=12345\r\nGameSpeed=1\r\nPort=28581\r\n"
+                        b"[Other1]\r\nName=PlayerB\r\nSide=1\r\nIp=0.0.0.0\r\nPort=28582\r\n"
                         b"[Tunnel]\r\nIp=3232235966\r\nPort=50000\r\n"
                     )
                     payload = "\n".join([
