@@ -58,7 +58,7 @@ def scenarios(repo, speeds):
 
 class Mem:
     def __init__(self, pid, aot):
-        self.f = open(f"/proc/{pid}/mem", "rb", buffering=0)
+        self.fd = os.open(f"/proc/{pid}/mem", os.O_RDONLY)
         self.base = None
         cands = [0]
         if aot:  # the runtime reserves one 4 GiB anonymous arena
@@ -74,12 +74,16 @@ class Mem:
                     return
             except OSError:
                 pass
-        self.f.close()
+        self.close()
         raise OSError("guest memory not found")
 
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
     def read(self, va, n):
-        self.f.seek(self.base + va)
-        b = self.f.read(n)
+        b = os.pread(self.fd, n, self.base + va)
         if len(b) != n:
             raise OSError("short read")
         return b
@@ -117,7 +121,7 @@ def run(a, name, ini, body):
            "--duration", str(a.timeout), "--shot-interval", "0", "--burst-fps", "0",
            "--env", "RA2_AUTO_DISMISS_SCORE=1"]
     for kv in a.env: cmd += ["--env", kv]
-    if a.runner: cmd += ["--runner", a.runner]
+    if a.engine != "wine" and a.runner: cmd += ["--runner", a.runner]
     if a.cpu: cmd += ["--cpu", a.cpu]
     if a.map: cmd += ["--map", a.map]
     res = {"scenario": name, "load1": round(os.getloadavg()[0], 1)}
@@ -139,17 +143,20 @@ def run(a, name, ini, body):
             else:
                 raise OSError(f"game did not start, see {work}.log")
             res["start_sec"] = round(time.monotonic() - t0, 1)
+            res["guest_base"] = f"0x{m.base:x}"
             body(m, res, t0 + a.timeout)
         except OSError as e:
             res["error"] = str(e)
         finally:
+            if m is not None:
+                m.close()
             send(work, "stop")
             try:
                 p.wait(30)
             except subprocess.TimeoutExpired:
                 p.send_signal(signal.SIGTERM); p.wait(30)
             if not a.keep:
-                for d in ("prefix", "game"):
+                for d in ("prefix", "game", "user"):
                     shutil.rmtree(os.path.join(work, d), ignore_errors=True)
     return res
 
@@ -195,7 +202,7 @@ def main():
     ap.add_argument("mode", choices=("gen", "speed", "diff", "all"))
     ap.add_argument("--repo", default=str(HERE.parents[2]))
     ap.add_argument("--engine", choices=("wine", "aot-x86_64"), default="wine")
-    ap.add_argument("--runner", default="")
+    ap.add_argument("--runner", default=os.environ.get("RA2_RUNNER_X86_64", "/workspace/ra2-build/bin/x86_64/ra2_aot_runner"))
     ap.add_argument("--speeds", default="0,1,2,3,4")
     ap.add_argument("--seconds", type=float, default=20, help="measurement window per speed")
     ap.add_argument("--play-frames", type=int, default=0, help="also let each difficulty run this many frames")

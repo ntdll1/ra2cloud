@@ -7,15 +7,15 @@
 ```bash
 make -C aot/hal clean test        # HAL 单测，x86_64
 make -C aot/hal cross-test        # HAL 单测，aarch64 + qemu-aarch64
-make -C targets/linux test
+make -C targets/linux clean test
 make -C targets/linux cross-test
-make -C aot/runtime ctx-test
-make -C aot/runtime ctx-test-aarch64
+make -C aot/runtime ctx-test ctx-test-aarch64
+make -C aot/runtime lib-test lib-test-aarch64
 python3 aot/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-run
 ```
 
-- HAL 单测共 10 项，通过时输出 `ALL 10 HAL TESTS PASSED`。`aot/hal` 的 `test` 还包含 `bridge-check`（编译 `aot/runtime/ra2_bridge_client.c`）。`wip/hal-fixes` 的 `43b14d6` 上当时的 HAL 与 Linux SDL2 前端的 `test` / `cross-test` 均全过。
-- `ctx-test` 通过时输出 `ALL CTX TESTS PASSED coroutines=3 rounds=6 checks=27`。
+- HAL 单测（截至 `main` `18930f6`）共 **19 项**，双架构通过时输出 `ALL 19 HAL TESTS PASSED`（覆盖视频转换与并发、音频混音与传输、多点触控与指针锁定单一指针源、设备模式原子代数切换、菜单宿主光标反向注册、HUD 锁定点击命中、触屏抬起停靠、`ra2_input_tap_command_key` 与逐消息 `GetKeyState` 快照同步、US AT Set-1 扫描码 `lParam` 及静止/亚像素 `WM_MOUSEMOVE` 去重）；`aot/hal` 的 `test` 还包含 `bridge-check`（编译检查 `aot/runtime/ra2_bridge_client.c`）。
+- `ctx-test` / `ctx-test-aarch64` 通过时输出 `ALL CTX TESTS PASSED coroutines=3 rounds=6 checks=27`；`lib-test` / `lib-test-aarch64` 共 **21 项**无游戏资产运行时与 HAL 边界单测。
 - 上下文切换约定：SysV AMD64 入口 `rsp % 16 == 8`；AAPCS64 入口 `sp % 16 == 0`。x86_64 测试校验 rbx、rbp、r12–r15（XMM 是调用者保存，不校验）；aarch64 校验 x19–x28 和 d8–d15。
 - `ra2_ctx_aarch64.S` 保存 x19–x29、lr、sp、d8–d15，不碰 x18；Darwin 符号带下划线前缀。只在 Linux aarch64 + qemu 上测过，Apple 模拟器或真机上**未验证**。
 
@@ -35,7 +35,7 @@ python3 aot/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-run
 - 时钟：`QueryPerformanceCounter` → `ra2_hal_time_ns()`；`GetTickCount`/`timeGetTime` → `ra2_hal_time_ms()`；`Sleep` → `ra2_hal_sleep_ms()`。
 - 视频：`SetDisplayMode` → `ra2_video_set_mode()`；`Lock`/`Unlock` → `ra2_video_lock()`/`ra2_video_unlock()`；`Flip`/`Blt` → `ra2_video_present()`；宿主取帧 `ra2_video_acquire_frame()`/`ra2_video_release_frame()`。
 - 音频：`CreateSoundBuffer` → `ra2_audio_create_buffer()`；`Play`/`Stop`/`GetStatus` → `ra2_audio_*`；输出回调 `ra2_audio_render_frames()`。
-- 输入：`PeekMessageA` → `ra2_input_peek_message()`；`GetAsyncKeyState` → `ra2_input_get_async_key_state()`；`GetCursorPos` → `ra2_input_get_cursor_pos()`；`PostQuitMessage` → `ra2_input_post_quit()`。
+- 输入：`PeekMessageA` → `ra2_input_peek_message()`；`GetAsyncKeyState` → `ra2_input_get_async_key_state()`；`GetKeyState` → `ra2_input_get_key_state()`（出队期间读取对应消息的 256 键位同步快照）；`GetCursorPos`/`SetCursorPos` → `ra2_input_get_cursor_pos()`/`ra2_input_set_cursor_pos()`；`PostQuitMessage` → `ra2_input_post_quit()`；HUD 独立命令热键 `ra2_input_tap_command_key()`；输入设备模式 `ra2_input_get_last_device()`；菜单宿主光标反向注册 `ra2_input_set_cursor_state_provider()` / `ra2_input_get_host_cursor_overlay()`；触屏抬起停靠 `ra2_input_set_touch_park()` / `ra2_input_touch_park_default_for()`。
 
 ## 库入口与宿主
 
@@ -108,7 +108,7 @@ python3 aot/tools/pack_ipad_assets.py --source /workspace/HTRA2Game --dry-run
 | GetFocus / SetFocus | `win32_dialog.c:1227`<br>`win32_dialog.c:1217`<br>`win32_shim.c:2305` | dialog 维护 `g_focus_hwnd`；SetFocus 由 dialog 处理，shim 回落不生效 | 返回并更新当前焦点窗口 | GetFocus：`fn_00614190，0x614288 / 0x6142fd`，单次比较焦点 | 低；静态推断，未验证 | 保持 dialog 实现 |
 | SelectObject / GetStockObject | `win32_shim.c:2779`<br>`win32_shim.c:2778` | 两者恒返回 `0x00080001`，不区分 DC 或对象类型 | SelectObject 返回该 DC 原先选中的同类对象；GetStockObject 按类型返回对象 | SelectObject 9 处，如 `fn_005bc530，0x5bc5c9`；GetStockObject 5 处；均未发现循环 | 低；静态推断，未验证 | 为每个 DC 按对象类型保存当前对象，并为不同库存对象分配不同句柄 |
 | SetCursor | `win32_shim.c:2308` | 返回传入的新光标 | 保存新光标并返回之前的光标 | `fn_00777c30，0x777dcf`，返回值直接作为函数返回值；不在循环中 | 低；静态推断，未验证 | 保存当前光标句柄 |
-| GetAsyncKeyState / GetKeyState | `win32_shim.c:2534`<br>`win32_shim.c:2538` | 读取 HAL 按键状态；异步读取会清除按下标记；GetKeyState 也返回当前状态 | GetAsyncKeyState 返回当前状态；GetKeyState 反映消息队列对应的按键及切换状态 | `fn_00614b30，0x614c48`；另有 `fn_0053ec90`、`fn_0053ec70` 包装函数；未发现直接循环 | 低；静态推断，未验证 | 保持现状；需要精确同步时再让 GetKeyState 跟随已分派的键盘消息 |
+| GetAsyncKeyState / GetKeyState | `win32_shim.c:2534`<br>`win32_shim.c:2538` | `GetAsyncKeyState` 读取 HAL 实时按键状态并清除按下边沿标记；`GetKeyState`（`4762025` 起）在 `PeekMessageA(..., PM_REMOVE)` 出队期间读取与刚弹出消息对应的 256 键按下/切换状态快照，队列排空后回落实时键态 | GetAsyncKeyState 返回当前状态；GetKeyState 反映消息队列对应的按键及切换状态 | `fn_00614b30，0x614c48`；另有 `fn_0053ec90`、`fn_0053ec70` 包装函数；未发现直接循环 | 低；双架构 `test_hal` 已覆盖同帧突发按键与修饰键快照同步 | 保持现状 |
 | GetTickCount / timeGetTime / QueryPerformanceCounter | `win32_shim.c:1926`<br>`win32_shim.c:2627`<br>`win32_shim.c:1920` | 读取 `CLOCK_MONOTONIC`，时间会推进 | 返回不断推进的时间 | `fn_005355d0，0x535948`：timeGetTime 与起始值之差 ≤ 1000 时继续 | 低；静态推断，未验证 | 保持现状 |
 | InterlockedIncrement / InterlockedDecrement / InterlockedExchange | `win32_shim.c:1629`<br>`win32_shim.c:1636`<br>`win32_shim.c:1643` | 更新 guest 内存并返回相应结果，但使用普通读写 | 原子地更新并返回结果 | 前两者共 219 处调用；未发现其函数内由返回值控制的循环；InterlockedExchange 未发现 IAT 调用点 | 低；静态推断，未验证 | 若引入并行宿主线程访问这些内存，改用原子操作 |
 | ReleaseMutex / ReleaseSemaphore / IUnknown::Release | `win32_shim.c:1673`<br>`win32_shim.c:1685`<br>`com_hle.c:433` | ReleaseMutex、ReleaseSemaphore 操作内核对象；COM AddRef / Release（范围外的补充参考）维护对象引用计数 | 释放锁或增加信号量；COM 引用计数递减 | ReleaseMutex 29 处，ReleaseSemaphore 未发现 IAT 调用点；未发现这些 Win32 API 的返回值控制循环 | 低；静态推断，未验证 | 保持现状 |
@@ -252,7 +252,7 @@ job 超时 180 分钟。XcodeGen 优先使用预装版本，否则安装固定�
 - `Sell` 按钮：原发 `X`（散开），已改为发 `L`（出售）；Swift 真机编译与手测**未验证**。
 - 左侧模式按钮（`F-Atk` / `F-Move` / `RMB` / `Waypt`）：原实现仅对触摸生效，且在单次加锁调用内立即按下又松开修饰键（`Ctrl`/`Alt`/`Z`），游戏轮询按键或排空消息队列后已看不到按住状态，且 `Waypt` 无法跨多次点击保持 `Z`。现已改为 `ra2_input_set_mode` 激活期间持续按住对应修饰键、切出或 App 失活时释放；`RMB` 与修饰键模式同时作用于触摸点击/拖动和鼠标左键（锁定/未锁定）；iPad HUD 改为开关式高亮按钮。HAL 单测（x86_64/aarch64）已通过，Swift 真机**未验证**。
 - `TAB` 键宿主侧焦点遍历：iPadOS 15+ `UIFocusSystem` 可能在按 `Tab` 时遍历左侧 HUD `UIButton`。已将 HUD 按钮改为不可聚焦（`RA2HUDButton.canBecomeFocused = false`）并在游戏画面拦截 `shouldUpdateFocus(in:)`；真机是否消除卡顿**未验证**（若游戏内 `TAB` 触发弹窗重试也可能导致瞬时卡顿，需 runtime 侧确认）。
-- 右上角菜单按钮与 `ESC` / `TAB` / `H`：宿主与 HAL 路径均完整投递 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 及对应 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP`（已补 HAL 单测）。右上角菜单已有按下动画与音效说明点击已到达游戏；菜单不弹出的原因是运行时缺少 Win32 对话框，现已补上，见 [ra2-aot.md](ra2-aot.md)（游戏内**未验证**）。`H`（`0x48`）与已正常工作的字母键路径完全一致，原资产清单里本来就没有 `keyboardmd.ini`，`CenterBase` 只找己方建筑和基地车，原因仍未知。
+- 右上角菜单按钮与 `ESC` / `TAB` / `H`：宿主与 HAL 路径均完整投递 `WM_LBUTTONDOWN`/`WM_LBUTTONUP` 及对应 `WM_KEYDOWN`/`WM_CHAR`/`WM_KEYUP`（已补 HAL 单测）。右上角菜单不弹出的原因是早期运行时缺少 Win32 对话框，现已补上并验证通过，见 [ra2-aot.md](ra2-aot.md)。`H` 键与 `Home` HUD 回基地（`langmd.mix` / `ra2.mix` 内 `KEYBOARDMD.INI` 定义 `CenterBase=72` 即无修饰 `'H'` `0x48`，而 `VK_HOME=36` 为 `LeftSidebarUp=36`）此前在真机失效的三项根因已在 `afa3537` 与 `4762025`（`main` `18930f6`）全部修复：补齐联机热键路径依赖的 `MapVirtualKeyA`/`ToAscii`、`Home` 改调 `ra2_input_tap_command_key('H', 'h')` 原子退出 `F-Atk`/`F-Move` 粘滞修饰键并按消息快照同步 `GetKeyState`、修复 `Bridge` `.formSheet` 关闭后 `RA2TouchInputView` 丢失 `firstResponder` 及补齐外接键盘扩展键值、Apple 功能键私有区 `WM_CHAR` 过滤与 US AT Set-1 扫描码 `lParam`（Linux `aot-x86_64` `h_key` 实局与双架构 HAL 单测通过，iPad 真机待按 [ipad-checklist.md](ipad-checklist.md) 复测）。
 - `RMB` 在触摸下原本就会发右键，若用户当时用触摸测试，原因未找到。
 - 从领到任务到上报结束不轮询桥接，期间保存的 Bridge 配置延后生效（`3918d20`，**未验证**）。
 - 宿主默认 `RA2_LOG` 设置在 `targets/ipad/app/Sources/App/RA2HostLog.swift:42`（`stats,video,file,thread,input,diag`）。`diag` 记录对话框桩、DirectSound 生命周期和调度间隔，需要运行时提交 `344000f`；旧运行时会忽略该类别。
@@ -261,13 +261,14 @@ job 超时 180 分钟。XcodeGen 优先使用预装版本，否则安装固定�
 
 ### 当前 iPad HUD 与实时性能浮层
 
-来自 `wip/hal-hud`（`b5d4527`），已在 `de3aacc` 合入 `main`。该分支基于 `main`（`059ba96`），已随 `wip/integration`（`cf0d4c2`）通过 iOS `full` CI [52695720432](https://github.com/ntdll1/ra2cloud/actions/runs/52695720432)。
+基础 HUD 与性能浮层来自 `wip/hal-hud`（`b5d4527`，在 `de3aacc` 合入 `main`），后续触屏/鼠标双模式光标、触屏抬起停靠、`Home` 热键与 `.formSheet` 焦点修复已在 `0649c45` 与 `18930f6` 合入 `main`（阶段 1 iOS `full` CI [#52907673287](https://github.com/ntdll1/ra2cloud/actions/runs/52907673287) 已通过，阶段 2 `18930f6` iOS `full` CI 为 [#52921164876](https://github.com/ntdll1/ra2cloud/actions/runs/52921164876)）。
 
-- **左侧按钮栏**：用 `Home`（单次发送 `0x48` / `h` 按下与抬起，回基地）替换 `RMB`，并移除游戏原界面已有的 `Waypt`、`Sell`、`Repair` 及未用回调，保留 4 个按钮：`F-Atk`、`F-Move`、`Home`、`Bridge`（`targets/ipad/app/Sources/App/RA2GameViewController.swift`）。
+- **左侧按钮栏**：保留 4 个按钮：`F-Atk`、`F-Move`、`Home`、`Bridge`（`targets/ipad/app/Sources/App/RA2GameViewController.swift`）。其中 `Home` 调用 `ra2_input_tap_command_key('H', 'h')`，原子退出 `F-Atk`/`F-Move` 粘滞模式、刷新按钮高亮并恢复 `touchView` 的 `firstResponder`；`Bridge` `.formSheet` 关闭（Save / Cancel / 下拉手势）后同样自动恢复 `touchView` 焦点，且 `RA2GameViewController` 兜底转发非弹窗态的外接键盘按键。
+- **触屏/鼠标双模式与停靠/去重**：iPad 宿主默认 `RA2_INPUT_DEVICE_TOUCH`，全部手指抬起后将光标停靠至右侧栏旗子区 `(宽-89, 121)`（1024×768 下为 `(935, 121)`）；鼠标模式下当运行时 `win32_visible` 为真时由 `RA2HostCursorOverlayView` 绘制菜单宿主光标；HAL 对同整数游戏像素与同按键掩码的静止/亚像素 `WM_MOUSEMOVE` 源头去重，避免重置 `CCToolTip` 的 `0x54544950` 悬停计时器。
 - **实时性能浮层（FPS / CPU / MEM）**：
   - `targets/ipad/app/Sources/Bridge/RA2ShellDiag.h` + `targets/ipad/app/Sources/Bridge/RA2AOTShim.c`：`ra2_shell_diag_t` 新增 `double cpu_percent`，通过 Mach `task_threads` + `thread_info(THREAD_BASIC_INFO)` 汇总非空闲线程 CPU 占用（逐项 `mach_port_deallocate` 并 `vm_deallocate` 防止端口/内存泄漏），内存复用已有的 `task_info(TASK_VM_INFO)` `phys_footprint`（回退 `resident`）。
   - `targets/ipad/app/Sources/App/RA2GameViewController.swift`：在左上角安全区 `statusLabel` 下方 4pt 处新增等宽字体 `perfLabel`（`isUserInteractionEnabled = false`，不遮挡左下原 UI 也不与居中左侧按钮栏重叠），1 秒定时器低开销采样（退后台暂停、回前台恢复），显示渲染上传 FPS（对局中附逻辑帧率 `Lxx`）、CPU% 和 MEM（MB）。
-- **验证状态**：`RA2AOTShim.c` 通过 `gcc -fsyntax-only -std=c11 -Wall -Wextra -Werror`；iOS `full` CI 编译打包全绿；iPad 真机显示与交互效果**未验证**。
+- **验证状态**：双架构 HAL 单测（19×2）、Linux 前端单测、runtime 单测（21×2）、`aot-x86_64` 单人 6 场景套件与双架构 0-OOS 实局回归全部通过；iPad 真机显示与交互效果待按 [ipad-checklist.md](ipad-checklist.md) 逐项复测。
 
 ## 真机日志
 
