@@ -457,10 +457,25 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         stateLock.lock()
         isDiscovering = false
         discoveryGeneration &+= 1
+        let browser = bonjourBrowser
+        bonjourBrowser = nil
+        let services = resolvingServices
+        resolvingServices.removeAll()
         stateLock.unlock()
 
-        DispatchQueue.main.async { [weak self] in
-            self?.stopBonjourBrowserOnMain()
+        guard browser != nil || !services.isEmpty else { return }
+        let cleanup = {
+            browser?.stop()
+            browser?.delegate = nil
+            for svc in services {
+                svc.stop()
+                svc.delegate = nil
+            }
+        }
+        if Thread.isMainThread {
+            cleanup()
+        } else {
+            DispatchQueue.main.async(execute: cleanup)
         }
     }
 
@@ -681,27 +696,37 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
     // MARK: - Bonjour Browser (`_ra2bridge._tcp.`)
 
     private func startBonjourBrowserOnMain() {
-        guard bonjourBrowser == nil else { return }
+        stateLock.lock()
+        guard isDiscovering, bonjourBrowser == nil else {
+            stateLock.unlock()
+            return
+        }
         let browser = NetServiceBrowser()
-        browser.delegate = self
         bonjourBrowser = browser
+        stateLock.unlock()
+
+        browser.delegate = self
         browser.searchForServices(ofType: "_ra2bridge._tcp.", inDomain: "local.")
     }
 
     private func restartBonjourBrowserOnMain() {
-        stopBonjourBrowserOnMain()
-        startBonjourBrowserOnMain()
-    }
-
-    private func stopBonjourBrowserOnMain() {
-        bonjourBrowser?.stop()
-        bonjourBrowser?.delegate = nil
+        stateLock.lock()
+        let active = isDiscovering
+        let oldBrowser = bonjourBrowser
         bonjourBrowser = nil
-        for svc in resolvingServices {
+        let oldServices = resolvingServices
+        resolvingServices.removeAll()
+        stateLock.unlock()
+
+        oldBrowser?.stop()
+        oldBrowser?.delegate = nil
+        for svc in oldServices {
             svc.stop()
             svc.delegate = nil
         }
-        resolvingServices.removeAll()
+        if active {
+            startBonjourBrowserOnMain()
+        }
     }
 
     func netServiceBrowser(
@@ -709,8 +734,15 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         didFind service: NetService,
         moreComing: Bool
     ) {
-        service.delegate = self
+        stateLock.lock()
+        guard isDiscovering, bonjourBrowser === browser else {
+            stateLock.unlock()
+            return
+        }
         resolvingServices.append(service)
+        stateLock.unlock()
+
+        service.delegate = self
         service.resolve(withTimeout: 4.0)
     }
 
@@ -741,7 +773,9 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             if let ip = foundIPv4, !ip.hasPrefix("127.") { break }
         }
 
+        stateLock.lock()
         resolvingServices.removeAll(where: { $0 === sender })
+        stateLock.unlock()
         guard let ip = foundIPv4, port >= 1 && port <= 65535 else { return }
 
         ioQueue.async { [weak self] in
@@ -763,7 +797,9 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
     }
 
     func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        stateLock.lock()
         resolvingServices.removeAll(where: { $0 === sender })
+        stateLock.unlock()
     }
 
     // MARK: - Host & Guest Room Lifecycle
@@ -1179,11 +1215,13 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         latestSnapshot = nil
         stateLock.unlock()
 
+        let stateCallback = onRoomStateChanged
+
         if let srv = oldServer {
             ioQueue.async {
                 srv.stop()
-                DispatchQueue.main.async { [weak self] in
-                    self?.onRoomStateChanged?(nil)
+                DispatchQueue.main.async {
+                    stateCallback?(nil)
                     completion?()
                 }
             }
@@ -1198,9 +1236,9 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                 pathAndQuery: "/api/room/leave",
                 jsonBody: ["client_id": cid],
                 timeoutSec: 4
-            ) { [weak self] _ in
+            ) { _ in
                 DispatchQueue.main.async {
-                    self?.onRoomStateChanged?(nil)
+                    stateCallback?(nil)
                     completion?()
                 }
             }

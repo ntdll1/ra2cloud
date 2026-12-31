@@ -1659,7 +1659,12 @@ final class RA2EmbeddedBridgeServer: NSObject {
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.netService?.stop()
+            self.condition.lock()
+            guard self.running else {
+                self.condition.unlock()
+                return
+            }
+            let oldSvc = self.netService
             let svc = NetService(
                 domain: "local.",
                 type: "_ra2bridge._tcp.",
@@ -1667,20 +1672,26 @@ final class RA2EmbeddedBridgeServer: NSObject {
                 port: port
             )
             self.netService = svc
-            self.applyTXTRecord(to: svc, snapshot: snap)
+            self.condition.unlock()
+
+            oldSvc?.stop()
+            Self.applyTXTRecord(to: svc, snapshot: snap)
             svc.publish(options: [])
         }
     }
 
     private func updateBonjourTXTRecord(from snapshot: RA2RoomStateSnapshot) {
         guard config.enableBonjour else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let svc = self.netService else { return }
-            self.applyTXTRecord(to: svc, snapshot: snapshot)
+        condition.lock()
+        let svc = netService
+        condition.unlock()
+        guard let svc = svc else { return }
+        DispatchQueue.main.async {
+            Self.applyTXTRecord(to: svc, snapshot: snapshot)
         }
     }
 
-    private func applyTXTRecord(to svc: NetService, snapshot: RA2RoomStateSnapshot) {
+    private static func applyTXTRecord(to svc: NetService, snapshot: RA2RoomStateSnapshot) {
         let txtDict: [String: Data] = [
             "room_id": Data(snapshot.roomId.utf8),
             "room_name": Data(String(snapshot.roomName.prefix(32)).utf8),
@@ -1692,9 +1703,19 @@ final class RA2EmbeddedBridgeServer: NSObject {
     }
 
     private func stopBonjourService() {
-        DispatchQueue.main.async { [weak self] in
-            self?.netService?.stop()
-            self?.netService = nil
+        condition.lock()
+        let svc = netService
+        netService = nil
+        condition.unlock()
+
+        guard let svc = svc else { return }
+        let cleanup = {
+            svc.stop()
+        }
+        if Thread.isMainThread {
+            cleanup()
+        } else {
+            DispatchQueue.main.async(execute: cleanup)
         }
     }
 

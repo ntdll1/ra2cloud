@@ -111,6 +111,7 @@ private func check(_ condition: Bool, _ label: String) {
         failureLabels.append(label)
         print("FAIL: \(label)")
     }
+    fflush(stdout)
 }
 
 private func pumpMainRunLoop(for duration: TimeInterval) {
