@@ -339,7 +339,7 @@ class ConfigurePrefixFontsTest(unittest.TestCase):
                 after_second = f.read()
 
             self.assertEqual(after_first, after_second)
-            self.assertEqual(after_second.count(f'"{self.YAHEI_CN_ESC}"="WenQuanYi Zen Hei"'), 1)
+            self.assertEqual(after_second.count(f'"{self.YAHEI_CN_ESC}"="Noto Serif CJK SC"'), 1)
             self.assertNotIn('"微软雅黑"=', after_second)
             for noto_key in ("SimSun", "NSimSun", "Tahoma", "MS Shell Dlg 2", "Microsoft YaHei"):
                 self.assertEqual(after_second.count(f'"{noto_key}"="Noto Sans CJK SC"'), 1, noto_key)
@@ -369,10 +369,12 @@ class ConfigurePrefixFontsTest(unittest.TestCase):
             return 16.0 * (asc - desc + gap) / upm
 
     def test_yahei_cn_12pt_linelimit_23px_metrics_and_wine_gdiplus(self):
-        zenhei_ttc = "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"
-        if os.path.isfile(zenhei_ttc):
-            zh_h = self._read_ttc_12pt_line_height(zenhei_ttc)
-            self.assertLessEqual(zh_h, 23.0, f"WenQuanYi Zen Hei 12pt height {zh_h}px must fit in 23px cell")
+        noto_serif_reg = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"
+        noto_serif_bold = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc"
+        for serif_ttc in (noto_serif_reg, noto_serif_bold):
+            if os.path.isfile(serif_ttc):
+                serif_h = self._read_ttc_12pt_line_height(serif_ttc)
+                self.assertLessEqual(serif_h, 23.0, f"{serif_ttc} 12pt height {serif_h}px must fit in 23px cell")
 
         for noto_ttc in (
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -387,7 +389,7 @@ class ConfigurePrefixFontsTest(unittest.TestCase):
         wineserver = "/opt/wine-10.0/bin/wineserver"
         base_pfx = "/workspace/ra2-dl/prefix-test2"
         if not (os.path.isfile(wine) and os.path.isfile(winegcc)
-                and os.path.isfile(zenhei_ttc) and os.path.isdir(base_pfx)):
+                and os.path.isfile(noto_serif_reg) and os.path.isdir(base_pfx)):
             return
 
         c_src = r"""
@@ -464,16 +466,18 @@ int main(void) {
             subprocess.run([sys.executable, self.SCRIPT, pfx],
                            capture_output=True, text=True, check=True, timeout=10)
 
-            env = dict(os.environ, WINEPREFIX=pfx, WINEDEBUG="-all",
-                       WINEDLLOVERRIDES="mscoree,mshtml=", LANG="zh_CN.UTF-8", DISPLAY="")
-            res = subprocess.run([wine, out_bin + ".exe.so"],
-                                 env=env, capture_output=True, text=True, timeout=25)
-            self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
-            self.assertIn("FAMILY=WenQuanYi Zen Hei", res.stdout)
-            m = re.search(r"HEIGHT=([0-9.]+)\s+PIXELS=(\d+)", res.stdout)
-            self.assertIsNotNone(m, res.stdout)
-            self.assertLessEqual(float(m.group(1)), 23.0)
-            self.assertGreater(int(m.group(2)), 0)
+            for locale_val in ("zh_CN.UTF-8", "C.UTF-8"):
+                env = dict(os.environ, WINEPREFIX=pfx, WINEDEBUG="-all",
+                           WINEDLLOVERRIDES="mscoree,mshtml=",
+                           LANG=locale_val, LC_ALL=locale_val, DISPLAY="")
+                res = subprocess.run([wine, out_bin + ".exe.so"],
+                                     env=env, capture_output=True, text=True, timeout=25)
+                self.assertEqual(res.returncode, 0, f"{locale_val}: {res.stdout}\n{res.stderr}")
+                self.assertIn("FAMILY=Noto Serif CJK SC", res.stdout)
+                m = re.search(r"HEIGHT=([0-9.]+)\s+PIXELS=(\d+)", res.stdout)
+                self.assertIsNotNone(m, res.stdout)
+                self.assertLessEqual(float(m.group(1)), 23.0)
+                self.assertGreater(int(m.group(2)), 0)
         finally:
             subprocess.run([wineserver, "-k"], env=dict(os.environ, WINEPREFIX=pfx),
                            capture_output=True, timeout=10)

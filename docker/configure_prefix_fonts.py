@@ -4,14 +4,21 @@ Must be run while that prefix's wineserver is stopped, because wineserver
 rewrites system.reg on exit and would overwrite file edits.
 Under LANG=zh_CN.UTF-8, Wine maps MS Shell Dlg to SimSun. Substituting
 SimSun, NSimSun, Tahoma, MS Shell Dlg 2 and Microsoft YaHei to Noto Sans CJK SC
-keeps both Win32 dialogs and the WPF login heading readable.
-Substituting those names to WenQuanYi Micro Hei made Win32 dialogs readable,
-but broke the login heading "欢迎回来，指挥官！" and the logo text "鸿图对战平台".
+keeps both Win32 dialogs and Bold headings readable.
+Substituting those names to WenQuanYi Micro Hei / WenQuanYi Zen Hei broke the
+12pt/14pt Bold login headings "欢迎回来，指挥官！" and "鸿图对战平台" (because
+WenQuanYi lacks a native Bold face), AND under LC_ALL=zh_CN.UTF-8 Wine registers
+wqy-zenhei.ttc under its localized Chinese family name "文泉驿正黑" rather than
+"WenQuanYi Zen Hei", causing FontSubstitutes->"WenQuanYi Zen Hei" to fail with
+FontFamilyNotFound (14) and fall back to Noto Sans CJK SC.
 HTEsport.Client.exe (NativeAOT WinForms + AntdUI) requests the Chinese family
 name "微软雅黑" at 12pt inside 23px-tall table cells (WindowChangeMap.table1)
 with StringFormatFlags.LineLimit; Noto Sans CJK SC's 12pt line height is
-23.168px (> 23px, causing Wine gdiplus to clip the entire line to 0 pixels),
-so "微软雅黑" is mapped specifically to WenQuanYi Zen Hei (12pt = 21.594px).
+23.168px (> 23px, causing Wine gdiplus to clip the entire line to 0 pixels).
+Mapping "微软雅黑" specifically to "Noto Serif CJK SC" resolves cleanly in both
+LC_ALL=zh_CN.UTF-8 and LC_ALL=C.UTF-8, fits inside 23px cells at 12pt
+(16 * 1437 / 1000 = 22.992px <= 23.0px), and provides a native Bold face
+(NotoSerifCJK-Bold.ttc) so login headings render without truncation.
 """
 import sys
 from pathlib import Path
@@ -28,7 +35,7 @@ wanted = {
     'Tahoma': font,
     'MS Shell Dlg 2': font,
     'Microsoft YaHei': font,
-    yahei_cn_escaped: 'WenQuanYi Zen Hei',
+    yahei_cn_escaped: 'Noto Serif CJK SC',
 }
 key_aliases = {
     '微软雅黑': yahei_cn_escaped,
