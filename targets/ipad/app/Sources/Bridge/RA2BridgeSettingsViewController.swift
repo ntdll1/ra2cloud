@@ -9,6 +9,14 @@ final class RA2BridgeSettingsViewController: UIViewController {
     private let errorLabel = UILabel()
 
     var onSave: ((RA2BridgeSettings.Values) -> Void)?
+    var onDismiss: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+            onDismiss?()
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()

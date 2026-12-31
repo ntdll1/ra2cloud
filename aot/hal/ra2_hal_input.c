@@ -32,10 +32,25 @@ typedef struct {
     uint32_t              q_head;
     uint32_t              q_count;
 
-    /* 256-key Win32 virtual-key table */
+    /* 256-key Win32 virtual-key table + per-message synchronized snapshot for
+     * GetKeyState() so intra-frame bursts (e.g. Home tap + F-Atk toggle or
+     * fast Ctrl+number) observe the modifier/key state at each popped message. */
     uint8_t               key_down[256];
     uint8_t               key_pressed[256];
     uint8_t               key_toggle[256];
+    uint8_t               q_key_snap[RA2_INPUT_QUEUE_CAP][32];
+    uint8_t               q_toggle_snap[RA2_INPUT_QUEUE_CAP][32];
+    bool                  snap_active;
+    uint8_t               snap_down[32];
+    uint8_t               snap_toggle[32];
+
+    /* Last queued WM_MOUSEMOVE game pixel and wParam, used to suppress
+     * stationary/sub-pixel duplicate WM_MOUSEMOVE messages that would reset
+     * RA2 ToolTipManager's 0x54544950 hover timer. */
+    bool                  last_move_valid;
+    int32_t               last_move_x;
+    int32_t               last_move_y;
+    uint32_t              last_move_wp;
 
     /* Game-space cursor */
     int32_t               cursor_x;
@@ -179,17 +194,110 @@ static void cursor_locked(int32_t *x, int32_t *y) {
     *y = g_in.cursor_y;
 }
 
+static void pack_key_snap_locked(uint8_t out_down[32], uint8_t out_toggle[32]) {
+    memset(out_down, 0, 32u);
+    memset(out_toggle, 0, 32u);
+    for (uint32_t vk = 0u; vk < 256u; ++vk) {
+        if (g_in.key_down[vk]) {
+            out_down[vk >> 3u] |= (uint8_t)(1u << (vk & 7u));
+        }
+        if (g_in.key_toggle[vk]) {
+            out_toggle[vk >> 3u] |= (uint8_t)(1u << (vk & 7u));
+        }
+    }
+}
+
+/* US AT Set-1 scan code in bits 16..23 plus extended-key flag in bit 24,
+ * matching win32_shim.c MapVirtualKeyA / GetKeyNameTextA. */
+static uint32_t vk_to_lparam_scan(uint8_t vk) {
+    static const uint8_t letter_sc[26] = {
+        0x1Eu, 0x30u, 0x2Eu, 0x20u, 0x12u, 0x21u, 0x22u, 0x23u, 0x17u,
+        0x24u, 0x25u, 0x26u, 0x32u, 0x31u, 0x18u, 0x19u, 0x10u, 0x13u,
+        0x1Fu, 0x14u, 0x16u, 0x2Fu, 0x11u, 0x2Du, 0x15u, 0x2Cu
+    };
+    static const uint8_t numpad_sc[10] = {
+        0x52u, 0x4Fu, 0x50u, 0x51u, 0x4Bu, 0x4Cu, 0x4Du, 0x47u, 0x48u, 0x49u
+    };
+    if (vk >= (uint8_t)'A' && vk <= (uint8_t)'Z') {
+        return (uint32_t)letter_sc[vk - (uint8_t)'A'] << 16;
+    }
+    if (vk >= (uint8_t)'1' && vk <= (uint8_t)'9') {
+        return (uint32_t)(0x02u + (vk - (uint8_t)'1')) << 16;
+    }
+    if (vk == (uint8_t)'0') {
+        return 0x0Bu << 16;
+    }
+    if (vk >= RA2_VK_F1 && vk <= 0x79u /* VK_F10 */) {
+        return (uint32_t)(0x3Bu + (vk - RA2_VK_F1)) << 16;
+    }
+    if (vk >= 0x60u && vk <= 0x69u /* VK_NUMPAD0..9 */) {
+        return (uint32_t)numpad_sc[vk - 0x60u] << 16;
+    }
+    switch (vk) {
+        case RA2_VK_ESCAPE:   return 0x01u << 16;
+        case RA2_VK_BACK:     return 0x0Eu << 16;
+        case RA2_VK_TAB:      return 0x0Fu << 16;
+        case RA2_VK_RETURN:   return 0x1Cu << 16;
+        case RA2_VK_CONTROL:
+        case 0xA2u:           return 0x1Du << 16;
+        case 0xA3u:           return (0x0100u | 0x1Du) << 16;
+        case RA2_VK_SHIFT:
+        case 0xA0u:           return 0x2Au << 16;
+        case 0xA1u:           return 0x36u << 16;
+        case RA2_VK_MENU:
+        case 0xA4u:           return 0x38u << 16;
+        case 0xA5u:           return (0x0100u | 0x38u) << 16;
+        case RA2_VK_SPACE:    return 0x39u << 16;
+        case RA2_VK_CAPITAL:  return 0x3Au << 16;
+        case RA2_VK_PAUSE:    return 0x45u << 16;
+        case 0x90u:           return (0x0100u | 0x45u) << 16; /* VK_NUMLOCK */
+        case 0x91u:           return 0x46u << 16;             /* VK_SCROLL */
+        case RA2_VK_PRIOR:    return (0x0100u | 0x49u) << 16;
+        case RA2_VK_NEXT:     return (0x0100u | 0x51u) << 16;
+        case RA2_VK_END:      return (0x0100u | 0x4Fu) << 16;
+        case RA2_VK_HOME:     return (0x0100u | 0x47u) << 16;
+        case RA2_VK_LEFT:     return (0x0100u | 0x4Bu) << 16;
+        case RA2_VK_UP:       return (0x0100u | 0x48u) << 16;
+        case RA2_VK_RIGHT:    return (0x0100u | 0x4Du) << 16;
+        case RA2_VK_DOWN:     return (0x0100u | 0x50u) << 16;
+        case 0x2Cu:           return (0x0100u | 0x37u) << 16; /* VK_SNAPSHOT */
+        case RA2_VK_INSERT:   return (0x0100u | 0x52u) << 16;
+        case RA2_VK_DELETE:   return (0x0100u | 0x53u) << 16;
+        case 0x6Au:           return 0x37u << 16;             /* VK_MULTIPLY */
+        case 0x6Bu:           return 0x4Eu << 16;             /* VK_ADD */
+        case 0x6Du:           return 0x4Au << 16;             /* VK_SUBTRACT */
+        case 0x6Eu:           return 0x53u << 16;             /* VK_DECIMAL */
+        case 0x6Fu:           return (0x0100u | 0x35u) << 16; /* VK_DIVIDE */
+        case 0x7Au:           return 0x57u << 16;             /* VK_F11 */
+        case RA2_VK_F12:      return 0x58u << 16;
+        case 0xBAu:           return 0x27u << 16;             /* ; */
+        case 0xBBu:           return 0x0Du << 16;             /* = */
+        case 0xBCu:           return 0x33u << 16;             /* , */
+        case 0xBDu:           return 0x0Cu << 16;             /* - */
+        case 0xBEu:           return 0x34u << 16;             /* . */
+        case 0xBFu:           return 0x35u << 16;             /* / */
+        case 0xC0u:           return 0x29u << 16;             /* ` */
+        case 0xDBu:           return 0x1Au << 16;             /* [ */
+        case 0xDCu:           return 0x2Bu << 16;             /* \ */
+        case 0xDDu:           return 0x1Bu << 16;             /* ] */
+        case 0xDEu:           return 0x28u << 16;             /* ' */
+        default:              return 0u;
+    }
+}
+
 static void enqueue_msg_locked(uint32_t msg, uint32_t wparam, uint32_t lparam, uint32_t time_ms, int32_t x, int32_t y) {
     if (g_in.q_count >= RA2_INPUT_QUEUE_CAP) {
         /* Drop oldest message on overflow */
         if (g_in.q_park[g_in.q_head]) {
             g_in.park_pending = false; /* never delivered: cursor stays put */
+            g_in.last_move_valid = false;
         }
         g_in.q_head = (g_in.q_head + 1u) % RA2_INPUT_QUEUE_CAP;
         g_in.q_count--;
     }
     uint32_t tail = (g_in.q_head + g_in.q_count) % RA2_INPUT_QUEUE_CAP;
     g_in.q_park[tail]        = 0u;
+    pack_key_snap_locked(g_in.q_key_snap[tail], g_in.q_toggle_snap[tail]);
     g_in.queue[tail].msg     = msg;
     g_in.queue[tail].wparam  = wparam;
     g_in.queue[tail].lparam  = lparam;
@@ -205,34 +313,56 @@ static void enqueue_msg_locked(uint32_t msg, uint32_t wparam, uint32_t lparam, u
 static void set_key_locked(uint8_t vk, bool down, uint32_t char_code, uint32_t time_ms) {
     bool was_down = g_in.key_down[vk] != 0u;
     g_in.key_down[vk] = down ? 1u : 0u;
+    g_in.snap_active = false;
     int32_t cx, cy;
     cursor_locked(&cx, &cy);
+    uint32_t scan_bits = vk_to_lparam_scan(vk);
     if (down) {
         if (!was_down) {
             g_in.key_pressed[vk] = 1u;
             g_in.key_toggle[vk] ^= 1u;
         }
-        uint32_t lp = was_down ? 0x40000001u : 0x00000001u;
+        uint32_t lp = (was_down ? 0x40000001u : 0x00000001u) | scan_bits;
         enqueue_msg_locked(RA2_WM_KEYDOWN, (uint32_t)vk, lp, time_ms, cx, cy);
         if (char_code != 0u) {
-            enqueue_msg_locked(RA2_WM_CHAR, char_code, 0x00000001u, time_ms, cx, cy);
+            enqueue_msg_locked(RA2_WM_CHAR, char_code, lp, time_ms, cx, cy);
         }
     } else if (was_down) {
-        enqueue_msg_locked(RA2_WM_KEYUP, (uint32_t)vk, 0xC0000001u, time_ms, cx, cy);
+        enqueue_msg_locked(RA2_WM_KEYUP, (uint32_t)vk, 0xC0000001u | scan_bits, time_ms, cx, cy);
     }
 }
 
 static void emit_mouse_move_game_locked(int32_t gx, int32_t gy, uint32_t time_ms) {
+    uint32_t wp = current_mouse_wparam_locked();
     g_in.cursor_x = gx;
     g_in.cursor_y = gy;
     g_in.cursor_known = true;
-    enqueue_msg_locked(RA2_WM_MOUSEMOVE, current_mouse_wparam_locked(), ra2_make_lparam(gx, gy), time_ms, gx, gy);
+    g_in.last_move_valid = true;
+    g_in.last_move_x = gx;
+    g_in.last_move_y = gy;
+    g_in.last_move_wp = wp;
+    enqueue_msg_locked(RA2_WM_MOUSEMOVE, wp, ra2_make_lparam(gx, gy), time_ms, gx, gy);
+}
+
+static void emit_mouse_move_if_changed_locked(int32_t gx, int32_t gy, uint32_t time_ms) {
+    uint32_t wp = current_mouse_wparam_locked();
+    g_in.cursor_x = gx;
+    g_in.cursor_y = gy;
+    g_in.cursor_known = true;
+    if (g_in.last_move_valid &&
+        g_in.last_move_x == gx &&
+        g_in.last_move_y == gy &&
+        g_in.last_move_wp == wp) {
+        return;
+    }
+    emit_mouse_move_game_locked(gx, gy, time_ms);
 }
 
 static void emit_mouse_btn_game_locked(uint8_t button, bool down, int32_t gx, int32_t gy, uint32_t time_ms) {
     g_in.cursor_x = gx;
     g_in.cursor_y = gy;
     g_in.cursor_known = true;
+    g_in.snap_active = false;
     uint8_t  vk  = RA2_VK_LBUTTON;
     uint32_t msg = down ? RA2_WM_LBUTTONDOWN : RA2_WM_LBUTTONUP;
     if (button == 1u) {
@@ -341,6 +471,15 @@ int ra2_input_init(float drag_deadzone_pt, uint32_t long_press_ms) {
     memset(g_in.key_down,    0, sizeof(g_in.key_down));
     memset(g_in.key_pressed, 0, sizeof(g_in.key_pressed));
     memset(g_in.key_toggle,  0, sizeof(g_in.key_toggle));
+    memset(g_in.q_key_snap,  0, sizeof(g_in.q_key_snap));
+    memset(g_in.q_toggle_snap, 0, sizeof(g_in.q_toggle_snap));
+    memset(g_in.snap_down,   0, sizeof(g_in.snap_down));
+    memset(g_in.snap_toggle, 0, sizeof(g_in.snap_toggle));
+    g_in.snap_active       = false;
+    g_in.last_move_valid   = false;
+    g_in.last_move_x       = 0;
+    g_in.last_move_y       = 0;
+    g_in.last_move_wp      = 0u;
     memset(g_in.touches,     0, sizeof(g_in.touches));
     memset(g_in.q_park,      0, sizeof(g_in.q_park));
     g_in.park_pending      = false;
@@ -495,6 +634,10 @@ bool ra2_input_peek_message(ra2_win32_msg_t *out_msg, uint32_t filter_min, uint3
 
     if (remove_flags & RA2_PM_REMOVE) {
         bool was_park = g_in.q_park[match_idx] != 0u;
+        uint8_t popped_down[32];
+        uint8_t popped_toggle[32];
+        memcpy(popped_down, g_in.q_key_snap[match_idx], sizeof(popped_down));
+        memcpy(popped_toggle, g_in.q_toggle_snap[match_idx], sizeof(popped_toggle));
         if (match_offset == 0u) {
             g_in.q_head = (g_in.q_head + 1u) % RA2_INPUT_QUEUE_CAP;
         } else {
@@ -504,9 +647,18 @@ bool ra2_input_peek_message(ra2_win32_msg_t *out_msg, uint32_t filter_min, uint3
                 uint32_t src = (g_in.q_head + i + 1u) % RA2_INPUT_QUEUE_CAP;
                 g_in.queue[dst] = g_in.queue[src];
                 g_in.q_park[dst] = g_in.q_park[src];
+                memcpy(g_in.q_key_snap[dst], g_in.q_key_snap[src], 32u);
+                memcpy(g_in.q_toggle_snap[dst], g_in.q_toggle_snap[src], 32u);
             }
         }
         g_in.q_count--;
+        if (g_in.q_count > 0u) {
+            memcpy(g_in.snap_down, popped_down, sizeof(popped_down));
+            memcpy(g_in.snap_toggle, popped_toggle, sizeof(popped_toggle));
+            g_in.snap_active = true;
+        } else {
+            g_in.snap_active = false;
+        }
         if (was_park && g_in.park_pending) {
             /* The game consumed the park move: the cursor is now away. */
             g_in.park_pending = false;
@@ -514,6 +666,10 @@ bool ra2_input_peek_message(ra2_win32_msg_t *out_msg, uint32_t filter_min, uint3
             g_in.cursor_x = out_msg->pt_x;
             g_in.cursor_y = out_msg->pt_y;
             g_in.cursor_known = true;
+            g_in.last_move_valid = true;
+            g_in.last_move_x = out_msg->pt_x;
+            g_in.last_move_y = out_msg->pt_y;
+            g_in.last_move_wp = out_msg->wparam;
         }
     }
 
@@ -554,8 +710,13 @@ int16_t ra2_input_get_key_state(uint8_t vk) {
     }
     pthread_mutex_lock(&g_in.lock);
     uint16_t state = 0u;
-    if (g_in.key_down[vk])   state |= 0x8000u;
-    if (g_in.key_toggle[vk]) state |= 0x0001u;
+    if (g_in.snap_active) {
+        if ((g_in.snap_down[vk >> 3u] >> (vk & 7u)) & 1u)   state |= 0x8000u;
+        if ((g_in.snap_toggle[vk >> 3u] >> (vk & 7u)) & 1u) state |= 0x0001u;
+    } else {
+        if (g_in.key_down[vk])   state |= 0x8000u;
+        if (g_in.key_toggle[vk]) state |= 0x0001u;
+    }
     pthread_mutex_unlock(&g_in.lock);
     return (int16_t)state;
 }
@@ -645,9 +806,11 @@ void ra2_input_mouse_move_relative(float dx, float dy) {
     }
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized && g_in.pointer_locked) {
-        if (dx != 0.0f || dy != 0.0f) {
-            note_device_locked(RA2_INPUT_DEVICE_MOUSE);
+        if (dx == 0.0f && dy == 0.0f) {
+            pthread_mutex_unlock(&g_in.lock);
+            return;
         }
+        note_device_locked(RA2_INPUT_DEVICE_MOUSE);
         int32_t cx, cy;
         cursor_locked(&cx, &cy);
         if (!g_in.rel_anchor_valid || g_in.rel_gx != cx || g_in.rel_gy != cy) {
@@ -662,7 +825,7 @@ void ra2_input_mouse_move_relative(float dx, float dy) {
         g_in.rel_sy = clampf(ny, 0.0f, sh - 1.0f);
         int32_t gx = 0, gy = 0;
         ra2_video_screen_to_game(g_in.rel_sx, g_in.rel_sy, &gx, &gy);
-        emit_mouse_move_game_locked(gx, gy, 0u);
+        emit_mouse_move_if_changed_locked(gx, gy, 0u);
         if (clamped) {
             /* Re-anchor on the pixel centre so the clamped edge position does
              * not shift later deltas by the sub-pixel offset. */
@@ -706,6 +869,7 @@ void ra2_input_set_cursor_pos(int32_t x, int32_t y) {
     g_in.cursor_y = y;
     g_in.cursor_known = true;
     g_in.rel_anchor_valid = false;
+    g_in.last_move_valid = false;
     uint32_t n = ++g_in.set_cursor_calls;
     if (n <= 40u || n % 200u == 0u) {
         fprintf(stderr, "[input] SetCursorPos #%u src=SetCursorPos (%d,%d) locked=%d\n",
@@ -831,11 +995,14 @@ static void park_cancel_pending_locked(void) {
             uint32_t src = (g_in.q_head + j + 1u) % RA2_INPUT_QUEUE_CAP;
             g_in.queue[dst] = g_in.queue[src];
             g_in.q_park[dst] = g_in.q_park[src];
+            memcpy(g_in.q_key_snap[dst], g_in.q_key_snap[src], 32u);
+            memcpy(g_in.q_toggle_snap[dst], g_in.q_toggle_snap[src], 32u);
         }
         g_in.q_count--;
         break;
     }
     g_in.park_pending = false;
+    g_in.last_move_valid = false;
 }
 
 /* Caller holds g_in.lock. Mouse activity takes over: drop a pending park; if
@@ -863,11 +1030,16 @@ static void park_schedule_locked(uint32_t time_ms) {
     park_cancel_pending_locked();
     cursor_locked(&g_in.park_from_x, &g_in.park_from_y);
     g_in.parked = false;
-    enqueue_msg_locked(RA2_WM_MOUSEMOVE, current_mouse_wparam_locked(),
+    uint32_t wp = current_mouse_wparam_locked();
+    enqueue_msg_locked(RA2_WM_MOUSEMOVE, wp,
                        ra2_make_lparam(tx, ty), time_ms, tx, ty);
     uint32_t tail = (g_in.q_head + g_in.q_count - 1u) % RA2_INPUT_QUEUE_CAP;
     g_in.q_park[tail] = 1u;
     g_in.park_pending = true;
+    g_in.last_move_valid = true;
+    g_in.last_move_x = tx;
+    g_in.last_move_y = ty;
+    g_in.last_move_wp = wp;
 }
 
 /* Caller holds g_in.lock. Before a new touch gesture: if the cursor is parked,
@@ -975,7 +1147,7 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
             if (g_in.dragging) {
                 int32_t gx = 0, gy = 0;
                 ra2_video_screen_to_game(slot->cur_x, slot->cur_y, &gx, &gy);
-                emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                emit_mouse_move_if_changed_locked(gx, gy, ev->timestamp_ms);
             }
         } else if (n >= 2 && g_in.two_finger_active) {
             ra2_touch_slot_t *a = NULL, *b = NULL;
@@ -1007,7 +1179,7 @@ void ra2_input_touch_event(const ra2_touch_event_t *ev) {
                             g_in.tf_rdrag = true;
                         }
                         ra2_video_screen_to_game(cx, cy, &gx, &gy);
-                        emit_mouse_move_game_locked(gx, gy, ev->timestamp_ms);
+                        emit_mouse_move_if_changed_locked(gx, gy, ev->timestamp_ms);
                     } else if (g_in.two_finger_mode == RA2_TWO_FINGER_VIEWPORT) {
                         ra2_viewport_t vp;
                         ra2_video_get_viewport(&vp);
@@ -1131,7 +1303,7 @@ void ra2_input_mouse_move(float screen_x, float screen_y) {
         g_in.abs_mouse_seen = true;
         g_in.abs_mouse_x = screen_x;
         g_in.abs_mouse_y = screen_y;
-        emit_mouse_move_game_locked(gx, gy, 0u);
+        emit_mouse_move_if_changed_locked(gx, gy, 0u);
     }
     pthread_mutex_unlock(&g_in.lock);
 }
@@ -1271,6 +1443,26 @@ void ra2_input_release_all_keys(void) {
     pthread_mutex_lock(&g_in.lock);
     if (g_in.initialized) {
         release_all_keys_locked();
+    }
+    pthread_mutex_unlock(&g_in.lock);
+}
+
+void ra2_input_tap_command_key(uint8_t vk, uint32_t char_code) {
+    if (vk == 0u || !g_in.mutex_ready) {
+        return;
+    }
+    pthread_mutex_lock(&g_in.lock);
+    if (g_in.initialized) {
+        if (g_in.mode != RA2_INPUT_MODE_NORMAL) {
+            set_mode_locked(RA2_INPUT_MODE_NORMAL, false, 0u);
+        }
+        if (g_in.key_down[vk]) {
+            /* Clear any stuck down state so WM_KEYDOWN carries bit 30 == 0
+             * (WWKeyboardClass drops auto-repeat WM_KEYDOWNs). */
+            set_key_locked(vk, false, 0u, 0u);
+        }
+        set_key_locked(vk, true, char_code, 0u);
+        set_key_locked(vk, false, 0u, 0u);
     }
     pthread_mutex_unlock(&g_in.lock);
 }
