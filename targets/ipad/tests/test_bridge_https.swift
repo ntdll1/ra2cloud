@@ -1,10 +1,10 @@
-#!/usr/bin/env swift
 import Foundation
 
 #if !RA2_BRIDGE_TEST_COMPILED
 // Self-bootstrapping entry so `swift targets/ipad/tests/test_bridge_https.swift`
 // compiles the real production pure-Foundation modules (`RA2BridgeCore.swift` +
-// `RA2BridgeSession.swift`) together with this test suite and executes the binary.
+// `RA2BridgeSession.swift`) together with this test suite (staged as `main.swift`)
+// and executes the resulting binary.
 func bootstrapAndRunBridgeTests() -> Never {
     let testFileURL = URL(fileURLWithPath: #filePath).standardizedFileURL
     let ipadDirURL = testFileURL.deletingLastPathComponent().deletingLastPathComponent()
@@ -36,39 +36,27 @@ func bootstrapAndRunBridgeTests() -> Never {
     let mainSwiftURL = tempDir.appendingPathComponent("main.swift")
     let binURL = tempDir.appendingPathComponent("test_bridge_https_bin")
     do {
-        try "import Foundation\nexit(runAllBridgeHTTPSTests())\n".write(
-            to: mainSwiftURL,
-            atomically: true,
-            encoding: .utf8
-        )
+        try fm.copyItem(at: testFileURL, to: mainSwiftURL)
     } catch {
-        FileHandle.standardError.write(Data("failed to write main.swift: \(error)\n".utf8))
+        FileHandle.standardError.write(Data("failed to stage main.swift: \(error)\n".utf8))
         exit(2)
     }
 
+    let compilerArgs = [
+        "-swift-version", "5",
+        "-DRA2_BRIDGE_TEST_COMPILED",
+        coreFileURL.path,
+        sessionFileURL.path,
+        mainSwiftURL.path,
+        "-o", binURL.path
+    ]
     let compileProc = Process()
     if fm.isExecutableFile(atPath: "/usr/bin/xcrun") {
         compileProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        compileProc.arguments = [
-            "swiftc",
-            "-DRA2_BRIDGE_TEST_COMPILED",
-            coreFileURL.path,
-            sessionFileURL.path,
-            testFileURL.path,
-            mainSwiftURL.path,
-            "-o", binURL.path
-        ]
+        compileProc.arguments = ["swiftc"] + compilerArgs
     } else {
         compileProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        compileProc.arguments = [
-            "swiftc",
-            "-DRA2_BRIDGE_TEST_COMPILED",
-            coreFileURL.path,
-            sessionFileURL.path,
-            testFileURL.path,
-            mainSwiftURL.path,
-            "-o", binURL.path
-        ]
+        compileProc.arguments = ["swiftc"] + compilerArgs
     }
     do {
         try compileProc.run()
@@ -802,4 +790,6 @@ func runAllBridgeHTTPSTests() -> Int32 {
         return 1
     }
 }
+
+exit(runAllBridgeHTTPSTests())
 #endif
