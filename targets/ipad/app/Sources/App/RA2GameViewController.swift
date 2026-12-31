@@ -398,12 +398,12 @@ final class RA2GameViewController: UIViewController {
         assetPanel.addSubview(assetTextView)
 
         assetRetryButton.translatesAutoresizingMaskIntoConstraints = false
-        assetRetryButton.setTitle("重新检查", for: .normal)
+        assetRetryButton.setTitle("Check Again", for: .normal)
         assetRetryButton.titleLabel?.font = .boldSystemFont(ofSize: 16)
         assetRetryButton.addTarget(self, action: #selector(recheckAssets), for: .touchUpInside)
 
         assetBackToLobbyButton.translatesAutoresizingMaskIntoConstraints = false
-        assetBackToLobbyButton.setTitle("返回局域网大厅", for: .normal)
+        assetBackToLobbyButton.setTitle("Back to LAN Lobby", for: .normal)
         assetBackToLobbyButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
         assetBackToLobbyButton.addTarget(self, action: #selector(tapShowLobby), for: .touchUpInside)
 
