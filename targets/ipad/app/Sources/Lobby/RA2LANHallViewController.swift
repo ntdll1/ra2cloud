@@ -2372,15 +2372,22 @@ extension RA2LANHallViewController {
         scrollToRoomsSection: Bool
     ) -> Bool {
         guard let service = activeHTService, isHTPlatformMode else { return false }
-        htScrollFreeze?.setSearchEditing(frozen, service: service)
         if let searchText = searchText {
             htSearchController.searchBar.text = searchText
             var q = service.roomQuery
             q.searchText = searchText
             service.updateRoomQuery(q)
         }
-        if let freeze = htScrollFreeze {
-            _ = freeze.receiveSnapshot(service.roomDirectorySnapshot)
+        if frozen {
+            htScrollFreeze?.setSearchEditing(true, service: service)
+            service.setRoomDirectoryFrozen(true)
+            if let freeze = htScrollFreeze {
+                _ = freeze.receiveSnapshot(service.roomDirectorySnapshot)
+            }
+        } else {
+            htScrollFreeze?.setSearchEditing(false, service: service)
+            htScrollFreeze?.forceUnfreezeForExplicitRefresh(service: service)
+            htScrollFreeze?.reset(with: service.roomDirectorySnapshot)
         }
         rebuildHTSections()
         tableView.reloadData()
@@ -2395,6 +2402,16 @@ extension RA2LANHallViewController {
         {
             tableView.scrollToRow(
                 at: IndexPath(row: 0, section: filterSec),
+                at: .top,
+                animated: false
+            )
+            tableView.layoutIfNeeded()
+        } else if !scrollToRoomsSection,
+                  tableView.numberOfSections > 0,
+                  tableView.numberOfRows(inSection: 0) > 0
+        {
+            tableView.scrollToRow(
+                at: IndexPath(row: 0, section: 0),
                 at: .top,
                 animated: false
             )
