@@ -604,7 +604,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
                 return (409, ["ok": false, "error": "room_full"], false)
             }
             let baseSide = RA2LobbyCatalog.defaultSlotSides[seatIdx]
-            let baseColor = RA2LobbyCatalog.defaultSlotColors[seatIdx]
+            let assignedColor = chooseAvailableColorLocked(forSeatIndex: seatIdx)
             slots[seatIdx] = RA2RoomSlot(
                 slot: seatIdx + 1,
                 kind: .human,
@@ -618,7 +618,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
                 online: true,
                 difficulty: nil,
                 side: baseSide,
-                color: baseColor,
+                color: assignedColor,
                 pos: "",
                 team: 0,
                 lanIP: rec?.ip,
@@ -898,6 +898,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
            !slots.contains(where: { $0.kind == .human && $0.clientId == resolvedClientId })
         {
             if let seatIdx = findAvailableSeatIndexLocked() {
+                let assignedColor = chooseAvailableColorLocked(forSeatIndex: seatIdx)
                 slots[seatIdx] = RA2RoomSlot(
                     slot: seatIdx + 1,
                     kind: .human,
@@ -911,7 +912,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
                     online: true,
                     difficulty: nil,
                     side: RA2LobbyCatalog.defaultSlotSides[seatIdx],
-                    color: RA2LobbyCatalog.defaultSlotColors[seatIdx],
+                    color: assignedColor,
                     pos: "",
                     team: 0,
                     lanIP: clientRec.ip,
@@ -1028,6 +1029,18 @@ final class RA2EmbeddedBridgeServer: NSObject {
             }
         }
         return nil
+    }
+
+    private func chooseAvailableColorLocked(forSeatIndex seatIdx: Int) -> Int {
+        let baseColor = RA2LobbyCatalog.defaultSlotColors[seatIdx]
+        var usedColors: Set<Int> = []
+        for (idx, s) in slots.enumerated() where idx != seatIdx && s.kind != .empty {
+            usedColors.insert(min(max(s.color, 0), 7))
+        }
+        if !usedColors.contains(baseColor) {
+            return baseColor
+        }
+        return (0..<8).first(where: { !usedColors.contains($0) }) ?? baseColor
     }
 
     private func applyRoomMutationLocked(_ mutation: RA2LobbyRoomUpdateMutation) {

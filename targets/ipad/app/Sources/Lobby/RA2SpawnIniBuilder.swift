@@ -1,7 +1,8 @@
 import Foundation
 
-/// Generates per-player `spawn.ini` files with 1:1 field and ordering parity against
-/// `build_room_spawn_inis` in `lobby/lan_lobby.py` and `docs/ipad-lan-lobby-protocol.md` Section 4.
+/// Generates per-player `spawn.ini` files aligned with `gamemd-spawn.exe` `Assign_Houses`
+/// (`0x00687f10`) and `SpawnLocations` (`0x00b7eb70`), matching `build_room_spawn_inis` in
+/// `lobby/lan_lobby.py` and `docs/ipad-lan-lobby-protocol.md` Section 4.
 enum RA2SpawnIniBuilder {
     static let baseGamePort: Int = 28581
     static let allyKeys: [String] = [
@@ -156,6 +157,9 @@ enum RA2SpawnIniBuilder {
         func tf(_ v: Bool) -> String { v ? "True" : "False" }
         func yn(_ v: Bool) -> String { v ? "Yes" : "No" }
 
+        let aiRequestedColors = Set(ais.map { min(max($0.color, 0), 7) })
+        var usedHumanColors: Set<Int> = []
+
         var normHumans: [NormalizedHouse] = []
         normHumans.reserveCapacity(nHumans)
         for (idx, h) in humans.enumerated() {
@@ -172,12 +176,27 @@ enum RA2SpawnIniBuilder {
                 fmt = "dotted"
             }
 
+            // gamemd-spawn.exe Assign_Houses sorts all human houses strictly ascending (<) by Color (0..7)
+            // without swapping ties, so human players must carry distinct resolved colors in 0..7.
+            let rawColor = min(max(h.color, 0), 7)
+            let resolvedColor: Int
+            if !usedHumanColors.contains(rawColor) {
+                resolvedColor = rawColor
+            } else if let freeNonAIColor = (0..<8).first(where: { !usedHumanColors.contains($0) && !aiRequestedColors.contains($0) }) {
+                resolvedColor = freeNonAIColor
+            } else if let freeHumanColor = (0..<8).first(where: { !usedHumanColors.contains($0) }) {
+                resolvedColor = freeHumanColor
+            } else {
+                resolvedColor = rawColor
+            }
+            usedHumanColors.insert(resolvedColor)
+
             normHumans.append(NormalizedHouse(
                 isHuman: true,
                 clientId: cid,
                 name: sanitizePlayerName(h.name, fallback: "Player\(idx + 1)"),
                 side: min(max(h.side, 0), 10),
-                color: min(max(h.color, 0), 7),
+                color: resolvedColor,
                 pos: RA2RoomSlot.normalizePos(h.pos),
                 team: min(max(h.team, 0), 4),
                 port: baseGamePort + idx,
@@ -205,6 +224,17 @@ enum RA2SpawnIniBuilder {
             ))
         }
 
+        var seenExplicitPositions: Set<String> = []
+        for house in (normHumans + normAIs) where !house.pos.isEmpty {
+            if seenExplicitPositions.contains(house.pos) {
+                let displayPos = (Int(house.pos) ?? 0) + 1
+                throw RA2LobbyError.invalidConfiguration(
+                    "Duplicate starting position \(displayPos) selected by multiple participants."
+                )
+            }
+            seenExplicitPositions.insert(house.pos)
+        }
+
         let isDirect = (spec.networkMode == .direct && nHumans >= 2)
         if isDirect {
             for h in normHumans {
@@ -216,12 +246,55 @@ enum RA2SpawnIniBuilder {
             }
         }
 
+        // Global perspective-independent engine House order:
+        // Houses[0..<nHumans] = all humans sorted by resolved Color ascending (0..7)
+        // Houses[nHumans..<nHumans+nAIs] = all AIs in room slot / [HouseCountries] Multi order
+        let orderedHumans = normHumans.sorted { $0.color < $1.color }
+        let orderedHouses = orderedHumans + normAIs
+
+        var sharedHouseSectionLines: [String] = []
+        if nAIs > 0 {
+            sharedHouseSectionLines += ["", "[HouseHandicaps]"]
+            for (aidx, ai) in normAIs.enumerated() {
+                sharedHouseSectionLines.append("Multi\(nHumans + 1 + aidx)=\(ai.difficulty)")
+            }
+            sharedHouseSectionLines += ["", "[HouseCountries]"]
+            for (aidx, ai) in normAIs.enumerated() {
+                sharedHouseSectionLines.append("Multi\(nHumans + 1 + aidx)=\(ai.side)")
+            }
+            sharedHouseSectionLines += ["", "[HouseColors]"]
+            for (aidx, ai) in normAIs.enumerated() {
+                sharedHouseSectionLines.append("Multi\(nHumans + 1 + aidx)=\(ai.color)")
+            }
+        }
+
+        for (hidx, house) in orderedHouses.enumerated() where house.team > 0 {
+            let allyIndices = orderedHouses.enumerated().compactMap { (oidx, other) -> Int? in
+                (oidx != hidx && other.team == house.team) ? oidx : nil
+            }
+            if !allyIndices.isEmpty {
+                sharedHouseSectionLines += ["", "[Multi\(hidx + 1)_Alliances]"]
+                for (k, aindex) in allyIndices.prefix(allyKeys.count).enumerated() {
+                    sharedHouseSectionLines.append("\(allyKeys[k])=\(aindex)")
+                }
+            }
+        }
+
+        // Random/unassigned houses MUST omit their MultiX key in [SpawnLocations] so
+        // CCINIClass::GetInt("SpawnLocations", "Multi%d", -2) preserves default -2.
+        var spawnLocationEntries: [String] = []
+        for (hidx, house) in orderedHouses.enumerated() where !house.pos.isEmpty {
+            spawnLocationEntries.append("Multi\(hidx + 1)=\(house.pos)")
+        }
+        if !spawnLocationEntries.isEmpty {
+            sharedHouseSectionLines += ["", "[SpawnLocations]"] + spawnLocationEntries
+        }
+
         var entries: [PlayerEntry] = []
         entries.reserveCapacity(nHumans)
 
         for (myIdx, me) in normHumans.enumerated() {
             let others = normHumans.enumerated().compactMap { $0.offset == myIdx ? nil : $0.element }
-            let orderedHouses = [me] + others + normAIs
 
             var lines: [String] = [
                 "[Settings]",
@@ -283,37 +356,7 @@ enum RA2SpawnIniBuilder {
                 ]
             }
 
-            if nAIs > 0 {
-                lines += ["", "[HouseHandicaps]"]
-                for (aidx, ai) in normAIs.enumerated() {
-                    lines.append("Multi\(nHumans + 1 + aidx)=\(ai.difficulty)")
-                }
-                lines += ["", "[HouseCountries]"]
-                for (aidx, ai) in normAIs.enumerated() {
-                    lines.append("Multi\(nHumans + 1 + aidx)=\(ai.side)")
-                }
-                lines += ["", "[HouseColors]"]
-                for (aidx, ai) in normAIs.enumerated() {
-                    lines.append("Multi\(nHumans + 1 + aidx)=\(ai.color)")
-                }
-            }
-
-            for (hidx, house) in orderedHouses.enumerated() where house.team > 0 {
-                let allyIndices = orderedHouses.enumerated().compactMap { (oidx, other) -> Int? in
-                    (oidx != hidx && other.team == house.team) ? oidx : nil
-                }
-                if !allyIndices.isEmpty {
-                    lines += ["", "[Multi\(hidx + 1)_Alliances]"]
-                    for (k, aindex) in allyIndices.prefix(allyKeys.count).enumerated() {
-                        lines.append("\(allyKeys[k])=\(aindex)")
-                    }
-                }
-            }
-
-            lines += ["", "[SpawnLocations]"]
-            for (hidx, house) in orderedHouses.enumerated() {
-                lines.append("Multi\(hidx + 1)=\(house.pos)")
-            }
+            lines += sharedHouseSectionLines
 
             var tunnelIPWritten = tunnelIP
             var tunnelFmt = "dotted"
