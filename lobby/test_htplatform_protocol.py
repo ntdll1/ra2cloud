@@ -943,6 +943,49 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             "c2g_ChangeParam",
             ht.encode_c2g_change_param(ht.ROOM_KEY_START_MATCH, valint1=0, valint2=0),
         )
+        # Authentic Step-2 multiplayer pre-launch challenge: mtype=303, eventid=11 (eventint=2 humans)
+        pre_mp = ht.decode_r2g_roomevent(
+            host.wait_for(
+                ht.MTYPE_R2G_ROOM_EVENT,
+                predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                == ht.ROOM_EVENT_PRELAUNCH_HANDSHAKE,
+            )["any_bytes"]
+        )
+        self.assertEqual(pre_mp["eventint"], 2)
+        self.assertEqual(pre_mp["eventtext"], f"{cluster.host}:{cluster.http_port}")
+        self.assertEqual(pre_mp["eventint2"], f"{cluster.host}:{cluster.http_port}")
+        self.assertEqual(pre_mp["eventint3"], host.uid)
+        self.assertEqual(pre_mp["eventint4"], r_init["roomid"])
+        self.assertGreater(pre_mp["eventlong1"], 0)
+        self.assertTrue(pre_mp["eventtext2"].startswith("mock-tunnel-tok-"))
+
+        # Host requests UDP tunnel ports via HTTP GET /request?clients=2&token=...&timestamp=...&uid=...&r=...&u=...
+        u_q = urllib.parse.quote(pre_mp["eventtext3"], safe="")
+        tok_q = urllib.parse.quote(pre_mp["eventtext2"], safe="")
+        tunnel_url = (
+            f"http://{pre_mp['eventtext']}/request"
+            f"?clients={pre_mp['eventint']}&token={tok_q}&timestamp={pre_mp['eventlong1']}"
+            f"&uid={pre_mp['eventint3']}&r={pre_mp['eventint4']}&u={u_q}"
+        )
+        t_code, t_raw = http_bytes(tunnel_url)
+        self.assertEqual(t_code, 200)
+        trimmed_tunnel_resp = t_raw.decode("utf-8").strip()
+        self.assertTrue(trimmed_tunnel_resp)
+        self.assertEqual(cluster.last_tunnel_requests[-1]["clients"], 2)
+        self.assertEqual(cluster.last_tunnel_requests[-1]["uid"], str(host.uid))
+        self.assertEqual(cluster.last_tunnel_requests[-1]["r"], str(r_init["roomid"]))
+
+        # Host sends Step-2 confirmation mtype=102, key=42 (valint1=0, valint2=0, valstr=trimmed_tunnel_resp) -> 305!
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_CONFIRM_START,
+                valint1=0,
+                valint2=0,
+                valstr=trimmed_tunnel_resp,
+            ),
+        )
         gs_host = ht.decode_r2g_gamestart(host.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
         gs_guest = ht.decode_r2g_gamestart(guest.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
         host.drain_mtype(ht.MTYPE_R2G_ROOM_INFO)
@@ -1200,6 +1243,34 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             "c2g_ChangeParam",
             ht.encode_c2g_change_param(
                 ht.ROOM_KEY_START_MATCH, valint1=0, valint2=0, is_public=False
+            ),
+        )
+        # Live server replies first with mtype=303, eventid=11 (eventint=1) single-player confirmation challenge!
+        pre_1p = ht.decode_r2g_roomevent(
+            host.wait_for(
+                ht.MTYPE_R2G_ROOM_EVENT,
+                predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                == ht.ROOM_EVENT_PRELAUNCH_HANDSHAKE,
+            )["any_bytes"]
+        )
+        self.assertEqual(pre_1p["eventint"], 1)
+        self.assertEqual(host.drain_mtype(ht.MTYPE_R2G_GAME_START, quiet_sec=0.05), [])
+
+        # Empty valstr="" on key=42 MUST NOT trigger _305GameStart; authentic valstr="0" (@ 0x562f81) triggers 305!
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_CONFIRM_START, valint1=0, valint2=0, valstr="", is_public=False
+            ),
+        )
+        self.assertEqual(host.drain_mtype(ht.MTYPE_R2G_GAME_START, quiet_sec=0.05), [])
+
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_CONFIRM_START, valint1=0, valint2=0, valstr="0", is_public=False
             ),
         )
         gs_1p_ai = ht.decode_r2g_gamestart(host.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])

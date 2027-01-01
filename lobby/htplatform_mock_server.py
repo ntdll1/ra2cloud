@@ -124,6 +124,7 @@ ROOM_EVENT_DUP_LOCATION = 7
 ROOM_EVENT_DUP_COLOR = 8
 ROOM_EVENT_DUP_SIDE = 9
 ROOM_EVENT_NOT_READY = 10
+ROOM_EVENT_PRELAUNCH_HANDSHAKE = 11  # @ 0x52b48c: eventint=humanCount (<=1 -> key=42 valstr="0"; >1 -> HTTP /request + key=42)
 ROOM_EVENT_STARTING = 12
 ROOM_EVENT_FULL_OR_STARTED = 13
 ROOM_EVENT_NOT_FOUND = 14
@@ -172,8 +173,9 @@ ROOM_KEY_SLOT_ADMIN = 38     # 0x26: Host NickMenuSelect (@ 0x51a636: valint1=sl
 ROOM_KEY_PARAM_CHECK = 39    # 0x27: Host toggle checkbox rule (@ 0x5195dd: valint1=paramIndex, valint2=0/1)
 ROOM_KEY_PARAM_RULE = 39     # Alias for ROOM_KEY_PARAM_CHECK
 ROOM_KEY_PARAM_COMBO = 40    # 0x28: Host change numeric rule (@ 0x51b7c3: valint1=paramIndex, valint2=value)
-ROOM_KEY_EXTEND_CODE = 42    # 0x2A: Idle disband extend code (@ 0x52b754)
-ROOM_KEY_START_MATCH = 43    # 0x2B: Host Start Match (@ 0x51bb34: valint1=isAres, valint2=0) -> _305GameStart
+ROOM_KEY_CONFIRM_START = 42  # 0x2A: Host Step-2 Start confirm after eventid=11 (@ 0x562f7c valstr="0" / @ 0x52b754 tunnel ports)
+ROOM_KEY_EXTEND_CODE = 42    # Backward-compatible alias for key = 42
+ROOM_KEY_START_MATCH = 43    # 0x2B: Host Step-1 Start Match (@ 0x51bb34: valint1=isAres, valint2=0) -> 303 eventid=11
 ROOM_KEY_SYNC_MAP_INFO = 44  # 0x2C: Host OnMapLoaded sync (@ 0x51f25f: valstr=title, valint1=maxPlayers, valint2=hasINI, valint3=isAres)
 ROOM_KEY_GAME_END = 45       # 0x2D: Match exited / return to room (@ 0x517aba)
 ROOM_KEY_CHAT = 46           # 0x2E: In-room chat (@ 0x518277: valstr=UTF-8 text)
@@ -1980,6 +1982,7 @@ class MockRoom:
     announce: str = ""
     kicked_uids: set[int] = field(default_factory=set)
     last_hall_invite_at: float = -1e9
+    pending_prelaunch: bool = False
 
     def roomtype_wire(self) -> int:
         bits = self.roomtype_category & 0x0F
@@ -2230,9 +2233,12 @@ class HTPlatformMockCluster:
         udp_port: int = 0,
         seed_massive_rooms: int = 48,
         auto_register_unknown_users: bool = True,
+        require_prelaunch_handshake: bool = True,
     ):
         self.host = host
         self.auto_register_unknown_users = auto_register_unknown_users
+        self.require_prelaunch_handshake = require_prelaunch_handshake
+        self.last_tunnel_requests: list[dict] = []
         self.lock = threading.RLock()
 
         self._dtime_seq = 1000
@@ -3412,7 +3418,11 @@ class HTPlatformMockCluster:
                 return
             elif key == ROOM_KEY_START_MATCH and is_host:
                 room.ares = 1 if v1 != 0 else room.ares
-                self._try_start_match(conn, room)
+                self._try_start_match(conn, acc, room)
+                return
+            elif key == ROOM_KEY_CONFIRM_START and is_host:
+                room.ares = 1 if v1 != 0 else room.ares
+                self._confirm_start_match(conn, room, cp)
                 return
             elif key == ROOM_KEY_GAME_END:
                 acc.in_gaming = False
@@ -3439,24 +3449,32 @@ class HTPlatformMockCluster:
         if broadcast_list:
             self._broadcast_shard_roomlist(shard_id)
 
-    def _try_start_match(self, host_conn: _GatewayClientConn, room: MockRoom) -> None:
+    def _validate_start_preconditions(
+        self, host_conn: _GatewayClientConn, room: MockRoom
+    ) -> tuple[list[dict], set[int]] | None:
         active_slots = [s for s in room.slots if int(s["occupied"]) == SLOT_OCCUPIED_ACTIVE]
         if len(active_slots) < 2:
             host_conn.send_return(
                 MTYPE_R2G_ROOM_EVENT,
                 "r2g_roomevent",
-                encode_r2g_roomevent(ROOM_EVENT_TOO_MANY_PLAYERS, eventtext="At least 2 active slots required"),
+                encode_r2g_roomevent(
+                    ROOM_EVENT_TOO_MANY_PLAYERS, eventtext="At least 2 active slots required"
+                ),
             )
-            return
+            return None
 
         for s in active_slots:
-            if not self._is_ai_slot(s) and int(s["uid"]) != room.host_uid and int(s["isready"]) != 1:
+            if (
+                not self._is_ai_slot(s)
+                and int(s["uid"]) != room.host_uid
+                and int(s["isready"]) != 1
+            ):
                 host_conn.send_return(
                     MTYPE_R2G_ROOM_EVENT,
                     "r2g_roomevent",
                     encode_r2g_roomevent(ROOM_EVENT_NOT_READY, eventtext="Guest not ready"),
                 )
-                return
+                return None
 
         seen_locs: set[int] = set()
         seen_colors: set[int] = set()
@@ -3472,7 +3490,7 @@ class HTPlatformMockCluster:
                         "r2g_roomevent",
                         encode_r2g_roomevent(ROOM_EVENT_DUP_LOCATION, eventtext="Duplicate spawn"),
                     )
-                    return
+                    return None
                 seen_locs.add(loc)
             col = int(s["color"])
             if 0 <= col <= 7:
@@ -3482,9 +3500,61 @@ class HTPlatformMockCluster:
                         "r2g_roomevent",
                         encode_r2g_roomevent(ROOM_EVENT_DUP_COLOR, eventtext="Duplicate color"),
                     )
-                    return
+                    return None
                 seen_colors.add(col)
+        return active_slots, seen_colors
 
+    def _try_start_match(
+        self, host_conn: _GatewayClientConn, host_acc: MockAccount, room: MockRoom
+    ) -> None:
+        checked = self._validate_start_preconditions(host_conn, room)
+        if checked is None:
+            return
+        active_slots, seen_colors = checked
+        if not self.require_prelaunch_handshake:
+            self._commit_start_match(room, active_slots, seen_colors)
+            return
+
+        human_count = sum(1 for s in active_slots if not self._is_ai_slot(s))
+        room.pending_prelaunch = True
+        now_ts = int(time.time())
+        tunnel_ep = f"{self.host}:{self.http_port}"
+        # Verified @ 0x52b48c..0x52b75e:
+        # - eventint <= 1 (1P vs AI): client replies key=42, valstr="0", valint1=isAres(0), valint2=0
+        # - eventint > 1 (2P..8P): client probes HTTP GET http://<eventtext>/request?clients=<eventint>&token=<eventtext2>&timestamp=<eventlong1>&uid=<eventint3>&r=<eventint4>&u=<eventtext3>
+        #   (falling back to tag 5 bytes eventint2 with valint2=1) and replies key=42, valstr=<trimmedBody>
+        evt_payload = encode_r2g_roomevent(
+            ROOM_EVENT_PRELAUNCH_HANDSHAKE,
+            eventtext=tunnel_ep if human_count > 1 else "",
+            eventint=human_count,
+            eventtext2=f"mock-tunnel-tok-{room.roomid}" if human_count > 1 else "",
+            eventint2=tunnel_ep if human_count > 1 else "",
+            eventint3=host_acc.uid if human_count > 1 else 0,
+            eventint4=room.roomid if human_count > 1 else 0,
+            eventlong1=now_ts if human_count > 1 else 0,
+            eventtext3=host_acc.nick if human_count > 1 else "",
+        )
+        host_conn.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", evt_payload)
+
+    def _confirm_start_match(
+        self, host_conn: _GatewayClientConn, room: MockRoom, cp: dict
+    ) -> None:
+        if room.is_started:
+            return
+        confirm_val = (cp.get("valstr") or "").strip()
+        if not confirm_val:
+            # Both 0x562f81 (valstr="0") and 0x52b60a (non-empty HTTP /request body) require non-empty valstr!
+            return
+        checked = self._validate_start_preconditions(host_conn, room)
+        if checked is None:
+            return
+        room.pending_prelaunch = False
+        active_slots, seen_colors = checked
+        self._commit_start_match(room, active_slots, seen_colors)
+
+    def _commit_start_match(
+        self, room: MockRoom, active_slots: list[dict], seen_colors: set[int]
+    ) -> None:
         room.is_started = True
         game_id = self._next_game_id
         self._next_game_id += 1
@@ -3854,6 +3924,26 @@ class HTPlatformMockCluster:
 
                 if path == "/health":
                     self._send_json(200, cluster.endpoints_info())
+                    return
+                if path == "/request":
+                    # Authentic CnCNet/HTPlatform Tunnel port allocation endpoint (@ 0x5613c9..0x561690)
+                    raw_clients = (qs.get("clients") or ["2"])[0]
+                    try:
+                        n_clients = max(1, min(8, int(raw_clients)))
+                    except ValueError:
+                        n_clients = 2
+                    rec = {
+                        "clients": n_clients,
+                        "token": (qs.get("token") or [""])[0],
+                        "timestamp": (qs.get("timestamp") or [""])[0],
+                        "uid": (qs.get("uid") or [""])[0],
+                        "r": (qs.get("r") or [""])[0],
+                        "u": (qs.get("u") or [""])[0],
+                    }
+                    with cluster.lock:
+                        cluster.last_tunnel_requests.append(rec)
+                    alloc_body = json.dumps([28581 + idx for idx in range(n_clients)]).encode("utf-8")
+                    self._send_bytes(200, alloc_body, ctype="text/plain; charset=utf-8")
                     return
                 if path == "/mock/state":
                     with cluster.lock:
