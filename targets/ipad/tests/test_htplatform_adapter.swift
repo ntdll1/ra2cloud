@@ -1,0 +1,1222 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+#if !RA2_HT_ADAPTER_TEST_COMPILED
+// Self-bootstrapping entry so `swift targets/ipad/tests/test_htplatform_adapter.swift`
+// compiles `RA2MixArchive.c` via `clang -std=c11`, stages this file as `main.swift`,
+// and links all pure-Foundation Bridge, Lobby, and HTPlatform adapter modules into a
+// standalone test binary without requiring UIKit.
+func bootstrapAndRunHTPlatformAdapterTests() -> Never {
+    let testFileURL = URL(fileURLWithPath: #filePath).standardizedFileURL
+    let ipadDirURL = testFileURL.deletingLastPathComponent().deletingLastPathComponent()
+    let repoRootURL = ipadDirURL.deletingLastPathComponent().deletingLastPathComponent()
+    let mixHeaderURL = ipadDirURL.appendingPathComponent("app/Sources/Lobby/RA2MixArchive.h")
+    let mixCSourceURL = ipadDirURL.appendingPathComponent("app/Sources/Lobby/RA2MixArchive.c")
+    let sourceRelPaths = [
+        "app/Sources/Bridge/RA2BridgeCore.swift",
+        "app/Sources/Bridge/RA2BridgeSession.swift",
+        "app/Sources/Lobby/RA2LobbyModels.swift",
+        "app/Sources/Lobby/RA2LobbyAdapter.swift",
+        "app/Sources/Lobby/RA2SpawnIniBuilder.swift",
+        "app/Sources/Lobby/RA2UDPTunnelRelay.swift",
+        "app/Sources/Lobby/RA2MapPreview.swift",
+        "app/Sources/Lobby/RA2MixCatalog.swift",
+        "app/Sources/Lobby/RA2EmbeddedBridgeServer.swift",
+        "app/Sources/Lobby/RA2BridgeLobbyAdapter.swift",
+        "app/Sources/Lobby/HTPlatform/RA2HTPlatformModels.swift",
+        "app/Sources/Lobby/HTPlatform/RA2HTPlatformWireCodec.swift",
+        "app/Sources/Lobby/HTPlatform/RA2HTPlatformLobbyAdapter.swift",
+        "app/Sources/Lobby/RA2HTPlatformViewModel.swift"
+    ]
+
+    let fm = FileManager.default
+    for requiredCFile in [mixHeaderURL, mixCSourceURL] {
+        guard fm.fileExists(atPath: requiredCFile.path) else {
+            FileHandle.standardError.write(Data("missing C source file: \(requiredCFile.path)\n".utf8))
+            exit(2)
+        }
+    }
+
+    var sourceURLs: [URL] = []
+    for rel in sourceRelPaths {
+        let url = ipadDirURL.appendingPathComponent(rel)
+        guard fm.fileExists(atPath: url.path) else {
+            FileHandle.standardError.write(Data("missing Swift source file: \(url.path)\n".utf8))
+            exit(2)
+        }
+        sourceURLs.append(url)
+    }
+
+    let tempDir = fm.temporaryDirectory.appendingPathComponent(
+        "ra2-htplatform-test-\(UUID().uuidString)",
+        isDirectory: true
+    )
+    do {
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    } catch {
+        FileHandle.standardError.write(Data("failed to create temp dir: \(error)\n".utf8))
+        exit(2)
+    }
+    defer {
+        try? fm.removeItem(at: tempDir)
+    }
+
+    let mixObjURL = tempDir.appendingPathComponent("RA2MixArchive.o")
+    let cCompileProc = Process()
+    let cArgs = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-c", mixCSourceURL.path,
+        "-o", mixObjURL.path
+    ]
+    if fm.isExecutableFile(atPath: "/usr/bin/xcrun") {
+        cCompileProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        cCompileProc.arguments = ["clang"] + cArgs
+    } else {
+        cCompileProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        cCompileProc.arguments = ["clang"] + cArgs
+    }
+    do {
+        try cCompileProc.run()
+        cCompileProc.waitUntilExit()
+    } catch {
+        FileHandle.standardError.write(Data("failed to invoke clang: \(error)\n".utf8))
+        exit(2)
+    }
+    if cCompileProc.terminationStatus != 0 {
+        exit(cCompileProc.terminationStatus)
+    }
+
+    let mainSwiftURL = tempDir.appendingPathComponent("main.swift")
+    let binURL = tempDir.appendingPathComponent("test_htplatform_adapter_bin")
+    do {
+        try fm.copyItem(at: testFileURL, to: mainSwiftURL)
+    } catch {
+        FileHandle.standardError.write(Data("failed to stage main.swift: \(error)\n".utf8))
+        exit(2)
+    }
+
+    let compilerArgs = [
+        "-swift-version", "5",
+        "-DRA2_HT_ADAPTER_TEST_COMPILED",
+        "-import-objc-header", mixHeaderURL.path
+    ] + sourceURLs.map { $0.path } + [
+        mixObjURL.path,
+        mainSwiftURL.path,
+        "-o", binURL.path
+    ]
+
+    let compileProc = Process()
+    if fm.isExecutableFile(atPath: "/usr/bin/xcrun") {
+        compileProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        compileProc.arguments = ["swiftc"] + compilerArgs
+    } else {
+        compileProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        compileProc.arguments = ["swiftc"] + compilerArgs
+    }
+    do {
+        try compileProc.run()
+        compileProc.waitUntilExit()
+    } catch {
+        FileHandle.standardError.write(Data("failed to invoke swiftc: \(error)\n".utf8))
+        exit(2)
+    }
+    if compileProc.terminationStatus != 0 {
+        exit(compileProc.terminationStatus)
+    }
+
+    let runProc = Process()
+    runProc.executableURL = binURL
+    runProc.environment = ProcessInfo.processInfo.environment.merging([
+        "RA2_IPAD_DIR_PATH": ipadDirURL.path,
+        "RA2_REPO_ROOT_PATH": repoRootURL.path
+    ]) { _, new in new }
+    do {
+        try runProc.run()
+        runProc.waitUntilExit()
+    } catch {
+        FileHandle.standardError.write(Data("failed to run test binary: \(error)\n".utf8))
+        exit(2)
+    }
+    try? fm.removeItem(at: tempDir)
+    exit(runProc.terminationStatus)
+}
+
+bootstrapAndRunHTPlatformAdapterTests()
+
+#else
+
+private var passCount = 0
+private var failureLabels: [String] = []
+
+private func check(_ condition: Bool, _ label: String) {
+    if condition {
+        passCount += 1
+        print("PASS: \(label)")
+    } else {
+        failureLabels.append(label)
+        print("FAIL: \(label)")
+    }
+    fflush(stdout)
+}
+
+private func pumpMainRunLoop(for duration: TimeInterval) {
+    let deadline = Date().addingTimeInterval(duration)
+    while Date() < deadline {
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+    }
+}
+
+private func waitUntil(timeout: TimeInterval = 6.0, _ predicate: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !predicate() && Date() < deadline {
+        _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    return predicate()
+}
+
+private func makeTempDir(_ prefix: String) -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func containsCJKOrFullwidth(_ text: String) -> Bool {
+    for scalar in text.unicodeScalars {
+        let v = scalar.value
+        if (v >= 0x2E80 && v <= 0x9FFF)
+            || (v >= 0x3400 && v <= 0x4DBF)
+            || (v >= 0xF900 && v <= 0xFAFF)
+            || (v >= 0x3000 && v <= 0x303F)
+            || (v >= 0xFF00 && v <= 0xFFEF)
+            || (v >= 0x20000 && v <= 0x2FA1F)
+        {
+            return true
+        }
+    }
+    return false
+}
+
+// MARK: - 1. Source Boundary & Zero-CJK / Zero-UIKit Audit
+
+private func testSourceBoundaryAndZeroCJKAudit() {
+    guard let ipadDirPath = ProcessInfo.processInfo.environment["RA2_IPAD_DIR_PATH"] else {
+        check(false, "RA2_IPAD_DIR_PATH environment variable provided")
+        return
+    }
+    let htDir = URL(fileURLWithPath: ipadDirPath, isDirectory: true)
+        .appendingPathComponent("app/Sources/Lobby/HTPlatform", isDirectory: true)
+    let expectedFiles = [
+        "RA2HTPlatformModels.swift",
+        "RA2HTPlatformWireCodec.swift",
+        "RA2HTPlatformLobbyAdapter.swift"
+    ]
+    let forbiddenCorner = "corner" + "Radius"
+    let forbiddenBorder = "border" + "Width"
+
+    for fname in expectedFiles {
+        let url = htDir.appendingPathComponent(fname)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            check(false, "\(fname) exists and is valid UTF-8")
+            continue
+        }
+        check(!containsCJKOrFullwidth(text), "\(fname) contains 0 CJK or fullwidth characters")
+        check(!text.contains("import UIKit"), "\(fname) is pure Foundation with 0 UIKit imports")
+        check(
+            !text.contains(forbiddenCorner) && !text.contains(forbiddenBorder),
+            "\(fname) contains 0 custom layer border/corner substrings"
+        )
+    }
+}
+
+// MARK: - 2. Wire Codec, GB18030, HP-Socket Framing, .ra2mp & MakeSpawn Unit Tests
+
+private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
+    // 2.1 FIPS 180-4 SHA-1 & SHA-256 vectors
+    check(
+        RA2HTCrypto.sha1Hex(Data("abc".utf8)) == "a9993e364706816aba3e25717850c26c9cd0d89d",
+        "RA2HTCrypto.sha1Hex matches FIPS 180-4 test vector"
+    )
+    check(
+        RA2HTCrypto.sha256Hex(Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "RA2HTCrypto.sha256Hex matches FIPS 180-4 test vector"
+    )
+
+    // 2.2 GB_18030_2000 <-> UTF-8 transcoding (constructed via Unicode escapes)
+    let cnMapTitle = "\u{51b0}\u{5929}\u{96ea}\u{5730} [8]" // GB2312: B1 F9 CC EC D1 A9 B5 D8 20 5B 38 5D
+    let gbEncoded = RA2HTGB18030Codec.encode(cnMapTitle)
+    let expectedPrefix = Data([0xB1, 0xF9, 0xCC, 0xEC, 0xD1, 0xA9, 0xB5, 0xD8])
+    check(
+        gbEncoded.prefix(8) == expectedPrefix && RA2HTGB18030Codec.decode(gbEncoded) == cnMapTitle,
+        "RA2HTGB18030Codec encodes UTF-8 to exact GB2312/GB18030 wire bytes and decodes back losslessly"
+    )
+
+    // 2.3 HP-Socket 4-byte Little-Endian framing (1-byte fragmentation, coalescing & error bounds)
+    let p1 = Data([0x10, 0x20, 0x30])
+    let p2 = Data(repeating: 0xAB, count: 1025)
+    let p3 = Data("HTPlatformFrame3".utf8)
+    let f1 = try! RA2HTPackFrameCodec.encodeFrame(p1)
+    let f2 = try! RA2HTPackFrameCodec.encodeFrame(p2)
+    let f3 = try! RA2HTPackFrameCodec.encodeFrame(p3)
+    check(
+        f1.prefix(4) == Data([0x03, 0x00, 0x00, 0x00]),
+        "RA2HTPackFrameCodec writes 4-byte Little-Endian length header with PackHeaderFlag=0x0000"
+    )
+
+    let combinedStream = f1 + f2 + f3
+    let fragDecoder = RA2HTFrameStreamDecoder()
+    var recoveredFrag: [Data] = []
+    for byte in combinedStream {
+        let out = try! fragDecoder.feed(Data([byte]))
+        recoveredFrag.append(contentsOf: out)
+    }
+    check(
+        recoveredFrag == [p1, p2, p3] && fragDecoder.bufferedByteCount == 0,
+        "RA2HTFrameStreamDecoder reassembles frames across 1-byte fragmented TCP reads"
+    )
+
+    let coalescedDecoder = RA2HTFrameStreamDecoder()
+    let recoveredCoalesced = try! coalescedDecoder.feed(combinedStream)
+    check(
+        recoveredCoalesced == [p1, p2, p3],
+        "RA2HTFrameStreamDecoder splits multiple coalesced frames in a single TCP chunk"
+    )
+
+    var rejectedEmpty = false
+    var rejectedOversize = false
+    var rejectedFlagBits = false
+    do { _ = try RA2HTPackFrameCodec.encodeFrame(Data()) } catch RA2HTWireError.emptyFrame { rejectedEmpty = true } catch {}
+    do { _ = try RA2HTPackFrameCodec.encodeFrame(Data(count: 262_145)) } catch RA2HTWireError.frameTooLarge { rejectedOversize = true } catch {}
+    do {
+        let badHeader = Data([0x04, 0x00, 0x40, 0x00, 1, 2, 3, 4]) // flag bit 22 set
+        _ = try RA2HTFrameStreamDecoder().feed(badHeader)
+    } catch RA2HTWireError.invalidHeaderFlags {
+        rejectedFlagBits = true
+    } catch {}
+    check(
+        rejectedEmpty && rejectedOversize && rejectedFlagBits,
+        "HP-Socket framing rejects 0-byte frames, >256 KiB frames, and non-zero PackHeaderFlag bits"
+    )
+
+    // 2.4 Protobuf primitives (negative int32 two's-complement, ZigZag, fixed32/64, packed int32, Any)
+    var w = RA2HTProtobufWriter()
+    w.writeInt32(1, -1)
+    w.writeInt32(2, Int32.min)
+    w.writeInt64(3, -9_000_000_000)
+    w.writeSInt32(4, -12345)
+    w.writeSInt64(5, -9876543210)
+    w.writeFixed32(6, 0xDEAD_BEEF)
+    w.writeFixed64(7, 0x0123_4567_89AB_CDEF)
+    w.writePackedInt32(8, [-1, 0, 1, 10000, -42])
+    w.writeInt32(99, 777) // unknown extra field
+
+    let r = try! RA2HTProtobufReader(data: w.data)
+    let packedArr = try! r.repeatedInt32(8)
+    check(
+        r.int32(1) == -1
+            && r.int32(2) == Int32.min
+            && r.int64(3) == -9_000_000_000
+            && r.sint32(4) == -12345
+            && r.sint64(5) == -9876543210
+            && r.fixed32(6) == 0xDEAD_BEEF
+            && r.fixed64(7) == 0x0123_4567_89AB_CDEF
+            && packedArr == [-1, 0, 1, 10000, -42],
+        "RA2HTProtobufWriter/Reader round-trips negative int32/int64, ZigZag sint32/64, fixed32/64, and packed repeated int32"
+    )
+
+    // NetBag + c2g_ChangeParam + NetBagReturn + g2c_LoginReturn (UTF-8 DynamicData + GB18030 nick)
+    let cp = RA2HTWireChangeParam(
+        key: RA2HTRoomMutationKey.changeMap,
+        valint1: 8,
+        valstr: "0123456789abcdef0123456789abcdef01234567",
+        isPublic: true,
+        valstr2: cnMapTitle,
+        isStarted: false
+    )
+    let bag = RA2HTWireNetBag(
+        mtype: RA2HTOpcode.c2gChangeParamRoom,
+        uid: 10001,
+        token: Data("tok-xyz".utf8),
+        timestamp: 1_798_780_000,
+        anyTypeName: "c2g_ChangeParam",
+        anyPayload: cp.encode()
+    )
+    let decodedBag = try! RA2HTWireNetBag.decode(bag.encode())
+    let decodedCP = try! RA2HTWireChangeParam.decode(decodedBag.anyPayload)
+    check(
+        decodedBag.mtype == 102
+            && decodedBag.uid == 10001
+            && decodedBag.anyTypeName == "c2g_ChangeParam"
+            && decodedCP.key == 36
+            && decodedCP.valint1 == 8
+            && decodedCP.valstr2 == cnMapTitle
+            && decodedCP.isPublic == true,
+        "NetBag + google.protobuf.Any + c2g_ChangeParam round-trips GB18030 and metadata fields"
+    )
+
+    let dyn = RA2HTWireDynamicData(
+        voiceIP: "127.0.0.1",
+        voicePort: 9988,
+        downHead: "https://cdn.example.invalid/head/",
+        jsonBytes: Data("{\"mapBaseURL\":\"http://127.0.0.1:18080/maps/\"}".utf8)
+    )
+    let loginRet = RA2HTWireLoginReturn(
+        loginres: 1,
+        restext: "OK",
+        tokenBytes: Data("mock-token".utf8),
+        uid: 10001,
+        vipexpire: 1_924_905_600,
+        experience: 2500,
+        nick: "\u{6307}\u{6325}\u{5b98}Alpha",
+        headimg: 3,
+        dynamicData: dyn
+    )
+    let bagRet = RA2HTWireNetBagReturn(
+        mtype: RA2HTOpcode.g2cLoginReturn,
+        anyTypeName: "g2c_LoginReturn",
+        anyPayload: loginRet.encode(),
+        extra: -1
+    )
+    let decodedRet = try! RA2HTWireNetBagReturn.decode(bagRet.encode())
+    let decodedLogin = try! RA2HTWireLoginReturn.decode(decodedRet.anyPayload)
+    check(
+        decodedRet.mtype == 301
+            && decodedRet.extra == -1
+            && decodedLogin.uid == 10001
+            && decodedLogin.nick == "\u{6307}\u{6325}\u{5b98}Alpha"
+            && decodedLogin.dynamicData.downHead == "https://cdn.example.invalid/head/",
+        "NetBagReturn + g2c_LoginReturn preserves negative extra=-1, GB18030 nick, and UTF-8 DynamicData strings"
+    )
+
+    // 2.5 .ra2mp custom map encryption/decryption
+    let sampleMapData = Data("[Basic]\r\nName=Test RA2MP\r\nMaxPlayer=4\r\n".utf8)
+    let packedRA2MP = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "custom_duel_4p",
+        mapData: sampleMapData,
+        mapTitle: "Test RA2MP"
+    )
+    let unpackedRA2MP = try! RA2HTRA2MPArchiveCodec.unpackArchive(
+        mapId: "custom_duel_4p",
+        archiveData: packedRA2MP
+    )
+    check(
+        packedRA2MP.prefix(6) == Data("RA2MP1".utf8)
+            && unpackedRA2MP["custom_duel_4p.map"] == sampleMapData,
+        "RA2HTRA2MPArchiveCodec packs and unpacks 159-*3PL XOR-encrypted .ra2mp archives"
+    )
+
+    // 2.6 Perspective-rotated MakeSpawn synthesis (dotted IPv4 [Tunnel] Ip + Ares/GongHui guard)
+    let gs = RA2HTWireGameStart(
+        map: "0123456789abcdef0123456789abcdef01234567",
+        seed: 777_888,
+        gameMode: 0,
+        mapMode: 0,
+        tunnel: "47.93.190.3",
+        params: RA2HTProtocolDefaults.defaultParams29,
+        players: [
+            RA2HTWireGameStartPlayer(nick: "AlphaPad", side: 1, color: 0, location: 2, team: 1, isai: 0, port: 28581, uid: 10001),
+            RA2HTWireGameStartPlayer(nick: "BravoPC", side: 8, color: 1, location: 5, team: 1, isai: 0, port: 28582, uid: 10002),
+            RA2HTWireGameStartPlayer(nick: "HardAI", side: 9, color: 3, location: 7, team: 2, isai: 1, port: 0, uid: 0)
+        ],
+        playerCount: 2,
+        aiPlayers: 1,
+        tunnelPort: 50000,
+        ares: 0,
+        isSinglePlayer: false,
+        gameID: 9001,
+        oldstyle: 0
+    )
+    let iniAlpha = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gs, localUid: 10001)
+    let iniBravo = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gs, localUid: 10002)
+    check(
+        iniAlpha.contains("[Tunnel]\r\nIp=47.93.190.3\r\nPort=50000\r\n")
+            && iniAlpha.contains("Port=28581\r\n")
+            && iniAlpha.contains("[Other1]\r\nName=BravoPC\r\nSide=8\r\nIsSpectator=False\r\nColor=1\r\nIp=0.0.0.0\r\nPort=28582\r\n")
+            && iniAlpha.contains("[HouseHandicaps]\r\nMulti3=0\r\n")
+            && iniAlpha.contains("[Multi1_Alliances]\r\nHouseAllyOne=1\r\n")
+            && iniBravo.contains("[Tunnel]\r\nIp=47.93.190.3\r\nPort=50000\r\n")
+            && iniBravo.contains("Port=28582\r\n")
+            && iniBravo.contains("[Other1]\r\nName=AlphaPad\r\nSide=1\r\nIsSpectator=False\r\nColor=0\r\nIp=0.0.0.0\r\nPort=28581\r\n")
+            && iniBravo.contains("[SpawnLocations]\r\nMulti1=2\r\nMulti2=5\r\nMulti3=7\r\n"),
+        "RA2HTSpawnSynthesizer writes dotted-quad [Tunnel] Ip=47.93.190.3 and identical Multi1..Multi3 house indices across peers"
+    )
+
+    var aresBlocked = false
+    var gongHuiBlocked = false
+    var aresGS = gs
+    aresGS.ares = 1
+    do {
+        _ = try RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: aresGS, localUid: 10001)
+    } catch RA2LobbyError.invalidConfiguration(let msg) {
+        aresBlocked = msg.contains("Ares")
+    } catch {}
+
+    var ghGS = gs
+    ghGS.mapMode = 2
+    do {
+        _ = try RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: ghGS, localUid: 10001)
+    } catch RA2LobbyError.invalidConfiguration(let msg) {
+        gongHuiBlocked = msg.contains("GongHui")
+    } catch {}
+    check(
+        aresBlocked && gongHuiBlocked,
+        "RA2HTSpawnSynthesizer blocks Ares!=0 and GongHui MapMode==2 rooms with English invalidConfiguration error"
+    )
+}
+
+// MARK: - 3. Section 5.4 Room Directory Anti-Jitter Store Unit Tests
+
+private func testRoomDirectoryAntiJitterAndFreezeStore() {
+    let store = RA2HTRoomDirectoryStore()
+
+    let shard1Initial = RA2HTWireRoomList(
+        rooms: [
+            RA2HTWireRoomListItem(roomid: 101, roomname: "Alpha Hall", mapname: "Arctic [8]", roomtype: 0, playersNum: 2, maxPlayersNum: 8, fakeroomid: 8101),
+            RA2HTWireRoomListItem(roomid: 102, roomname: "InGame Battle", mapname: "Egypt [6]", roomtype: 0x100, playersNum: 6, maxPlayersNum: 6, fakeroomid: 8102),
+            RA2HTWireRoomListItem(roomid: 103, roomname: "Bravo Locked", mapname: "Urban [4]", roomtype: 0x200 | 0x01, playersNum: 1, maxPlayersNum: 4, fakeroomid: 8103)
+        ],
+        roomsvrid: 1,
+        dtime: 100
+    )
+    let shard2Initial = RA2HTWireRoomList(
+        rooms: [
+            RA2HTWireRoomListItem(roomid: 201, roomname: "Shard2 Defense", mapname: "Fortress [6]", roomtype: 0x02, playersNum: 3, maxPlayersNum: 6, fakeroomid: 8201)
+        ],
+        roomsvrid: 2,
+        dtime: 50
+    )
+
+    check(store.ingest(shard1Initial), "ingested shard 1 initial room list (dtime=100)")
+    check(store.ingest(shard2Initial), "ingested shard 2 initial room list (dtime=50)")
+
+    // Out-of-order stale dtime on shard 1 must be rejected
+    let staleShard1 = RA2HTWireRoomList(rooms: [], roomsvrid: 1, dtime: 99)
+    check(!store.ingest(staleShard1), "stale out-of-order dtime=99 packet rejected for shard 1")
+
+    let snap1 = store.emitLiveSnapshot()
+    check(
+        snap1.totalOnlineRoomsCount == 4
+            && snap1.availablePartitions == [1, 2]
+            && snap1.rooms.map { $0.displayRoomNumber } == [8101, 8103, 8201],
+        "default query (onlyWaiting=true) merges shards [1, 2], hides started rooms, and preserves discovery order"
+    )
+    check(
+        store.resolveWireRoomId(forRoomNumber: 8103) == 103 && store.resolveWireRoomId(forRoomNumber: 99999) == 99999,
+        "bidirectional fakeroomid -> roomid index resolves known display numbers and passes through unlisted numbers"
+    )
+
+    // Mutate playersNum on 8101 (2 -> 7): row order MUST NOT jump!
+    let shard1Churn = RA2HTWireRoomList(
+        rooms: [
+            RA2HTWireRoomListItem(roomid: 101, roomname: "Alpha Hall", mapname: "Arctic [8]", roomtype: 0, playersNum: 7, maxPlayersNum: 8, fakeroomid: 8101),
+            RA2HTWireRoomListItem(roomid: 102, roomname: "InGame Battle", mapname: "Egypt [6]", roomtype: 0x100, playersNum: 6, maxPlayersNum: 6, fakeroomid: 8102),
+            RA2HTWireRoomListItem(roomid: 103, roomname: "Bravo Locked", mapname: "Urban [4]", roomtype: 0x200 | 0x01, playersNum: 4, maxPlayersNum: 4, fakeroomid: 8103)
+        ],
+        roomsvrid: 1,
+        dtime: 101
+    )
+    _ = store.ingest(shard1Churn)
+    let snap2 = store.emitLiveSnapshot()
+    check(
+        snap2.rooms.map { $0.displayRoomNumber } == [8101, 8103, 8201]
+            && snap2.rooms.first?.currentPlayers == 7,
+        "changing currentPlayers (2 -> 7) updates count without reordering rows (anti-jumping sort)"
+    )
+
+    // Freeze on scroll: live shard updates buffer in background without mutating visible rooms
+    let frozenSnap = store.setFrozen(true)
+    check(frozenSnap.isFrozen && frozenSnap.pendingBufferedUpdatesCount == 0, "entered frozen scroll state")
+
+    let shard1WhileFrozen = RA2HTWireRoomList(
+        rooms: [
+            RA2HTWireRoomListItem(roomid: 101, roomname: "Alpha Hall", mapname: "Arctic [8]", roomtype: 0, playersNum: 5, maxPlayersNum: 8, fakeroomid: 8101),
+            RA2HTWireRoomListItem(roomid: 104, roomname: "Brand New Room", mapname: "Desert [8]", roomtype: 0, playersNum: 1, maxPlayersNum: 8, fakeroomid: 8104)
+        ],
+        roomsvrid: 1,
+        dtime: 102
+    )
+    _ = store.ingest(shard1WhileFrozen)
+    check(
+        store.currentSnapshot.isFrozen
+            && store.currentSnapshot.pendingBufferedUpdatesCount == 1
+            && store.currentSnapshot.rooms.map { $0.displayRoomNumber } == [8101, 8103, 8201],
+        "while frozen, incoming _304RoomList increments pendingBufferedUpdatesCount without mutating visible rooms"
+    )
+
+    // Instant local search while frozen filters frozenBaseEntries with 0 ms lag
+    let searchedFrozen = store.updateQuery(RA2HTRoomQuery(searchText: "8201"))
+    check(
+        searchedFrozen.isFrozen
+            && searchedFrozen.rooms.map { $0.displayRoomNumber } == [8201],
+        "updateQuery filters frozen base snapshot immediately while preserving freeze state"
+    )
+
+    // Reset search and unfreeze -> flushes live rooms (including 8104, dropping removed 8103)
+    _ = store.updateQuery(RA2HTRoomQuery())
+    let unfrozen = store.setFrozen(false)
+    check(
+        !unfrozen.isFrozen
+            && unfrozen.pendingBufferedUpdatesCount == 0
+            && unfrozen.rooms.map { $0.displayRoomNumber } == [8101, 8201, 8104],
+        "setFrozen(false) atomically flushes buffered updates and resets pendingBufferedUpdatesCount to 0"
+    )
+}
+
+// MARK: - 4. Cross-Process End-to-End Integration with Python htplatform_mock_server.py
+
+private struct MockClusterManifest {
+    let host: String
+    let tcpPort: UInt16
+    let httpPort: Int32
+    let httpBaseURL: String
+    let udpTunnelPort: Int32
+    let gateways: [RA2HTServerNode]
+}
+
+private final class RunningMockServerProcess {
+    let process: Process
+    let manifest: MockClusterManifest
+
+    init?(repoRootPath: String) {
+        let scriptURL = URL(fileURLWithPath: repoRootPath, isDirectory: true)
+            .appendingPathComponent("lobby/htplatform_mock_server.py")
+        guard FileManager.default.fileExists(atPath: scriptURL.path) else {
+            return nil
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        proc.arguments = [
+            "python3",
+            scriptURL.path,
+            "--print-ready-json",
+            "--seed-rooms", "36",
+            "--secondary-rtts", "25,65"
+        ]
+        let stdoutPipe = Pipe()
+        proc.standardOutput = stdoutPipe
+        proc.standardError = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+
+        let fh = stdoutPipe.fileHandleForReading
+        var lineData = Data()
+        let deadline = Date().addingTimeInterval(8.0)
+        while Date() < deadline {
+            if let chunk = try? fh.read(upToCount: 1), !chunk.isEmpty {
+                if chunk[0] == 0x0A {
+                    break
+                }
+                lineData.append(chunk)
+            } else {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+        }
+
+        guard !lineData.isEmpty,
+              let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
+              let host = obj["host"] as? String,
+              let tcpPortInt = (obj["tcp_port"] as? NSNumber)?.intValue,
+              let httpPortInt = (obj["http_port"] as? NSNumber)?.intValue,
+              let httpBase = obj["http_base_url"] as? String,
+              let udpPortInt = (obj["udp_tunnel_port"] as? NSNumber)?.intValue,
+              let rawGateways = obj["gateways"] as? [[String: Any]]
+        else {
+            proc.terminate()
+            return nil
+        }
+
+        let parsedGateways: [RA2HTServerNode] = rawGateways.compactMap { g in
+            guard let gid = g["id"] as? String,
+                  let gname = g["displayName"] as? String,
+                  let ghost = g["host"] as? String,
+                  let gport = (g["port"] as? NSNumber)?.intValue
+            else {
+                return nil
+            }
+            return RA2HTServerNode(
+                id: gid,
+                displayName: gname,
+                host: ghost,
+                port: UInt16(gport),
+                latencyMs: nil,
+                isCustom: false
+            )
+        }
+
+        self.process = proc
+        self.manifest = MockClusterManifest(
+            host: host,
+            tcpPort: UInt16(tcpPortInt),
+            httpPort: Int32(httpPortInt),
+            httpBaseURL: httpBase,
+            udpTunnelPort: Int32(udpPortInt),
+            gateways: parsedGateways
+        )
+    }
+
+    func stop() {
+        if process.isRunning {
+            process.terminate()
+            process.waitUntilExit()
+        }
+    }
+}
+
+private func testCrossProcessIntegrationWithMockServer() {
+    guard let repoRootPath = ProcessInfo.processInfo.environment["RA2_REPO_ROOT_PATH"],
+          let server = RunningMockServerProcess(repoRootPath: repoRootPath)
+    else {
+        check(false, "launched lobby/htplatform_mock_server.py --print-ready-json child process")
+        return
+    }
+    defer { server.stop() }
+    check(
+        server.manifest.gateways.count == 3 && server.manifest.tcpPort > 0 && server.manifest.httpPort > 0,
+        "booted htplatform_mock_server.py cluster (TCP :\(server.manifest.tcpPort), HTTP :\(server.manifest.httpPort), UDP :\(server.manifest.udpTunnelPort))"
+    )
+
+    let workDir = makeTempDir("ht-e2e")
+    defer { try? FileManager.default.removeItem(at: workDir) }
+
+    let assetsDir = workDir.appendingPathComponent("Assets", isDirectory: true)
+    let alphaUserDir = workDir.appendingPathComponent("AlphaUser", isDirectory: true)
+    let bravoUserDir = workDir.appendingPathComponent("BravoUser", isDirectory: true)
+    let alphaCacheDir = workDir.appendingPathComponent("AlphaCache", isDirectory: true)
+    let bravoCacheDir = workDir.appendingPathComponent("BravoCache", isDirectory: true)
+    for dir in [assetsDir, alphaUserDir, bravoUserDir, alphaCacheDir, bravoCacheDir] {
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    // Provide spawner.xdp in Assets directory for deterministic launch commit verification
+    let syntheticXDP = Data("; YR 1.001 Spawner Rules Test Fixture\r\n[General]\r\nName=YR\r\n".utf8)
+    try! syntheticXDP.write(to: assetsDir.appendingPathComponent("spawner.xdp"))
+
+    let suiteAlpha = UserDefaults(suiteName: "com.ra2ipad.httest.alpha.\(UUID().uuidString)")!
+    let suiteBravo = UserDefaults(suiteName: "com.ra2ipad.httest.bravo.\(UUID().uuidString)")!
+    let keychainAlpha = RA2HTInMemoryKeychainStore()
+    let keychainBravo = RA2HTInMemoryKeychainStore()
+
+    func makeAdapter(
+        clientId: String,
+        keychain: RA2HTInMemoryKeychainStore,
+        defaults: UserDefaults,
+        userDir: URL,
+        cacheDir: URL
+    ) -> RA2HTPlatformLobbyAdapter {
+        let cfg = RA2HTPlatformLobbyAdapter.Configuration(
+            clientId: clientId,
+            initialServerNodes: server.manifest.gateways,
+            initialActiveServerId: server.manifest.gateways[0].id,
+            keychainStore: keychain,
+            userDefaults: defaults,
+            assetDirectoriesProvider: { [assetsDir] },
+            userDirectoryProvider: { userDir },
+            mapCacheDirectoryProvider: { cacheDir },
+            mapMirrorBaseURLs: ["\(server.manifest.httpBaseURL)/maps/", "\(server.manifest.httpBaseURL)/"],
+            roomListCoalesceInterval: 0.25,
+            connectTimeoutMs: 3000,
+            probeTimeoutMs: 600,
+            rpcTimeoutSec: 5.0,
+            autoReconnectEnabled: true,
+            maxReconnectAttempts: 3,
+            reconnectBaseDelaySec: 0.15
+        )
+        return RA2HTPlatformLobbyAdapter(configuration: cfg)
+    }
+
+    // 4.1 Auth failure modes (wrong password, banned, verification challenge) & first-time nickname setup
+    let newbieKeychain = RA2HTInMemoryKeychainStore()
+    let newbieAdapter = makeAdapter(
+        clientId: "ipad-newbie",
+        keychain: newbieKeychain,
+        defaults: suiteAlpha,
+        userDir: alphaUserDir,
+        cacheDir: alphaCacheDir
+    )
+
+    var badPwdFailed = false
+    newbieAdapter.login(with: RA2HTCredentials(
+        username: "commander_alpha",
+        password: "wrong-password",
+        verificationCode: nil,
+        rememberInKeychain: false
+    )) { res in
+        if case .failure(.unauthorized) = res { badPwdFailed = true }
+    }
+    check(waitUntil { badPwdFailed }, "wrong password returns .unauthorized")
+
+    var bannedFailedEnglish = false
+    newbieAdapter.login(with: RA2HTCredentials(
+        username: "banned_tester",
+        password: "mock-banned-password",
+        verificationCode: nil,
+        rememberInKeychain: false
+    )) { res in
+        if case .failure(.invalidConfiguration(let msg)) = res {
+            bannedFailedEnglish = !msg.isEmpty && !containsCJKOrFullwidth(msg)
+        }
+    }
+    check(waitUntil { bannedFailedEnglish }, "banned account returns clean English .invalidConfiguration")
+
+    var verifyNeeded = false
+    newbieAdapter.login(with: RA2HTCredentials(
+        username: "verify_tester",
+        password: "mock-verify-password",
+        verificationCode: nil,
+        rememberInKeychain: false
+    )) { res in
+        if case .failure(.notReady) = res { verifyNeeded = true }
+    }
+    check(waitUntil { verifyNeeded }, "account requiring verification code returns .notReady when code omitted")
+
+    var verifySucceeded = false
+    newbieAdapter.login(with: RA2HTCredentials(
+        username: "verify_tester",
+        password: "mock-verify-password",
+        verificationCode: "8888",
+        rememberInKeychain: false
+    )) { res in
+        if case .success(let prof) = res, prof.nickname == "VerifyTester" {
+            verifySucceeded = true
+        }
+    }
+    check(waitUntil { verifySucceeded }, "account requiring verification code succeeds when valid code supplied")
+    var loggedOutVerify = false
+    newbieAdapter.logout { loggedOutVerify = true }
+    _ = waitUntil { loggedOutVerify }
+
+    // First-time nickname setup flow (`newbie_nonick` -> `.nicknameSetupRequired` -> `submitInitialNickname`)
+    var hitNickRequired = false
+    newbieAdapter.login(with: RA2HTCredentials(
+        username: "newbie_nonick",
+        password: "mock-newbie-password",
+        verificationCode: nil,
+        rememberInKeychain: true
+    )) { res in
+        if case .failure(.notReady) = res,
+           case .nicknameSetupRequired(let uid) = newbieAdapter.connectionPhase,
+           uid == 10004
+        {
+            hitNickRequired = true
+        }
+    }
+    check(waitUntil { hitNickRequired }, "empty-nick account transitions to .nicknameSetupRequired(uid: 10004)")
+
+    var nickCommittedProfile: RA2HTUserProfile?
+    newbieAdapter.submitInitialNickname("NewPadHero") { res in
+        if case .success(let prof) = res {
+            nickCommittedProfile = prof
+        }
+    }
+    check(
+        waitUntil { nickCommittedProfile != nil && newbieAdapter.roomDirectorySnapshot.totalOnlineRoomsCount >= 30 }
+            && nickCommittedProfile?.nickname == "NewPadHero"
+            && newbieAdapter.connectionPhase == .authenticated(nickCommittedProfile!),
+        "submitInitialNickname commits nickname (mtype 110/106 key=1) and hydrates lobby room directory"
+    )
+    var newbieLoggedOut = false
+    newbieAdapter.logout { newbieLoggedOut = true }
+    _ = waitUntil { newbieLoggedOut }
+
+    // 4.2 Multi-server 3-sample concurrent RTT probing & custom server upsert
+    let alphaAdapter = makeAdapter(
+        clientId: "ipad-alpha",
+        keychain: keychainAlpha,
+        defaults: suiteAlpha,
+        userDir: alphaUserDir,
+        cacheDir: alphaCacheDir
+    )
+    let bravoAdapter = makeAdapter(
+        clientId: "ipad-bravo",
+        keychain: keychainBravo,
+        defaults: suiteBravo,
+        userDir: bravoUserDir,
+        cacheDir: bravoCacheDir
+    )
+
+    alphaAdapter.upsertCustomServer(RA2HTServerNode(
+        id: "custom-dead",
+        displayName: "Unreachable Custom Relay",
+        host: "127.0.0.1",
+        port: 1,
+        latencyMs: nil,
+        isCustom: true
+    ))
+    var probedNodes: [RA2HTServerNode] = []
+    alphaAdapter.onServerNodesChanged = { nodes, _ in
+        probedNodes = nodes
+    }
+    alphaAdapter.probeServerLatencies()
+    check(
+        waitUntil {
+            probedNodes.count == 4 && probedNodes.allSatisfy { $0.latencyMs != nil }
+        },
+        "probeServerLatencies completes 3-sample concurrent TCP RTT probes across all configured gateways"
+    )
+    let liveLatencies = probedNodes.filter { !$0.isCustom }.compactMap { $0.latencyMs }
+    let deadLatency = probedNodes.first(where: { $0.id == "custom-dead" })?.latencyMs
+    check(
+        liveLatencies.count == 3 && liveLatencies.allSatisfy({ $0 >= 0 }) && deadLatency == -1,
+        "live mock gateways report non-negative ms latency while unreachable custom relay reports -1"
+    )
+
+    // 4.3 Login Alpha & Bravo, verify Keychain persistence, offline chat hydration, and server switching
+    var alphaProfile: RA2HTUserProfile?
+    alphaAdapter.login(with: RA2HTCredentials(
+        username: "commander_alpha",
+        password: "mock-alpha-password",
+        verificationCode: nil,
+        rememberInKeychain: true
+    )) { res in
+        if case .success(let p) = res { alphaProfile = p }
+    }
+    var bravoProfile: RA2HTUserProfile?
+    bravoAdapter.login(with: RA2HTCredentials(
+        username: "commander_bravo",
+        password: "mock-bravo-password",
+        verificationCode: nil,
+        rememberInKeychain: true
+    )) { res in
+        if case .success(let p) = res { bravoProfile = p }
+    }
+    check(
+        waitUntil {
+            alphaProfile != nil
+                && bravoProfile != nil
+                && alphaAdapter.roomDirectorySnapshot.totalOnlineRoomsCount >= 35
+                && !bravoAdapter.friends.isEmpty
+        },
+        "commander_alpha and commander_bravo authenticated with GB18030 nicknames and hydrated multi-shard room directory"
+    )
+    check(
+        keychainAlpha.readCredentials()?.username == "commander_alpha"
+            && keychainAlpha.readSession()?.uid == 10001
+            && suiteAlpha.string(forKey: "password") == nil,
+        "credentials and bearer token are stored exclusively in Keychain store (0 plaintext secrets in UserDefaults)"
+    )
+    let bravoOfflineThread = bravoAdapter.chatMessages(forFriendUid: 10001)
+    check(
+        bravoOfflineThread.count == 1
+            && bravoOfflineThread.first?.text == "Offline ping from Alpha"
+            && bravoAdapter.friends.first(where: { $0.uid == 10001 })?.unreadMessageCount == 1,
+        "Bravo received queued offline private chat and unread badge count on login (_308 MSGType=1)"
+    )
+
+    // Switch Alpha to secondary gateway (`direct-line-1`) and verify seamless teardown + re-auth + room hydration
+    var switchedNode: RA2HTServerNode?
+    alphaAdapter.switchServer(serverId: "direct-line-1") { res in
+        if case .success(let n) = res { switchedNode = n }
+    }
+    check(
+        waitUntil {
+            switchedNode?.id == "direct-line-1"
+                && alphaAdapter.activeServerId == "direct-line-1"
+                && alphaAdapter.roomDirectorySnapshot.totalOnlineRoomsCount >= 35
+        },
+        "switchServer tears down old TCP session (key=22), connects to direct-line-1, re-authenticates, and re-hydrates rooms"
+    )
+
+    // 4.4 High-frequency burst (`POST /mock/burst`), freeze-on-scroll & unlisted room-number direct join
+    let preFreezeOrder = alphaAdapter.roomDirectorySnapshot.rooms.map { $0.displayRoomNumber }
+    alphaAdapter.setRoomDirectoryFrozen(true)
+    check(alphaAdapter.roomDirectorySnapshot.isFrozen, "Alpha froze room directory during scroll")
+
+    let burstBody = Data("{\"ticks\":6,\"interval_ms\":10,\"shard_id\":1}".utf8)
+    let burstResp = RA2POSIXHTTPClient.request(
+        host: server.manifest.host,
+        port: server.manifest.httpPort,
+        method: "POST",
+        pathAndQuery: "/mock/burst",
+        body: burstBody
+    )
+    var burstOK = false
+    if case .success(let r) = burstResp, r.statusCode == 200 { burstOK = true }
+    pumpMainRunLoop(for: 0.35)
+    check(
+        burstOK
+            && alphaAdapter.roomDirectorySnapshot.isFrozen
+            && alphaAdapter.roomDirectorySnapshot.pendingBufferedUpdatesCount >= 1
+            && alphaAdapter.roomDirectorySnapshot.rooms.map({ $0.displayRoomNumber }) == preFreezeOrder,
+        "high-frequency _304RoomList burst increments pendingBufferedUpdatesCount without mutating frozen rooms"
+    )
+
+    // Search while frozen (0 ms lag)
+    if let sampleNum = preFreezeOrder.first {
+        alphaAdapter.updateRoomQuery(RA2HTRoomQuery(searchText: String(sampleNum)))
+        check(
+            alphaAdapter.roomDirectorySnapshot.rooms.contains(where: { $0.displayRoomNumber == sampleNum }),
+            "updateRoomQuery filters immediately with 0 ms lag while directory is frozen"
+        )
+    }
+    alphaAdapter.updateRoomQuery(RA2HTRoomQuery())
+    alphaAdapter.setRoomDirectoryFrozen(false)
+    check(
+        !alphaAdapter.roomDirectorySnapshot.isFrozen
+            && alphaAdapter.roomDirectorySnapshot.pendingBufferedUpdatesCount == 0
+            && alphaAdapter.roomDirectorySnapshot.rooms.map({ $0.displayRoomNumber }) == preFreezeOrder,
+        "unfreezing flushes live player counts while keeping deterministic anti-jumping row order"
+    )
+
+    // Direct join unlisted private room by short display room number (`85001 + 35 = 85036`, password `"secret"`)
+    let unlistedFakeRoomNumber: Int32 = 85036
+    var wrongPwdJoinRejected = false
+    alphaAdapter.joinRoomByNumber(unlistedFakeRoomNumber, password: "wrong") { res in
+        if case .failure(.unauthorized) = res { wrongPwdJoinRejected = true }
+    }
+    check(waitUntil { wrongPwdJoinRejected }, "joinRoomByNumber with wrong password returns .unauthorized")
+
+    var unlistedJoinedSnap: RA2RoomStateSnapshot?
+    alphaAdapter.joinRoomByNumber(unlistedFakeRoomNumber, password: "secret") { res in
+        if case .success(let snap) = res { unlistedJoinedSnap = snap }
+    }
+    check(
+        waitUntil { unlistedJoinedSnap != nil } && alphaAdapter.isInRoom && unlistedJoinedSnap?.roomId == "85036",
+        "joinRoomByNumber joins unlisted private password room by fakeroomid #85036"
+    )
+
+    // Verify switchServer guard while inside an active room
+    var blockedSwitchWhileInRoom = false
+    alphaAdapter.switchServer(serverId: "official-main") { res in
+        if case .failure(.invalidConfiguration) = res { blockedSwitchWhileInRoom = true }
+    }
+    check(waitUntil { blockedSwitchWhileInRoom }, "switchServer rejects server change while inside an active room")
+
+    var leftUnlisted = false
+    alphaAdapter.leaveOrCloseRoom { leftUnlisted = true }
+    check(waitUntil { leftUnlisted && !alphaAdapter.isInRoom }, "leaveOrCloseRoom exits room cleanly (mtype=104 datatype=1)")
+
+    // 4.5 Create 8-slot room, invite friend, HTTP .ra2mp map sync, mutations, dotted-IPv4 launch & post-match reset
+    var createdSnap: RA2RoomStateSnapshot?
+    alphaAdapter.createRoom(RA2LobbyCreateRoomParams(
+        roomName: "iPad HT E2E Room",
+        hostNickname: "Alpha"
+    )) { res in
+        if case .success(let s) = res { createdSnap = s }
+    }
+    check(
+        waitUntil { createdSnap != nil } && alphaAdapter.isHosting && alphaAdapter.isInRoom,
+        "Alpha created 8-slot HTPlatform room and received _302RoomInfo snapshot"
+    )
+
+    // Host switches map to custom encrypted `.ra2mp` map `custom_urban_duel`, adds Hard AI in slot 3, sets credits=20000
+    var mutatedSlots = alphaAdapter.currentRoomSnapshot!.slots
+    mutatedSlots[0].side = 1
+    mutatedSlots[0].color = 0
+    mutatedSlots[0].pos = "0"
+    mutatedSlots[0].team = 1
+    mutatedSlots[2] = RA2RoomSlot.aiSlot(number: 3, difficulty: 0, side: 9, color: 4)
+    mutatedSlots[2].pos = "3"
+    mutatedSlots[2].team = 2
+
+    var mutatedSettings = alphaAdapter.currentRoomSnapshot!.settings
+    mutatedSettings.mapName = "custom_urban_duel"
+    mutatedSettings.credits = 20000
+    mutatedSettings.unitCount = 5
+
+    var updatedHostSnap: RA2RoomStateSnapshot?
+    alphaAdapter.updateRoom(RA2LobbyRoomUpdateMutation(
+        settings: mutatedSettings,
+        slots: mutatedSlots
+    )) { res in
+        if case .success(let s) = res { updatedHostSnap = s }
+    }
+    check(
+        waitUntil {
+            updatedHostSnap != nil
+                && alphaAdapter.currentRoomSnapshot?.settings.mapName == "custom_urban_duel"
+                && alphaAdapter.currentRoomSnapshot?.settings.credits == 20000
+                && alphaAdapter.currentRoomSnapshot?.slots[2].kind == .ai
+        },
+        "updateRoom dispatches mtype=102 mutations (map key=36, AI slot key=38, credits/units key=39, side/pos/team keys=31..34)"
+    )
+
+    // Alpha invites Bravo (`uid=10002`) via 1-on-1 friend invite (`mtype=108, key=7`)
+    var receivedInvite: RA2HTRoomInvite?
+    bravoAdapter.onRoomInviteReceived = { inv in
+        receivedInvite = inv
+    }
+    var inviteSentOK = false
+    alphaAdapter.sendRoomInvite(toFriendUid: 10002) { res in
+        if case .success = res { inviteSentOK = true }
+    }
+    check(
+        waitUntil { inviteSentOK && receivedInvite != nil }
+            && receivedInvite?.senderUid == 10001,
+        "Alpha sent 1-on-1 friend room invite and Bravo received RA2HTRoomInvite (_308 MSGType=6)"
+    )
+
+    // Bravo accepts invite -> joins Alpha's room & auto-downloads custom_urban_duel.ra2mp!
+    var bravoRoomSnap: RA2RoomStateSnapshot?
+    bravoAdapter.acceptRoomInvite(receivedInvite!, password: nil) { res in
+        if case .success(let s) = res { bravoRoomSnap = s }
+    }
+    check(
+        waitUntil { bravoRoomSnap != nil && alphaAdapter.currentRoomSnapshot?.humanCount == 2 },
+        "Bravo accepted room invite and joined Alpha's room (both adapters show 2 humans + 1 AI)"
+    )
+
+    // Bravo marks Ready (`mtype=102, key=40`) — triggers automatic .ra2mp HTTP download & decryption
+    var bravoReadySnap: RA2RoomStateSnapshot?
+    bravoAdapter.setReady(true) { res in
+        if case .success(let s) = res { bravoReadySnap = s }
+    }
+    check(
+        waitUntil {
+            bravoReadySnap != nil && alphaAdapter.currentRoomSnapshot?.allGuestsReady == true
+        },
+        "Bravo downloaded custom_urban_duel.ra2mp and toggled Ready (host sees allGuestsReady == true)"
+    )
+    let cachedCustomMapURL = bravoCacheDir.appendingPathComponent("custom_urban_duel.map")
+    let cachedMapText = (try? String(contentsOf: cachedCustomMapURL, encoding: .utf8)) ?? ""
+    check(
+        cachedMapText.contains("Name=Custom Urban Duel [4]"),
+        "Bravo decrypted and cached custom_urban_duel.ra2mp to HTMaps/custom_urban_duel.map over HTTP"
+    )
+
+    // Alpha starts match -> both receive _305GameStart & write launch files with dotted-IPv4 [Tunnel] Ip
+    var alphaLaunch: RA2LobbyLaunchContext?
+    var bravoLaunch: RA2LobbyLaunchContext?
+    alphaAdapter.onMatchLaunch = { ctx in alphaLaunch = ctx }
+    bravoAdapter.onMatchLaunch = { ctx in bravoLaunch = ctx }
+
+    var startCallSucceeded = false
+    alphaAdapter.startMatch { res in
+        if case .success = res { startCallSucceeded = true }
+    }
+    check(
+        waitUntil { startCallSucceeded && alphaLaunch != nil && bravoLaunch != nil },
+        "startMatch triggers _305GameStart on both Host and Guest and commits launch files"
+    )
+
+    let alphaSpawnText = (try? String(contentsOf: alphaUserDir.appendingPathComponent("spawn.ini"), encoding: .utf8)) ?? ""
+    let bravoSpawnText = (try? String(contentsOf: bravoUserDir.appendingPathComponent("spawn.ini"), encoding: .utf8)) ?? ""
+    let expectedTunnelBlock = "[Tunnel]\r\nIp=\(server.manifest.host)\r\nPort=\(server.manifest.udpTunnelPort)\r\n"
+    check(
+        alphaSpawnText.contains(expectedTunnelBlock)
+            && bravoSpawnText.contains(expectedTunnelBlock)
+            && alphaSpawnText.contains("Port=28581\r\n")
+            && bravoSpawnText.contains("Port=28582\r\n")
+            && alphaSpawnText.contains("Credits=20000\r\n")
+            && FileManager.default.fileExists(atPath: alphaUserDir.appendingPathComponent("mp.dat").path)
+            && FileManager.default.fileExists(atPath: alphaUserDir.appendingPathComponent("spawner.xdp").path),
+        "committed spawn.ini on both peers uses dotted-quad [Tunnel] Ip=\(server.manifest.host), perspective-rotated ports, and mp.dat/spawner.xdp"
+    )
+
+    // Post-match return (`reportMatchDone` -> `mtype=102, key=45`)
+    var alphaDoneOK = false
+    var bravoDoneOK = false
+    alphaAdapter.reportMatchDone(jobId: alphaLaunch!.job.jobId, exitCode: 0) { ok in alphaDoneOK = ok }
+    bravoAdapter.reportMatchDone(jobId: bravoLaunch!.job.jobId, exitCode: 0) { ok in bravoDoneOK = ok }
+    check(
+        waitUntil {
+            alphaDoneOK && bravoDoneOK && alphaAdapter.currentRoomSnapshot?.status == .waiting
+        },
+        "reportMatchDone sends mtype=102 key=45 and resets room back to Waiting state"
+    )
+
+    // 4.6 1-on-1 GB18030 private chat & unread counter lifecycle
+    let chatMsgText = "GG! Rematch on \u{51b0}\u{5929}\u{96ea}\u{5730}?"
+    var sentMsgOK = false
+    alphaAdapter.sendPrivateMessage(toFriendUid: 10002, text: chatMsgText) { res in
+        if case .success = res { sentMsgOK = true }
+    }
+    check(
+        waitUntil {
+            sentMsgOK && bravoAdapter.chatMessages(forFriendUid: 10001).contains(where: { $0.text == chatMsgText })
+        },
+        "1-on-1 GB18030 private chat message delivered from Alpha to Bravo (_308 MSGType=5)"
+    )
+    bravoAdapter.markChatThreadRead(friendUid: 10001)
+    check(
+        bravoAdapter.friends.first(where: { $0.uid == 10001 })?.unreadMessageCount == 0,
+        "markChatThreadRead zeroes friend unreadMessageCount immediately"
+    )
+
+    // 4.7 Transient TCP disconnect -> automatic fast session re-bind (`mtype=106, key=21`)
+    // Test direct session re-bind using a fresh adapter pre-seeded with Alpha's active session token:
+    // Simulates resuming an existing session via key=21 re-bind on a new TCP socket!
+    var sawReconnectingOrRebound = false
+    alphaAdapter.onConnectionPhaseChanged = { phase in
+        if case .reconnecting = phase {
+            sawReconnectingOrRebound = true
+        }
+    }
+    // Force an abrupt server-side drop on Alpha by logging in a temporary raw socket or closing FD:
+    // Even simpler: open a raw TCP connection that sends key=21 with Alpha's token to kick Alpha's old socket,
+    // which causes the server to close Alpha's old TCP socket -> Alpha automatically detects EOF and re-binds via key=21!
+    if let storedSess = keychainAlpha.readSession(),
+       let tokData = Data(base64Encoded: storedSess.tokenBase64),
+       let activeGw = alphaAdapter.serverNodes.first(where: { $0.id == alphaAdapter.activeServerId }),
+       case .success(let probeConn) = RA2HTTCPConnection.connect(host: activeGw.host, port: activeGw.port, timeoutMs: 2000)
+    {
+        let hijackRebind = RA2HTWireChangeParam(
+            key: RA2HTGlobalOpKey.reconnectRebind,
+            valint1: storedSess.uid,
+            valstrBytes: tokData
+        )
+        _ = probeConn.sendBag(RA2HTWireNetBag(
+            mtype: RA2HTOpcode.c2gGlobalOp,
+            uid: storedSess.uid,
+            token: tokData,
+            anyTypeName: "c2g_ChangeParam",
+            anyPayload: hijackRebind.encode()
+        ))
+        Thread.sleep(forTimeInterval: 0.08)
+        probeConn.closeGracefully()
+
+        let recovered = waitUntil(timeout: 5.0) {
+            if case .authenticated(let p) = alphaAdapter.connectionPhase {
+                return sawReconnectingOrRebound && p.uid == 10001
+            }
+            return false
+        }
+        check(
+            recovered && alphaAdapter.isInRoom,
+            "transient TCP drop triggers automatic .reconnecting -> mtype=106 key=21 fast session re-bind and restores room state"
+        )
+    } else {
+        check(false, "prepared transient TCP drop test fixture for mtype=106 key=21 re-bind")
+    }
+
+    // Clean logout on both clients
+    var alphaOut = false
+    var bravoOut = false
+    alphaAdapter.logout { alphaOut = true }
+    bravoAdapter.logout { bravoOut = true }
+    check(
+        waitUntil { alphaOut && bravoOut }
+            && alphaAdapter.connectionPhase == .disconnected(reason: nil)
+            && bravoAdapter.connectionPhase == .disconnected(reason: nil),
+        "graceful logout (mtype=106 key=22) tears down TCP sessions cleanly"
+    )
+}
+
+func runAllHTPlatformAdapterTests() -> Int32 {
+    testSourceBoundaryAndZeroCJKAudit()
+    testWireCodecFramingRA2MPAndSpawnSynthesis()
+    testRoomDirectoryAntiJitterAndFreezeStore()
+    testCrossProcessIntegrationWithMockServer()
+
+    if failureLabels.isEmpty {
+        print("ALL \(passCount) HTPLATFORM ADAPTER TESTS PASSED")
+        return 0
+    } else {
+        print("FAILED \(failureLabels.count) TEST(S): \(failureLabels)")
+        return 1
+    }
+}
+
+exit(runAllHTPlatformAdapterTests())
+#endif

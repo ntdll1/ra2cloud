@@ -21,6 +21,8 @@ func bootstrapAndRunLobbyTests() -> Never {
         "app/Sources/Lobby/RA2LobbyModels.swift",
         "app/Sources/Lobby/RA2LobbyAdapter.swift",
         "app/Sources/Lobby/HTPlatform/RA2HTPlatformModels.swift",
+        "app/Sources/Lobby/HTPlatform/RA2HTPlatformWireCodec.swift",
+        "app/Sources/Lobby/HTPlatform/RA2HTPlatformLobbyAdapter.swift",
         "app/Sources/Lobby/RA2HTPlatformViewModel.swift",
         "app/Sources/Lobby/RA2SpawnIniBuilder.swift",
         "app/Sources/Lobby/RA2UDPTunnelRelay.swift",
@@ -292,6 +294,10 @@ private func testMultiAdapterRegistryAndJoinParser() {
     check(
         ids == ["bridge", "htplatform"] && names == ["RA2Cloud Bridge", "HTPlatform"],
         "registry registers exclusively RA2Cloud Bridge and HTPlatform with all Coming Soon stubs removed"
+    )
+    check(
+        registry.htPlatformService is RA2HTPlatformLobbyAdapter,
+        "RA2LobbyAdapterRegistry defaults htplatform slot to live RA2HTPlatformLobbyAdapter"
     )
     check(
         registry.activeAdapterId == "bridge" &&

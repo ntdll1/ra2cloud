@@ -142,7 +142,7 @@ final class RA2LobbyAdapterRegistry {
         register(primaryBridgeAdapter)
 
         let htAdapter = htPlatformAdapter
-            ?? RA2HTPlatformFallbackLobbyService(clientId: primaryBridgeAdapter.clientId)
+            ?? RA2HTPlatformLobbyAdapter(clientId: primaryBridgeAdapter.clientId)
         register(htAdapter)
     }
 

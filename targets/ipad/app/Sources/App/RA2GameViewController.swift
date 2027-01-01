@@ -70,8 +70,16 @@ final class RA2GameViewController: UIViewController {
             userDirectoryProvider: { RA2Assets.userURL },
             logger: { RA2HostLog.log($0) }
         ))
+        let htAdapter = RA2HTPlatformLobbyAdapter(configuration: .init(
+            clientId: RA2LobbyPreferences.clientId,
+            assetDirectoriesProvider: { [RA2Assets.assetsURL] },
+            userDirectoryProvider: { RA2Assets.userURL }
+        ))
         self.lobbyBridgeAdapter = bridgeAdapter
-        self.lobbyRegistry = RA2LobbyAdapterRegistry(primaryBridgeAdapter: bridgeAdapter)
+        self.lobbyRegistry = RA2LobbyAdapterRegistry(
+            primaryBridgeAdapter: bridgeAdapter,
+            htPlatformAdapter: htAdapter
+        )
         super.init(nibName: nil, bundle: nil)
     }
 
