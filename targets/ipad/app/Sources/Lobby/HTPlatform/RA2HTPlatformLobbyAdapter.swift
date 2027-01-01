@@ -437,6 +437,16 @@ enum RA2HTSpawnSynthesizer {
             )
         }
 
+        struct NormalizedHTHouse {
+            let originalIndex: Int
+            let player: RA2HTWireGameStartPlayer
+            let isHuman: Bool
+            let isSpectator: Bool
+            let resolvedColor: Int
+            let explicitLocation: Int?
+            let team: Int32
+        }
+
         let players = gameStart.players
         guard let localIdx = players.firstIndex(where: { $0.isai == 0 && $0.uid == localUid }) else {
             throw RA2LobbyError.invalidConfiguration(
@@ -444,7 +454,68 @@ enum RA2HTSpawnSynthesizer {
             )
         }
 
-        let localPlayer = players[localIdx]
+        let aiRequestedColors = Set(players.filter { $0.isai > 0 }.map { min(max(Int($0.color), 0), 7) })
+        var usedHumanColors: Set<Int> = []
+        var seenExplicitLocations: Set<Int> = []
+        var normHumans: [NormalizedHTHouse] = []
+        var normAIs: [NormalizedHTHouse] = []
+
+        for (idx, p) in players.enumerated() {
+            let isHuman = (p.isai == 0)
+            let isSpec = (isHuman && p.side == 10)
+            let rawColor = min(max(Int(p.color), 0), 7)
+            let resolvedColor: Int
+            if isHuman {
+                if !usedHumanColors.contains(rawColor) {
+                    resolvedColor = rawColor
+                } else if let freeNonAIColor = (0..<8).first(where: { !usedHumanColors.contains($0) && !aiRequestedColors.contains($0) }) {
+                    resolvedColor = freeNonAIColor
+                } else if let freeHumanColor = (0..<8).first(where: { !usedHumanColors.contains($0) }) {
+                    resolvedColor = freeHumanColor
+                } else {
+                    resolvedColor = rawColor
+                }
+                usedHumanColors.insert(resolvedColor)
+            } else {
+                resolvedColor = rawColor
+            }
+
+            let explicitLoc: Int?
+            if !isSpec && p.location >= 0 && p.location <= 7 {
+                let loc = Int(p.location)
+                if seenExplicitLocations.contains(loc) {
+                    throw RA2LobbyError.invalidConfiguration(
+                        "Duplicate starting position \(loc + 1) selected by multiple participants."
+                    )
+                }
+                seenExplicitLocations.insert(loc)
+                explicitLoc = loc
+            } else {
+                explicitLoc = nil
+            }
+
+            let entry = NormalizedHTHouse(
+                originalIndex: idx,
+                player: p,
+                isHuman: isHuman,
+                isSpectator: isSpec,
+                resolvedColor: resolvedColor,
+                explicitLocation: explicitLoc,
+                team: p.team
+            )
+            if isHuman {
+                normHumans.append(entry)
+            } else {
+                normAIs.append(entry)
+            }
+        }
+
+        guard let localHouse = normHumans.first(where: { $0.originalIndex == localIdx }) else {
+            throw RA2LobbyError.invalidConfiguration(
+                "Local player UID \(localUid) is missing from the match launch roster."
+            )
+        }
+        let localPlayer = localHouse.player
         var params = gameStart.params
         while params.count < 29 {
             params.append(RA2HTProtocolDefaults.defaultParams29[params.count])
@@ -452,9 +523,7 @@ enum RA2HTSpawnSynthesizer {
 
         func yn(_ v: Int32) -> String { v != 0 ? "Yes" : "No" }
 
-        let humans = players.filter { $0.isai == 0 }
-        let ais = players.filter { $0.isai > 0 }
-        let isSingle = gameStart.isSinglePlayer || humans.count <= 1
+        let isSingle = gameStart.isSinglePlayer || normHumans.count <= 1
         let sanitizedLocalName = sanitizeIniPlayerName(localPlayer.nick, fallback: "Player\(localIdx + 1)")
 
         var lines: [String] = [
@@ -462,11 +531,11 @@ enum RA2HTSpawnSynthesizer {
             "Name=\(sanitizedLocalName)",
             "Scenario=mp.dat",
             "Side=\(localPlayer.side)",
-            "IsSpectator=\(localPlayer.side == 10 ? "True" : "False")",
-            "Color=\(localPlayer.color)",
+            "IsSpectator=\(localHouse.isSpectator ? "True" : "False")",
+            "Color=\(localHouse.resolvedColor)",
             "CustomLoadScreen=",
-            "AIPlayers=\(ais.count)",
-            "PlayerCount=\(humans.count)",
+            "AIPlayers=\(normAIs.count)",
+            "PlayerCount=\(normHumans.count)",
             "Seed=\(gameStart.seed)",
             "Ra2Mode=\(gameStart.mapMode == 1 ? "Yes" : "No")",
             "GameMode=1",
@@ -509,18 +578,16 @@ enum RA2HTSpawnSynthesizer {
         }
 
         var otherIndex = 1
-        for (idx, peer) in players.enumerated() {
-            if idx == localIdx || peer.isai != 0 {
-                continue
-            }
+        for peerHouse in normHumans where peerHouse.originalIndex != localIdx {
+            let peer = peerHouse.player
             let peerName = sanitizeIniPlayerName(peer.nick, fallback: "Peer\(otherIndex)")
             let peerPort = peer.port > 0 ? peer.port : Int32(28581 + otherIndex)
             lines += [
                 "[Other\(otherIndex)]",
                 "Name=\(peerName)",
                 "Side=\(peer.side)",
-                "IsSpectator=\(peer.side == 10 ? "True" : "False")",
-                "Color=\(peer.color)",
+                "IsSpectator=\(peerHouse.isSpectator ? "True" : "False")",
+                "Color=\(peerHouse.resolvedColor)",
                 "Ip=0.0.0.0",
                 "Port=\(peerPort)",
                 ""
@@ -528,27 +595,29 @@ enum RA2HTSpawnSynthesizer {
             otherIndex += 1
         }
 
+        // Global perspective-independent engine House order (gamemd-spawn.exe Assign_Houses 0x00687f10):
+        // Houses[0..<nHumans] = all humans sorted strictly ascending by resolved Color (0..7)
+        // Houses[nHumans..<nHumans+nAIs] = all AIs in [HouseCountries] Multi<nHumans+1>.. order
+        let orderedHumans = normHumans.sorted { $0.resolvedColor < $1.resolvedColor }
+        let orderedHouses = orderedHumans + normAIs
+
         var spawnLocs: [String] = []
+        for (hidx, house) in orderedHouses.enumerated() {
+            if let loc = house.explicitLocation {
+                spawnLocs.append("Multi\(hidx + 1)=\(loc)")
+            }
+        }
+
         var handicaps: [String] = []
         var countries: [String] = []
         var colors: [String] = []
-        var teamByMulti: [(multiIdx: Int, team: Int32)] = []
-
-        for (slotOrder, p) in players.enumerated() {
-            let multiIdx = slotOrder + 1
-            if p.location >= 0 {
-                spawnLocs.append("Multi\(multiIdx)=\(p.location)")
-            }
-            if p.isai > 0 {
-                // HTPlatform AI wire code: 1=Hard(0), 2=Normal(1), 3=Easy(2)
-                let handicap = max(0, min(2, Int(p.isai) - 1))
-                handicaps.append("Multi\(multiIdx)=\(handicap)")
-                countries.append("Multi\(multiIdx)=\(p.side)")
-                colors.append("Multi\(multiIdx)=\(p.color)")
-            }
-            if p.team > 0 {
-                teamByMulti.append((multiIdx, p.team))
-            }
+        for (aiOffset, aiHouse) in normAIs.enumerated() {
+            let multiIdx = orderedHumans.count + 1 + aiOffset
+            // HTPlatform AI wire code: 1=Hard(0), 2=Normal(1), 3=Easy(2)
+            let handicap = max(0, min(2, Int(aiHouse.player.isai) - 1))
+            handicaps.append("Multi\(multiIdx)=\(handicap)")
+            countries.append("Multi\(multiIdx)=\(aiHouse.player.side)")
+            colors.append("Multi\(multiIdx)=\(aiHouse.resolvedColor)")
         }
 
         if !spawnLocs.isEmpty {
@@ -564,12 +633,12 @@ enum RA2HTSpawnSynthesizer {
             lines += ["[HouseColors]"] + colors + [""]
         }
 
-        for item in teamByMulti {
-            let allies = teamByMulti
-                .filter { $0.multiIdx != item.multiIdx && $0.team == item.team }
-                .map { $0.multiIdx - 1 }
+        for (hidx, house) in orderedHouses.enumerated() where !house.isSpectator && house.team > 0 {
+            let allies = orderedHouses.enumerated().compactMap { (oidx, other) -> Int? in
+                (oidx != hidx && !other.isSpectator && other.team == house.team) ? oidx : nil
+            }
             if !allies.isEmpty {
-                lines.append("[Multi\(item.multiIdx)_Alliances]")
+                lines.append("[Multi\(hidx + 1)_Alliances]")
                 for (k, zeroBasedHouse) in allies.prefix(allyKeys.count).enumerated() {
                     lines.append("\(allyKeys[k])=\(zeroBasedHouse)")
                 }

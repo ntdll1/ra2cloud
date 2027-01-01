@@ -443,6 +443,34 @@ jobs:
           path: ${{ runner.temp }}/xcf-cache
           key: ${{ steps.xcfkey.outputs.key }}
 
+      - name: Stamp auto-incrementing bundle version
+        id: appver
+        run: |
+          set -euo pipefail
+          RUN_NUM="${{ github.run_number }}"
+          RUN_ATTEMPT="${{ github.run_attempt }}"
+          SHORT_VER="0.3.${RUN_NUM}"
+          if [ "${RUN_ATTEMPT}" -gt 1 ]; then
+            BUILD_VER="${RUN_NUM}.${RUN_ATTEMPT}"
+          else
+            BUILD_VER="${RUN_NUM}"
+          fi
+          DISPLAY_VER="v${SHORT_VER} (${BUILD_VER})"
+          PLIST="targets/ipad/app/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${SHORT_VER}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_VER}" "$PLIST"
+          {
+            echo "APP_SHORT_VERSION=${SHORT_VER}"
+            echo "APP_BUILD_VERSION=${BUILD_VER}"
+            echo "APP_DISPLAY_VERSION=${DISPLAY_VER}"
+          } >> "$GITHUB_ENV"
+          {
+            echo "short_version=${SHORT_VER}"
+            echo "build_version=${BUILD_VER}"
+            echo "display_version=${DISPLAY_VER}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Stamped ${PLIST}: CFBundleShortVersionString=${SHORT_VER}, CFBundleVersion=${BUILD_VER} (${DISPLAY_VER})"
+
       - name: Generate Xcode project
         working-directory: targets/ipad/app
         run: |
@@ -497,15 +525,43 @@ jobs:
             --entitlements targets/ipad/app/RA2iPad.entitlements \
             "$PKG_DIR/Payload/RA2iPad.app"
           codesign -d --entitlements :- "$PKG_DIR/Payload/RA2iPad.app"
+
+          PACKED_SHORT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PKG_DIR/Payload/RA2iPad.app/Info.plist")"
+          PACKED_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PKG_DIR/Payload/RA2iPad.app/Info.plist")"
+          if [ "$PACKED_SHORT" != "$APP_SHORT_VERSION" ] || [ "$PACKED_BUILD" != "$APP_BUILD_VERSION" ]; then
+            echo "::error::Packaged Info.plist version ${PACKED_SHORT} (${PACKED_BUILD}) != expected ${APP_SHORT_VERSION} (${APP_BUILD_VERSION})"
+            exit 1
+          fi
+          echo "Verified packaged app bundle version: v${PACKED_SHORT} (${PACKED_BUILD})"
+
           (cd "$PKG_DIR" && zip -qry "$ART_DIR/RA2iPad-unsigned.ipa" Payload)
           cp targets/ipad/app/RA2iPad.entitlements "$ART_DIR/RA2iPad.entitlements"
+          {
+            echo "version=${APP_DISPLAY_VERSION}"
+            echo "CFBundleShortVersionString=${PACKED_SHORT}"
+            echo "CFBundleVersion=${PACKED_BUILD}"
+            echo "mode=${BUILD_MODE}"
+            echo "commit=${GITHUB_SHA}"
+          } > "$ART_DIR/VERSION.txt"
           if [ "${{ env.BUILD_MODE }}" = "full" ]; then
             # manifest.json only (sizes + SHA-256); baked binaries are game-derived and never uploaded
             cp "$RUNNER_TEMP/baked/manifest.json" "$ART_DIR/baked-manifest.json"
             (cd "$RUNNER_TEMP/baked" && shasum -a 256 gamemd_baked.bin htesport_baked.bin manifest.json) > "$ART_DIR/baked.sha256"
           fi
           (cd "$ART_DIR" && shasum -a 256 RA2iPad-unsigned.ipa > RA2iPad-unsigned.ipa.sha256)
+          IPA_SHA256="$(awk '{print $1}' "$ART_DIR/RA2iPad-unsigned.ipa.sha256")"
+          {
+            echo "## RA2iPad Build Summary"
+            echo ""
+            echo "- **Version**: \`v${PACKED_SHORT} (${PACKED_BUILD})\`"
+            echo "- **CFBundleShortVersionString**: \`${PACKED_SHORT}\`"
+            echo "- **CFBundleVersion**: \`${PACKED_BUILD}\`"
+            echo "- **Build Mode**: \`${BUILD_MODE}\`"
+            echo "- **Commit**: \`${GITHUB_SHA}\`"
+            echo "- **IPA SHA-256**: \`${IPA_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
           ls -lh "$ART_DIR"
+          cat "$ART_DIR/VERSION.txt"
           cat "$ART_DIR/RA2iPad-unsigned.ipa.sha256"
 
       - name: Upload unsigned IPA artifact

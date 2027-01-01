@@ -1065,3 +1065,33 @@ enum RA2LobbyPreferences {
         }
     }
 }
+
+/// Resolves and formats the bundle release & build version (`v<shortVersion> (<build>)`)
+/// for lightweight display in the Lobby Hall chrome and correlation against `ra2_host.log`.
+enum RA2AppVersionInfo {
+    static let fallbackShortVersion = "0.3.0"
+    static let fallbackBuildVersion = "1"
+
+    static func resolve(from infoDictionary: [String: Any]?) -> (shortVersion: String, buildVersion: String) {
+        let rawShort = (infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawBuild = (infoDictionary?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let shortVer = rawShort.isEmpty ? fallbackShortVersion : rawShort
+        let buildVer = rawBuild.isEmpty ? fallbackBuildVersion : rawBuild
+        return (shortVer, buildVer)
+    }
+
+    static func formattedDisplayVersion(
+        from infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> String {
+        let resolved = resolve(from: infoDictionary)
+        return "v\(resolved.shortVersion) (\(resolved.buildVersion))"
+    }
+
+    static func formattedTableFooterText(
+        from infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> String {
+        "RA2 iPad \(formattedDisplayVersion(from: infoDictionary))"
+    }
+}

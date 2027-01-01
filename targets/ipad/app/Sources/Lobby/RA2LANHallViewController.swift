@@ -41,6 +41,9 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     private var localIPSummary: String = ""
     private var isSubmittingRoomAction = false
     private weak var activeNicknameField: UITextField?
+    private let hallTitlePrimaryLabel = UILabel()
+    private let hallTitleVersionLabel = UILabel()
+    private let hallVersionFooterLabel = UILabel()
 
     private lazy var htSearchController: UISearchController = {
         let sc = UISearchController(searchResultsController: nil)
@@ -106,8 +109,56 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         rc.addTarget(self, action: #selector(pullToRefreshTriggered), for: .valueChanged)
         refreshControl = rc
 
+        configureNativeVersionChrome()
         refreshLocalIPSummary()
         applyModeChromeAndBindings()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if let footer = tableView.tableFooterView {
+            let targetWidth = tableView.bounds.width
+            if abs(footer.frame.width - targetWidth) > 0.5 {
+                var f = footer.frame
+                f.size.width = targetWidth
+                footer.frame = f
+                tableView.tableFooterView = footer
+            }
+        }
+    }
+
+    private func configureNativeVersionChrome() {
+        let versionBadge = RA2AppVersionInfo.formattedDisplayVersion()
+
+        hallTitlePrimaryLabel.font = .preferredFont(forTextStyle: .headline)
+        hallTitlePrimaryLabel.textColor = .label
+        hallTitlePrimaryLabel.textAlignment = .center
+
+        hallTitleVersionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        hallTitleVersionLabel.textColor = .secondaryLabel
+        hallTitleVersionLabel.textAlignment = .center
+        hallTitleVersionLabel.text = versionBadge
+
+        let titleStack = UIStackView(arrangedSubviews: [hallTitlePrimaryLabel, hallTitleVersionLabel])
+        titleStack.axis = .vertical
+        titleStack.alignment = .center
+        titleStack.spacing = 1
+        navigationItem.titleView = titleStack
+
+        let footerContainer = UIView(frame: CGRect(x: 0, y: 0, width: tableView.bounds.width, height: 34))
+        footerContainer.backgroundColor = .clear
+        hallVersionFooterLabel.translatesAutoresizingMaskIntoConstraints = false
+        hallVersionFooterLabel.font = .preferredFont(forTextStyle: .footnote)
+        hallVersionFooterLabel.textColor = .secondaryLabel
+        hallVersionFooterLabel.textAlignment = .center
+        hallVersionFooterLabel.text = RA2AppVersionInfo.formattedTableFooterText()
+        footerContainer.addSubview(hallVersionFooterLabel)
+        NSLayoutConstraint.activate([
+            hallVersionFooterLabel.leadingAnchor.constraint(equalTo: footerContainer.leadingAnchor, constant: 16),
+            hallVersionFooterLabel.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: -16),
+            hallVersionFooterLabel.centerYAnchor.constraint(equalTo: footerContainer.centerYAnchor)
+        ])
+        tableView.tableFooterView = footerContainer
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -164,6 +215,10 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             htScrollFreeze = nil
             bindBridgeAdapterCallbacks()
         }
+        hallTitlePrimaryLabel.text = title
+        hallTitleVersionLabel.text = RA2AppVersionInfo.formattedDisplayVersion()
+        hallVersionFooterLabel.text = RA2AppVersionInfo.formattedTableFooterText()
+        navigationItem.titleView?.sizeToFit()
         configureNavigationItems()
     }
 
@@ -2044,6 +2099,7 @@ extension RA2LANHallViewController {
         }
 
         var payload: [String: Any] = [
+            "app_version": RA2AppVersionInfo.formattedDisplayVersion(),
             "active_protocol": registry.activeAdapterId,
             "available_protocols": registry.descriptors.map { $0.id },
             "protocol_descriptors": registry.descriptors.map {

@@ -646,6 +646,102 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         aresBlocked && gongHuiBlocked,
         "RA2HTSpawnSynthesizer blocks Ares!=0 and GongHui MapMode==2 rooms with English invalidConfiguration error"
     )
+
+    // 2.6b Global Color-sorted Multi1..MultiN order (reverse human Color, interleaved AI, random location=-1, spectator side=10, duplicate Color & location checks)
+    let gsReverse = RA2HTWireGameStart(
+        map: "0123456789abcdef0123456789abcdef01234567",
+        seed: 555_666,
+        gameMode: 0,
+        mapMode: 0,
+        tunnel: "39.107.112.123",
+        params: RA2HTProtocolDefaults.defaultParams29,
+        players: [
+            RA2HTWireGameStartPlayer(nick: "HostHi", side: 1, color: 6, location: 4, team: 1, isai: 0, port: 28581, uid: 10001),
+            RA2HTWireGameStartPlayer(nick: "NormalAI", side: 7, color: 3, location: 7, team: 2, isai: 2, port: 0, uid: 0),
+            RA2HTWireGameStartPlayer(nick: "GuestLow", side: 5, color: 1, location: -1, team: 1, isai: 0, port: 28582, uid: 10002),
+            RA2HTWireGameStartPlayer(nick: "ObsZero", side: 10, color: 0, location: 4, team: 1, isai: 0, port: 28583, uid: 10003)
+        ],
+        playerCount: 3,
+        aiPlayers: 1,
+        tunnelPort: 50000,
+        ares: 0,
+        isSinglePlayer: false,
+        gameID: 9002,
+        oldstyle: 0
+    )
+    let iniRevHost = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsReverse, localUid: 10001)
+    let iniRevGuest = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsReverse, localUid: 10002)
+    let iniRevObs = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsReverse, localUid: 10003)
+    func htSharedTail(_ ini: String) -> String {
+        guard let r = ini.range(of: "[SpawnLocations]\r\n") else { return "" }
+        return String(ini[r.lowerBound...])
+    }
+    // Global Houses[] order:
+    //   Multi1 = ObsZero  (Color=0, Spectator side=10 -> omitted from SpawnLocations & Alliances)
+    //   Multi2 = GuestLow (Color=1, location=-1       -> omitted from SpawnLocations, team=1 -> ally 2)
+    //   Multi3 = HostHi   (Color=6, location=4        -> Multi3=4, team=1 -> ally 1)
+    //   Multi4 = NormalAI (isai=2 -> handicap=1,      -> Multi4=7, HouseHandicaps Multi4=1)
+    check(
+        !htSharedTail(iniRevHost).isEmpty
+            && htSharedTail(iniRevHost) == htSharedTail(iniRevGuest)
+            && htSharedTail(iniRevHost) == htSharedTail(iniRevObs)
+            && iniRevHost.contains("[SpawnLocations]\r\nMulti3=4\r\nMulti4=7\r\n\r\n[HouseHandicaps]\r\nMulti4=1\r\n")
+            && iniRevHost.contains("[HouseCountries]\r\nMulti4=7\r\n")
+            && iniRevHost.contains("[HouseColors]\r\nMulti4=3\r\n")
+            && iniRevHost.contains("[Multi2_Alliances]\r\nHouseAllyOne=2\r\n")
+            && iniRevHost.contains("[Multi3_Alliances]\r\nHouseAllyOne=1\r\n")
+            && !iniRevHost.contains("[Multi1_Alliances]")
+            && !iniRevHost.contains("Multi1=")
+            && !iniRevHost.contains("Multi2=")
+            && !iniRevHost.contains("=-1"),
+        "RA2HTSpawnSynthesizer orders Multi1..Multi4 by ascending human Color + AI order, omits random/spectator SpawnLocations, and matches across all peers"
+    )
+
+    // All-random (-1) spawn locations omit [SpawnLocations] entirely; duplicate human colors deduplicate deterministically.
+    let gsAllRandomDupColor = RA2HTWireGameStart(
+        map: "0123456789abcdef0123456789abcdef01234567",
+        seed: 123_987,
+        gameMode: 0,
+        mapMode: 0,
+        tunnel: "39.107.112.123",
+        params: RA2HTProtocolDefaults.defaultParams29,
+        players: [
+            RA2HTWireGameStartPlayer(nick: "PeerA", side: 1, color: 2, location: -1, team: 0, isai: 0, port: 28581, uid: 20001),
+            RA2HTWireGameStartPlayer(nick: "PeerB", side: 3, color: 2, location: -1, team: 0, isai: 0, port: 28582, uid: 20002)
+        ],
+        playerCount: 2,
+        aiPlayers: 0,
+        tunnelPort: 50000,
+        ares: 0,
+        isSinglePlayer: false,
+        gameID: 9003,
+        oldstyle: 0
+    )
+    let iniPeerA = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsAllRandomDupColor, localUid: 20001)
+    let iniPeerB = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsAllRandomDupColor, localUid: 20002)
+    check(
+        !iniPeerA.contains("[SpawnLocations]")
+            && !iniPeerB.contains("[SpawnLocations]")
+            && iniPeerA.contains("Color=2\r\n")
+            && iniPeerA.contains("[Other1]\r\nName=PeerB\r\nSide=3\r\nIsSpectator=False\r\nColor=0\r\n")
+            && iniPeerB.contains("Color=0\r\n")
+            && iniPeerB.contains("[Other1]\r\nName=PeerA\r\nSide=1\r\nIsSpectator=False\r\nColor=2\r\n"),
+        "RA2HTSpawnSynthesizer omits [SpawnLocations] when all locations are random (-1) and deduplicates colliding human Colors"
+    )
+
+    var dupHTLocBlocked = false
+    var gsDupLoc = gs
+    gsDupLoc.players[0].location = 3
+    gsDupLoc.players[1].location = 3
+    do {
+        _ = try RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsDupLoc, localUid: 10001)
+    } catch RA2LobbyError.invalidConfiguration(let msg) {
+        dupHTLocBlocked = msg.contains("Duplicate starting position 4")
+    } catch {}
+    check(
+        dupHTLocBlocked,
+        "RA2HTSpawnSynthesizer rejects duplicate explicit starting locations across active participants"
+    )
 }
 
 // MARK: - 3. Section 5.4 Room Directory Anti-Jitter Store Unit Tests

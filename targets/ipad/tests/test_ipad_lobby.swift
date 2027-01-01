@@ -437,7 +437,16 @@ private func testSpawnIniBuilderParity() {
         )
 
         let hostIni = built.entries[0].spawnIni
+        let guestIni = built.entries[1].spawnIni
         let winIni = built.entries[2].spawnIni
+
+        func sharedHouseSectionsSlice(_ ini: String) -> String {
+            guard let startRange = ini.range(of: "[HouseHandicaps]\r\n") else { return "" }
+            if let tunnelRange = ini.range(of: "\r\n\r\n[Tunnel]\r\n") {
+                return String(ini[startRange.lowerBound..<tunnelRange.lowerBound])
+            }
+            return String(ini[startRange.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
 
         check(
             hostIni.contains("\r\n") && !hostIni.replacingOccurrences(of: "\r\n", with: "").contains("\n"),
@@ -470,8 +479,10 @@ private func testSpawnIniBuilderParity() {
             hostIni.contains("[Multi2_Alliances]\r\nHouseAllyOne=2\r\n") &&
             hostIni.contains("[Multi3_Alliances]\r\nHouseAllyOne=1\r\n") &&
             hostIni.contains("[Multi4_Alliances]\r\nHouseAllyOne=0\r\n") &&
-            hostIni.contains("[SpawnLocations]\r\nMulti1=0\r\nMulti2=\r\nMulti3=5\r\nMulti4=7\r\n"),
-            "AI Multi4, 0-based [MultiX_Alliances], and 0-based [SpawnLocations] match lan_lobby.py"
+            hostIni.contains("[SpawnLocations]\r\nMulti1=0\r\nMulti3=5\r\nMulti4=7\r\n") &&
+            !hostIni.contains("Multi2=\r\n") &&
+            !hostIni.contains("=-1\r\n"),
+            "AI Multi4, 0-based [MultiX_Alliances], and [SpawnLocations] omit random Multi2 without empty or -1 values"
         )
 
         check(
@@ -481,13 +492,17 @@ private func testSpawnIniBuilderParity() {
             "iPad Host spawn.ini uses dotted [Tunnel] Ip and 0.0.0.0 peer IPs"
         )
 
+        let hostSharedSlice = sharedHouseSectionsSlice(hostIni)
         check(
+            !hostSharedSlice.isEmpty &&
+            hostSharedSlice == sharedHouseSectionsSlice(guestIni) &&
+            hostSharedSlice == sharedHouseSectionsSlice(winIni) &&
             winIni.contains("Name=WinPlayer\r\n") &&
             winIni.contains("Port=28583\r\n") &&
-            winIni.contains("[Multi1_Alliances]\r\nHouseAllyOne=2\r\n") &&
-            winIni.contains("[SpawnLocations]\r\nMulti1=5\r\nMulti2=0\r\nMulti3=\r\nMulti4=7\r\n") &&
+            winIni.contains("[Multi1_Alliances]\r\nHouseAllyOne=3\r\n") &&
+            winIni.contains("[SpawnLocations]\r\nMulti1=0\r\nMulti3=5\r\nMulti4=7\r\n") &&
             winIni.contains("[Tunnel]\r\nIp=3232235966\r\nPort=50000\r\n"),
-            "Windows platform=win spawn.ini rotates ordered_houses and writes uint32 [Tunnel] Ip=3232235966"
+            "Host, Guest, and Windows platform=win share identical global Multi1..Multi4 sections while Windows keeps uint32 [Tunnel] Ip"
         )
 
         let directBuilt = try RA2SpawnIniBuilder.buildRoomSpawnInis(.init(
@@ -506,6 +521,145 @@ private func testSpawnIniBuilderParity() {
             directHostIni.contains("Ip=192.168.1.12\r\nPort=28583\r\n"),
             "direct mode omits [Tunnel] and writes peer LAN IPs into [Other1]/[Other2]"
         )
+
+        // Non-ascending human Color order + interleaved AI slot + mixed explicit/random spawn positions:
+        // Slot 1 Host (Color=5, pos="3", team=1), Slot 2 AI (Color=3, pos="", team=2),
+        // Slot 3 Guest (Color=1, pos="", team=1), Slot 4 WinGuest (Color=0, pos="6", team=2).
+        // Engine Houses[] order must be:
+        //   Multi1 = WinGuest (Color=0 -> Multi1=6, team=2 -> ally 3)
+        //   Multi2 = Guest    (Color=1 -> omitted,  team=1 -> ally 2)
+        //   Multi3 = Host     (Color=5 -> Multi3=3, team=1 -> ally 1)
+        //   Multi4 = AI       (Color=3 -> omitted,  team=2 -> ally 0, HouseHandicaps Multi4=1)
+        var reverseColorSlots = (1...8).map { RA2RoomSlot.emptySlot(number: $0) }
+        reverseColorSlots[0] = RA2RoomSlot(
+            slot: 1, kind: .human, clientId: "host-hi-color", playerId: "P1", name: "HostHi",
+            platform: "ipad", isHost: true, ready: true, autoReady: false, online: true,
+            difficulty: nil, side: 1, color: 5, pos: "3", team: 1, lanIP: "192.168.1.10", tunnelIPFormat: "dotted"
+        )
+        var interleavedAI = RA2RoomSlot.aiSlot(number: 2, difficulty: 1, side: 9, color: 3)
+        interleavedAI.pos = ""
+        interleavedAI.team = 2
+        reverseColorSlots[1] = interleavedAI
+        reverseColorSlots[2] = RA2RoomSlot(
+            slot: 3, kind: .human, clientId: "guest-mid-color", playerId: "P2", name: "GuestMid",
+            platform: "ipad", isHost: false, ready: true, autoReady: false, online: true,
+            difficulty: nil, side: 5, color: 1, pos: "", team: 1, lanIP: "192.168.1.11", tunnelIPFormat: "dotted"
+        )
+        reverseColorSlots[3] = RA2RoomSlot(
+            slot: 4, kind: .human, clientId: "win-low-color", playerId: "P3", name: "WinLow",
+            platform: "win", isHost: false, ready: true, autoReady: true, online: true,
+            difficulty: nil, side: 8, color: 0, pos: "6", team: 2, lanIP: "192.168.1.12", tunnelIPFormat: "uint32"
+        )
+        let reverseBuilt = try RA2SpawnIniBuilder.buildRoomSpawnInis(.init(
+            slots: reverseColorSlots,
+            settings: settings,
+            networkMode: .tunnel,
+            tunnelIP: "192.168.1.190",
+            tunnelPort: 50000,
+            seed: 654321,
+            gameId: 12345678
+        ))
+        let revHostIni = reverseBuilt.entries[0].spawnIni
+        let revGuestIni = reverseBuilt.entries[1].spawnIni
+        let revWinIni = reverseBuilt.entries[2].spawnIni
+        let revShared = sharedHouseSectionsSlice(revHostIni)
+        check(
+            !revShared.isEmpty &&
+            revShared == sharedHouseSectionsSlice(revGuestIni) &&
+            revShared == sharedHouseSectionsSlice(revWinIni) &&
+            revHostIni.contains("[HouseHandicaps]\r\nMulti4=1\r\n") &&
+            revHostIni.contains("[HouseCountries]\r\nMulti4=9\r\n") &&
+            revHostIni.contains("[HouseColors]\r\nMulti4=3\r\n") &&
+            revHostIni.contains("[Multi1_Alliances]\r\nHouseAllyOne=3\r\n") &&
+            revHostIni.contains("[Multi2_Alliances]\r\nHouseAllyOne=2\r\n") &&
+            revHostIni.contains("[Multi3_Alliances]\r\nHouseAllyOne=1\r\n") &&
+            revHostIni.contains("[Multi4_Alliances]\r\nHouseAllyOne=0\r\n") &&
+            revHostIni.contains("[SpawnLocations]\r\nMulti1=6\r\nMulti3=3\r\n\r\n[Tunnel]") &&
+            !revHostIni.contains("Multi2=") &&
+            !revHostIni.contains("Multi4=\r\n"),
+            "non-ascending human Color order and interleaved AI map to global Color-sorted Multi1..Multi3 + Multi4 across all peers"
+        )
+
+        // All-random starting positions omit [SpawnLocations] entirely.
+        var allRandomSlots = (1...8).map { RA2RoomSlot.emptySlot(number: $0) }
+        allRandomSlots[0] = RA2RoomSlot(
+            slot: 1, kind: .human, clientId: "h1", playerId: "P1", name: "HostRnd",
+            platform: "ipad", isHost: true, ready: true, autoReady: false, online: true,
+            difficulty: nil, side: 1, color: 2, pos: "", team: 0, lanIP: "192.168.1.10", tunnelIPFormat: "dotted"
+        )
+        allRandomSlots[1] = RA2RoomSlot(
+            slot: 2, kind: .human, clientId: "g2", playerId: "P2", name: "GuestRnd",
+            platform: "ipad", isHost: false, ready: true, autoReady: false, online: true,
+            difficulty: nil, side: 2, color: 0, pos: "", team: 0, lanIP: "192.168.1.11", tunnelIPFormat: "dotted"
+        )
+        let allRandomBuilt = try RA2SpawnIniBuilder.buildRoomSpawnInis(.init(
+            slots: allRandomSlots,
+            settings: settings,
+            networkMode: .tunnel,
+            tunnelIP: "192.168.1.190",
+            tunnelPort: 50000,
+            seed: 111222,
+            gameId: 33344455
+        ))
+        check(
+            !allRandomBuilt.entries[0].spawnIni.contains("[SpawnLocations]") &&
+            !allRandomBuilt.entries[1].spawnIni.contains("[SpawnLocations]"),
+            "all-random starting positions omit [SpawnLocations] section altogether"
+        )
+
+        // Duplicate human Color is deterministically deduplicated (avoiding AI colors first) across Settings, Other1, and Multi order.
+        var dupColorSlots = (1...8).map { RA2RoomSlot.emptySlot(number: $0) }
+        dupColorSlots[0] = RA2RoomSlot(
+            slot: 1, kind: .human, clientId: "dup-h1", playerId: "P1", name: "DupHost",
+            platform: "ipad", isHost: true, ready: true, autoReady: false, online: true,
+            difficulty: nil, side: 1, color: 4, pos: "2", team: 0, lanIP: "192.168.1.10", tunnelIPFormat: "dotted"
+        )
+        dupColorSlots[1] = RA2RoomSlot(
+            slot: 2, kind: .human, clientId: "dup-g2", playerId: "P2", name: "DupGuest",
+            platform: "ipad", isHost: false, ready: true, autoReady: false, online: true,
+            difficulty: nil, side: 5, color: 4, pos: "5", team: 0, lanIP: "192.168.1.11", tunnelIPFormat: "dotted"
+        )
+        dupColorSlots[7] = RA2RoomSlot.aiSlot(number: 8, difficulty: 1, side: 7, color: 0)
+        let dupColorBuilt = try RA2SpawnIniBuilder.buildRoomSpawnInis(.init(
+            slots: dupColorSlots,
+            settings: settings,
+            networkMode: .tunnel,
+            tunnelIP: "192.168.1.190",
+            tunnelPort: 50000,
+            seed: 222333,
+            gameId: 44455566
+        ))
+        let dupH1 = dupColorBuilt.entries[0].spawnIni
+        let dupG2 = dupColorBuilt.entries[1].spawnIni
+        check(
+            dupH1.contains("Name=DupHost\r\nScenario=mp.dat\r\nPlayerCount=2\r\nSide=1\r\nIsSpectator=False\r\nColor=4\r\n") &&
+            dupH1.contains("[Other1]\r\nName=DupGuest\r\nSide=5\r\nIsSpectator=False\r\nColor=1\r\n") &&
+            dupG2.contains("Name=DupGuest\r\nScenario=mp.dat\r\nPlayerCount=2\r\nSide=5\r\nIsSpectator=False\r\nColor=1\r\n") &&
+            dupG2.contains("[Other1]\r\nName=DupHost\r\nSide=1\r\nIsSpectator=False\r\nColor=4\r\n") &&
+            dupH1.contains("[SpawnLocations]\r\nMulti1=5\r\nMulti2=2\r\n") &&
+            dupG2.contains("[SpawnLocations]\r\nMulti1=5\r\nMulti2=2\r\n"),
+            "duplicate human Color=4 deduplicates Guest to Color=1 (skipping AI Color=0) and orders Multi1=Guest, Multi2=Host on both peers"
+        )
+
+        // Duplicate explicit starting position is rejected before match launch.
+        var dupPosSlots = allRandomSlots
+        dupPosSlots[0].pos = "1"
+        dupPosSlots[1].pos = "1"
+        var dupPosRejected = false
+        do {
+            _ = try RA2SpawnIniBuilder.buildRoomSpawnInis(.init(
+                slots: dupPosSlots,
+                settings: settings,
+                networkMode: .tunnel,
+                tunnelIP: "192.168.1.190",
+                tunnelPort: 50000,
+                seed: 999111,
+                gameId: 88877766
+            ))
+        } catch RA2LobbyError.invalidConfiguration(let msg) {
+            dupPosRejected = msg.contains("Duplicate starting position 2")
+        }
+        check(dupPosRejected, "duplicate explicit starting position throws RA2LobbyError.invalidConfiguration")
     } catch {
         check(false, "buildRoomSpawnInis threw unexpected error: \(error)")
     }
@@ -2348,8 +2502,49 @@ private func testHTPlatformUIBoundaryAndAntiJitterContracts() {
     )
 }
 
+private func testAppVersionInfoAndPlistBaseline() {
+    let fallbackInfo = RA2AppVersionInfo.resolve(from: nil)
+    let stampedDict: [String: Any] = [
+        "CFBundleShortVersionString": "0.3.152",
+        "CFBundleVersion": "152"
+    ]
+    let rerunDict: [String: Any] = [
+        "CFBundleShortVersionString": "0.3.152",
+        "CFBundleVersion": "152.2"
+    ]
+    let displayStamped = RA2AppVersionInfo.formattedDisplayVersion(from: stampedDict)
+    let footerStamped = RA2AppVersionInfo.formattedTableFooterText(from: stampedDict)
+    let displayRerun = RA2AppVersionInfo.formattedDisplayVersion(from: rerunDict)
+
+    check(
+        fallbackInfo.shortVersion == "0.3.0" &&
+        fallbackInfo.buildVersion == "1" &&
+        RA2AppVersionInfo.formattedDisplayVersion(from: [:]) == "v0.3.0 (1)" &&
+        displayStamped == "v0.3.152 (152)" &&
+        footerStamped == "RA2 iPad v0.3.152 (152)" &&
+        displayRerun == "v0.3.152 (152.2)" &&
+        !containsCJKOrFullwidth(footerStamped),
+        "RA2AppVersionInfo formats native Hall version strings for baseline, CI run_number, and rerun run_attempt"
+    )
+
+    if let ipadDirPath = ProcessInfo.processInfo.environment["RA2_IPAD_DIR_PATH"] {
+        let infoPlistURL = URL(fileURLWithPath: ipadDirPath, isDirectory: true)
+            .appendingPathComponent("app/Info.plist")
+        let plistText = (try? String(contentsOf: infoPlistURL, encoding: .utf8)) ?? ""
+        check(
+            plistText.contains("<key>CFBundleShortVersionString</key>") &&
+            plistText.contains("<string>0.3.") &&
+            !plistText.contains("<string>0.1.0</string>"),
+            "targets/ipad/app/Info.plist bumps CFBundleShortVersionString to 0.3.x series (no legacy 0.1.0)"
+        )
+    } else {
+        check(false, "RA2_IPAD_DIR_PATH available for Info.plist baseline check")
+    }
+}
+
 func runAllIPadLobbyTests() -> Int32 {
     testSourceTreeEnglishOnlyAndNativeGroupedTableRules()
+    testAppVersionInfoAndPlistBaseline()
     testMultiAdapterRegistryAndJoinParser()
     testSpawnIniBuilderParity()
     testUDPTunnelRelayForwardingAndQueue()
