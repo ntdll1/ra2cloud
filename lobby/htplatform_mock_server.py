@@ -11,8 +11,10 @@ zero real credentials or copyrighted assets):
 2. Pure-Python Protobuf v3 wire encoder/decoder covering ``NetBag``
    (``mtype 100..110``), ``NetBagReturn`` (``mtype 301..315``),
    ``google.protobuf.Any``, and ``UpdateData``.
-3. ``GB18030`` / ``GB2312`` <-> ``UTF-8`` transcoding for all ``bytes`` text
-   fields while keeping ``g2c_DynamicData`` strings in ``UTF-8``.
+3. Authoritative ``UTF-8`` wire encoding for all ``NetBag`` / ``NetBagReturn``
+   ``bytes`` text fields and ``MD5(UTF-8(password))`` login hashing (verified in
+   ``HTEsport.Client.exe`` ``0x4d7128`` / ``0x4d7168`` / ``0x52e080``), with
+   strict ``UTF-8``-first -> ``GB18030`` fallback decoding.
 4. Multi-gateway TCP cluster with configurable per-gateway simulated RTT,
    shared session token store, login/QR/first-nickname setup, presence sync
    (``mtype=105``), fast reconnect re-bind (``mtype=106, key=21``), and
@@ -135,34 +137,56 @@ ROOM_EVENT_EXP_LIMIT = 26
 ROOM_EVENT_DISBAND_WARNING = 28
 ROOM_EVENT_MAP_DISABLED = 29
 
-# In-room c2g_ChangeParam keys (mtype = 102)
-ROOM_KEY_SIDE = 31         # 0x1F
-ROOM_KEY_COLOR = 32        # 0x20
-ROOM_KEY_LOCATION = 33     # 0x21
-ROOM_KEY_TEAM = 34         # 0x22
-ROOM_KEY_MAP_MODE = 35     # 0x23
-ROOM_KEY_CHANGE_MAP = 36   # 0x24
-ROOM_KEY_SLOT_ADMIN = 38   # 0x26
-ROOM_KEY_PARAM_RULE = 39   # 0x27
-ROOM_KEY_READY_START = 40  # 0x28
-ROOM_KEY_EXTEND_CODE = 42  # 0x2A
-ROOM_KEY_GAME_MODE = 43    # 0x2B
-ROOM_KEY_STAR_MAP = 44     # 0x2C
-ROOM_KEY_GAME_END = 45     # 0x2D
-ROOM_KEY_CHAT = 46         # 0x2E
-ROOM_KEY_HOST_OP = 47      # 0x2F
-ROOM_KEY_ANNOUNCE = 49     # 0x31
-ROOM_KEY_CLOSE_EMPTY = 50  # 0x32
-ROOM_KEY_TO_PUBLIC = 52    # 0x34
+# r2g_roominfo.datatype (_302RoomInfo @ 0x52a940 -> 0x51d008 / 0x51d0d8 / 0x51d220 / 0x51d2a4)
+ROOM_INFO_DATATYPE_SLOT_MIN = 0
+ROOM_INFO_DATATYPE_SLOT_MAX = 7
+ROOM_INFO_DATATYPE_FULL = 20         # 0x14: Full 8-slot room snapshot
+ROOM_INFO_DATATYPE_PARAMS_ONLY = 21  # 0x15: Incremental 29-int params-only update (players/map empty)
+ROOM_INFO_DATATYPE_MAP_ONLY = 22     # 0x16: Incremental map/gamemode/maptype-only update (players/params empty)
 
-# Slot admin action codes for key = 38 (valint1 = slotIndex, valint2 = actionCode)
-SLOT_ACTION_OPEN = 0
-SLOT_ACTION_ADD_AI_HARD = 1
-SLOT_ACTION_ADD_AI_NORMAL = 2
-SLOT_ACTION_ADD_AI_EASY = 3
-SLOT_ACTION_REMOVE_AI = 4
-SLOT_ACTION_CLOSE = 5
-SLOT_ACTION_KICK = 6
+# r2g_roominfo.playerinfo.occupied & isai & side/color/location sentinels (@ 0x51facc..0x52038c, 0x528fa0..0x529ee4)
+SLOT_OCCUPIED_OPEN = 0
+SLOT_OCCUPIED_ACTIVE = 1
+SLOT_OCCUPIED_CLOSED = 2
+
+SLOT_ISAI_HUMAN_OR_NONE = -1
+SLOT_ISAI_HARD = 0
+SLOT_ISAI_NORMAL = 1
+SLOT_ISAI_EASY = 2
+
+SIDE_SPECTATOR = 10
+SIDE_RANDOM_ALL = 20
+SIDE_RANDOM_ALLIES = 21
+SIDE_RANDOM_SOVIET = 22
+COLOR_RANDOM = 20
+LOCATION_RANDOM = 20
+
+# In-room c2g_ChangeParam keys (mtype = 102, verified @ 0x517aba..0x51f350, 0x54c394..0x54cc8c)
+ROOM_KEY_SIDE = 31           # 0x1F: valint1=slotIndex(0..7), valint2=sideId(0..10, 20..22)
+ROOM_KEY_COLOR = 32          # 0x20: valint1=slotIndex(0..7), valint2=colorId(0..7, 20)
+ROOM_KEY_LOCATION = 33       # 0x21: valint1=slotIndex(0..7), valint2=locationId(0..7, 20)
+ROOM_KEY_TEAM = 34           # 0x22: valint1=slotIndex(0..7), valint2=teamId(0..4)
+ROOM_KEY_GUEST_READY = 35    # 0x23: Guest toggle Ready/Unready (@ 0x51b909: valint1=mySlotIndex, valint2=1)
+ROOM_KEY_CHANGE_MAP = 36     # 0x24: Host change map / mode (@ 0x51bc4c / 0x51f350)
+ROOM_KEY_SLOT_ADMIN = 38     # 0x26: Host NickMenuSelect (@ 0x51a636: valint1=slotIndex, valint2=1..5)
+ROOM_KEY_PARAM_CHECK = 39    # 0x27: Host toggle checkbox rule (@ 0x5195dd: valint1=paramIndex, valint2=0/1)
+ROOM_KEY_PARAM_RULE = 39     # Alias for ROOM_KEY_PARAM_CHECK
+ROOM_KEY_PARAM_COMBO = 40    # 0x28: Host change numeric rule (@ 0x51b7c3: valint1=paramIndex, valint2=value)
+ROOM_KEY_EXTEND_CODE = 42    # 0x2A: Idle disband extend code (@ 0x52b754)
+ROOM_KEY_START_MATCH = 43    # 0x2B: Host Start Match (@ 0x51bb34: valint1=isAres, valint2=0) -> _305GameStart
+ROOM_KEY_SYNC_MAP_INFO = 44  # 0x2C: Host OnMapLoaded sync (@ 0x51f25f: valstr=title, valint1=maxPlayers, valint2=hasINI, valint3=isAres)
+ROOM_KEY_GAME_END = 45       # 0x2D: Match exited / return to room (@ 0x517aba)
+ROOM_KEY_CHAT = 46           # 0x2E: In-room chat (@ 0x518277: valstr=UTF-8 text)
+ROOM_KEY_ANNOUNCE = 49       # 0x31: Host room announcement (@ 0x54c394: valstr=UTF-8 text)
+ROOM_KEY_CLOSE_EMPTY = 50    # 0x32: Host close all empty slots (@ 0x54c818)
+ROOM_KEY_TO_PUBLIC = 52      # 0x34: Host convert private room to public (@ 0x54cc8c)
+
+# Host slot admin action codes for key = 38 (NickMenuSelect @ 0x51a3e0..0x51a636: valint1 = slotIndex, valint2 = 1..5)
+SLOT_ACTION_OPEN = 1           # Open closed slot, remove AI, or kick human -> occupied=0, isai=-1
+SLOT_ACTION_CLOSE = 2          # Close open slot, remove AI, or kick human -> occupied=2, isai=-1
+SLOT_ACTION_ADD_AI_EASY = 3    # Add Easy AI -> occupied=1, uid=0, isai=2
+SLOT_ACTION_ADD_AI_NORMAL = 4  # Add Normal AI -> occupied=1, uid=0, isai=1
+SLOT_ACTION_ADD_AI_HARD = 5    # Add Hard AI -> occupied=1, uid=0, isai=0
 
 # Global lobby / session keys (mtype = 106)
 GLOBAL_KEY_SET_NICK = 1
@@ -222,11 +246,34 @@ GAME_MODE_INI_NAMES = {
 
 
 # ---------------------------------------------------------------------------
-# 1. GB18030 / GB2312 <-> UTF-8 Transcoding & HP-Socket Framing
+# 1. UTF-8 Wire Text Codec (with GB18030 Fallback) & HP-Socket Framing
 # ---------------------------------------------------------------------------
 
+def encode_wire_text(text: str | bytes | None) -> bytes:
+    """Encode a Python str into authoritative UTF-8 NetBag wire bytes (@ 0x4d7128)."""
+    if text is None:
+        return b""
+    if isinstance(text, bytes):
+        return text
+    return text.encode("utf-8")
+
+
+def decode_wire_text(raw: bytes | str | None) -> str:
+    """Decode wire bytes strictly trying valid UTF-8 first (@ 0x4d7168), then GB18030 fallback."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030", errors="replace")
+
+
 def encode_gb(text: str | bytes | None) -> bytes:
-    """Encode a Python str into GB18030 (superset of GB2312/CP936) wire bytes."""
+    """Encode a Python str into legacy GB18030/GBK bytes (local INI / fallback test helper)."""
     if text is None:
         return b""
     if isinstance(text, bytes):
@@ -235,22 +282,13 @@ def encode_gb(text: str | bytes | None) -> bytes:
 
 
 def decode_gb(raw: bytes | str | None) -> str:
-    """Decode wire bytes using GB18030 primary encoding with UTF-8 fallback."""
-    if raw is None:
-        return ""
-    if isinstance(raw, str):
-        return raw
-    if not raw:
-        return ""
-    try:
-        return raw.decode("gb18030")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8", errors="replace")
+    """Backward-compatible alias for decode_wire_text (strict UTF-8 first, GB18030 fallback)."""
+    return decode_wire_text(raw)
 
 
 def md5_password_hex(password: str | bytes) -> str:
-    """Hash GB18030 password bytes into a 32-char lowercase MD5 hex string (@ 0x52e080)."""
-    return hashlib.md5(encode_gb(password)).hexdigest().lower()
+    """Hash UTF-8 password bytes into a 32-char lowercase MD5 hex string (@ 0x52e080)."""
+    return hashlib.md5(encode_wire_text(password)).hexdigest().lower()
 
 
 def is_zlib_wrapped(raw: bytes) -> bool:
@@ -504,8 +542,12 @@ def _get_utf8(fields: dict, fn: int) -> str:
     return _get_bytes(fields, fn).decode("utf-8", errors="replace")
 
 
+def _get_wire_str(fields: dict, fn: int) -> str:
+    return decode_wire_text(_get_bytes(fields, fn))
+
+
 def _get_gb_str(fields: dict, fn: int) -> str:
-    return decode_gb(_get_bytes(fields, fn))
+    return _get_wire_str(fields, fn)
 
 
 def _get_repeated_int32(fields: dict, fn: int) -> list[int]:
@@ -554,7 +596,7 @@ def encode_netbag(
     clientver: str = DEFAULT_CLIENT_VER,
 ) -> bytes:
     ts = int(time.time()) if timestamp is None else int(timestamp)
-    tok_bytes = encode_gb(token) if isinstance(token, str) else token
+    tok_bytes = encode_wire_text(token) if isinstance(token, str) else token
     parts = [
         pb_field_varint(1, mtype),
         pb_field_varint(2, uid),
@@ -564,7 +606,7 @@ def encode_netbag(
     if any_type:
         parts.append(pb_field_bytes(5, pack_any(any_type, any_payload), emit_default=True))
     parts.append(pb_field_varint(6, crc))
-    parts.append(pb_field_bytes(7, encode_gb(clientver)))
+    parts.append(pb_field_bytes(7, encode_wire_text(clientver)))
     return b"".join(parts)
 
 
@@ -575,12 +617,12 @@ def decode_netbag(raw: bytes) -> dict:
         "mtype": _get_int32(f, 1),
         "uid": _get_int32(f, 2),
         "token": _get_bytes(f, 3),
-        "token_str": decode_gb(_get_bytes(f, 3)),
+        "token_str": decode_wire_text(_get_bytes(f, 3)),
         "timestamp": _get_int64(f, 4),
         "any_type": any_name,
         "any_bytes": any_bytes,
         "crc": _get_int32(f, 6),
-        "clientver": _get_gb_str(f, 7),
+        "clientver": _get_wire_str(f, 7),
     }
 
 
@@ -633,15 +675,15 @@ def encode_c2g_login(
         else md5_password_hex(password)
     )
     return b"".join([
-        pb_field_bytes(1, encode_gb(username)),
-        pb_field_bytes(2, encode_gb(wire_pw)),
-        pb_field_bytes(3, encode_gb(verifycode)),
-        pb_field_bytes(4, encode_gb(machinecode)),
-        pb_field_bytes(5, encode_gb(sku)),
+        pb_field_bytes(1, encode_wire_text(username)),
+        pb_field_bytes(2, encode_wire_text(wire_pw)),
+        pb_field_bytes(3, encode_wire_text(verifycode)),
+        pb_field_bytes(4, encode_wire_text(machinecode)),
+        pb_field_bytes(5, encode_wire_text(sku)),
         pb_field_varint(6, system),
-        pb_field_bytes(7, encode_gb(systemver)),
+        pb_field_bytes(7, encode_wire_text(systemver)),
         pb_field_varint(8, systemmaxmemory),
-        pb_field_bytes(9, encode_gb(systemvideo)),
+        pb_field_bytes(9, encode_wire_text(systemvideo)),
     ])
 
 
@@ -680,9 +722,9 @@ def encode_c2g_create_room(
 ) -> bytes:
     p = list(DEFAULT_PARAMS_29 if params is None else params)
     return b"".join([
-        pb_field_bytes(1, encode_gb(roomname)),
-        pb_field_bytes(2, encode_gb(password)),
-        pb_field_bytes(3, encode_gb(map_key)),
+        pb_field_bytes(1, encode_wire_text(roomname)),
+        pb_field_bytes(2, encode_wire_text(password)),
+        pb_field_bytes(3, encode_wire_text(map_key)),
         pb_field_packed_int32(4, p),
         pb_field_varint(5, gamemode),
         pb_field_varint(6, mapmode),
@@ -735,11 +777,11 @@ def encode_c2g_change_param(
         pb_field_varint(1, key),
         pb_field_varint(2, valint1),
         pb_field_varint(3, valint2),
-        pb_field_bytes(4, encode_gb(valstr)),
+        pb_field_bytes(4, encode_wire_text(valstr)),
         pb_field_bool(5, is_public),
         pb_field_varint(6, valint3),
         pb_field_varint(7, valint4),
-        pb_field_bytes(8, encode_gb(valstr2)),
+        pb_field_bytes(8, encode_wire_text(valstr2)),
         pb_field_bool(9, is_started),
     ])
 
@@ -773,7 +815,7 @@ def encode_c2g_join_room(
 ) -> bytes:
     return b"".join([
         pb_field_varint(1, room_id),
-        pb_field_bytes(2, encode_gb(password)),
+        pb_field_bytes(2, encode_wire_text(password)),
         pb_field_bool(3, is_started),
         pb_field_bool(4, is_public),
         pb_field_varint(5, my_ver),
@@ -877,20 +919,20 @@ def encode_g2c_login_return(d: dict) -> bytes:
     dyn = encode_g2c_dynamic_data(d["DynamicData"]) if d.get("DynamicData") else b""
     return b"".join([
         pb_field_varint(1, int(d.get("loginres", 0))),
-        pb_field_bytes(2, encode_gb(d.get("restext", ""))),
-        pb_field_bytes(3, encode_gb(d.get("token", ""))),
+        pb_field_bytes(2, encode_wire_text(d.get("restext", ""))),
+        pb_field_bytes(3, encode_wire_text(d.get("token", ""))),
         pb_field_varint(4, int(d.get("uid", 0))),
         pb_field_varint(5, int(d.get("vipexpire", 0))),
         pb_field_varint(6, int(d.get("svipexpire", 0))),
         pb_field_varint(7, int(d.get("experience", 0))),
-        pb_field_bytes(8, encode_gb(d.get("nick", ""))),
+        pb_field_bytes(8, encode_wire_text(d.get("nick", ""))),
         pb_field_varint(9, int(d.get("olduid", 0))),
         pb_field_varint(10, int(d.get("headimg", 0))),
         pb_field_varint(11, int(d.get("extratitle", 0))),
         pb_field_bytes(12, dyn),
         pb_field_varint(13, int(d.get("muteRemainMatch", 0))),
         pb_field_varint(14, int(d.get("muteRemainTime", 0))),
-        pb_field_bytes(15, encode_gb(d.get("inRoomWarningReason", ""))),
+        pb_field_bytes(15, encode_wire_text(d.get("inRoomWarningReason", ""))),
     ])
 
 
@@ -925,9 +967,9 @@ def encode_g2c_generic_return(
 ) -> bytes:
     return b"".join([
         pb_field_varint(1, returncode),
-        pb_field_bytes(2, encode_gb(returntext)),
+        pb_field_bytes(2, encode_wire_text(returntext)),
         pb_field_varint(3, flag),
-        pb_field_bytes(4, encode_gb(flagtext)),
+        pb_field_bytes(4, encode_wire_text(flagtext)),
     ])
 
 
@@ -945,19 +987,19 @@ def encode_update_data(d: dict) -> bytes:
     files_bytes = []
     for fi in d.get("Files", []):
         fb = b"".join([
-            pb_field_bytes(1, encode_gb(fi.get("Path", ""))),
+            pb_field_bytes(1, encode_wire_text(fi.get("Path", ""))),
             pb_field_varint(2, int(fi.get("CRC", 0)) & 0xFFFFFFFF),
-            pb_field_bytes(3, encode_gb(fi.get("Down", ""))),
+            pb_field_bytes(3, encode_wire_text(fi.get("Down", ""))),
             pb_field_bool(4, bool(fi.get("IfExistThenUpdate", False))),
         ])
         files_bytes.append(pb_field_bytes(5, fb, emit_default=True))
     return b"".join([
         pb_field_varint(1, int(d.get("Version", DEFAULT_PROTOCOL_VERSION_INT))),
-        pb_field_bytes(2, encode_gb(d.get("VerText", "1"))),
-        pb_field_bytes(3, encode_gb(d.get("DownloadURL", ""))),
-        pb_field_bytes(4, encode_gb(d.get("MapURL", ""))),
+        pb_field_bytes(2, encode_wire_text(d.get("VerText", "1"))),
+        pb_field_bytes(3, encode_wire_text(d.get("DownloadURL", ""))),
+        pb_field_bytes(4, encode_wire_text(d.get("MapURL", ""))),
         *files_bytes,
-        pb_field_bytes(6, encode_gb(d.get("MainexeDown", ""))),
+        pb_field_bytes(6, encode_wire_text(d.get("MainexeDown", ""))),
     ])
 
 
@@ -987,8 +1029,8 @@ def encode_r2g_roomlist(rooms: list[dict], roomsvrid: int = 1, dtime: int = 0) -
     for r in rooms:
         ri = b"".join([
             pb_field_varint(1, int(r.get("roomid", 0))),
-            pb_field_bytes(2, encode_gb(r.get("roomname", ""))),
-            pb_field_bytes(3, encode_gb(r.get("mapname", ""))),
+            pb_field_bytes(2, encode_wire_text(r.get("roomname", ""))),
+            pb_field_bytes(3, encode_wire_text(r.get("mapname", ""))),
             pb_field_varint(4, int(r.get("maptype", 0))),
             pb_field_varint(5, int(r.get("gamemode", 0))),
             pb_field_varint(6, int(r.get("roomtype", 0))),
@@ -1033,9 +1075,9 @@ def encode_r2g_roominfo(d: dict) -> bytes:
     for p in d.get("players", []):
         pb = b"".join([
             pb_field_varint(1, int(p.get("uid", 0))),
-            pb_field_bytes(2, encode_gb(p.get("nick", ""))),
+            pb_field_bytes(2, encode_wire_text(p.get("nick", ""))),
             pb_field_varint(3, int(p.get("delay", 0))),
-            pb_field_bytes(4, encode_gb(p.get("card", ""))),
+            pb_field_bytes(4, encode_wire_text(p.get("card", ""))),
             pb_field_varint(5, int(p.get("side", 0))),
             pb_field_varint(6, int(p.get("color", 0))),
             pb_field_varint(7, int(p.get("location", 0))),
@@ -1047,21 +1089,21 @@ def encode_r2g_roominfo(d: dict) -> bytes:
             pb_field_varint(13, int(p.get("extratitle", 0))),
             pb_field_varint(14, int(p.get("extraint", 0))),
             pb_field_varint(15, int(p.get("headbadge", 0))),
-            pb_field_bytes(16, encode_gb(p.get("warning", ""))),
+            pb_field_bytes(16, encode_wire_text(p.get("warning", ""))),
             pb_field_packed_int32(17, [int(x) for x in p.get("recentGameID", [])]),
             pb_field_varint(18, int(p.get("ip", 0))),
             pb_field_varint(19, int(p.get("ouid", 0))),
-            pb_field_bytes(20, encode_gb(p.get("acco", ""))),
+            pb_field_bytes(20, encode_wire_text(p.get("acco", ""))),
         ])
         player_chunks.append(pb_field_bytes(10, pb, emit_default=True))
     return b"".join([
         pb_field_varint(1, int(d.get("roomid", 0))),
-        pb_field_bytes(2, encode_gb(d.get("password", ""))),
-        pb_field_bytes(3, encode_gb(d.get("roomname", ""))),
+        pb_field_bytes(2, encode_wire_text(d.get("password", ""))),
+        pb_field_bytes(3, encode_wire_text(d.get("roomname", ""))),
         pb_field_varint(4, int(d.get("gamemode", 0))),
         pb_field_varint(5, int(d.get("roomtype", 0))),
-        pb_field_bytes(6, encode_gb(d.get("map", ""))),
-        pb_field_bytes(7, encode_gb(d.get("mapname", ""))),
+        pb_field_bytes(6, encode_wire_text(d.get("map", ""))),
+        pb_field_bytes(7, encode_wire_text(d.get("mapname", ""))),
         pb_field_varint(8, int(d.get("maptype", 0))),
         pb_field_packed_int32(9, [int(x) for x in d.get("params", [])]),
         *player_chunks,
@@ -1070,7 +1112,7 @@ def encode_r2g_roominfo(d: dict) -> bytes:
         pb_field_varint(13, int(d.get("mapmaxplayers", 8))),
         pb_field_bool(14, bool(d.get("isPublic", True))),
         pb_field_bool(15, bool(d.get("isStarted", False))),
-        pb_field_bytes(16, encode_gb(d.get("announce", ""))),
+        pb_field_bytes(16, encode_wire_text(d.get("announce", ""))),
         pb_field_varint(17, int(d.get("oldstyle", 0))),
         pb_field_varint(18, int(d.get("fakeroomid", 0))),
     ])
@@ -1125,6 +1167,44 @@ def decode_r2g_roominfo(raw: bytes) -> dict:
     }
 
 
+def apply_r2g_roominfo_delta(cached_room: dict | None, incoming: dict) -> dict:
+    """Reference _302RoomInfo incremental state reducer (@ 0x52a940 -> 0x51d008..0x51d2a4).
+
+    - datatype == 20 (or cached_room is None): full 8-slot snapshot replacement.
+    - datatype in 0..7: single-slot update; incoming['players'][0] replaces cached['players'][datatype].
+    - datatype == 21: params-only update; incoming['params'] replaces cached['params'].
+    - datatype == 22: map/mode-only update; incoming['map'/'mapname'/'maptype'/'gamemode'] updates cached.
+    """
+    dt = int(incoming.get("datatype", ROOM_INFO_DATATYPE_FULL))
+    if cached_room is None or dt == ROOM_INFO_DATATYPE_FULL or bool(incoming.get("isInit", False)):
+        merged = dict(incoming)
+        merged["params"] = list(incoming.get("params", []))
+        merged["players"] = [dict(p) for p in incoming.get("players", [])]
+        return merged
+
+    merged = dict(cached_room)
+    merged["params"] = list(cached_room.get("params", []))
+    merged["players"] = [dict(p) for p in cached_room.get("players", [])]
+    if int(incoming.get("fakeroomid", 0)) != 0:
+        merged["fakeroomid"] = int(incoming["fakeroomid"])
+
+    if ROOM_INFO_DATATYPE_SLOT_MIN <= dt <= ROOM_INFO_DATATYPE_SLOT_MAX:
+        inc_players = incoming.get("players", [])
+        if inc_players and dt < len(merged["players"]):
+            merged["players"][dt] = dict(inc_players[0])
+    elif dt == ROOM_INFO_DATATYPE_PARAMS_ONLY:
+        if incoming.get("params"):
+            merged["params"] = list(incoming["params"])
+    elif dt == ROOM_INFO_DATATYPE_MAP_ONLY:
+        if incoming.get("map"):
+            merged["map"] = incoming["map"]
+        if incoming.get("mapname"):
+            merged["mapname"] = incoming["mapname"]
+        merged["maptype"] = int(incoming.get("maptype", merged.get("maptype", 0)))
+        merged["gamemode"] = int(incoming.get("gamemode", merged.get("gamemode", 0)))
+    return merged
+
+
 def encode_r2g_roomevent(
     eventid: int,
     *,
@@ -1140,15 +1220,15 @@ def encode_r2g_roomevent(
 ) -> bytes:
     return b"".join([
         pb_field_varint(1, eventid),
-        pb_field_bytes(2, encode_gb(eventtext)),
+        pb_field_bytes(2, encode_wire_text(eventtext)),
         pb_field_varint(3, eventint),
-        pb_field_bytes(4, encode_gb(eventtext2)),
-        pb_field_bytes(5, encode_gb(eventint2)),
+        pb_field_bytes(4, encode_wire_text(eventtext2)),
+        pb_field_bytes(5, encode_wire_text(eventint2)),
         pb_field_varint(6, eventint3),
         pb_field_varint(7, eventint4),
         pb_field_varint(8, eventlong1),
         pb_field_varint(9, eventlong2),
-        pb_field_bytes(10, encode_gb(eventtext3)),
+        pb_field_bytes(10, encode_wire_text(eventtext3)),
     ])
 
 
@@ -1172,7 +1252,7 @@ def encode_r2g_gamestart(d: dict) -> bytes:
     p_chunks = []
     for p in d.get("Players", []):
         pb = b"".join([
-            pb_field_bytes(1, encode_gb(p.get("Nick", ""))),
+            pb_field_bytes(1, encode_wire_text(p.get("Nick", ""))),
             pb_field_varint(2, int(p.get("Side", 0))),
             pb_field_varint(3, int(p.get("Color", 0))),
             pb_field_varint(4, int(p.get("Location", 0))),
@@ -1181,15 +1261,15 @@ def encode_r2g_gamestart(d: dict) -> bytes:
             pb_field_varint(7, int(p.get("Port", 0))),
             pb_field_varint(8, int(p.get("UID", 0))),
             pb_field_varint(9, int(p.get("ouid", 0))),
-            pb_field_bytes(10, encode_gb(p.get("acco", ""))),
+            pb_field_bytes(10, encode_wire_text(p.get("acco", ""))),
         ])
         p_chunks.append(pb_field_bytes(7, pb, emit_default=True))
     return b"".join([
-        pb_field_bytes(1, encode_gb(d.get("map", ""))),
+        pb_field_bytes(1, encode_wire_text(d.get("map", ""))),
         pb_field_varint(2, int(d.get("Seed", 0))),
         pb_field_varint(3, int(d.get("GameMode", 0))),
         pb_field_varint(4, int(d.get("MapMode", 0))),
-        pb_field_bytes(5, encode_gb(d.get("Tunnel", ""))),
+        pb_field_bytes(5, encode_wire_text(d.get("Tunnel", ""))),
         pb_field_packed_int32(6, [int(x) for x in d.get("params", [])]),
         *p_chunks,
         pb_field_varint(8, int(d.get("PlayerCount", 0))),
@@ -1244,20 +1324,20 @@ def encode_g2c_friend_lists(friends: list[dict], msg_type: int) -> bytes:
         for ch in fr.get("chats", []):
             cb = b"".join([
                 pb_field_varint(1, int(ch.get("senddate", 0))),
-                pb_field_bytes(2, encode_gb(ch.get("chatdata", ""))),
+                pb_field_bytes(2, encode_wire_text(ch.get("chatdata", ""))),
             ])
             c_chunks.append(pb_field_bytes(7, cb, emit_default=True))
         fb = b"".join([
             pb_field_varint(1, int(fr.get("uid", 0))),
-            pb_field_bytes(2, encode_gb(fr.get("nick", ""))),
-            pb_field_bytes(3, encode_gb(fr.get("remark", ""))),
+            pb_field_bytes(2, encode_wire_text(fr.get("nick", ""))),
+            pb_field_bytes(3, encode_wire_text(fr.get("remark", ""))),
             pb_field_varint(4, int(fr.get("headimg", 0))),
             pb_field_varint(5, int(fr.get("status", PRESENCE_OFFLINE))),
             pb_field_varint(6, int(fr.get("lastlogin", 0))),
             *c_chunks,
             pb_field_varint(8, int(fr.get("roomid", 0))),
             pb_field_varint(9, int(fr.get("ExtraTitle", 0))),
-            pb_field_bytes(10, encode_gb(fr.get("gatesid", ""))),
+            pb_field_bytes(10, encode_wire_text(fr.get("gatesid", ""))),
         ])
         f_chunks.append(pb_field_bytes(1, fb, emit_default=True))
     f_chunks.append(pb_field_varint(2, msg_type))
@@ -1299,7 +1379,7 @@ def encode_g2c_black_lists(black_users: list[dict], msg_type: int = 1) -> bytes:
     for bu in black_users:
         bb = b"".join([
             pb_field_varint(1, int(bu.get("uid", 0))),
-            pb_field_bytes(2, encode_gb(bu.get("nick", ""))),
+            pb_field_bytes(2, encode_wire_text(bu.get("nick", ""))),
         ])
         chunks.append(pb_field_bytes(1, bb, emit_default=True))
     chunks.append(pb_field_varint(2, msg_type))
@@ -1322,8 +1402,8 @@ def encode_g2c_map_data(map_lists: list[dict], msg_type: int = 1) -> bytes:
     chunks = [pb_field_varint(1, msg_type)]
     for mi in map_lists:
         mb = b"".join([
-            pb_field_bytes(1, encode_gb(mi.get("mapName", ""))),
-            pb_field_bytes(2, encode_gb(mi.get("mapFile", ""))),
+            pb_field_bytes(1, encode_wire_text(mi.get("mapName", ""))),
+            pb_field_bytes(2, encode_wire_text(mi.get("mapFile", ""))),
             pb_field_varint(3, int(mi.get("rid", 0))),
         ])
         chunks.append(pb_field_bytes(2, mb, emit_default=True))
@@ -1356,13 +1436,20 @@ def convert_ipv4_to_binkw64_int32(dotted_ip: str) -> int:
     return struct.unpack("<i", raw_reversed)[0]
 
 
+def _is_gamestart_ai_entry(p: dict) -> bool:
+    """Return True iff r2g_gameStart.playerinfo represents an AI house (UID==0 and isai in 0..2)."""
+    uid = int(p.get("UID", 0))
+    is_ai = int(p.get("isai", SLOT_ISAI_HUMAN_OR_NONE))
+    return uid == 0 and (SLOT_ISAI_HARD <= is_ai <= SLOT_ISAI_EASY)
+
+
 def synthesize_ht_spawn_ini(
     game_start: dict,
     local_uid: int,
     *,
     platform: str = "ipad",
 ) -> str:
-    """Synthesize deterministic spawn.ini from r2g_gameStart per Section 3.6."""
+    """Synthesize deterministic spawn.ini from r2g_gameStart per Section 3.6 & MakeSpawn (@ 0x528fa0)."""
     ares = int(game_start.get("Ares", 0))
     map_mode = int(game_start.get("MapMode", 0))
     if ares != 0 or map_mode == 2:
@@ -1371,7 +1458,7 @@ def synthesize_ht_spawn_ini(
     players = list(game_start.get("Players", []))
     local_idx = -1
     for idx, p in enumerate(players):
-        if int(p.get("isai", 0)) == 0 and int(p.get("UID", 0)) == local_uid:
+        if not _is_gamestart_ai_entry(p) and int(p.get("UID", 0)) == local_uid:
             local_idx = idx
             break
     if local_idx < 0:
@@ -1385,8 +1472,8 @@ def synthesize_ht_spawn_ini(
     def yn(flag: int) -> str:
         return "Yes" if int(flag) != 0 else "No"
 
-    raw_humans = [(idx, p) for idx, p in enumerate(players) if int(p.get("isai", 0)) == 0]
-    raw_ais = [(idx, p) for idx, p in enumerate(players) if int(p.get("isai", 0)) > 0]
+    raw_humans = [(idx, p) for idx, p in enumerate(players) if not _is_gamestart_ai_entry(p)]
+    raw_ais = [(idx, p) for idx, p in enumerate(players) if _is_gamestart_ai_entry(p)]
     if len(raw_humans) + len(raw_ais) > 8:
         raise ValueError("r2g_gameStart.Players cannot exceed 8 total slots")
 
@@ -1406,12 +1493,12 @@ def synthesize_ht_spawn_ini(
 
     seen_locs: set[int] = set()
     for idx, p in enumerate(players):
-        is_spec = int(p.get("isai", 0)) == 0 and int(p.get("Side", 0)) == 10
-        loc = int(p.get("Location", -1))
-        if is_spec or loc < 0:
+        is_spec = (not _is_gamestart_ai_entry(p)) and int(p.get("Side", 0)) == SIDE_SPECTATOR
+        loc = int(p.get("Location", LOCATION_RANDOM))
+        if is_spec or loc < 0 or loc == LOCATION_RANDOM:
             continue
         if loc > 7:
-            raise ValueError(f"Invalid spawn Location {loc} (expected 0..7 or negative for random)")
+            raise ValueError(f"Invalid spawn Location {loc} (expected 0..7, 20, or negative for random)")
         if loc in seen_locs:
             raise ValueError(f"Duplicate fixed spawn Location {loc} in r2g_gameStart.Players")
         seen_locs.add(loc)
@@ -1420,13 +1507,15 @@ def synthesize_ht_spawn_ini(
     ais = [p for _, p in raw_ais]
     is_single = bool(game_start.get("isSinglePlayer", False)) or len(humans) <= 1
     local_color = resolved_color_by_slot[local_idx]
+    local_raw_side = int(local_p.get("Side", 0))
+    local_is_spec = (local_raw_side == SIDE_SPECTATOR)
 
     lines = [
         "[Settings]",
         f"Name={local_p.get('Nick', 'Player')}",
         "Scenario=mp.dat",
-        f"Side={int(local_p.get('Side', 0))}",
-        f"IsSpectator={'True' if int(local_p.get('Side', 0)) == 10 else 'False'}",
+        f"Side={0 if local_is_spec else local_raw_side}",
+        f"IsSpectator={'True' if local_is_spec else 'False'}",
         f"Color={local_color}",
         "CustomLoadScreen=",
         f"AIPlayers={len(ais)}",
@@ -1472,13 +1561,15 @@ def synthesize_ht_spawn_ini(
 
     other_num = 1
     for idx, peer in enumerate(players):
-        if idx == local_idx or int(peer.get("isai", 0)) != 0:
+        if idx == local_idx or _is_gamestart_ai_entry(peer):
             continue
+        peer_raw_side = int(peer.get("Side", 0))
+        peer_is_spec = (peer_raw_side == SIDE_SPECTATOR)
         lines.extend([
             f"[Other{other_num}]",
             f"Name={peer.get('Nick', f'Peer{other_num}')}",
-            f"Side={int(peer.get('Side', 0))}",
-            f"IsSpectator={'True' if int(peer.get('Side', 0)) == 10 else 'False'}",
+            f"Side={0 if peer_is_spec else peer_raw_side}",
+            f"IsSpectator={'True' if peer_is_spec else 'False'}",
             f"Color={resolved_color_by_slot[idx]}",
             "Ip=0.0.0.0",
             f"Port={int(peer.get('Port', 28581 + other_num))}",
@@ -1500,16 +1591,16 @@ def synthesize_ht_spawn_ini(
 
     for house_order, (orig_slot, p) in enumerate(ordered_houses):
         multi_idx = house_order + 1
-        is_ai = int(p.get("isai", 0))
-        is_spec = is_ai == 0 and int(p.get("Side", 0)) == 10
-        loc = int(p.get("Location", -1))
-        if loc >= 0 and not is_spec:
+        is_ai_entry = _is_gamestart_ai_entry(p)
+        is_spec = (not is_ai_entry) and int(p.get("Side", 0)) == SIDE_SPECTATOR
+        loc = int(p.get("Location", LOCATION_RANDOM))
+        if 0 <= loc <= 7 and not is_spec:
             spawn_locs.append(f"Multi{multi_idx}={loc}")
-        if is_ai > 0:
-            # HTPlatform AI: 1=Hard(0), 2=Normal(1), 3=Easy(2)
-            handicap = max(0, min(2, is_ai - 1))
+        if is_ai_entry:
+            # HTPlatform AI (@ 0x529b1c): isai 0=Hard(0), 1=Normal(1), 2=Easy(2) written directly!
+            handicap = max(0, min(2, int(p.get("isai", SLOT_ISAI_NORMAL))))
             handicaps.append(f"Multi{multi_idx}={handicap}")
-            countries.append(f"Multi{multi_idx}={int(p.get('Side', 1))}")
+            countries.append(f"Multi{multi_idx}={max(0, min(9, int(p.get('Side', 0))))}")
             ai_col = int(p.get("Color", orig_slot % 8))
             colors.append(f"Multi{multi_idx}={max(0, min(7, ai_col))}")
         team = int(p.get("Team", 0))
@@ -1565,7 +1656,7 @@ def build_synthetic_map_bytes(title: str, max_players: int = 8) -> tuple[str, by
 
 def derive_ra2mp_key(map_id: str) -> bytes:
     """Derive deterministic XOR/package key using static prefix 159-*3PL."""
-    return hashlib.sha256((RA2MP_KEY_PREFIX + map_id).encode("gb18030")).digest()
+    return hashlib.sha256((RA2MP_KEY_PREFIX + map_id).encode("utf-8")).digest()
 
 
 def pack_ra2mp_archive(map_id: str, map_bytes: bytes, map_title: str) -> bytes:
@@ -1899,10 +1990,14 @@ class MockRoom:
         return bits
 
     def occupied_count(self) -> int:
-        return sum(1 for s in self.slots if int(s.get("occupied", 0)) == 1)
+        return sum(1 for s in self.slots if int(s.get("occupied", 0)) == SLOT_OCCUPIED_ACTIVE)
 
     def open_cap(self) -> int:
-        closed = sum(1 for s in self.slots if int(s.get("occupied", 0)) < 0)
+        closed = sum(
+            1
+            for s in self.slots
+            if int(s.get("occupied", 0)) == SLOT_OCCUPIED_CLOSED or int(s.get("occupied", 0)) < 0
+        )
         return max(1, min(self.mapmaxplayers, 8 - closed))
 
     def to_summary_dict(self) -> dict:
@@ -1919,7 +2014,9 @@ class MockRoom:
             "fakeroomid": self.fakeroomid,
         }
 
-    def to_roominfo_dict(self, *, is_init: bool = False, datatype: int = 0) -> dict:
+    def to_roominfo_dict(
+        self, *, is_init: bool = False, datatype: int = ROOM_INFO_DATATYPE_FULL
+    ) -> dict:
         return {
             "roomid": self.roomid,
             "password": self.password,
@@ -1938,6 +2035,43 @@ class MockRoom:
             "isStarted": self.is_started,
             "announce": self.announce,
             "oldstyle": self.oldstyle,
+            "fakeroomid": self.fakeroomid,
+        }
+
+    def to_slot_delta_dict(self, slot_idx: int) -> dict:
+        """Build authentic single-slot _302RoomInfo delta (datatype=0..7, isInit=False, 1 player)."""
+        return {
+            "roomid": self.roomid,
+            "players": [dict(self.slots[slot_idx])],
+            "datatype": int(slot_idx),
+            "isInit": False,
+            "fakeroomid": self.fakeroomid,
+        }
+
+    def to_params_delta_dict(self) -> dict:
+        """Build authentic params-only _302RoomInfo delta (datatype=21, isInit=False, players=[])."""
+        return {
+            "roomid": self.roomid,
+            "params": list(self.params),
+            "players": [],
+            "datatype": ROOM_INFO_DATATYPE_PARAMS_ONLY,
+            "isInit": False,
+            "fakeroomid": self.fakeroomid,
+        }
+
+    def to_map_delta_dict(self) -> dict:
+        """Build authentic map/mode-only _302RoomInfo delta (datatype=22, isInit=False, players=[])."""
+        return {
+            "roomid": self.roomid,
+            "gamemode": self.gamemode,
+            "map": self.map_key,
+            "mapname": self.mapname,
+            "maptype": self.maptype,
+            "players": [],
+            "params": [],
+            "datatype": ROOM_INFO_DATATYPE_MAP_ONLY,
+            "isInit": False,
+            "mapmaxplayers": self.mapmaxplayers,
             "fakeroomid": self.fakeroomid,
         }
 
@@ -2204,11 +2338,12 @@ class HTPlatformMockCluster:
     # --- Seeding ---
 
     def _seed_maps(self) -> None:
-        # Official SHA-1 maps + custom .ra2mp map (CJK titles via \uXXXX escapes only)
+        # Official SHA-1 maps (including 2P map) + custom .ra2mp map (CJK titles via \uXXXX escapes only)
         specs = [
             ("Arctic Circle [8]", 8, True, None),
             ("\u51b0\u5929\u96ea\u5730 [8]", 8, True, None),
             ("Tour of Egypt [6]", 6, True, None),
+            ("The Alamo [2]", 2, True, None),
             ("Custom Urban Duel [4]", 4, False, "custom_urban_duel"),
         ]
         for title, max_p, is_off, custom_id in specs:
@@ -2309,9 +2444,10 @@ class HTPlatformMockCluster:
             for s_idx in range(occupied_n):
                 slots[s_idx]["uid"] = 90000 + i * 10 + s_idx
                 slots[s_idx]["nick"] = f"BotHost{s_idx + 1}"
-                slots[s_idx]["occupied"] = 1
+                slots[s_idx]["occupied"] = SLOT_OCCUPIED_ACTIVE
+                slots[s_idx]["isai"] = SLOT_ISAI_HUMAN_OR_NONE
                 slots[s_idx]["isready"] = 1
-                slots[s_idx]["side"] = (s_idx % 9) + 1
+                slots[s_idx]["side"] = s_idx % 10
                 slots[s_idx]["color"] = s_idx % 8
                 slots[s_idx]["extraint"] = 1 if s_idx == 0 else 0
             room = MockRoom(
@@ -2343,6 +2479,7 @@ class HTPlatformMockCluster:
 
     @staticmethod
     def _make_empty_slots(player_open: int = 8) -> list[dict]:
+        """Build 8 slots matching live HTPlatform defaults (occupied=0/2, isai=-1, side/color/loc=20)."""
         open_n = max(1, min(8, int(player_open)))
         slots = []
         for idx in range(8):
@@ -2351,13 +2488,13 @@ class HTPlatformMockCluster:
                 "nick": "",
                 "delay": 0,
                 "card": "",
-                "side": 0,
-                "color": idx,
-                "location": -1,
+                "side": SIDE_RANDOM_ALL,
+                "color": COLOR_RANDOM,
+                "location": LOCATION_RANDOM,
                 "team": 0,
                 "isready": 0,
-                "isai": 0,
-                "occupied": 0 if idx < open_n else -1,
+                "isai": SLOT_ISAI_HUMAN_OR_NONE,
+                "occupied": SLOT_OCCUPIED_OPEN if idx < open_n else SLOT_OCCUPIED_CLOSED,
                 "head": 0,
                 "extratitle": 0,
                 "extraint": 0,
@@ -2415,6 +2552,39 @@ class HTPlatformMockCluster:
         payload = encode_r2g_roomlist(rooms, roomsvrid=shard_id, dtime=dtime)
         conn.send_roomlist_databytes(payload)
         return True
+
+    def push_room_delta(
+        self,
+        room_id_or_fake: int,
+        datatype: int,
+        *,
+        slot_index: int = 0,
+        delay_ms: int | None = None,
+    ) -> int:
+        """Emit an authentic isInit=False _302RoomInfo packet (datatype=0..7, 20, 21, or 22) to room peers."""
+        with self.lock:
+            real_id = self.fake_to_room_id.get(int(room_id_or_fake), int(room_id_or_fake))
+            room = self.rooms_by_id.get(real_id)
+            if room is None:
+                return 0
+            dt = int(datatype)
+            if ROOM_INFO_DATATYPE_SLOT_MIN <= dt <= ROOM_INFO_DATATYPE_SLOT_MAX:
+                if delay_ms is not None:
+                    room.slots[dt]["delay"] = int(delay_ms)
+                info_dict = room.to_slot_delta_dict(dt)
+            elif dt == ROOM_INFO_DATATYPE_PARAMS_ONLY:
+                info_dict = room.to_params_delta_dict()
+            elif dt == ROOM_INFO_DATATYPE_MAP_ONLY:
+                info_dict = room.to_map_delta_dict()
+            else:
+                if delay_ms is not None and 0 <= slot_index < 8:
+                    room.slots[slot_index]["delay"] = int(delay_ms)
+                info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
+            pkt = encode_r2g_roominfo(info_dict)
+            peers = self._room_peer_conns(room)
+        for pc in peers:
+            pc.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", pkt)
+        return len(peers)
 
     # --- Connection Lifecycle & NetBag Dispatch ---
 
@@ -2586,10 +2756,19 @@ class HTPlatformMockCluster:
                 if (acc is not None and LOWER_MD5_HEX_RE.match(acc.password))
                 else (md5_password_hex(acc.password) if acc is not None else "")
             )
-            if acc is None or expected_md5 != password:
+            if acc is None:
                 payload = encode_g2c_login_return({
                     "loginres": LOGIN_RES_PASSWORD_ERROR,
-                    "restext": "Invalid username or password",
+                    "restext": "\u8d26\u53f7\u4e0d\u5b58\u5728",
+                })
+                conn.send_return(MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", payload)
+                return
+
+            if expected_md5 != password:
+                # Authentic 12-byte UTF-8 \u5bc6\u7801\u9519\u8bef (e5 af 86 e7 a0 81 e9 94 99 e8 af af) emitted by live server
+                payload = encode_g2c_login_return({
+                    "loginres": LOGIN_RES_PASSWORD_ERROR,
+                    "restext": "\u5bc6\u7801\u9519\u8bef",
                 })
                 conn.send_return(MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", payload)
                 return
@@ -2848,19 +3027,20 @@ class HTPlatformMockCluster:
             fake_id = self._next_fake_room_id
             self._next_fake_room_id += 1
             max_p = map_meta["max_players"]
-            open_n = max(2, min(max_p, req["playerOpen"] or max_p))
+            req_open = int(req["playerOpen"]) if int(req["playerOpen"]) > 0 else max_p
+            open_n = max(1, min(max_p, req_open))
             slots = self._make_empty_slots(player_open=open_n)
             slots[0].update({
                 "uid": acc.uid,
                 "nick": acc.nick,
                 "delay": req["delay"] or 10,
-                "side": 0,
-                "color": 0,
-                "location": -1,
+                "side": SIDE_RANDOM_ALL,
+                "color": COLOR_RANDOM,
+                "location": LOCATION_RANDOM,
                 "team": 0,
                 "isready": 1,
-                "isai": 0,
-                "occupied": 1,
+                "isai": SLOT_ISAI_HUMAN_OR_NONE,
+                "occupied": SLOT_OCCUPIED_ACTIVE,
                 "head": acc.headimg,
                 "extratitle": acc.extratitle,
                 "extraint": 1,
@@ -2897,7 +3077,9 @@ class HTPlatformMockCluster:
             self.fake_to_room_id[fake_id] = rid
             acc.current_room_id = rid
             acc.status = PRESENCE_IN_ROOM
-            info_payload = encode_r2g_roominfo(room.to_roominfo_dict(is_init=True))
+            info_payload = encode_r2g_roominfo(
+                room.to_roominfo_dict(is_init=True, datatype=ROOM_INFO_DATATYPE_FULL)
+            )
 
         conn.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", info_payload)
         self._broadcast_presence_to_friends(acc)
@@ -2956,7 +3138,7 @@ class HTPlatformMockCluster:
                 return
             open_slot = None
             for idx, s in enumerate(room.slots):
-                if int(s["occupied"]) == 0:
+                if int(s["occupied"]) == SLOT_OCCUPIED_OPEN:
                     open_slot = idx
                     break
             if open_slot is None:
@@ -2970,29 +3152,28 @@ class HTPlatformMockCluster:
             if acc.current_room_id and acc.current_room_id != room.roomid:
                 self._leave_room(acc)
 
-            used_colors = {
-                int(s["color"]) for s in room.slots if int(s["occupied"]) == 1
-            }
-            free_color = next((c for c in range(8) if c not in used_colors), open_slot)
             room.slots[open_slot].update({
                 "uid": acc.uid,
                 "nick": acc.nick,
                 "delay": req["delay"] or 18,
-                "side": 0,
-                "color": free_color,
-                "location": -1,
+                "side": SIDE_RANDOM_ALL,
+                "color": COLOR_RANDOM,
+                "location": LOCATION_RANDOM,
                 "team": 0,
                 "isready": 0,
-                "isai": 0,
-                "occupied": 1,
+                "isai": SLOT_ISAI_HUMAN_OR_NONE,
+                "occupied": SLOT_OCCUPIED_ACTIVE,
                 "head": acc.headimg,
                 "extratitle": acc.extratitle,
                 "extraint": 0,
             })
             acc.current_room_id = room.roomid
             acc.status = PRESENCE_IN_ROOM
-            joiner_info = encode_r2g_roominfo(room.to_roominfo_dict(is_init=True))
-            peer_info = encode_r2g_roominfo(room.to_roominfo_dict(is_init=False))
+            joiner_info = encode_r2g_roominfo(
+                room.to_roominfo_dict(is_init=True, datatype=ROOM_INFO_DATATYPE_FULL)
+            )
+            # Authentic live server push: existing peers receive single-slot delta (datatype = open_slot)!
+            peer_info = encode_r2g_roominfo(room.to_slot_delta_dict(open_slot))
             peer_conns = self._room_peer_conns(room, exclude_uid=acc.uid)
 
         conn.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", joiner_info)
@@ -3031,11 +3212,14 @@ class HTPlatformMockCluster:
                 )
             else:
                 disband_evt = b""
+                vacated_idx = 0
                 for idx, s in enumerate(room.slots):
                     if int(s["uid"]) == acc.uid:
                         room.slots[idx] = self._make_empty_slots(8)[idx]
+                        vacated_idx = idx
+                        break
                 peers = self._room_peer_conns(room)
-                upd_info = encode_r2g_roominfo(room.to_roominfo_dict(is_init=False))
+                upd_info = encode_r2g_roominfo(room.to_slot_delta_dict(vacated_idx))
 
         if disband_evt:
             for pc in peers:
@@ -3047,15 +3231,36 @@ class HTPlatformMockCluster:
         if was_public:
             self._broadcast_shard_roomlist(shard_id)
 
+    @staticmethod
+    def _is_ai_slot(slot: dict) -> bool:
+        return (
+            int(slot.get("occupied", 0)) == SLOT_OCCUPIED_ACTIVE
+            and int(slot.get("uid", 0)) == 0
+            and (SLOT_ISAI_HARD <= int(slot.get("isai", SLOT_ISAI_HUMAN_OR_NONE)) <= SLOT_ISAI_EASY)
+        )
+
     def _room_peer_conns(self, room: MockRoom, exclude_uid: int = 0) -> list[_GatewayClientConn]:
         out = []
         for s in room.slots:
             uid = int(s.get("uid", 0))
-            if uid > 0 and uid != exclude_uid and int(s.get("isai", 0)) == 0:
+            if uid > 0 and uid != exclude_uid and not self._is_ai_slot(s):
                 c = self.active_conns_by_uid.get(uid)
                 if c is not None:
                     out.append(c)
         return out
+
+    def _apply_map_slot_cap(self, room: MockRoom, new_max_players: int) -> None:
+        cap = max(1, min(8, int(new_max_players)))
+        room.mapmaxplayers = cap
+        empty_template = self._make_empty_slots(8)
+        for idx in range(8):
+            occ = int(room.slots[idx]["occupied"])
+            if idx < cap:
+                if occ == SLOT_OCCUPIED_CLOSED or occ < 0:
+                    room.slots[idx] = dict(empty_template[idx], occupied=SLOT_OCCUPIED_OPEN)
+            else:
+                if occ == SLOT_OCCUPIED_OPEN or self._is_ai_slot(room.slots[idx]):
+                    room.slots[idx] = dict(empty_template[idx], occupied=SLOT_OCCUPIED_CLOSED)
 
     def _handle_room_mutation(
         self, conn: _GatewayClientConn, acc: MockAccount, cp: dict
@@ -3080,110 +3285,121 @@ class HTPlatformMockCluster:
                     return False
                 if slot_idx == my_slot_idx:
                     return True
-                return is_host and int(room.slots[slot_idx]["isai"]) > 0
+                return is_host and self._is_ai_slot(room.slots[slot_idx])
 
-            broadcast_info = False
+            info_dict: dict | None = None
             broadcast_list = False
 
             if key == ROOM_KEY_SIDE and can_edit_slot(v1):
                 room.slots[v1]["side"] = v2
-                broadcast_info = True
+                info_dict = room.to_slot_delta_dict(v1)
             elif key == ROOM_KEY_COLOR and can_edit_slot(v1):
                 room.slots[v1]["color"] = v2
-                broadcast_info = True
+                info_dict = room.to_slot_delta_dict(v1)
             elif key == ROOM_KEY_LOCATION and can_edit_slot(v1):
                 room.slots[v1]["location"] = v2
-                broadcast_info = True
+                info_dict = room.to_slot_delta_dict(v1)
             elif key == ROOM_KEY_TEAM and can_edit_slot(v1):
                 room.slots[v1]["team"] = v2
-                broadcast_info = True
-            elif key == ROOM_KEY_MAP_MODE and is_host:
-                room.mapmode = v1
-                broadcast_info = True
-                broadcast_list = room.is_public
-            elif key == ROOM_KEY_GAME_MODE and is_host:
-                room.gamemode = v1
-                broadcast_info = True
-                broadcast_list = room.is_public
+                info_dict = room.to_slot_delta_dict(v1)
+            elif key == ROOM_KEY_GUEST_READY:
+                if not is_host:
+                    cur = int(room.slots[my_slot_idx]["isready"])
+                    new_ready = (0 if cur == 1 else 1) if v2 != 0 else 0
+                    room.slots[my_slot_idx]["isready"] = new_ready
+                    info_dict = room.to_slot_delta_dict(my_slot_idx)
             elif key == ROOM_KEY_CHANGE_MAP and is_host:
                 new_key = cp["valstr"] or room.map_key
                 meta = self.maps_catalog.get(new_key)
                 room.map_key = new_key
                 room.mapname = cp["valstr2"] or (meta["title"] if meta else new_key)
-                room.mapmaxplayers = v1 if v1 > 0 else (meta["max_players"] if meta else 8)
+                new_max = meta["max_players"] if meta else (v1 if 1 <= v1 <= 8 else 8)
                 room.maptype = 0 if (meta and meta["is_official"]) else 1
-                # Changing map resets guest ready flags
+                if int(cp["valint2"]) > 0:
+                    room.gamemode = int(cp["valint2"])
+                self._apply_map_slot_cap(room, new_max)
+                # Changing map resets human guest ready flags
                 for s in room.slots:
-                    if int(s["occupied"]) == 1 and int(s["isai"]) == 0 and int(s["uid"]) != room.host_uid:
+                    if (
+                        int(s["occupied"]) == SLOT_OCCUPIED_ACTIVE
+                        and not self._is_ai_slot(s)
+                        and int(s["uid"]) != room.host_uid
+                    ):
                         s["isready"] = 0
-                broadcast_info = True
+                info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
                 broadcast_list = room.is_public
-            elif key == ROOM_KEY_PARAM_RULE and is_host:
+            elif key == ROOM_KEY_SYNC_MAP_INFO and is_host:
+                # Verified @ 0x51f25f (OnMapLoaded): valstr=mapDisplayName, valint1=mapMaxPlayers, valint2=hasCustomINI, valint3=isAres
+                if cp["valstr"]:
+                    room.mapname = cp["valstr"]
+                if 1 <= v1 <= 8:
+                    self._apply_map_slot_cap(room, v1)
+                room.ares = 1 if int(cp["valint3"]) != 0 else 0
+                info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
+                broadcast_list = room.is_public
+            elif key in (ROOM_KEY_PARAM_CHECK, ROOM_KEY_PARAM_COMBO) and is_host:
                 if 0 <= v1 < len(room.params):
                     room.params[v1] = v2
-                    broadcast_info = True
+                    info_dict = room.to_params_delta_dict()
             elif key == ROOM_KEY_SLOT_ADMIN and is_host and 0 <= v1 < 8 and v1 != my_slot_idx:
                 slot = room.slots[v1]
-                if v2 in (SLOT_ACTION_ADD_AI_HARD, SLOT_ACTION_ADD_AI_NORMAL, SLOT_ACTION_ADD_AI_EASY):
-                    if int(slot["occupied"]) <= 0 or int(slot["isai"]) > 0:
-                        ai_labels = {1: "Hard AI", 2: "Normal AI", 3: "Easy AI"}
+                empty_slot = self._make_empty_slots(8)[v1]
+                if v2 in (SLOT_ACTION_OPEN, SLOT_ACTION_CLOSE):
+                    # NickMenuSelect (@ 0x51a636): 1=Open (also removes AI / kicks human), 2=Close (also removes AI / kicks human)
+                    if int(slot["occupied"]) == SLOT_OCCUPIED_ACTIVE and int(slot["uid"]) > 0:
+                        kicked_uid = int(slot["uid"])
+                        room.kicked_uids.add(kicked_uid)
+                        kicked_conn = self.active_conns_by_uid.get(kicked_uid)
+                        kicked_acc = self.accounts_by_uid.get(kicked_uid)
+                        if kicked_acc is not None:
+                            kicked_acc.current_room_id = 0
+                            kicked_acc.status = PRESENCE_IN_LOBBY
+                        if kicked_conn is not None:
+                            kicked_conn.send_return(
+                                MTYPE_R2G_ROOM_EVENT,
+                                "r2g_roomevent",
+                                encode_r2g_roomevent(ROOM_EVENT_KICKED, eventtext="Kicked by room host"),
+                            )
+                    target_occ = SLOT_OCCUPIED_OPEN if v2 == SLOT_ACTION_OPEN else SLOT_OCCUPIED_CLOSED
+                    room.slots[v1] = dict(empty_slot, occupied=target_occ)
+                    info_dict = room.to_slot_delta_dict(v1)
+                    broadcast_list = room.is_public
+                elif v2 in (SLOT_ACTION_ADD_AI_EASY, SLOT_ACTION_ADD_AI_NORMAL, SLOT_ACTION_ADD_AI_HARD):
+                    if int(slot["occupied"]) != SLOT_OCCUPIED_ACTIVE or self._is_ai_slot(slot):
+                        ai_diff_by_action = {
+                            SLOT_ACTION_ADD_AI_EASY: SLOT_ISAI_EASY,
+                            SLOT_ACTION_ADD_AI_NORMAL: SLOT_ISAI_NORMAL,
+                            SLOT_ACTION_ADD_AI_HARD: SLOT_ISAI_HARD,
+                        }
                         slot.update({
                             "uid": 0,
-                            "nick": ai_labels[v2],
-                            "isai": v2,
-                            "occupied": 1,
-                            "isready": 1,
-                            "side": slot["side"] or 1,
-                            "color": v1,
+                            "nick": "",
+                            "isai": ai_diff_by_action[v2],
+                            "occupied": SLOT_OCCUPIED_ACTIVE,
+                            "isready": 0,
+                            "side": slot["side"] if (0 <= int(slot["side"]) <= 9 or int(slot["side"]) in (20, 21, 22)) else SIDE_RANDOM_ALL,
+                            "color": slot["color"] if (0 <= int(slot["color"]) <= 7 or int(slot["color"]) == COLOR_RANDOM) else COLOR_RANDOM,
+                            "location": slot["location"] if (0 <= int(slot["location"]) <= 7 or int(slot["location"]) == LOCATION_RANDOM) else LOCATION_RANDOM,
                         })
-                        broadcast_info = True
+                        info_dict = room.to_slot_delta_dict(v1)
                         broadcast_list = room.is_public
-                elif v2 == SLOT_ACTION_REMOVE_AI and int(slot["isai"]) > 0:
-                    room.slots[v1] = self._make_empty_slots(8)[v1]
-                    broadcast_info = True
-                    broadcast_list = room.is_public
-                elif v2 == SLOT_ACTION_CLOSE and int(slot["occupied"]) == 0:
-                    slot["occupied"] = -1
-                    broadcast_info = True
-                    broadcast_list = room.is_public
-                elif v2 == SLOT_ACTION_OPEN and int(slot["occupied"]) < 0:
-                    slot["occupied"] = 0
-                    broadcast_info = True
-                    broadcast_list = room.is_public
-                elif v2 == SLOT_ACTION_KICK and int(slot["occupied"]) == 1 and int(slot["isai"]) == 0:
-                    kicked_uid = int(slot["uid"])
-                    room.kicked_uids.add(kicked_uid)
-                    kicked_conn = self.active_conns_by_uid.get(kicked_uid)
-                    kicked_acc = self.accounts_by_uid.get(kicked_uid)
-                    if kicked_acc is not None:
-                        kicked_acc.current_room_id = 0
-                        kicked_acc.status = PRESENCE_IN_LOBBY
-                    room.slots[v1] = self._make_empty_slots(8)[v1]
-                    if kicked_conn is not None:
-                        kicked_conn.send_return(
-                            MTYPE_R2G_ROOM_EVENT,
-                            "r2g_roomevent",
-                            encode_r2g_roomevent(ROOM_EVENT_KICKED, eventtext="Kicked by room host"),
-                        )
-                    broadcast_info = True
-                    broadcast_list = room.is_public
             elif key == ROOM_KEY_CLOSE_EMPTY and is_host:
                 for idx, s in enumerate(room.slots):
-                    if int(s["occupied"]) == 0:
-                        s["occupied"] = -1
-                broadcast_info = True
+                    if int(s["occupied"]) == SLOT_OCCUPIED_OPEN:
+                        s["occupied"] = SLOT_OCCUPIED_CLOSED
+                info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
                 broadcast_list = room.is_public
             elif key == ROOM_KEY_TO_PUBLIC and is_host:
                 room.is_public = True
                 room.password = ""
-                broadcast_info = True
+                info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
                 broadcast_list = True
             elif key == ROOM_KEY_ANNOUNCE and is_host:
                 room.announce = cp["valstr"]
                 evt = encode_r2g_roomevent(ROOM_EVENT_ANNOUNCEMENT, eventtext=room.announce)
                 for pc in self._room_peer_conns(room):
                     pc.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", evt)
-                broadcast_info = True
+                info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
             elif key == ROOM_KEY_CHAT:
                 chat_evt = encode_r2g_roomevent(
                     ROOM_EVENT_CHAT,
@@ -3194,42 +3410,23 @@ class HTPlatformMockCluster:
                 for pc in self._room_peer_conns(room):
                     pc.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", chat_evt)
                 return
-            elif key == ROOM_KEY_STAR_MAP:
-                acc.starred_maps.append({
-                    "mapName": cp["valstr2"] or room.mapname,
-                    "mapFile": cp["valstr"] or room.map_key,
-                    "rid": len(acc.starred_maps) + 1,
-                })
-                conn.send_return(
-                    MTYPE_G2C_MAP_DATA,
-                    "g2c_MapData",
-                    encode_g2c_map_data(acc.starred_maps, msg_type=1),
-                )
+            elif key == ROOM_KEY_START_MATCH and is_host:
+                room.ares = 1 if v1 != 0 else room.ares
+                self._try_start_match(conn, room)
                 return
-            elif key == ROOM_KEY_READY_START:
-                if not is_host:
-                    cur = int(room.slots[my_slot_idx]["isready"])
-                    target = int(v1) if v1 in (0, 1) else (0 if cur == 1 else 1)
-                    if target == cur and v1 == 0:
-                        target = 0 if cur == 1 else 1
-                    room.slots[my_slot_idx]["isready"] = 1 if target else 0
-                    broadcast_info = True
-                else:
-                    self._try_start_match(conn, room)
-                    return
             elif key == ROOM_KEY_GAME_END:
                 acc.in_gaming = False
                 acc.status = PRESENCE_IN_ROOM
                 if room.is_started:
                     room.is_started = False
                     for s in room.slots:
-                        if int(s["occupied"]) == 1 and int(s["isai"]) == 0:
+                        if int(s["occupied"]) == SLOT_OCCUPIED_ACTIVE and not self._is_ai_slot(s):
                             s["isready"] = 1 if int(s["uid"]) == room.host_uid else 0
                     broadcast_list = room.is_public
-                broadcast_info = True
+                info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
 
-            if broadcast_info:
-                info_pkt = encode_r2g_roominfo(room.to_roominfo_dict(is_init=False))
+            if info_dict is not None:
+                info_pkt = encode_r2g_roominfo(info_dict)
                 peers = self._room_peer_conns(room)
             else:
                 info_pkt = b""
@@ -3243,9 +3440,17 @@ class HTPlatformMockCluster:
             self._broadcast_shard_roomlist(shard_id)
 
     def _try_start_match(self, host_conn: _GatewayClientConn, room: MockRoom) -> None:
-        active_slots = [s for s in room.slots if int(s["occupied"]) == 1]
+        active_slots = [s for s in room.slots if int(s["occupied"]) == SLOT_OCCUPIED_ACTIVE]
+        if len(active_slots) < 2:
+            host_conn.send_return(
+                MTYPE_R2G_ROOM_EVENT,
+                "r2g_roomevent",
+                encode_r2g_roomevent(ROOM_EVENT_TOO_MANY_PLAYERS, eventtext="At least 2 active slots required"),
+            )
+            return
+
         for s in active_slots:
-            if int(s["isai"]) == 0 and int(s["uid"]) != room.host_uid and int(s["isready"]) != 1:
+            if not self._is_ai_slot(s) and int(s["uid"]) != room.host_uid and int(s["isready"]) != 1:
                 host_conn.send_return(
                     MTYPE_R2G_ROOM_EVENT,
                     "r2g_roomevent",
@@ -3254,9 +3459,13 @@ class HTPlatformMockCluster:
                 return
 
         seen_locs: set[int] = set()
+        seen_colors: set[int] = set()
         for s in active_slots:
+            is_spec = (not self._is_ai_slot(s)) and int(s["side"]) == SIDE_SPECTATOR
+            if is_spec:
+                continue
             loc = int(s["location"])
-            if loc >= 0:
+            if 0 <= loc <= 7:
                 if loc in seen_locs:
                     host_conn.send_return(
                         MTYPE_R2G_ROOM_EVENT,
@@ -3265,34 +3474,68 @@ class HTPlatformMockCluster:
                     )
                     return
                 seen_locs.add(loc)
+            col = int(s["color"])
+            if 0 <= col <= 7:
+                if col in seen_colors:
+                    host_conn.send_return(
+                        MTYPE_R2G_ROOM_EVENT,
+                        "r2g_roomevent",
+                        encode_r2g_roomevent(ROOM_EVENT_DUP_COLOR, eventtext="Duplicate color"),
+                    )
+                    return
+                seen_colors.add(col)
 
         room.is_started = True
         game_id = self._next_game_id
         self._next_game_id += 1
         seed = 100000 + game_id
 
+        used_colors = set(seen_colors)
         start_players = []
         human_count = 0
         ai_count = 0
         for idx, s in enumerate(active_slots):
-            is_ai = int(s["isai"])
-            if is_ai > 0:
+            is_ai_slot = self._is_ai_slot(s)
+            if is_ai_slot:
                 ai_count += 1
+                wire_isai = int(s["isai"])
             else:
                 human_count += 1
-                s["isready"] = 2  # In-Game
+                wire_isai = SLOT_ISAI_HUMAN_OR_NONE
+                s["isready"] = 2  # Still In-Game
                 pacc = self.accounts_by_uid.get(int(s["uid"]))
                 if pacc is not None:
                     pacc.in_gaming = True
-            resolved_side = int(s["side"]) if int(s["side"]) > 0 else ((idx % 9) + 1)
-            resolved_loc = int(s["location"]) if int(s["location"]) >= 0 else idx
+
+            raw_side = int(s["side"])
+            if raw_side == SIDE_RANDOM_ALL or raw_side < 0:
+                resolved_side = (seed + idx * 3) % 10
+            elif raw_side == SIDE_RANDOM_ALLIES:
+                resolved_side = (seed + idx * 3) % 5
+            elif raw_side == SIDE_RANDOM_SOVIET:
+                resolved_side = 5 + ((seed + idx * 3) % 4)
+            else:
+                resolved_side = raw_side
+
+            raw_col = int(s["color"])
+            if 0 <= raw_col <= 7:
+                resolved_col = raw_col
+            else:
+                free_cols = [c for c in range(8) if c not in used_colors]
+                resolved_col = free_cols[(seed + idx) % len(free_cols)] if free_cols else (idx % 8)
+                used_colors.add(resolved_col)
+
+            # Live server preserves Location == 20 (LOCATION_RANDOM) in r2g_gameStart (@ 0x529cf5)!
+            raw_loc = int(s["location"])
+            resolved_loc = raw_loc if (0 <= raw_loc <= 7) else LOCATION_RANDOM
+
             start_players.append({
                 "Nick": s["nick"],
                 "Side": resolved_side,
-                "Color": int(s["color"]),
+                "Color": resolved_col,
                 "Location": resolved_loc,
                 "Team": int(s["team"]),
-                "isai": is_ai,
+                "isai": wire_isai,
                 "Port": 28581 + idx,
                 "UID": int(s["uid"]),
                 "ouid": 0,
@@ -3571,7 +3814,7 @@ class HTPlatformMockCluster:
 
     def _handle_profile_op(self, conn: _GatewayClientConn, acc: MockAccount) -> None:
         my_info = b"".join([
-            pb_field_bytes(1, encode_gb(acc.nick)),
+            pb_field_bytes(1, encode_wire_text(acc.nick)),
             pb_field_varint(2, acc.vip_expire),
             pb_field_varint(3, acc.svip_expire),
             pb_field_varint(4, acc.experience),
@@ -3705,6 +3948,19 @@ class HTPlatformMockCluster:
                         ticks=ticks, interval_ms=interval_ms, shard_id=shard_id
                     )
                     self._send_json(200, {"ok": True, "emitted": n})
+                    return
+                if self.path == "/mock/room_delta":
+                    room_id = int(body.get("room_id", 0))
+                    datatype = int(body.get("datatype", ROOM_INFO_DATATYPE_SLOT_MIN))
+                    slot_index = int(body.get("slot_index", 0))
+                    delay_ms = body.get("delay_ms")
+                    pushed = cluster.push_room_delta(
+                        room_id,
+                        datatype,
+                        slot_index=slot_index,
+                        delay_ms=int(delay_ms) if delay_ms is not None else None,
+                    )
+                    self._send_json(200, {"ok": True, "pushed": pushed})
                     return
                 self._send_json(404, {"error": "not_found"})
 

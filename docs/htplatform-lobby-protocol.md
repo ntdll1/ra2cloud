@@ -1,9 +1,9 @@
 # HTPlatform Native Lobby Protocol & iPad Frontend Boundary Specification
 
-- **Status**: v1.1 (Live-verified against `HTEsport.Client` `1.1.1.0` NativeAOT disassembly and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411`, including 32-char lowercase MD5 password digest, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData` greeting, and RFC 1950 zlib-compressed `NetBagReturn.databytes` for `mtype = 304` `_304RoomList`)
+- **Status**: v1.3 (Live-verified against `HTEsport.Client` `1.1.1.0` NativeAOT disassembly and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411`, covering 100% `UTF-8` wire encoding across all `NetBag` / `NetBagReturn` `bytes` text fields and `MD5(UTF-8(password))`, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData`, RFC 1950 zlib `NetBagReturn.databytes` for `mtype = 304`, `_302RoomInfo` `datatype` (`0..7` single-slot, `20` full, `21` params-only, `22` map-only) incremental state machine, exact `occupied`/`isai`/`side`/`color`/`location` integer tables, and `mtype = 102` `key = 35` Ready / `key = 38` `1..5` Slot Admin / `key = 43` Start Match / `key = 44` Sync Map Limits)
 - **Target Integration Branch**: `feat/ipad-htplatform-lobby`
 - **Module Ownership**:
-  - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, GB2312/UTF-8 transcoding, auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
+  - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, UTF-8 wire codec (with GB18030 decode fallback), auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
   - **Native iPadOS UIKit Layer (`ra2-ui`)**: Pure-English, light-mode system UIKit views (`RA2Cloud Bridge` + `HTPlatform` protocol selector, account login/QR sheet, server switcher, anti-jitter room directory browser with freeze-on-scroll & room-number direct join, friend drawer, private chat, and room invite interaction).
   - **Host Runtime & Engine (`ra2-hal` / `ra2-aot`)**: `RA2AOT` engine launch (`spawn.ini`, `mp.dat`, `spawner.xdp` / `spawner2.xdp`) and post-match `stats.dmp` lifecycle.
 - **Security & Sanitization Notice**: Zero real user credentials, passwords, session tokens, or private keys appear in this specification. All examples use sanitized placeholders (`<USERNAME>`, `<PASSWORD>`, `<REDACTED_TOKEN>`, `<WECHAT_QR_TICKET>`).
@@ -31,13 +31,20 @@ Unlike `RA2Cloud Bridge` (which uses stateless HTTP/HTTPS REST + long-polling), 
     ```
 - **Transport Encryption / Compression**: None on the outer TCP stream (raw Protobuf binary wire format over TCP `17411`, which is also why `docker/fwd_proxy.py` forwards `svr.htplat.com:17411` as a transparent TCP stream).
 
-### 0.2 Character Encoding Convention in Protobuf `bytes` Fields
+### 0.2 Character Encoding Convention (`NetBag` Wire UTF-8 vs Local Disk INI GB2312)
 
-A critical quirk of HTPlatform's `.proto` schema is that almost all human-readable text fields (`username`, `roomname`, `nick`, `mapname`, `restext`, `returntext`, `chatdata`, `remark`, `valstr`) are declared as Protobuf **`bytes`** rather than `string`:
+Although HTPlatform's `.proto` schema declares most human-readable text fields (`username`, `roomname`, `nick`, `mapname`, `restext`, `returntext`, `chatdata`, `remark`, `valstr`, `valstr2`, `announce`, `eventtext`) as Protobuf **`bytes`** rather than `string`, exhaustive NativeAOT disassembly of `HTEsport.Client.exe` (`0x500000..0x570000`) and live server captures confirm that **100% of network `NetBag` / `NetBagReturn` text fields use UTF-8**:
 
-- **Encoding of `bytes` text fields**: **GB2312 / CP936 (GBK)** (`Encoding.GetEncoding("GB2312")` in `HTEsport.Client`).
-- **Encoding of `string` fields** (only used in `g2c_DynamicData` fields `1, 4, 5, 9` and `google.protobuf.Any.type_url`): **UTF-8**.
-- **iPad Adapter Requirement**: The Swift HTPlatform adapter MUST decode incoming `bytes` text fields using `CFStringEncodings.GB_18030_2000` (with UTF-8 fallback) and encode outgoing `bytes` text fields using `GB_18030_2000` before constructing `NetBag`, never exposing raw `Data` or GBK bytes to `ra2-ui`.
+- **Static `Encoding.UTF8` Singleton (`ds:0x28de1fc` -> `0xeb4dfb` / `0x89604c`, `UTF8EncodingSealed`)**:
+  - Shared with `Google.Protobuf`'s own `ComputeStringSize` (`0x4d7790`), `WriteRawString` (`0x4dbd57`), and `ReadString` (`0x4dbde7`).
+  - **Outgoing `ByteString.CopyFrom(string, Encoding)` (`0x4d7128`)**: **29 / 29 (`100%`)** call sites across `HTEsport.Client.exe` pass `ds:0x28de1fc` (`Encoding.UTF8`, i.e. `ByteString.CopyFromUtf8`), including `DoLogin` (`0x521625` `username`, `0x52164c` `password`, `0x52168e` `machinecode`, `0x50ee0e` `verifycode`), `CreateRoom` (`0x50e997` / `0x50e9c7`) & room-name check (`0x50e760` `mtype=106, key=17`), `SetNick` (`0x50efac` `mtype=106, key=1`) & nickname check (`0x50ed7a` `mtype=110, key=1`), `JoinRoom` (`0x521ce6`), `Reconnect` (`0x513778` `key=21`), in-room map/chat/announce (`0x52fd1e` / `0x52fdc6` / `0x54c487` / `0x55bcc7`), hall chat/invite (`0x53faf3`), and friend add/chat/remark/invite (`0x52f5f9` / `0x52f731` / `0x52f906` / `0x52f9b6`). **`0 / 29`** pass `GB2312`.
+  - **Incoming `ByteString.ToString(Encoding)` (`0x4d7168`)**: **81 / 81 (`100%`)** call sites across `HTEsport.Client.exe` pass `ds:0x28de1fc` (`Encoding.UTF8`, i.e. `ByteString.ToStringUtf8`), including `_301LoginReturn` (`0x52a854..0x52a85f` `restext`, `nick`, `token`, `inRoomWarningReason` — matching live `svr.htplat.com:17411` emitting 12-byte UTF-8 `"密码错误"` `E5 AF 86 E7 A0 81 E9 94 99 E8 AF AF`), `_304RoomList` (`0x521042..0x521128`), `_302RoomInfo` (`0x517f91` / `0x51d560`), `_303RoomEvent` (`0x51f339`), `_305GameStart` (`0x528fff..0x52901f`), `_307GenericReturn` (`0x52b2eb`), and `_308FriendInfo` (`0x50e177..0x50e195`, `0x52f587..0x52f592`). **`0 / 81`** pass `GB2312`.
+  - **Encoding of `string` fields** (`g2c_DynamicData` fields `1, 4, 5, 9` and `google.protobuf.Any.type_url`): **UTF-8**.
+- **Where `GB2312` (`0x298b3e0`) Is Actually Used in `HTEsport.Client.exe` (Local Disk / Registry Only)**:
+  - All 14 inline `Encoding.GetEncoding("GB2312")` sites (28 fast/slow string references) are strictly local Windows I/O — `0x515348..0x5153c3` (`HKLM\SOFTWARE\HTESport\SKU` `REG_BINARY`), `0x520d2e` / `0x524aee` / `0x524d0a` (local `nmap.ini` reader), `0x52744e..0x528f38` (`RA2SpawnLoader` reading/writing local `\spawn.ini`, `\mp.dat`, `\2.txt`, `\4.txt`, `\6.txt` for the Win32 `gamemd-spawn.exe` engine), and `0x52cf5a` (local `StreamWriter`). None touch `NetBag` packets or password MD5.
+- **iPad Adapter Requirement**:
+  - **Outgoing**: Encode all `NetBag` and inner Protobuf `bytes` text fields using **`UTF-8`**.
+  - **Incoming**: Decode `bytes` text fields by **strictly validating `.utf8` first** (`String(bytes: data, encoding: .utf8)`), falling back to `CFStringEncodings.GB_18030_2000` **only** when `data` is not valid UTF-8. (Decoding `GB18030` first is forbidden because multi-byte UTF-8 CJK sequences such as 12-byte `"密码错误"` happen to form valid 2-byte GB18030 pairs and get corrupted into mojibake `"瀵嗙爜閿欒"`!)
 
 ### 0.3 Reconstructed Wire Envelope (`NetBag.proto` & `Update.proto`)
 
@@ -55,7 +62,7 @@ message NetBag {
   int64 timestamp = 4;            // Client Unix timestamp in seconds (UTC)
   google.protobuf.Any data = 5;   // Packed inner message ("type.googleapis.com/<MessageName>")
   int32 crc = 6;                  // Always 0 in MyClient.Send (omitted on wire in proto3)
-  bytes clientver = 7;            // Integer protocol version string in ASCII/GB2312: "50" (NOT "1.1.1.0"!)
+  bytes clientver = 7;            // Integer protocol version string in UTF-8/ASCII: "50" (NOT "1.1.1.0"!)
 }
 
 // Server -> Client outer envelope
@@ -146,8 +153,8 @@ Verified in `c2g_Login.WriteTo` (`0x501980..0x501ad1`) and `Login` (`0x521400..0
 
 ```protobuf
 message c2g_Login {
-  bytes username = 1;           // Account login name (GB2312/GB18030 bytes, non-CJK, e.g. "<USERNAME>")
-  bytes password = 2;           // 32-char LOWERCASE ASCII MD5 hex of GB2312/GB18030 password bytes!
+  bytes username = 1;           // Account login name (UTF-8 bytes, non-CJK per regex, e.g. "<USERNAME>")
+  bytes password = 2;           // 32-char LOWERCASE ASCII MD5 hex of UTF-8 password bytes!
   bytes verifycode = 3;         // Optional secondary verification code when loginres == need_verify (3)
   bytes machinecode = 4;        // Stable client device fingerprint hash (32-char lowercase hex MD5)
   bytes systemname = 5;         // Left empty (omitted on wire) by HTEsport.Client.Login
@@ -159,7 +166,7 @@ message c2g_Login {
 ```
 
 - **CRITICAL PASSWORD HASHING & WIRE FIELD RULES (`0x52148d -> 0x52e080`)**:
-  1. **32-Character Lowercase MD5 Hex Digest**: If the user's input `password` length is not already 32 characters, `HTEsport.Client` encodes `password` with `Encoding.GetEncoding("GB2312")` (`GB18030`), computes its 16-byte MD5 digest, formats it as a **32-character lowercase hexadecimal ASCII string** (`[0-9a-f]{32}` via `ToString("X").PadLeft(2, '0')` followed by `ToLower()`), and writes those 32 ASCII bytes into `c2g_Login.password` (field 2). Sending raw plaintext or uppercase hex causes the live server to reject authentication with `loginres = 0`!
+  1. **32-Character Lowercase `MD5(UTF-8(password))` Hex Digest**: If the user's input `password` length is not already 32 characters (`0x52148d: cmp dword ptr [ebx+4], 0x20`), `HTEsport.Client` invokes `GetMD5` (`0x52e080`), which loads `ds:0x28de1fc` (`Encoding.UTF8`) at `0x52e0ad..0x52e0ba`, encodes `password` to UTF-8 bytes (`0x8ec22c`), computes its 16-byte MD5 digest (`0xa4e054`), formats it as a **32-character lowercase hexadecimal ASCII string** (`[0-9a-f]{32}` via `ToString("X").PadLeft(2, '0')` followed by `ToLower()` @ `0x52e180`), and writes those 32 ASCII bytes into `c2g_Login.password` (field 2). Sending raw plaintext or uppercase hex causes the live server to reject authentication with `loginres = 0`!
   2. **Minimal Populated Fields**: `HTEsport.Client.Login` (`0x5215f6..0x5216b8`) ONLY populates **field 1 (`username`)**, **field 2 (`password` 32-char lowercase MD5 hex)**, optional **field 3 (`verifycode`)**, and **field 4 (`machinecode`)**, leaving fields `5..9` empty/`0` and `NetBag.clientver = "50"`, `NetBag.crc = 0`, `Any.type_url = "type.googleapis.com/c2g_Login"`. (Note: an unused `JObject` constructed at `0x5214cd..0x5215f1` in `HTEsport.Client` is dead legacy C# code immediately overwritten by `new c2g_Login()`; there is zero pre-login HTTP call.)
   3. **iPadOS Keychain Persistence**: **Never store plaintext passwords in `UserDefaults` or files**; store credentials or the 32-char MD5 / opaque session token exclusively in the **iOS Keychain** (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 
@@ -183,13 +190,13 @@ message g2c_LoginReturn {
     need_verify = 3;
   }
   int32 loginres = 1;                 // Maps to r_loginres (0..3)
-  bytes restext = 2;                  // Human-readable error/ban reason (GB2312)
+  bytes restext = 2;                  // Human-readable error/ban reason (UTF-8, e.g. 12-byte "密码错误")
   bytes token = 3;                    // Session bearer token ("<REDACTED_TOKEN>")
   int32 uid = 4;                      // Numeric platform user ID (> 0)
   int64 vipexpire = 5;                // VIP expiration Unix timestamp (seconds)
   int64 svipexpire = 6;               // SVIP expiration Unix timestamp (seconds)
   int32 experience = 7;               // Player EXP score
-  bytes nick = 8;                     // Display nickname (empty if new account needs nickname setup!)
+  bytes nick = 8;                     // Display nickname (UTF-8; empty if new account needs nickname setup!)
   int32 olduid = 9;                   // Legacy platform UID (0 if none)
   int32 headimg = 10;                 // Avatar ID (maps to Res/Headata/<id>.png)
   int32 extratitle = 11;              // Equipped badge/title ID
@@ -215,8 +222,8 @@ message g2c_DynamicData {
 
 - **Post-Login Token Injection**: Upon `loginres == 1 (success)`, the client caches `uid` and `token` (32 ASCII bytes on live server). **Every subsequent `NetBag`** MUST populate `uid`, `token`, `timestamp` (UTC Unix seconds), and `clientver = "50"` (or latest `String(UpdateData.Version)`).
 - **Mandatory `restext` Error Propagation (`loginres != 1`)**:
-  - Verified at `_301LoginReturn` (`0x52a820..0x52a875`): Whenever `loginres == 0` (or `2` / `3`), the server provides the exact failure reason in GB18030 `restext` (e.g., wrong username/password, client version outdated, server maintenance, account suspended, or verification code required).
-  - The iPad adapter MUST decode `restext` from GB18030 and translate/propagate the concrete reason in clean pure-English (e.g., via `.invalidConfiguration(englishReason)` or `.notReady(englishReason)` when `restext` indicates version/ban/maintenance/verification, or specific credential error details), **never** masking non-empty server `restext` behind a generic `"valid credentials or a session token are required"` message.
+  - Verified at `_301LoginReturn` (`0x52a820..0x52a875`): Whenever `loginres == 0` (or `2` / `3`), the server provides the exact failure reason in **UTF-8** `restext` (e.g., 12-byte UTF-8 `"密码错误"` `E5 AF 86 E7 A0 81 E9 94 99 E8 AF AF`, account not found, client version outdated, server maintenance, account suspended, or verification code required), which `HTEsport.Client` decodes via `ByteString.ToString(Encoding.UTF8)` (`0x52a854..0x52a85f`).
+  - The iPad adapter MUST decode `restext` using strict UTF-8 first (with GB18030 fallback only for non-UTF-8 bytes) and translate/propagate the concrete reason in clean pure-English (e.g., via `.invalidConfiguration(englishReason)` or `.notReady(englishReason)` when `restext` indicates version/ban/maintenance/verification, or specific credential error details), **never** masking non-empty server `restext` behind a generic `"valid credentials or a session token are required"` message or misdecoding UTF-8 bytes as GB18030.
 - **First-Login Nickname Setup (`WindowEnterNick`)**:
   - If `loginres == 1` and `nick` is empty (or server signals nickname required via `NetBagReturn.extra == 2`), the user must set a display nickname before entering the hall:
     - Local validation regex: `^[\u4e00-\u9fa5a-zA-Z0-9_=!+\-*/！—]+$` (no spaces, no reserved admin/platform keywords).
@@ -299,8 +306,8 @@ message c2g_NotifyMessage {
 message r2g_roomlist {
   message r2g_room_info {
     int32 roomid = 1;         // Authoritative internal room ID used in c2g_JoinRoom.roomID
-    bytes roomname = 2;       // Room title (GB2312)
-    bytes mapname = 3;        // Display map title (GB2312, e.g. "冰天雪地 [8]")
+    bytes roomname = 2;       // Room title (UTF-8)
+    bytes mapname = 3;        // Display map title (UTF-8, e.g. "冰天雪地 [8]")
     int32 maptype = 4;        // Map classification (official / custom / mod)
     int32 gamemode = 5;       // Game variant / mode index (YR, Classic RA2, GongHui, etc.)
     int32 roomtype = 6;       // Room category & state bitmask/enum (PvP, Mission/Co-op, Defense, Entertainment; Waiting vs Started)
@@ -333,32 +340,36 @@ message r2g_roomlist {
 ### 3.2 Creating a Room (`mtype = 101` `c2g_CreateRoom`)
 
 1. **Optional Room Name Compliance Pre-Check**:
-   - `NetBag(mtype = 106)` -> `c2g_ChangeParam(key = 17, valstr = <roomname_gb2312>)` -> replies via `mtype = 307` (`g2c_genericreturn_class`).
+   - `NetBag(mtype = 106)` -> `c2g_ChangeParam(key = 17, valstr = <roomname_utf8>)` -> replies via `mtype = 307` (`g2c_genericreturn_class`).
 2. **Create Room Request (`mtype = 101`)**:
 
 ```protobuf
 message c2g_CreateRoom {
-  bytes roomname = 1;         // Room title (GB2312)
-  bytes password = 2;         // Empty for public room; password bytes for private room
+  bytes roomname = 1;         // Room title (UTF-8; non-empty)
+  bytes password = 2;         // Empty for public room; UTF-8 password bytes when ispublic == false
   bytes map = 3;              // 40-char SHA-1 map ID or custom map filename
   repeated int32 params = 4;  // 29-slot match rule & numeric parameter vector (see Table 3.2.1)
-  int32 gamemode = 5;         // Mode INI index (0=Standard, etc.; see Table 3.2.2)
-  int32 mapmode = 6;          // Variant (0=Yuri's Revenge, 1=Classic RA2 Mode, 2=GongHui)
-  int32 roomtype = 7;         // Room category tag (PvP / Mission / Defense / Casual)
-  bool ispublic = 8;          // true = public hall room, false = private room
+  int32 gamemode = 5;         // Variant on room creation (@ 0x54380b): 2 = Yuri's Revenge (YR), 1 = Classic RA2, 4 = GongHui (GH)
+  int32 mapmode = 6;          // Mode rule pack index (0 = Standard, etc.; see Table 3.2.2)
+  int32 roomtype = 7;         // Room category tag (0 = PvP, 1 = Mission/Co-op, 2 = Defense, 3 = Casual)
+  bool ispublic = 8;          // true = public hall room (password empty), false = private / password-protected room
   int32 ares = 9;             // 0 = standard gamemd-spawn.exe, 1 = Ares required
   int32 sideonly = 10;        // Map faction restriction mask
-  int32 HostVer = 11;         // Client protocol/build integer (must match joiners' myVer)
+  int32 HostVer = 11;         // Client protocol/build integer ("50" -> 50; must match joiners' myVer)
   int32 expLimit = 12;        // Minimum player EXP requirement (0 = none)
-  int32 playerOpen = 13;      // Initial open human slot count (2..8)
+  int32 playerOpen = 13;      // Initial open slot cap (2..8, capped to map max players, e.g. 2 on a 2P map)
   int32 delay = 14;           // Host probe latency in ms
   int32 oldstyle = 15;        // 1 = classic 1.006 rule style, 0 = standard
 }
 ```
 
-3. **Create Room Response**:
-   - Failure: `mtype = 307` (`g2c_genericreturn_class` with `flag = createroomresult (0)`, `returncode != 0`, `returntext` = error message).
-   - Success: Server pushes `mtype = 302` (`r2g_roominfo` with `isInit = true`), transitioning the client into the Room view, and client reports `c2g_StatusChanged(status = 1, inGaming = false, roomid = <new_roomid>)`.
+3. **Create Room Response & Post-Entry Map Limit Sync**:
+   - Failure: `mtype = 307` (`g2c_genericreturn_class` with `flag = createroomresult (0)`, `returncode != 0`, `returntext` = UTF-8 error message).
+   - Success (`0x50e90e -> 0x51d2a4`):
+     1. Client records `isHost = true` locally (`MyClient.isHost` @ `+0x36c`) before receiving `302`.
+     2. Server pushes `mtype = 302` (`r2g_roominfo` with **`datatype = 20`, `isInit = true`**), transitioning the client into the Room view.
+     3. Client reports `NetBag(mtype = 105, c2g_StatusChanged(status = 1, inGaming = false, roomid = <new_roomid>))` (`0x51d4a4`).
+     4. Once the host finishes parsing the selected `.map` header (`OnMapLoaded` @ `0x51f25f`), the host sends `NetBag(mtype = 102, c2g_ChangeParam(key = 44, valstr = <mapDisplayName>, valint1 = <mapMaxPlayers>, valint2 = <hasCustomINI>, valint3 = <isAres>, isPublic = room.isPublic, isStarted = false))`, allowing the server to lock excess slots `>= mapMaxPlayers` to `occupied = 2` (`Closed`).
 
 #### Table 3.2.1 — `params` Integer Vector Mapping (`RA2SpawnLoader.LoadParams` & `ParamsGetINI`)
 
@@ -406,79 +417,99 @@ message c2g_JoinRoom {
   - Success: `mtype = 302` (`r2g_roominfo` with `isInit = true`), followed by `c2g_StatusChanged(status = 1, inGaming = false, roomid = roomID)`.
   - Errors (delivered via `mtype = 303` `r2g_roomevent` or `mtype = 307` `g2c_genericreturn_class`): room does not exist (`"房间不存在！"`), room full or already started (`"房间已满，或已经开始！"`), wrong password, EXP below `expLimit`, or client version mismatch (`HostVer != myVer`).
 
-### 3.4 In-Room State (`mtype = 302`), Events (`mtype = 303`) & 8-Slot Mutations (`mtype = 102`)
+### 3.4 In-Room State (`mtype = 302`), Incremental `datatype` Merger, Events (`mtype = 303`) & 8-Slot Mutations (`mtype = 102`)
 
-#### Authoritative 8-Slot Room Snapshot (`r2g_roominfo`)
+#### Authoritative 8-Slot Room Snapshot & Incremental Delta Envelope (`r2g_roominfo`)
+
+Verified instruction-by-instruction in `_302RoomInfo` (`0x52a940`), `PageRoom` incremental handlers (`0x51d008`, `0x51d0d8`, `0x51d220`, `0x51d2a4`), and `UpdateSinglePlayerSlot` (`0x51facc..0x52038c`):
 
 ```protobuf
 message r2g_roominfo {
   message playerinfo {
-    int32 uid = 1;                  // Player UID (0 for empty/AI slot)
-    bytes nick = 2;                 // Player nickname (GB2312)
+    int32 uid = 1;                  // Player UID (>0 for occupied human; 0 for Open, Closed, or AI slot)
+    bytes nick = 2;                 // Player nickname (UTF-8; empty on AI/Open/Closed slots on live server)
     int32 delay = 3;                // Latency in ms
-    bytes card = 4;                 // Player card / title tag
-    int32 side = 5;                 // Country/faction ID (0=Random, 1=America..10=Yuri, or Spectator)
-    int32 color = 6;                // Player color index (0..7)
-    int32 location = 7;             // Starting spawn waypoint (-1/0=Random or 0..7 / 1..8)
-    int32 team = 8;                 // Alliance team (0=None, 1=A, 2=B, 3=C, 4=D)
-    int32 isready = 9;              // 1 = Ready (or Host), 0 = Not Ready, 2 = In-Game
-    int32 isai = 10;                // 0 = Human/Empty, 1..3 = AI difficulty (Hard/Normal/Easy)
-    int32 occupied = 11;            // Slot state: 0 = Open/Empty, 1 = Occupied, -1/2 = Closed
+    bytes card = 4;                 // Player card / title tag (UTF-8)
+    int32 side = 5;                 // 0-based faction ID: 0=America..9=Yuri, 10=Spectator, 20=Random, 21=RandomAllies, 22=RandomSoviet
+    int32 color = 6;                // Color ID: 0=Yellow..7=Pink, 20=Random
+    int32 location = 7;             // Spawn waypoint: 0..7 (0-based -> UI "1".."8"), 20=Random ("???")
+    int32 team = 8;                 // Alliance team: 0=Free/No Team, 1=A, 2=B, 3=C, 4=D
+    int32 isready = 9;              // 0 = Not Ready, 1 = Ready (including Host's own slot!), 2 = Still In-Game
+    int32 isai = 10;                // -1 = Human / Non-AI, 0 = Hard AI, 1 = Normal AI, 2 = Easy AI
+    int32 occupied = 11;            // 0 = Open/Empty ("开放"), 1 = Occupied (Human or AI), 2 = Closed ("关闭")
     int32 head = 12;                // Avatar ID
     int32 extratitle = 13;          // Title ID
-    int32 extraint = 14;            // Extra flags (VIP / host marker — slot 0 / host uid)
+    int32 extraint = 14;            // Extra flags
     int32 headbadge = 15;           // Badge icon ID
-    bytes warning = 16;             // Conduct warning tag on this player
+    bytes warning = 16;             // Conduct warning tag on this player (UTF-8)
     repeated int32 recentGameID = 17; // Recent match IDs (used locally by CheckAlly anti-collusion detector)
     int32 ip = 18;                  // Peer IP metadata (0 when relayed via Tunnel)
     int32 ouid = 19;                // Legacy UID
-    bytes acco = 20;                // Account identifier tag
+    bytes acco = 20;                // Account identifier tag (UTF-8)
   }
   int32 roomid = 1;
-  bytes password = 2;
-  bytes roomname = 3;
+  bytes password = 2;               // UTF-8
+  bytes roomname = 3;               // UTF-8
   int32 gamemode = 4;
   int32 roomtype = 5;
-  bytes map = 6;                    // Map SHA-1 or filename key
-  bytes mapname = 7;                // Human-readable map title (GB2312)
+  bytes map = 6;                    // Map SHA-1 or filename key (UTF-8)
+  bytes mapname = 7;                // Human-readable map title (UTF-8)
   int32 maptype = 8;
-  repeated int32 params = 9;        // 29-element rule vector
-  repeated r2g_roominfo.playerinfo players = 10; // Up to 8 slots (indices 0..7)
-  int32 datatype = 11;              // Snapshot update category (full vs partial)
-  bool isInit = 12;                 // true on initial room entry
+  repeated int32 params = 9;        // 29-element rule vector (only populated when datatype == 20 or 21!)
+  repeated r2g_roominfo.playerinfo players = 10; // 8 elements when datatype == 20; 1 element when datatype in 0..7; empty when 21/22!
+  int32 datatype = 11;              // 0..7 = single-slot delta, 20 = full snapshot, 21 = params-only delta, 22 = map-only delta
+  bool isInit = 12;                 // true ONLY on initial room entry (CreateRoom / JoinRoom / Reconnect)
   int32 mapmaxplayers = 13;         // Map max slots (2..8)
   bool isPublic = 14;
   bool isStarted = 15;
-  bytes announce = 16;              // Host room announcement banner
+  bytes announce = 16;              // Host room announcement banner (UTF-8)
   int32 oldstyle = 17;
   int32 fakeroomid = 18;            // Display room number
 }
 ```
 
+#### CRITICAL `_302RoomInfo` Incremental Merge State Machine & Host Ownership Rules
+
+1. **`datatype` (`tag 11`) Four-Way Incremental Reducer (`0x52a940 -> 0x51d008..0x51d2a4`)**:
+   - The live HTPlatform server **does NOT send full 8-slot `r2g_roominfo` snapshots on routine updates**! Every few seconds (e.g. latency refresh) and on every slot/rule/map mutation, it pushes compact `isInit = false` delta frames:
+     - **`datatype` in `0..7`** (`0x51d008(slotIndex = datatype)`): **Single-slot incremental update!** `incoming.players` contains **exactly 1 element (`incoming.players[0]`)**, which replaces **`cachedRoom.players[datatype]`** in place (and updates `cachedRoom.fakeroomid` if `incoming.fakeroomid != 0`). All other 7 slots, `roomid`, `roomname`, `map`, `mapname`, `params`, `isPublic`, and `isStarted` in `cachedRoom` MUST remain untouched!
+     - **`datatype == 20` (`0x14`, `0x51d2a4`)**: **Full 8-slot room snapshot** (`cachedRoom = incoming`). `isInit == true` on initial room entry (which also triggers `mtype = 105` `c2g_StatusChanged(status = 1, inGaming = false, roomid = roomid)` @ `0x51d4a4`), and `isInit == false` on full refreshes.
+     - **`datatype == 21` (`0x15`, `0x51d220`)**: **`params`-only incremental update!** Replaces `cachedRoom.params` with `incoming.params`. `incoming.players` and `incoming.map` are empty and MUST NOT overwrite `cachedRoom`.
+     - **`datatype == 22` (`0x16`, `0x51d0d8`)**: **Map / mode incremental update!** Updates `cachedRoom.map`, `cachedRoom.mapname` (when non-empty), `cachedRoom.maptype`, and `cachedRoom.gamemode`. `incoming.players` and `incoming.params` are empty and MUST NOT overwrite `cachedRoom`.
+2. **Host Ownership Preservation (`MyClient.isHost` @ `+0x36c` -> `PageRoom.isHost` @ `+0x1d`)**:
+   - `CreateRoom` (`0x50e90e`) sets `isHost = true`; `JoinRoom` (`0x521c81`) sets `isHost = false`.
+   - Subsequent `isInit == false` `_302RoomInfo` delta packets MUST NEVER clear or recompute `isHosting` from `incoming.players[0]` (for example, when `datatype == 1` arrives carrying only slot 1's `playerinfo`, `incoming.players[0].uid` is slot 1's guest or `0`, NOT the host!). If the host leaves, the server disbands the room via `mtype = 303, eventid = 1` (`"即将解散房间"`).
+3. **Exact `playerinfo` Integer Tables (`UpdateSinglePlayerSlot` @ `0x51facc..0x52038c`)**:
+   - **`occupied` (`field 11`)**: `0` = Open / Empty (`"开放"`), `1` = Occupied (Human or AI), **`2` = Closed (`"关闭"`, `ban.png`)** *(Note: accept `< 0` as legacy closed alias, so `occupied == 2 || occupied < 0` -> `.closed`, `occupied == 0` -> `.empty`, `occupied == 1` -> active human/AI)*.
+   - **`isai` (`field 10`)**: **`-1` (`0xFFFFFFFF`) = Human / Non-AI** (sent on human, open, and closed slots on live server!), **`0` = Hard / Brutal AI (`"困难电脑"`)**, **`1` = Normal / Medium AI (`"中等电脑"`)**, **`2` = Easy AI (`"简单电脑"`)**. When `occupied == 1`, a slot is AI iff `uid == 0 && (0...2).contains(isai)`, and Human iff `uid > 0 || isai < 0`.
+   - **`side` (`field 5`, 0-based!)**: `0` = America, `1` = Korea, `2` = France, `3` = Germany, `4` = Great Britain, `5` = Libya, `6` = Iraq, `7` = Cuba, `8` = Russia, `9` = Yuri, **`10` (`0x0A`) = Spectator (`"观战"`)**, **`20` (`0x14`) = Random (`"随机"`)**, **`21` (`0x15`) = Random Allies (`0..4`)**, **`22` (`0x16`) = Random Soviet (`5..8`)**. *(Never clamp `20` to `0..10`!)*
+   - **`color` (`field 6`)**: `0` = Yellow, `1` = Red, `2` = Blue, `3` = Green, `4` = Orange, `5` = Sky Blue, `6` = Purple, `7` = Pink, **`20` (`0x14`) = Random (`"随机"`)**. *(Never clamp `20` to `0..7`!)*
+   - **`location` (`field 7`)**: `0..7` = 0-based map waypoint (displayed `"1".."8"` in UI), **`20` (`0x14`) = Random (`"???"`)** (treat `20` or `< 0` as Random).
+   - **`team` (`field 8`)**: `0` = Free / No Team (`"-"`, unallied), `1` = Team A, `2` = Team B, `3` = Team C, `4` = Team D.
+
 #### In-Room Mutation Commands (`NetBag.mtype = 102`, `c2g_ChangeParam`)
 
-Every in-room action sends `c2g_ChangeParam` with `isPublic = room.isPublic` and `isStarted = room.isStarted`, using the following reverse-engineered `key` opcodes (`0x517a85..0x51f360`, `0x54c480..0x54cd10`):
+Every in-room action sends `c2g_ChangeParam` (`0x52fc80 / 0x52fce8 / 0x52fd90`) with `isPublic = room.isPublic` and `isStarted = room.isStarted`, using the exact disassembled `key` opcodes (`0x517aba..0x51f350`, `0x54c394..0x54cc8c`):
 
-| `key` (Dec / Hex) | Client Handler | Arguments (`valint1`, `valint2`, `valstr`) | Action Description |
+| `key` (Dec / Hex) | Disassembled Call Site | Arguments (`valint1`, `valint2`, `valint3`, `valstr`) | Action Description |
 | --- | --- | --- | --- |
-| `31` (`0x1F`) | `SideMenuSelect` | `valint1 = slotIndex`, `valint2 = sideId` | Change player/AI country (or spectator) |
-| `32` (`0x20`) | `ColorMenuSelect` | `valint1 = slotIndex`, `valint2 = colorId` | Change player/AI color (`0..7`) |
-| `33` (`0x21`) | `LocationMenuSelect` | `valint1 = slotIndex`, `valint2 = spawnPos` | Change starting position on map |
-| `34` (`0x22`) | `TeamMenuSelect` | `valint1 = slotIndex`, `valint2 = teamId` | Change team (`0=None`, `1..4=A..D`) |
-| `35` (`0x23`) | `MapModeChangeMenuSelect` | `valint1 = mapMode`, `valint2 = 1` | Switch variant (YR / Classic RA2) |
-| `36` (`0x24`) | `SetMapInfo` / `ChangeMap` | `valint1 = maxPlayers`, `valstr = mapKey`, `valstr2 = mapTitle` | Host changes selected room map |
-| `38` (`0x26`) | `NickMenuSelect` | `valint1 = slotIndex`, `valint2 = actionCode` | Host slot action: add/change AI difficulty, remove AI, open/close slot, or kick player |
-| `39` (`0x27`) | `OnParamsCheckEvent` | `valint1 = paramIndex`, `valint2 = newValue` | Host modifies `params[paramIndex]` (rules, credits, units, speed) |
-| `40` (`0x28`) | `Button_StartOrReady_OnClick` | `valint1 = targetState` | Guest toggles **Ready / Unready**; Host triggers **Start Match** |
-| `42` (`0x2A`) | `FlushRoomDisbandCode` | `valstr = verifyCode` | Submit idle-room disband extension code |
-| `43` (`0x2B`) | `GameModeChangeMenuSelect` | `valint1 = gameModeId` | Host switches game mode (`Standard`, `Meat Grinder`, etc.) |
-| `44` (`0x2C`) | `StarMap` | `valstr = mapKey`, `valstr2 = mapTitle` | Bookmark / unbookmark map in personal map center |
-| `45` (`0x2D`) | `GameEnd` / `ReturnRoom` | `valint1 = 0` | Notify server that local match process exited and player returned to room |
-| `46` (`0x2E`) | `TextBox_ChatInput_OnEnter` | `valstr = chatBytes` | Send in-room text chat message |
-| `47` (`0x2F`) | Room host/slot op | `valint1 = targetSlotOrUid` | Auxiliary slot/host management command |
-| `49` (`0x31`) | Host Announcement | `valstr = announceBytes` | Host updates room announcement text |
-| `50` (`0x32`) | `CloseOtherSlot` | *(no extra args)* | Host closes all currently empty slots in one click |
-| `52` (`0x34`) | `PrivateToPublic` | *(no extra args)* | Host converts a private room into a public hall room |
+| `31` (`0x1F`) | `SideMenuSelect` (`0x51daa4`) | `valint1 = slotIndex (0..7)`, `valint2 = sideId (0..10, 20..22)` | Change own or AI slot faction / random / spectator |
+| `32` (`0x20`) | `ColorMenuSelect` (`0x51dcf2`) | `valint1 = slotIndex (0..7)`, `valint2 = colorId (0..7, 20)` | Change own or AI slot color (`20` = Random) |
+| `33` (`0x21`) | `LocationMenuSelect` (`0x5188b8`) | `valint1 = slotIndex (0..7)`, `valint2 = locationId (0..7, 20)` | Change own or AI starting waypoint (`20` = Random) |
+| `34` (`0x22`) | `TeamMenuSelect` (`0x51defa`) | `valint1 = slotIndex (0..7)`, `valint2 = teamId (0..4)` | Change own or AI alliance team (`0=Free`, `1..4=A..D`) |
+| `35` (`0x23`) | `Button_StartOrReady` (`0x51b909`) | `valint1 = mySlotIndex (0..7)`, `valint2 = 1` | **Guest** toggles **Ready / Unready** |
+| `36` (`0x24`) | `ChangeMap` / `ModeSelect` (`0x51bc4c` / `0x51f350`) | `valstr = mapKey`, `valint1..3` = mode/maxPlayers, `valstr2 = mapTitle` | **Host** changes selected room map or mode |
+| `38` (`0x26`) | `NickMenuSelect` (`0x51a636`) | `valint1 = slotIndex (0..7)`, `valint2 = actionCode (1..5)`: **`1` = Open slot** (also removes AI or kicks human -> `occupied=0`), **`2` = Close slot** (also removes AI or kicks human -> `occupied=2`), **`3` = Add Easy AI (`isai=2`)**, **`4` = Add Normal AI (`isai=1`)**, **`5` = Add Hard AI (`isai=0`)** | **Host** slot management (open/close/AI/kick) |
+| `39` (`0x27`) | `OnParamsCheckEvent` (`0x5195dd`) | `valint1 = paramIndex (0..25)`, `valint2 = 0 or 1` | **Host** toggles boolean/checkbox rule `params[paramIndex]` |
+| `40` (`0x28`) | `OnParamsComboSelect` (`0x51b7c3`) | `valint1 = paramIndex (26..28)`, `valint2 = newValue` | **Host** changes numeric dropdown rule (`UnitCount` / `Credits` / `GameSpeed`) — **NOT Start Match!** |
+| `42` (`0x2A`) | `FlushRoomDisbandCode` (`0x52b754`) | `valstr = verifyCode` | Submit idle-room disband extension code |
+| `43` (`0x2B`) | `Button_StartOrReady` (`0x51bb34`) | `valint1 = isAres (0 on iPad)`, `valint2 = 0` | **Host** triggers **Start Match** -> server broadcasts `mtype = 305` (`r2g_gameStart`)! |
+| `44` (`0x2C`) | `OnMapLoaded` (`0x51f25f`) | `valstr = mapDisplayName`, `valint1 = mapMaxPlayers (2..8)`, `valint2 = hasCustomINI (0/1)`, `valint3 = isAres (0/1)` | **Host** syncs parsed map player limit & flags (server closes slots `>= mapMaxPlayers` to `occupied=2`) |
+| `45` (`0x2D`) | `GameEnd` / `ReturnRoom` (`0x517aba`) | `valint1 = 0`, `valint2 = 0` | Notify server that match process exited and player returned to room |
+| `46` (`0x2E`) | `TextBox_ChatInput_OnEnter` (`0x518277`) | `valstr = chatBytes (UTF-8)` | Send in-room text chat message |
+| `49` (`0x31`) | `SetRoomAnnounce` (`0x54c394`) | `valstr = announceBytes (UTF-8)` | **Host** (VIP) updates room announcement banner |
+| `50` (`0x32`) | `CloseOtherSlot` (`0x54c818`) | *(no extra args)* | **Host** closes all currently empty slots (`occupied: 0 -> 2`) in one click |
+| `52` (`0x34`) | `PrivateToPublic` (`0x54cc8c`) | *(no extra args)* | **Host** converts a private room into a public hall room |
 
 #### Leaving or Disbanding a Room (`mtype = 104`, `c2g_NotifyMessage`)
 
@@ -495,40 +526,40 @@ Every in-room action sends `c2g_ChangeParam` with `isPublic = room.isPublic` and
 
 ### 3.6 Match Launch (`mtype = 305` `r2g_gameStart`), `spawn.ini` & UDP Tunnel Relay
 
-When the host clicks Start and all occupied human slots are Ready, the server broadcasts `NetBagReturn(mtype = 305)` unpacking to `r2g_gameStart`:
+When the host clicks Start (`NetBag(mtype = 102, c2g_ChangeParam(key = 43, valint1 = 0, valint2 = 0))`) and all occupied human slots have `isready == 1` (including **`1P vs 1AI`** skirmish rooms where `PlayerCount == 1 && AIPlayers >= 1`!), the server broadcasts `NetBagReturn(mtype = 305)` unpacking to `r2g_gameStart`:
 
 ```protobuf
 message r2g_gameStart {
   message playerinfo {
-    bytes Nick = 1;
-    int32 Side = 2;       // Resolved concrete faction (0..9, or 10/Spectator)
-    int32 Color = 3;      // 0..7
-    int32 Location = 4;   // 0..7
-    int32 Team = 5;       // 0..4
-    int32 isai = 6;       // 0 = Human, >0 = AI difficulty
+    bytes Nick = 1;       // UTF-8 (non-empty for humans; empty for AI)
+    int32 Side = 2;       // Server-resolved 0-based faction: 0=America..9=Yuri, or 10=Spectator (20..22 already resolved!)
+    int32 Color = 3;      // Server-resolved unique color: 0..7 (20 already resolved!)
+    int32 Location = 4;   // 0..7 explicit 0-based waypoint, OR 20 (0x14) when Random Location is selected!
+    int32 Team = 5;       // 0 = Free/No Team, 1..4 = Team A..D
+    int32 isai = 6;       // -1 = Human, 0 = Hard AI, 1 = Normal AI, 2 = Easy AI
     int32 Port = 7;       // Virtual tunnel slot identifier / port assigned to this player!
-    int32 UID = 8;        // Player UID
+    int32 UID = 8;        // Player UID (>0 for Human, 0 for AI)
     int32 ouid = 9;
-    bytes acco = 10;
+    bytes acco = 10;      // UTF-8
   }
-  bytes map = 1;
+  bytes map = 1;                    // UTF-8 map SHA-1 or filename key
   int32 Seed = 2;                   // Shared deterministic RNG seed across all peers!
   int32 GameMode = 3;
   int32 MapMode = 4;                // 0 = YR (spawner.xdp), 1 = Classic RA2 (spawner2.xdp)
-  bytes Tunnel = 5;                 // Allocated UDP Tunnel Relay IPv4 string, e.g. "a.b.c.d"
+  bytes Tunnel = 5;                 // Allocated UDP Tunnel Relay IPv4 string, e.g. "a.b.c.d" (UTF-8)
   repeated int32 params = 6;        // Authoritative 29-element rule array
   repeated r2g_gameStart.playerinfo Players = 7;
-  int32 PlayerCount = 8;
-  int32 AIPlayers = 9;
+  int32 PlayerCount = 8;            // Total occupied human players (1 for 1P+AI, 2..8 for multiplayer)
+  int32 AIPlayers = 9;              // Total AI slots (0..7)
   int32 TunnelPort = 10;            // Allocated UDP Tunnel Relay destination UDP port!
   int32 Ares = 11;                  // 0 = standard YR engine (supported on iPad), 1 = Ares mod
-  bool isSinglePlayer = 12;
+  bool isSinglePlayer = 12;         // true when PlayerCount == 1 (1P vs AI skirmish — omit [Tunnel]!)
   int32 gameID = 13;                // Unique match ID for stats/anti-cheat correlation
   int32 oldstyle = 14;
 }
 ```
 
-#### `RA2SpawnLoader.MakeSpawn` (`0x528f20..0x529b60`) Synthesis Contract for iPadOS
+#### `RA2SpawnLoader.MakeSpawn` (`0x528fa0..0x529ee4`) Synthesis Contract for iPadOS
 
 1. **Mod Compatibility Guard**:
    - If `Ares != 0` or `MapMode == 2` (GongHui `spawner_GH2.xdp`), the iPad adapter MUST abort launch cleanly with an English `RA2LobbyError.invalidConfiguration` alert explaining that Ares / GongHui DLL mods are not supported on the native iPadOS YR 1.001 AOT engine.
@@ -537,16 +568,17 @@ message r2g_gameStart {
    - `MapMode == 1` (`Ra2Mode=Yes`): engine loads `spawner2.xdp` (`542,708 B`).
    - Merge selected map file + active `RA2/INI2/<Mode>.ini` + optional rule INIs (`Allies Allowed.ini`, `Brutal AI.ini`, etc.) into `mp.dat`.
 3. **Perspective-Rotated `spawn.ini` Generation**:
-   - Locate local player entry in `r2g_gameStart.Players` where `UID == currentUser.uid`:
-     - `[Settings]`: `Name=<Nick>`, `Scenario=mp.dat`, `Side=<Side>`, `IsSpectator=<True if Side==10>`, `Color=<Color>`, `PlayerCount=<humanCount>`, `AIPlayers=<AIPlayers>`, `Seed=<Seed>`, `Ra2Mode=<Yes/No>`, `GameMode=1`, `Bases=Yes`, `FogOfWar=No`, `SidebarHack=Yes`, `GameSpeed=<params[28]>`, `Credits=<params[27]>`, `UnitCount=<params[26]>`, `ShortGame..AlliesAllowed` from `params[0..8]`, `Port=<localPlayer.Port>`, `game_version=0`, `ally_repair=<true/false>`.
+   - Locate local human player entry in `r2g_gameStart.Players` where `UID == currentUser.uid` (and `UID > 0` / `isai < 0`):
+     - `[Settings]`: `Name=<Nick>`, `Scenario=mp.dat`, `Side=<0 if Side==10 else Side>`, `IsSpectator=<True if Side==10 else False>`, `Color=<Color>`, `PlayerCount=<humanCount>`, `AIPlayers=<AIPlayers>`, `Seed=<Seed>`, `Ra2Mode=<Yes/No>`, `GameMode=1`, `Bases=Yes`, `FogOfWar=No`, `SidebarHack=Yes`, `GameSpeed=<params[28]>`, `Credits=<params[27]>`, `UnitCount=<params[26]>`, `ShortGame..AlliesAllowed` from `params[0..8]`, `Port=<localPlayer.Port>`, `game_version=0`, `ally_repair=<true/false>`.
      - `[Tunnel]`:
+       - Written **only** when `!isSinglePlayer && humanCount > 1` (omitted for `1P vs AI` single-player matches!).
        - **CRITICAL IP FORMAT DIFFERENCE (`ConvertIpToInt` @ `0x5298c4`)**: Windows `HTEsport.Client` converts `Tunnel` (`"a.b.c.d"`) via `Array.Reverse(GetAddressBytes()) -> BitConverter.ToInt32` into a **big-endian signed 32-bit decimal integer** for Windows `Binkw64.dll`. **On iPadOS**, `aot/runtime` expects **standard dotted-quad IPv4 (`Ip=a.b.c.d`)** and `Port=<TunnelPort>`! Therefore, the iPad native HTPlatform adapter writes `Tunnel` directly as dotted IPv4 (`Ip=a.b.c.d`, `Port=<TunnelPort>`).
-     - `[Other1]..[OtherN]`: All other human entries in `Players` (`Name`, `Side`, `IsSpectator`, `Color=<peer.resolvedColor>`, `Ip=0.0.0.0`, `Port=<peer.Port>`).
-     - **Global Deterministic `Multi1..Multi8` Mapping (`Assign_Houses` @ `0x00687f10` & `GetInt` @ `0x00b7eb70`)**:
+     - `[Other1]..[OtherN]`: All other human entries (`UID > 0` / `isai < 0`) in `Players` (`Name`, `Side=<0 if Side==10 else Side>`, `IsSpectator`, `Color=<peer.resolvedColor>`, `Ip=0.0.0.0`, `Port=<peer.Port>`).
+     - **Global Deterministic `Multi1..Multi8` Mapping (`Assign_Houses` @ `0x00687f10`, `GetInt` @ `0x00b7eb70` & `MakeSpawn` @ `0x529ad6..0x529cf5`)**:
        - Ensure every human entry in `Players` has a unique `Color` in `0..7` (deterministically deduplicating any unset/duplicate human colors in `Players` slot order across `0..7`).
-       - Build perspective-independent `orderedHouses = orderedHumans + orderedAIs`, where `orderedHumans` contains all human entries (`isai == 0`) sorted strictly by **`Color` ascending (`0 < 1 < ... < 7`)** and `orderedAIs` contains all AI entries (`isai > 0`) in `Players` array order.
-       - `[HouseHandicaps]`, `[HouseCountries]`, `[HouseColors]`: Written for `orderedAIs` using keys `Multi<nHumans + 1> .. Multi<nHumans + nAIs>`.
-       - `[SpawnLocations]`: For `1`-based `m` (`1..orderedHouses.count`), write `Multi<m>=<0..7>` **only** when `Location` is an explicit `0..7` waypoint (and player is not Spectator, with no duplicate explicit `Location` across participants). For random / unassigned (`Location < 0`) or Spectator entries, **omit** `Multi<m>` (and omit `[SpawnLocations]` altogether if empty) so `CCINIClass::GetInt(..., default=-2)` returns `-2` (`0xfffffffe`); **never** emit empty `Multi<m>=` (`atoi("") -> 0`) or `Multi<m>=-1`.
+       - Build perspective-independent `orderedHouses = orderedHumans + orderedAIs`, where `orderedHumans` contains all human entries (`UID > 0` / `isai < 0`) sorted strictly by **`Color` ascending (`0 < 1 < ... < 7`)** and `orderedAIs` contains all AI entries (`UID == 0 && (0...2).contains(isai)`) in `Players` array order.
+       - `[HouseHandicaps]`, `[HouseCountries]`, `[HouseColors]` (`0x529ad6..0x529b50`): Written for `orderedAIs` using keys `Multi<nHumans + 1> .. Multi<nHumans + nAIs>`, writing **`isai` (`0=Hard, 1=Normal, 2=Easy`) directly as the `[HouseHandicaps]` value**, 0-based `Side` (`0..9`) to `[HouseCountries]`, and `Color` (`0..7`) to `[HouseColors]`.
+       - `[SpawnLocations]` (`0x529cf5: cmp dword ptr [ecx+0x18], 0x14`): For `1`-based `m` (`1..orderedHouses.count`), write `Multi<m>=<0..7>` **only** when `Location` is an explicit `0..7` waypoint (and player is not Spectator, with no duplicate explicit `Location` across participants). **CRITICAL**: When `Location == 20` (`0x14`, live server's Random Location value in `r2g_gameStart`!) or `Location < 0` or Spectator, **omit** `Multi<m>` (and omit `[SpawnLocations]` altogether if empty) so `CCINIClass::GetInt(..., default=-2)` returns `-2` (`0xfffffffe`); **never** reject `Location == 20` as out-of-range and **never** emit empty `Multi<m>=` or `Multi<m>=-1`.
        - `[Multi1_Alliances]..[Multi8_Alliances]`: Computed over `orderedHouses`, where `HouseAllyOne..HouseAllySeven` store the `0`-based indices (`0..total-1`) in `orderedHouses` sharing the same `Team > 0` (100% byte-identical across all peers, 0 OOS).
 4. **Presence & Post-Match Reset**:
    - On game start: send `NetBag(mtype = 105, c2g_StatusChanged(status = 1, inGaming = true, roomid = currentRoomId))`.
@@ -564,8 +596,8 @@ All friend list snapshots, real-time presence changes, 1-on-1 private chat messa
 message g2c_FriendLists {
   message FriendsInfo {
     int32 uid = 1;                        // Friend user ID
-    bytes nick = 2;                       // Friend nickname (GB2312)
-    bytes remark = 3;                     // User-assigned alias/remark (<= 6 chars, GB2312)
+    bytes nick = 2;                       // Friend nickname (UTF-8)
+    bytes remark = 3;                     // User-assigned alias/remark (<= 6 chars, UTF-8)
     int32 headimg = 4;                    // Avatar ID
     int32 status = 5;                     // Presence enum (see Table 4.1.1)
     int64 lastlogin = 6;                  // Last login Unix timestamp (seconds)
@@ -576,7 +608,7 @@ message g2c_FriendLists {
   }
   message FriendChat {
     int64 senddate = 1;                   // Message Unix timestamp (seconds)
-    bytes chatdata = 2;                   // Chat payload or invite metadata (GB2312)
+    bytes chatdata = 2;                   // Chat payload or invite metadata (UTF-8)
   }
   repeated g2c_FriendLists.FriendsInfo Friends = 1;
   int32 MSGType = 2;                      // Event discriminator (see Table 4.1.2)
@@ -610,11 +642,11 @@ Verified in `FriendsFunc` (`0x50ca00..0x50d490`, `0x52f5c0..0x52fa00`, `0x55f7e0
 
 | Action | `mtype` | `c2g_ChangeParam` Fields | Notes & Client Validation |
 | --- | --- | --- | --- |
-| **Send Friend Request** (`Request_SendAddFriend`) | `108` (`0x6C`) | `key = 2`, `valstr = <target_nick_gb2312>` | Reject if `target_nick == currentUser.nick` or already in `friends` |
+| **Send Friend Request** (`Request_SendAddFriend`) | `108` (`0x6C`) | `key = 2`, `valstr = <target_nick_utf8>` | Reject if `target_nick == currentUser.nick` or already in `friends` |
 | **Accept Friend Request** (`Request_AgreeAddFriend`) | `108` (`0x6C`) | `key = 6`, `valint1 = <requester_uid>` | Adds user to bidirectional friend list |
-| **Send 1-on-1 Private Message** (`Request_SendMessage`) | `108` (`0x6C`) | `key = 3`, `valint1 = <friend_uid>`, `valstr = <message_gb2312>` | Appends optimistically to local thread with local timestamp |
+| **Send 1-on-1 Private Message** (`Request_SendMessage`) | `108` (`0x6C`) | `key = 3`, `valint1 = <friend_uid>`, `valstr = <message_utf8>` | Appends optimistically to local thread with local timestamp |
 | **Delete Friend** (`Request_DeleteFriend`) | `108` (`0x6C`) | `key = 4`, `valint1 = <friend_uid>` | Removes `friend_uid` locally upon send |
-| **Set Friend Remark** (`Request_SetRemark`) | `108` (`0x6C`) | `key = 5`, `valint1 = <friend_uid>`, `valstr = <remark_gb2312>` | Remark must be `1..6` characters |
+| **Set Friend Remark** (`Request_SetRemark`) | `108` (`0x6C`) | `key = 5`, `valint1 = <friend_uid>`, `valstr = <remark_utf8>` | Remark must be `1..6` characters |
 | **Query Blacklist** (`InitBlackLists`) | `108` (`0x6C`) | `key = 8` | Replies via `mtype = 310` (`g2c_BlackLists`) |
 | **Add / Remove Blacklist** (`Request_AddBlack`) | `108` (`0x6C`) | `key = 9`, `valint1 = <target_uid>`, `valint2 = <1_or_0>` | Blocks chat/invites from `target_uid` |
 
@@ -637,7 +669,7 @@ HTPlatform provides **two distinct room invitation mechanisms**, both of which s
 
 ## 5. Frontend Data Models & Event Interface Boundary for `ra2-ui`
 
-To keep `targets/ipad/app/Sources/Lobby/` clean, testable, 100% pure-English in UI presentation, and decoupled from HP-Socket/Protobuf/GB2312 wire details, `ra2-lobby` and `ra2-ui` align on the following boundary contracts.
+To keep `targets/ipad/app/Sources/Lobby/` clean, testable, 100% pure-English in UI presentation, and decoupled from HP-Socket/Protobuf wire details, `ra2-lobby` and `ra2-ui` align on the following boundary contracts.
 
 ### 5.1 Adapter Registry Simplification (`RA2Cloud Bridge` + `HTPlatform` Only)
 
@@ -898,7 +930,7 @@ protocol RA2HTPlatformLobbyService: RA2LobbyProtocolAdapter {
 
 | Capability | `ra2-lobby` (Protocol & Adapter Layer) | `ra2-ui` (UIKit Presentation Layer) |
 | --- | --- | --- |
-| **Wire Framing & Encoding** | HP-Socket 4-byte LE TCP framing, Protobuf `NetBag` pack/unpack, GB2312 <-> UTF-8 transcoding | Consumes pure UTF-8 Swift structs; zero Protobuf/GB2312 imports |
+| **Wire Framing & Encoding** | HP-Socket 4-byte LE TCP framing, Protobuf `NetBag` pack/unpack, UTF-8 wire encoding + strict UTF-8-first / GB18030-fallback decoding | Consumes pure UTF-8 Swift structs; zero Protobuf/encoding imports |
 | **Credentials & Security** | Keychain token/credential storage, auto-reconnect `key=21` re-bind, `key=22` logout | Native light-mode Login / Account sheet, Keychain remember toggle, `UIAlertController` errors |
 | **Multi-Server Switching** | TCP RTT probing, graceful teardown -> reconnect -> re-auth state machine | Server selector section/sheet showing latency badges (`ms`) and custom proxy entry |
 | **Massive Room Browser** | Background shard dictionary, `dtime` ordering, stable sort, `500 ms` coalescer, `fakeroomid -> roomid` index, freeze buffer | Segmented/filter controls (`Waiting Only` default), `UISearchController`, `Join Room #...` alert, `setRoomDirectoryFrozen(true/false)` on `UIScrollViewDelegate` |
