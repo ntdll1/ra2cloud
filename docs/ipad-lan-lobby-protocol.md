@@ -1,17 +1,21 @@
-# iPad Native LAN Lobby & Multi-Adapter Room Protocol Specification (v1)
+# iPad Native LAN Lobby & Multi-Adapter Room Protocol Specification (v2)
 
 ## 1. Overview & Goals
 
-RA2iPad provides a native two-level UIKit multiplayer lobby modeled after `lobby/lan_lobby.py` and classic RA2 / HongTu room flows, backed by a pluggable multi-adapter protocol layer (`RA2LobbyProtocolAdapter`):
+RA2iPad provides a single unified, 100% English, pure native iPadOS Light Grouped Table (`UINavigationController` + `UITableView(style: .grouped)`) multiplayer interface modeled after `lobby/lan_lobby.py` and classic RA2 / HongTu room flows, backed by a pluggable multi-adapter protocol layer (`RA2LobbyProtocolAdapter`):
 
-1. **Level 1 — LAN Hall (`局域网大厅`)**:
+1. **Level 1 — LAN Lobby (`RA2LANHallViewController`)**:
    - Lists rooms discovered on the local network (Bonjour `_ra2bridge._tcp.` + UDP `16081` broadcast/subnet probe).
-   - Allows editing player nickname, selecting network protocol adapter (default: **RA2Cloud Bridge**; extensible registry reserving `cncnet`, `hongtu`, `lanbowan`, `battlenet`, `ipx_udp`), switching to passive external Cloud Bridge mode, **creating a room** (iPad acts as Host), **joining a discovered room**, or **joining via manual IP:Port / URL**.
-2. **Level 2 — Shared Room View (`房间页面`, Host & Guest shared layout)**:
-   - Displays **8 Slots** (`1..8`: Human / Easy AI / Normal AI / Hard AI / Empty, Ready badge, Country `0..10`, Color `0..7`, Start Position `""` or `"0".."7"`, Team `0..4`) + **Match Settings** (Map, Starting Units `0..10`, Starting Credits `0..100000`, Game Speed `0..4`, Network Mode `tunnel` | `direct`) + **13 Game Rules**.
-   - **Host (`主机`)**: Edits all 8 slots, map, match settings, network mode, and 13 game rules; starts the match once `>= 2` human/AI participants exist and all slotted interactive human guests are `ready == true`.
-   - **Guest (`从机`)**: Shares the exact same room layout with all slot/match/rule settings read-only (`isEnabled = false`), live-synced from Host; operates only **准备 / 取消准备 (`Ready / Unready`)** and **离开房间 (`Leave Room`)**.
-3. **Cross-Platform Interoperability**:
+   - Allows editing player nickname, selecting network protocol adapter (default: **RA2Cloud Bridge**; extensible registry reserving `cncnet`, `hongtu`, `lanbowan`, `battlenet`, `ipx_udp`), **creating a room** (iPad acts as Host), **joining a discovered room**, or **joining via manual IP:Port or root `http(s)://` URL** (handling both room-capable LAN hosts and launch-only Cloud Bridges inside the same unified UI without any separate Bridge settings screen).
+2. **Level 2 — Shared Room View (`RA2RoomViewController`, Host, Room Guest & Direct Bridge Guest)**:
+   - Renders two side-by-side standard `UITableView(style: .grouped)` columns divided by a 1px hairline separator: **8 Slots** (`1..8`: Human / Easy AI / Normal AI / Hard AI / Open, status text, Country `0..10`, Color `0..7`, Start Position `""` or `"0".."7"`, Team `0..4`) + **13 Game Rules** (`UISwitch`) on the left, and **Match Settings** (searchable `RA2MapPickerViewController` with `UISearchController`, Starting Units `0..10`, Starting Credits `0..100000`, Game Speed `0..4`) + **Network & Status** on the right.
+   - **Host**: Edits all 8 slots, map, match settings, network mode (`tunnel` | `direct`), and 13 game rules; taps `Start Match` in the native `UINavigationBar` (any validation or asset failure surfaces an explicit native English `UIAlertController`).
+   - **Room Guest**: Shares the exact same room layout with all slot/match/rule settings read-only, live-synced from Host; operates only **`Ready / Unready`** and **`Leave`**.
+   - **Direct Bridge Guest Mode (`POST /api/room/join -> 404` -> `GET /api/health -> 200`)**: Connecting to a launch-only HTTP or HTTPS Cloud Bridge (`docker/http_bridge.py`, Cloudflare Tunnel, etc.) enters the same Level 2 `Room` screen in read-only Direct Bridge Guest Mode; tapping `Ready` long-polls `GET /api/launch` over POSIX HTTP or `URLSession` HTTPS, launches the match, posts `POST /api/done/<job_id>`, and returns automatically to Level 2.
+3. **Automatic Game MIX Map Extraction & Deterministic `spawner.xdp` Construction**:
+   - Official multiplayer maps and pure-English titles are extracted automatically from `Documents/RA2/` Westwood MIX archives (`RA2MixArchive.c/.h` RSA-40 + Blowfish ECB + Westwood CRC32: `langmd.mix -> missionsmd.pkt` -> 161 YR maps in `multimd.mix`; `ra2.mix -> local.mix -> missions.pkt` -> 127 Classic RA2 maps in `multi.mix`), alongside any custom `.map`/`.yrm` files in `Documents/RA2/`.
+   - YR 1.001 `spawner.xdp` (`743,207 B`, `SHA-256 = 9969415aa8c3a08c75ab1bd175069f9492e81e184f6d06d42b6d5c12e8f05705`) is deterministically assembled at launch from `ra2md.mix -> localmd.mix -> rulesmd.ini` (`742,958 B`) via the 28-section YR 1.001 patch table (with optional user override via `Documents/RA2/spawner.xdp`; `Ra2Mode=True` uses `Documents/RA2/spawner2.xdp` directly in the engine).
+4. **Cross-Platform Interoperability**:
    - **iPad Host <-> iPad Guest**: Full discovery, room sync, ready check, match launch (embedded HTTP Bridge + embedded UDP `50000` Tunnel Relay or LAN Direct), `/api/done/<job_id>` report, and post-match return to Room View.
    - **iPad Host <-> Windows Guest (`game-client/ra2ol_win_client.ps1`)**: Headless `/api/launch?target=...&name=...&platform=win` pollers auto-register into an open room slot as `platform: "win"` with `auto_ready: true` and `tunnel_ip_format: "uint32"` (for Windows `Binkw64.dll`), receiving `spawn.ini` + `mp.dat` + `spawner.xdp` when the iPad Host starts the match.
    - **Python `lobby/lan_lobby.py` Host <-> iPad Guest / Windows Guest**: `lan_lobby.py` implements the same UDP `16081` discovery responder and `/api/room/*` endpoints so iPads can discover and join PC/Linux-hosted rooms natively.
