@@ -858,6 +858,29 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertIn("[HouseHandicaps]\r\nMulti3=2\r\n", ini_host)
         self.assertIn("[Multi1_Alliances]\r\nHouseAllyOne=2\r\n", ini_host)
 
+        # Reversed human Color + interleaved AI + random Location (-1) omission parity with Assign_Houses
+        gs_color_order = dict(
+            gs_host,
+            Players=[
+                {"Nick": "HostC6", "Side": 1, "Color": 6, "Location": 4, "Team": 1, "isai": 0, "Port": 28581, "UID": host.uid},
+                {"Nick": "BotSlot2", "Side": 3, "Color": 0, "Location": -1, "Team": 2, "isai": 1, "Port": 28582, "UID": 0},
+                {"Nick": "GuestC2", "Side": 8, "Color": 2, "Location": 1, "Team": 1, "isai": 0, "Port": 28583, "UID": guest.uid},
+                {"Nick": "BotSlot4", "Side": 7, "Color": 4, "Location": 6, "Team": 2, "isai": 3, "Port": 28584, "UID": 0},
+            ],
+            PlayerCount=2,
+            AIPlayers=2,
+        )
+        cs_host = ht.synthesize_ht_spawn_ini(gs_color_order, host.uid, platform="ipad")
+        cs_guest = ht.synthesize_ht_spawn_ini(gs_color_order, guest.uid, platform="ipad")
+        for synthesized in (cs_host, cs_guest):
+            self.assertIn("[SpawnLocations]\r\nMulti1=1\r\nMulti2=4\r\nMulti4=6\r\n", synthesized)
+            self.assertNotIn("Multi3=", synthesized.split("[SpawnLocations]", 1)[1].split("\r\n\r\n", 1)[0])
+            self.assertIn("[HouseHandicaps]\r\nMulti3=0\r\nMulti4=2\r\n", synthesized)
+            self.assertIn("[Multi1_Alliances]\r\nHouseAllyOne=1\r\n", synthesized)
+            self.assertIn("[Multi2_Alliances]\r\nHouseAllyOne=0\r\n", synthesized)
+            self.assertIn("[Multi3_Alliances]\r\nHouseAllyOne=3\r\n", synthesized)
+            self.assertIn("[Multi4_Alliances]\r\nHouseAllyOne=2\r\n", synthesized)
+
         # Mod compatibility guard rejects Ares=1 and GongHui MapMode=2
         with self.assertRaises(ValueError):
             ht.synthesize_ht_spawn_ini(dict(gs_host, Ares=1), host.uid)

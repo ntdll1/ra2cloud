@@ -261,7 +261,7 @@ class MockLobbyWebTest(unittest.TestCase):
             self.assertIn(f"[Tunnel]\r\nIp=192.168.1.50\r\nPort={uport}", ipad_ini)
             self.assertIn(f"[Tunnel]\r\nIp=3232235826\r\nPort={uport}", win_ini)
 
-            # Swapped local/other ports, names, spawn positions, and team alliances
+            # Swapped local/other ports & names, while Multi1..Multi4 spawn positions & alliances stay identical!
             self.assertIn("Name=iPadHost\r\n", ipad_ini)
             self.assertIn("Port=28581\r\n", ipad_ini)
             self.assertIn("[Other1]\r\nName=WinPC1\r\nSide=8\r\nIsSpectator=False\r\nColor=2\r\nIp=0.0.0.0\r\nPort=28582", ipad_ini)
@@ -272,9 +272,9 @@ class MockLobbyWebTest(unittest.TestCase):
             self.assertIn("Name=WinPC1\r\n", win_ini)
             self.assertIn("Port=28582\r\n", win_ini)
             self.assertIn("[Other1]\r\nName=iPadHost\r\nSide=1\r\nIsSpectator=False\r\nColor=1\r\nIp=0.0.0.0\r\nPort=28581", win_ini)
-            self.assertIn("[SpawnLocations]\r\nMulti1=4\r\nMulti2=0\r\nMulti3=1\r\nMulti4=5", win_ini)
-            self.assertIn("[Multi1_Alliances]\r\nHouseAllyOne=3", win_ini)
-            self.assertIn("[Multi2_Alliances]\r\nHouseAllyOne=2", win_ini)
+            self.assertIn("[SpawnLocations]\r\nMulti1=0\r\nMulti2=4\r\nMulti3=1\r\nMulti4=5", win_ini)
+            self.assertIn("[Multi1_Alliances]\r\nHouseAllyOne=2", win_ini)
+            self.assertIn("[Multi2_Alliances]\r\nHouseAllyOne=3", win_ini)
 
             # spawn.ini is delivered to clients; there is no separate download endpoint.
             for job in res2["jobs"]:
@@ -1858,6 +1858,131 @@ class BridgeRoomAndDiscoveryProtocolTest(unittest.TestCase):
             headers={"X-Token": "preview-tok-1"},
         )
         self.assertEqual(cx, 200, rx)
+
+    def test_deterministic_spawn_locations_color_sort_and_random_omission(self):
+        """Verifies Assign_Houses Color-ascending Multi1..Multi8 mapping, random omission, and validation."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mlh_spawn_contract", HARNESS)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. BOSS log repro: Host fixed at pos "0" (Position 1), Guest left random ("") -> Multi2 MUST be omitted!
+        repro_entries, _, _, _, _ = mod.build_room_spawn_inis({
+            "slots": [
+                {"kind": "human", "client_id": "host", "name": "Commander", "side": 1, "color": 1, "pos": "0"},
+                {"kind": "human", "client_id": "guest", "name": "HEAVENSEA3E6E", "side": 8, "color": 2, "pos": ""},
+            ],
+            "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.50",
+            "tunnel_port": 50000,
+        })
+        for ent in repro_entries:
+            ini = ent["spawn_ini"]
+            self.assertIn("[SpawnLocations]\r\nMulti1=0\r\n\r\n[Tunnel]", ini)
+            self.assertNotIn("Multi2=", ini)
+            self.assertNotIn("=-1\r\n", ini)
+
+        # 2. Reversed human colors + interleaved AI + mixed fixed/random positions + teams:
+        #    Slot 1 Human (Host, color=6, pos="3", team=1)
+        #    Slot 2 AI    (Hard, side=3, color=1, pos="",  team=2)
+        #    Slot 3 Human (Guest, color=2, pos="0", team=1)
+        #    Slot 4 AI    (Easy, side=7, color=4, pos="5", team=2)
+        #    Expected ordered_houses:
+        #      Multi1 (0): Guest (color=2, pos="0", team=1)
+        #      Multi2 (1): Host  (color=6, pos="3", team=1)
+        #      Multi3 (2): AI 1  (color=1, pos="",  team=2 -> omitted in [SpawnLocations])
+        #      Multi4 (3): AI 2  (color=4, pos="5", team=2)
+        mixed_entries, _, _, nh, nai = mod.build_room_spawn_inis({
+            "slots": [
+                {"kind": "human", "client_id": "h1", "name": "HostC6", "side": 1, "color": 6, "pos": "3", "team": 1},
+                {"kind": "ai", "difficulty": 0, "side": 3, "color": 1, "pos": "", "team": 2},
+                {"kind": "human", "client_id": "h2", "name": "GuestC2", "side": 8, "color": 2, "pos": "0", "team": 1},
+                {"kind": "ai", "difficulty": 2, "side": 7, "color": 4, "pos": "5", "team": 2},
+            ],
+            "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.50",
+            "tunnel_port": 50000,
+        })
+        self.assertEqual((nh, nai), (2, 2))
+        host_ini = mixed_entries[0]["spawn_ini"]
+        guest_ini = mixed_entries[1]["spawn_ini"]
+        expected_tail = (
+            "[HouseHandicaps]\r\nMulti3=0\r\nMulti4=2\r\n\r\n"
+            "[HouseCountries]\r\nMulti3=3\r\nMulti4=7\r\n\r\n"
+            "[HouseColors]\r\nMulti3=1\r\nMulti4=4\r\n\r\n"
+            "[Multi1_Alliances]\r\nHouseAllyOne=1\r\n\r\n"
+            "[Multi2_Alliances]\r\nHouseAllyOne=0\r\n\r\n"
+            "[Multi3_Alliances]\r\nHouseAllyOne=3\r\n\r\n"
+            "[Multi4_Alliances]\r\nHouseAllyOne=2\r\n\r\n"
+            "[SpawnLocations]\r\nMulti1=0\r\nMulti2=3\r\nMulti4=5\r\n\r\n"
+            "[Tunnel]\r\nIp=192.168.1.50\r\nPort=50000\r\n"
+        )
+        self.assertTrue(host_ini.endswith(expected_tail), host_ini)
+        self.assertTrue(guest_ini.endswith(expected_tail), guest_ini)
+        self.assertNotIn("Multi3=", host_ini.split("[SpawnLocations]", 1)[1])
+
+        # 3. All-random positions -> [SpawnLocations] omitted entirely, zero empty MultiX= lines.
+        rand_entries, _, _, _, _ = mod.build_room_spawn_inis({
+            "slots": [
+                {"kind": "human", "client_id": "h1", "name": "H1", "side": 1, "color": 4, "pos": ""},
+                {"kind": "human", "client_id": "h2", "name": "H2", "side": 8, "color": 1, "pos": "random"},
+                {"kind": "ai", "difficulty": 1, "side": 2, "color": 3, "pos": -1},
+            ],
+            "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.50",
+            "tunnel_port": 50000,
+        })
+        for ent in rand_entries:
+            self.assertNotIn("[SpawnLocations]", ent["spawn_ini"])
+            self.assertIsNone(re.search(r"^Multi\d+=\s*$", ent["spawn_ini"], re.M))
+
+        # 4. Duplicate human colors are deterministically deduplicated in room slot order across all peers.
+        dup_color_entries, _, _, _, _ = mod.build_room_spawn_inis({
+            "slots": [
+                {"kind": "human", "client_id": "h1", "name": "First", "side": 1, "color": 2, "pos": "1"},
+                {"kind": "human", "client_id": "h2", "name": "Second", "side": 8, "color": 2, "pos": "4"},
+                {"kind": "ai", "difficulty": 1, "side": 3, "color": 0, "pos": ""},
+            ],
+            "network_mode": "tunnel",
+            "tunnel_ip": "192.168.1.50",
+            "tunnel_port": 50000,
+        })
+        # Slot 1 keeps Color=2; Slot 2 gets lowest unused non-AI color (1), so Multi1=Second (pos=4), Multi2=First (pos=1).
+        self.assertIn("Color=2\r\n", dup_color_entries[0]["spawn_ini"].split("[Other1]", 1)[0])
+        self.assertIn("Color=1\r\n", dup_color_entries[0]["spawn_ini"].split("[Other1]", 1)[1])
+        self.assertIn("Color=1\r\n", dup_color_entries[1]["spawn_ini"].split("[Other1]", 1)[0])
+        self.assertIn("Color=2\r\n", dup_color_entries[1]["spawn_ini"].split("[Other1]", 1)[1])
+        for ent in dup_color_entries:
+            self.assertIn("[SpawnLocations]\r\nMulti1=4\r\nMulti2=1\r\n", ent["spawn_ini"])
+
+        # 5. Duplicate explicit start positions and out-of-range positions must raise ValueError (HTTP 400).
+        with self.assertRaises(ValueError):
+            mod.build_room_spawn_inis({
+                "slots": [
+                    {"kind": "human", "client_id": "h1", "name": "H1", "side": 1, "color": 1, "pos": "2"},
+                    {"kind": "human", "client_id": "h2", "name": "H2", "side": 8, "color": 3, "pos": "2"},
+                ],
+                "network_mode": "tunnel",
+                "tunnel_ip": "192.168.1.50",
+                "tunnel_port": 50000,
+            })
+        with self.assertRaises(ValueError):
+            mod.build_room_spawn_inis({
+                "slots": [
+                    {"kind": "human", "client_id": "h1", "name": "H1", "side": 1, "color": 1, "pos": "8"},
+                    {"kind": "ai", "difficulty": 1, "side": 2, "color": 2, "pos": ""},
+                ],
+            })
+
+        # 6. Legacy skirmish / 2p builders also never emit empty MultiX= lines.
+        sk_ini = mod.build_skirmish_spawn_ini({"total_players": 4})
+        self.assertNotIn("[SpawnLocations]", sk_ini)
+        self.assertIsNone(re.search(r"^Multi\d+=\s*$", sk_ini, re.M))
+        p1_2p, p2_2p, _, _ = mod.build_2p_spawn_inis({
+            "tunnel_ip": "192.168.1.50", "color": 5, "p2_color": 2, "p1_pos": "0", "p2_pos": "3",
+        })
+        self.assertIn("[SpawnLocations]\nMulti1=3\nMulti2=0\n", p1_2p)
+        self.assertIn("[SpawnLocations]\nMulti1=3\nMulti2=0\n", p2_2p)
 
 
 if __name__ == "__main__":

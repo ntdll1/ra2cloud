@@ -1385,9 +1385,41 @@ def synthesize_ht_spawn_ini(
     def yn(flag: int) -> str:
         return "Yes" if int(flag) != 0 else "No"
 
-    humans = [p for p in players if int(p.get("isai", 0)) == 0]
-    ais = [p for p in players if int(p.get("isai", 0)) > 0]
+    raw_humans = [(idx, p) for idx, p in enumerate(players) if int(p.get("isai", 0)) == 0]
+    raw_ais = [(idx, p) for idx, p in enumerate(players) if int(p.get("isai", 0)) > 0]
+    if len(raw_humans) + len(raw_ais) > 8:
+        raise ValueError("r2g_gameStart.Players cannot exceed 8 total slots")
+
+    reserved_ai_colors = {int(p.get("Color", -1)) for _, p in raw_ais if 0 <= int(p.get("Color", -1)) <= 7}
+    used_human_colors: set[int] = set()
+    resolved_color_by_slot: dict[int, int] = {}
+    for idx, p in raw_humans:
+        c_raw = int(p.get("Color", -1))
+        if 0 <= c_raw <= 7 and c_raw not in used_human_colors:
+            c_val = c_raw
+        else:
+            preferred = [c for c in range(8) if c not in used_human_colors and c not in reserved_ai_colors]
+            fallback = [c for c in range(8) if c not in used_human_colors]
+            c_val = preferred[0] if preferred else fallback[0]
+        used_human_colors.add(c_val)
+        resolved_color_by_slot[idx] = c_val
+
+    seen_locs: set[int] = set()
+    for idx, p in enumerate(players):
+        is_spec = int(p.get("isai", 0)) == 0 and int(p.get("Side", 0)) == 10
+        loc = int(p.get("Location", -1))
+        if is_spec or loc < 0:
+            continue
+        if loc > 7:
+            raise ValueError(f"Invalid spawn Location {loc} (expected 0..7 or negative for random)")
+        if loc in seen_locs:
+            raise ValueError(f"Duplicate fixed spawn Location {loc} in r2g_gameStart.Players")
+        seen_locs.add(loc)
+
+    humans = [p for _, p in raw_humans]
+    ais = [p for _, p in raw_ais]
     is_single = bool(game_start.get("isSinglePlayer", False)) or len(humans) <= 1
+    local_color = resolved_color_by_slot[local_idx]
 
     lines = [
         "[Settings]",
@@ -1395,7 +1427,7 @@ def synthesize_ht_spawn_ini(
         "Scenario=mp.dat",
         f"Side={int(local_p.get('Side', 0))}",
         f"IsSpectator={'True' if int(local_p.get('Side', 0)) == 10 else 'False'}",
-        f"Color={int(local_p.get('Color', 0))}",
+        f"Color={local_color}",
         "CustomLoadScreen=",
         f"AIPlayers={len(ais)}",
         f"PlayerCount={len(humans)}",
@@ -1447,34 +1479,41 @@ def synthesize_ht_spawn_ini(
             f"Name={peer.get('Nick', f'Peer{other_num}')}",
             f"Side={int(peer.get('Side', 0))}",
             f"IsSpectator={'True' if int(peer.get('Side', 0)) == 10 else 'False'}",
-            f"Color={int(peer.get('Color', 0))}",
+            f"Color={resolved_color_by_slot[idx]}",
             "Ip=0.0.0.0",
             f"Port={int(peer.get('Port', 28581 + other_num))}",
             "",
         ])
         other_num += 1
 
-    # Deterministic house ordering across all peers: exact Players array slot order -> Multi1..MultiN
+    # Global perspective-independent house ordering matching gamemd-spawn.exe Assign_Houses (0x00687f10):
+    # Multi1..Multi{nHumans} = all human players sorted strictly by resolved Color ascending (0..7);
+    # Multi{nHumans+1}..Multi{nHumans+nAIs} = all AI players in Players array order.
+    ordered_humans = sorted(raw_humans, key=lambda item: resolved_color_by_slot[item[0]])
+    ordered_houses = [*ordered_humans, *raw_ais]
+
     spawn_locs: list[str] = []
     handicaps: list[str] = []
     countries: list[str] = []
     colors: list[str] = []
     team_by_multi: dict[int, int] = {}
 
-    for slot_order, p in enumerate(players):
-        multi_idx = slot_order + 1
-        loc = int(p.get("Location", -1))
-        if loc >= 0:
-            spawn_locs.append(f"Multi{multi_idx}={loc}")
+    for house_order, (orig_slot, p) in enumerate(ordered_houses):
+        multi_idx = house_order + 1
         is_ai = int(p.get("isai", 0))
+        is_spec = is_ai == 0 and int(p.get("Side", 0)) == 10
+        loc = int(p.get("Location", -1))
+        if loc >= 0 and not is_spec:
+            spawn_locs.append(f"Multi{multi_idx}={loc}")
         if is_ai > 0:
             # HTPlatform AI: 1=Hard(0), 2=Normal(1), 3=Easy(2)
             handicap = max(0, min(2, is_ai - 1))
             handicaps.append(f"Multi{multi_idx}={handicap}")
             countries.append(f"Multi{multi_idx}={int(p.get('Side', 1))}")
-            colors.append(f"Multi{multi_idx}={int(p.get('Color', slot_order))}")
+            ai_col = int(p.get("Color", orig_slot % 8))
+            colors.append(f"Multi{multi_idx}={max(0, min(7, ai_col))}")
         team = int(p.get("Team", 0))
-        if team > 0:
+        if team > 0 and not is_spec:
             team_by_multi[multi_idx] = team
 
     if spawn_locs:

@@ -1342,9 +1342,9 @@ def build_skirmish_spawn_ini(params: dict) -> str:
     for idx, i in enumerate(range(2, total_players + 1)):
         lines.append(f"Multi{i}={ai_colors[idx % len(ai_colors)]}")
 
-    lines += ["", "[SpawnLocations]"]
-    for i in range(1, total_players + 1):
-        lines.append(f"Multi{i}=")
+    pos_val = _normalize_spawn_pos(params.get("pos", ""))
+    if pos_val != "":
+        lines += ["", "[SpawnLocations]", f"Multi1={pos_val}"]
     lines.append("")
     return "\n".join(lines)
 
@@ -1357,7 +1357,12 @@ def build_2p_spawn_inis(params: dict):
     p1_side = max(0, min(9, int(params.get("side", 1))))
     p1_color = max(0, min(7, int(params.get("color", 1))))
     p2_side = max(0, min(9, int(params.get("p2_side", 6))))
-    p2_color = max(0, min(7, int(params.get("p2_color", 5))))
+    raw_p2_color = max(0, min(7, int(params.get("p2_color", 5))))
+    p2_color = raw_p2_color if raw_p2_color != p1_color else next(c for c in range(8) if c != p1_color)
+    p1_pos = _normalize_spawn_pos(params.get("pos", params.get("p1_pos", "")))
+    p2_pos = _normalize_spawn_pos(params.get("p2_pos", ""))
+    if p1_pos != "" and p1_pos == p2_pos:
+        raise ValueError(f"Duplicate start position {int(p1_pos) + 1} (waypoint {p1_pos})")
     unit_count = max(0, min(50, int(params.get("unit_count", 10))))
     credits = max(0, min(1000000, int(params.get("credits", 10000))))
     game_speed = max(0, min(6, int(params.get("game_speed", 1))))
@@ -1379,6 +1384,9 @@ def build_2p_spawn_inis(params: dict):
 
     ai_countries = [c for c in range(10) if c not in (p1_side, p2_side)]
     ai_colors = [c for c in (4, 2, 3, 6, 7, 0, 1, 5) if c not in (p1_color, p2_color)]
+    ordered_human_pos = [
+        pos for _, pos in sorted(((p1_color, p1_pos), (p2_color, p2_pos)), key=lambda item: item[0])
+    ]
 
     def _render(me_name, me_side, me_color, me_port, ot_name, ot_side, ot_color, ot_port):
         lines = [
@@ -1445,9 +1453,13 @@ def build_2p_spawn_inis(params: dict):
             for idx, i in enumerate(range(3, total_players + 1)):
                 lines.append(f"Multi{i}={ai_colors[idx % len(ai_colors)]}")
 
-        lines += ["", "[SpawnLocations]"]
-        for i in range(1, total_players + 1):
-            lines.append(f"Multi{i}=")
+        spawn_loc_lines = [
+            f"Multi{idx + 1}={pos}"
+            for idx, pos in enumerate(ordered_human_pos)
+            if pos != ""
+        ]
+        if spawn_loc_lines:
+            lines += ["", "[SpawnLocations]", *spawn_loc_lines]
 
         lines += [
             "",
@@ -1988,6 +2000,40 @@ def _room_boolean_settings(spec: dict):
     return result
 
 
+def _normalize_spawn_pos(pos_raw) -> str:
+    """Normalize a start position into '' (random/unassigned) or '0'..'7' (0-based waypoint)."""
+    if pos_raw is None or isinstance(pos_raw, bool):
+        if pos_raw is None:
+            return ""
+        raise ValueError(f"Invalid start position: {pos_raw!r}")
+    text = str(pos_raw).strip()
+    if text == "" or text.lower() == "random":
+        return ""
+    val = int(text)
+    if val in (-1, -2):
+        return ""
+    if val < 0 or val > 7:
+        raise ValueError(f"Start position must be between 0 and 7 (got {pos_raw!r})")
+    return str(val)
+
+
+def _parse_optional_color(color_raw):
+    """Parse an optional color into None (unset/random) or validated int 0..7."""
+    if color_raw is None:
+        return None
+    if isinstance(color_raw, bool):
+        raise ValueError(f"Invalid player color: {color_raw!r}")
+    text = str(color_raw).strip()
+    if text == "" or text.lower() == "random":
+        return None
+    val = int(text)
+    if val == -1:
+        return None
+    if val < 0 or val > 7:
+        raise ValueError(f"Player color must be between 0 and 7 (got {color_raw!r})")
+    return val
+
+
 def build_room_spawn_inis(spec: dict):
     """Build CnCNet / HTPlatform spawn.ini text for every human player in the 8-slot room."""
     slots = spec.get("slots")
@@ -2039,33 +2085,68 @@ def build_room_spawn_inis(spec: dict):
     cr = "True" if bool(spec.get("crates", True)) else "False"
     rules = _room_boolean_settings(spec)
 
+    raw_ai_colors = [_parse_optional_color(a.get("color")) for a in ais]
+    reserved_ai_colors = {c for c in raw_ai_colors if c is not None}
+
+    # gamemd-spawn.exe Assign_Houses (0x00687f10) orders human houses strictly by Color ascending (<),
+    # keeping [Settings] first on ties (which causes immediate OOS across peers). Ensure all humans
+    # receive deterministically unique colors in 0..7 following room slot order.
+    used_human_colors = set()
     norm_humans = []
     for idx, h in enumerate(humans):
-        pos_raw = h.get("pos", "")
-        pos_val = "" if pos_raw in (None, "", -1, "random") else str(int(pos_raw))
+        is_spectator = bool(h.get("is_spectator", False))
+        pos_val = "" if is_spectator else _normalize_spawn_pos(h.get("pos", ""))
+        req_color = _parse_optional_color(h.get("color"))
+        if req_color is not None and req_color not in used_human_colors:
+            resolved_color = req_color
+        else:
+            preferred = [c for c in range(8) if c not in used_human_colors and c not in reserved_ai_colors]
+            fallback = [c for c in range(8) if c not in used_human_colors]
+            resolved_color = preferred[0] if preferred else fallback[0]
+        used_human_colors.add(resolved_color)
         norm_humans.append({
             "client_id": str(h.get("client_id") or "__default__").strip(),
             "name": _sanitize_player_name(h.get("name"), f"Player{idx + 1}"),
             "side": int(h.get("side", 1)),
-            "color": int(h.get("color", idx % 8)),
+            "color": resolved_color,
             "pos": pos_val,
-            "team": int(h.get("team", 0) or 0),
+            "team": 0 if is_spectator else int(h.get("team", 0) or 0),
+            "is_spectator": is_spectator,
             "port": BASE_PORT + idx,
             "lan_ip": str(h.get("lan_ip") or "").strip(),
             "tunnel_ip_format": str(h.get("tunnel_ip_format") or "dotted").strip().lower(),
         })
 
+    used_all_colors = set(used_human_colors)
     norm_ais = []
     for idx, a in enumerate(ais):
-        pos_raw = a.get("pos", "")
-        pos_val = "" if pos_raw in (None, "", -1, "random") else str(int(pos_raw))
+        pos_val = _normalize_spawn_pos(a.get("pos", ""))
+        req_ai_color = raw_ai_colors[idx]
+        if req_ai_color is not None:
+            resolved_ai_color = req_ai_color
+        else:
+            avail = [c for c in range(8) if c not in used_all_colors]
+            resolved_ai_color = avail[0] if avail else ((n_humans + idx) % 8)
+        used_all_colors.add(resolved_ai_color)
         norm_ais.append({
             "difficulty": max(0, min(2, int(a.get("difficulty", 1)))),
             "side": int(a.get("side", 0)),
-            "color": int(a.get("color", (n_humans + idx) % 8)),
+            "color": resolved_ai_color,
             "pos": pos_val,
             "team": int(a.get("team", 0) or 0),
+            "is_spectator": False,
         })
+
+    seen_positions = set()
+    for participant in [*norm_humans, *norm_ais]:
+        if participant["is_spectator"] or participant["pos"] == "":
+            continue
+        if participant["pos"] in seen_positions:
+            raise ValueError(
+                f"Duplicate start position {int(participant['pos']) + 1} (waypoint {participant['pos']}): "
+                "each fixed spawn location can only be selected by one player"
+            )
+        seen_positions.add(participant["pos"])
 
     direct = network_mode == "direct" and n_humans >= 2
     if direct:
@@ -2080,10 +2161,51 @@ def build_room_spawn_inis(spec: dict):
                     f"Direct mode requires a valid LAN IPv4 address for player {h['name']} ({h['client_id']}). "
                     "Make sure the client is connected to the lobby, or enter its LAN IP manually.")
 
+    # Global perspective-independent house table matching gamemd-spawn.exe Assign_Houses:
+    # Multi1..Multi{n_humans} = all human players sorted strictly by Color ascending (0 < 1 < ... < 7);
+    # Multi{n_humans+1}..Multi{n_humans+n_ais} = all AI players in room slot order.
+    ordered_humans = sorted(norm_humans, key=lambda h: h["color"])
+    ordered_ais = list(norm_ais)
+    ordered_houses = ordered_humans + ordered_ais
+
+    shared_house_lines = []
+    if n_ais > 0:
+        shared_house_lines += ["", "[HouseHandicaps]"]
+        for aidx, ai in enumerate(ordered_ais):
+            shared_house_lines.append(f"Multi{n_humans + 1 + aidx}={ai['difficulty']}")
+        shared_house_lines += ["", "[HouseCountries]"]
+        for aidx, ai in enumerate(ordered_ais):
+            shared_house_lines.append(f"Multi{n_humans + 1 + aidx}={ai['side']}")
+        shared_house_lines += ["", "[HouseColors]"]
+        for aidx, ai in enumerate(ordered_ais):
+            shared_house_lines.append(f"Multi{n_humans + 1 + aidx}={ai['color']}")
+
+    for hidx, house in enumerate(ordered_houses):
+        team = house["team"]
+        if team <= 0 or house.get("is_spectator", False):
+            continue
+        ally_indices = [
+            oidx for oidx, other in enumerate(ordered_houses)
+            if oidx != hidx and other["team"] == team and not other.get("is_spectator", False)
+        ]
+        if ally_indices:
+            shared_house_lines += ["", f"[Multi{hidx + 1}_Alliances]"]
+            for k, aindex in enumerate(ally_indices[:len(ALLY_KEYS)]):
+                shared_house_lines.append(f"{ALLY_KEYS[k]}={aindex}")
+
+    # CCINIClass::GetInt("SpawnLocations", "Multi%d", default=-2) parses empty "MultiX=" via atoi("") -> 0!
+    # Omit unassigned/random/spectator MultiX keys completely (and omit [SpawnLocations] if all are random).
+    spawn_loc_lines = [
+        f"Multi{hidx + 1}={house['pos']}"
+        for hidx, house in enumerate(ordered_houses)
+        if house["pos"] != "" and not house.get("is_spectator", False)
+    ]
+    if spawn_loc_lines:
+        shared_house_lines += ["", "[SpawnLocations]", *spawn_loc_lines]
+
     entries = []
     for my_idx, me in enumerate(norm_humans):
         others = [h for j, h in enumerate(norm_humans) if j != my_idx]
-        ordered_houses = [me] + others + norm_ais
 
         lines = [
             "[Settings]",
@@ -2091,7 +2213,7 @@ def build_room_spawn_inis(spec: dict):
             "Scenario=mp.dat",
             f"PlayerCount={n_humans}",
             f"Side={me['side']}",
-            "IsSpectator=False",
+            f"IsSpectator={'True' if me['is_spectator'] else 'False'}",
             f"Color={me['color']}",
             f"AIPlayers={n_ais}",
             f"Seed={seed}",
@@ -2137,39 +2259,13 @@ def build_room_spawn_inis(spec: dict):
                 f"[Other{oidx}]",
                 f"Name={oh['name']}",
                 f"Side={oh['side']}",
-                "IsSpectator=False",
+                f"IsSpectator={'True' if oh['is_spectator'] else 'False'}",
                 f"Color={oh['color']}",
                 f"Ip={oh['lan_ip'] if direct else '0.0.0.0'}",
                 f"Port={oh['port']}",
             ]
 
-        if n_ais > 0:
-            lines += ["", "[HouseHandicaps]"]
-            for aidx, ai in enumerate(norm_ais):
-                lines.append(f"Multi{n_humans + 1 + aidx}={ai['difficulty']}")
-            lines += ["", "[HouseCountries]"]
-            for aidx, ai in enumerate(norm_ais):
-                lines.append(f"Multi{n_humans + 1 + aidx}={ai['side']}")
-            lines += ["", "[HouseColors]"]
-            for aidx, ai in enumerate(norm_ais):
-                lines.append(f"Multi{n_humans + 1 + aidx}={ai['color']}")
-
-        for hidx, house in enumerate(ordered_houses):
-            team = house["team"]
-            if team <= 0:
-                continue
-            ally_indices = [
-                oidx for oidx, other in enumerate(ordered_houses)
-                if oidx != hidx and other["team"] == team
-            ]
-            if ally_indices:
-                lines += ["", f"[Multi{hidx + 1}_Alliances]"]
-                for k, aindex in enumerate(ally_indices[:len(ALLY_KEYS)]):
-                    lines.append(f"{ALLY_KEYS[k]}={aindex}")
-
-        lines += ["", "[SpawnLocations]"]
-        for hidx, house in enumerate(ordered_houses):
-            lines.append(f"Multi{hidx + 1}={house['pos']}")
+        lines += shared_house_lines
 
         tunnel_ip_written = tunnel_ip
         tunnel_fmt = "dotted"
