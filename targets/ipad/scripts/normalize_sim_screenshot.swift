@@ -102,7 +102,11 @@ let expectedKeywords: Set<String> = [
     "create", "refresh", "join", "address", "waiting", "select", "map",
     "search", "standard", "team", "game", "players", "match", "settings",
     "ready", "unready", "start", "leave", "close", "copy", "human",
-    "hal", "rgb565", "fps", "cpu", "mem", "atk", "move", "stop", "guard", "ally"
+    "hal", "rgb565", "fps", "cpu", "mem", "atk", "move", "stop", "guard", "ally",
+    "htplatform", "protocol", "bridge", "account", "sign", "username", "password",
+    "keychain", "server", "gateways", "latency", "probe", "relay", "friends",
+    "invites", "online", "offline", "unread", "private", "messages", "send",
+    "filters", "partition", "category", "variant", "paused", "invite"
 ]
 
 func scoreOCRLine(_ text: String) -> Int {

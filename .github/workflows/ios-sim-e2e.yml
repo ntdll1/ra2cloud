@@ -4,8 +4,10 @@ on:
   push:
     branches:
       - 'wip/ipad-sim-e2e'
+      - 'wip/ipad-htplatform-sim-e2e'
     paths:
       - 'targets/ipad/**'
+      - 'lobby/htplatform_mock_server.py'
       - '.github/workflows/ios-sim-e2e.yml'
   workflow_dispatch:
     inputs:
@@ -19,11 +21,12 @@ on:
           - macos-14
           - macos-latest
       e2e_mode:
-        description: "Simulator E2E mode ('single' 1P+AI default for 3-vCPU runners, 'dual' 2-iPad LAN lockstep)"
+        description: "Simulator E2E mode ('htplatform' native HTPlatform E2E, 'single' 1P+AI LAN skirmish, 'dual' 2-iPad LAN lockstep)"
         required: true
-        default: "single"
+        default: "htplatform"
         type: choice
         options:
+          - htplatform
           - single
           - dual
       target_map:
@@ -94,6 +97,7 @@ jobs:
         run: |
           swift targets/ipad/tests/test_bridge_https.swift
           swift targets/ipad/tests/test_ipad_lobby.swift
+          swift targets/ipad/tests/test_htplatform_adapter.swift
 
       - name: Install XcodeGen
         env:
@@ -308,7 +312,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 targets/ipad/scripts/run_dual_sim_e2e.py \
-            --mode "${{ inputs.e2e_mode || 'single' }}" \
+            --mode "${{ inputs.e2e_mode || 'htplatform' }}" \
             --app "$RUNNER_TEMP/dd-sim/Build/Products/Release-iphonesimulator/RA2iPad.app" \
             --assets-dir "$RA2_IPAD_ASSETS_DIR" \
             --baked-dir "$RA2_BAKED_DIR" \

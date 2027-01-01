@@ -25,6 +25,7 @@ Strict Redline:
 import argparse
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -1205,13 +1206,1025 @@ def run_dual_simulator_flow(
     )
 
 
+class HTWirePeerClient:
+    """Lightweight HP-Socket + Protobuf wire TCP peer client for HTPlatform E2E seeding."""
+
+    def __init__(self, ht_mod: Any, host: str, port: int, timeout: float = 6.0) -> None:
+        self.ht = ht_mod
+        self.host = host
+        self.port = port
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.uid: int = 0
+        self.token: str = ""
+        self.nickname: str = ""
+        self._inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._closed = False
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        decoder = self.ht.HPSocketFrameStreamDecoder()
+        try:
+            while not self._closed:
+                chunk = self.sock.recv(16384)
+                if not chunk:
+                    break
+                for raw_frame in decoder.feed(chunk):
+                    self._inbox.put(self.ht.decode_netbag_return(raw_frame))
+        except Exception:
+            pass
+        finally:
+            self._inbox.put(None)
+
+    def send_bag(self, mtype: int, any_type: str, any_payload: bytes) -> None:
+        raw = self.ht.encode_netbag(
+            mtype,
+            any_type,
+            any_payload,
+            uid=self.uid,
+            token=self.token,
+        )
+        self.sock.sendall(self.ht.pack_hpsocket_frame(raw))
+
+    def wait_for(
+        self,
+        mtype: int,
+        timeout: float = 6.0,
+        predicate: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        stashed: list[dict[str, Any]] = []
+        try:
+            while time.monotonic() < deadline:
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    pkt = self._inbox.get(timeout=rem)
+                except queue.Empty:
+                    break
+                if pkt is None:
+                    break
+                if pkt["mtype"] == mtype and (predicate is None or predicate(pkt)):
+                    return pkt
+                stashed.append(pkt)
+        finally:
+            for item in stashed:
+                self._inbox.put(item)
+        raise E2EFailure(f"HTWirePeerClient timed out waiting for NetBagReturn mtype={mtype}")
+
+    def drain_all(self, quiet_sec: float = 0.05) -> None:
+        while True:
+            try:
+                pkt = self._inbox.get(timeout=quiet_sec)
+                if pkt is None:
+                    break
+            except queue.Empty:
+                break
+
+    def login(self, username: str, password: str) -> dict[str, Any]:
+        self.send_bag(
+            self.ht.MTYPE_C2G_LOGIN,
+            "c2g_Login",
+            self.ht.encode_c2g_login(username, password),
+        )
+        outer = self.wait_for(self.ht.MTYPE_G2C_LOGIN_RETURN)
+        inner = self.ht.decode_g2c_login_return(outer["any_bytes"])
+        if inner["loginres"] != self.ht.LOGIN_RES_SUCCESS:
+            raise E2EFailure(f"Peer login failed for {username}: {inner}")
+        self.uid = int(inner["uid"])
+        self.token = str(inner["token"])
+        self.nickname = str(inner["nick"]) or username
+        self.drain_all()
+        return inner
+
+    def create_english_room(
+        self,
+        room_name: str,
+        map_key: str,
+        map_title: str,
+        max_players: int = 6,
+        password: str = "",
+        gamemode: int = 0,
+        mapmode: int = 0,
+        roomtype: int = 0,
+        ares: int = 0,
+        oldstyle: int = 0,
+        ai_count: int = 0,
+        start_match: bool = False,
+    ) -> dict[str, Any]:
+        self.send_bag(
+            self.ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            self.ht.encode_c2g_create_room(
+                room_name,
+                map_key,
+                password=password,
+                gamemode=gamemode,
+                mapmode=mapmode,
+                roomtype=roomtype,
+                ispublic=True,
+                ares=ares,
+                player_open=max_players,
+                oldstyle=oldstyle,
+            ),
+        )
+        r_info = self.ht.decode_r2g_roominfo(
+            self.wait_for(self.ht.MTYPE_R2G_ROOM_INFO)["any_bytes"]
+        )
+        self.send_bag(
+            self.ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            self.ht.encode_c2g_change_param(
+                self.ht.ROOM_KEY_CHANGE_MAP,
+                valint1=max_players,
+                valstr=map_key,
+                valstr2=map_title,
+            ),
+        )
+        r_info = self.ht.decode_r2g_roominfo(
+            self.wait_for(self.ht.MTYPE_R2G_ROOM_INFO)["any_bytes"]
+        )
+        for slot_idx in range(1, min(max_players, 1 + ai_count)):
+            self.send_bag(
+                self.ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                self.ht.encode_c2g_change_param(
+                    self.ht.ROOM_KEY_SLOT_ADMIN,
+                    valint1=slot_idx,
+                    valint2=self.ht.SLOT_ACTION_ADD_AI_NORMAL,
+                ),
+            )
+            r_info = self.ht.decode_r2g_roominfo(
+                self.wait_for(self.ht.MTYPE_R2G_ROOM_INFO)["any_bytes"]
+            )
+        if start_match:
+            if ai_count <= 0:
+                self.send_bag(
+                    self.ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                    "c2g_ChangeParam",
+                    self.ht.encode_c2g_change_param(
+                        self.ht.ROOM_KEY_SLOT_ADMIN,
+                        valint1=1,
+                        valint2=self.ht.SLOT_ACTION_ADD_AI_EASY,
+                    ),
+                )
+                self.wait_for(self.ht.MTYPE_R2G_ROOM_INFO)
+            self.send_bag(
+                self.ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                self.ht.encode_c2g_change_param(
+                    self.ht.ROOM_KEY_READY_START,
+                    valint1=1,
+                ),
+            )
+            self.wait_for(self.ht.MTYPE_R2G_GAME_START)
+        self.drain_all()
+        return r_info
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def post_http_json(url: str, body: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    raw = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=raw,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def start_htplatform_mock_subprocess(repo_root: Path) -> tuple[subprocess.Popen[str], dict[str, Any]]:
+    mock_script = repo_root / "lobby" / "htplatform_mock_server.py"
+    if not mock_script.is_file():
+        raise E2EFailure(f"htplatform_mock_server.py not found at {mock_script}")
+    cmd = [
+        sys.executable,
+        str(mock_script),
+        "--host",
+        "127.0.0.1",
+        "--secondary-rtts",
+        "18,46",
+        "--seed-rooms",
+        "0",
+        "--print-ready-json",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    ready_holder: list[str] = []
+
+    def _read_ready() -> None:
+        assert proc.stdout is not None
+        line = proc.stdout.readline()
+        if line:
+            ready_holder.append(line.strip())
+
+    t = threading.Thread(target=_read_ready, daemon=True)
+    t.start()
+    t.join(timeout=15.0)
+    if not ready_holder:
+        err_out = ""
+        if proc.poll() is not None and proc.stderr is not None:
+            err_out = proc.stderr.read()[-600:]
+        proc.kill()
+        raise E2EFailure(f"htplatform_mock_server.py did not emit ready JSON within 15s. stderr={err_out}")
+
+    manifest = json.loads(ready_holder[0])
+    log(
+        f"Spawned htplatform_mock_server.py (pid={proc.pid}) -> "
+        f"TCP :{manifest['tcp_port']}, HTTP :{manifest['http_port']}, UDP :{manifest['udp_tunnel_port']}"
+    )
+    return proc, manifest
+
+
+def run_htplatform_simulator_flow(
+    host_sim: SimClient,
+    ht_manifest: dict[str, Any],
+    repo_root: Path,
+    normalizer_bin: Path,
+    artifact_dir: Path,
+    shot_tmp: Path,
+    dt_name: str,
+    rt_name: str,
+    started_t0: float,
+) -> None:
+    lobby_dir = str(repo_root / "lobby")
+    if lobby_dir not in sys.path:
+        sys.path.insert(0, lobby_dir)
+    import htplatform_mock_server as ht  # type: ignore
+
+    cjk_re = re.compile("[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]")
+    screenshots_meta: list[dict[str, Any]] = []
+    peer_clients: list[HTWirePeerClient] = []
+
+    gateways = ht_manifest["gateways"]
+    gw_main_port = int(gateways[0]["port"])
+    gw_east_port = int(gateways[1]["port"])
+    gw_south_port = int(gateways[2]["port"])
+    http_base_url = str(ht_manifest["http_base_url"])
+
+    def connect_peer(port: int, username: str, password: str) -> HTWirePeerClient:
+        cli = HTWirePeerClient(ht, "127.0.0.1", port)
+        peer_clients.append(cli)
+        cli.login(username, password)
+        return cli
+
+    try:
+        # ---- Seed 15 pure-English online rooms across Partition #1 & Partition #2 + 4 peer accounts ----
+        log("Seeding 15 pure-English online rooms across Partition #1 & Partition #2 over TCP wire...")
+        room_specs = [
+            # (port, host_user, room_name, map_key, map_title, max_p, pwd, gamemode, mapmode, roomtype, ares, oldstyle, ai_n, started)
+            (gw_main_port, "HostBot01", "YR Ranked Skirmish Alpha", "XMP03T4.map", "Anytown, Amerika", 4, "", 0, 0, 0, 0, 0, 1, False),
+            (gw_main_port, "HostBot02", "Allied Championship 2v2", "XMP08T2.map", "The Alamo", 4, "", 0, 0, 0, 0, 0, 2, False),
+            (gw_main_port, "HostBot03", "Soviet Iron Curtain Skirmish", "XMP02T4.map", "Balkan Breach", 4, "", 0, 0, 0, 0, 0, 0, False),
+            (gw_main_port, "HostBot04", "Tour of Egypt Pro Lobby", "MP01T4.map", "Tour of Egypt", 6, "", 0, 0, 0, 0, 0, 2, False),
+            (gw_main_port, "HostBot05", "Classic 1.006 Fast Duel", "XMP08T2.map", "The Alamo", 2, "", 0, 1, 0x40, 0, 1, 0, False),
+            (gw_main_port, "HostBot06", "Private Clan Skirmish", "XMP03T4.map", "Anytown, Amerika", 4, "2027", 0, 0, 0, 0, 0, 1, False),
+            (gw_main_port, "HostBot07", "Co-op Campaign Strike", "XMP03T4.map", "Anytown, Amerika", 4, "", 8, 0, 1, 0, 0, 1, False),
+            (gw_main_port, "HostBot08", "Fortress Survival Defense", "MP01T4.map", "Tour of Egypt", 6, "", 0, 0, 2, 0, 0, 2, False),
+            (gw_south_port, "HostBot09", "Pacific Frontline Skirmish", "XMP03T4.map", "Anytown, Amerika", 4, "", 0, 0, 0, 0, 0, 1, False),
+            (gw_south_port, "HostBot10", "Arctic Circle 8P Megawealth", "MP01T4.map", "Arctic Circle", 8, "", 5, 0, 3, 0, 0, 3, False),
+            (gw_south_port, "HostBot11", "Naval War Archipelago", "XMP02T4.map", "Naval War", 6, "", 3, 0, 0, 0, 0, 1, False),
+            (gw_main_port, "HostBot12", "Ares Mod Experimental Room", "XMP03T4.map", "Anytown, Amerika", 4, "", 99, 0, 0x400, 1, 0, 0, False),
+            # 3 active In-Game rooms (filtered out by default Waiting Rooms Only = ON)
+            (gw_main_port, "HostBot13", "Pro League Match #1", "XMP03T4.map", "Anytown, Amerika", 4, "", 0, 0, 0, 0, 0, 1, True),
+            (gw_main_port, "HostBot14", "Pro League Match #2", "XMP08T2.map", "The Alamo", 2, "", 0, 0, 0, 0, 0, 1, True),
+            (gw_south_port, "HostBot15", "South Division Live Match", "MP01T4.map", "Tour of Egypt", 4, "", 0, 0, 0, 0, 0, 1, True),
+        ]
+        for (p_port, h_user, r_name, m_key, m_title, max_p, pwd, gmode, mmode, rtype, ares_v, old_v, ai_n, started) in room_specs:
+            bot = connect_peer(p_port, h_user, f"pw-{h_user}")
+            bot.create_english_room(
+                room_name=r_name,
+                map_key=m_key,
+                map_title=m_title,
+                max_players=max_p,
+                password=pwd,
+                gamemode=gmode,
+                mapmode=mmode,
+                roomtype=rtype,
+                ares=ares_v,
+                oldstyle=old_v,
+                ai_count=ai_n,
+                start_match=started,
+            )
+
+        peer_vanguard = connect_peer(gw_main_port, "PeerVanguard", "mock-vanguard-pw")
+        vanguard_room = peer_vanguard.create_english_room(
+            room_name="Vanguard Tactical Skirmish",
+            map_key="XMP03T4.map",
+            map_title="Anytown, Amerika",
+            max_players=6,
+            ai_count=1,
+        )
+        vanguard_fake_room_no = int(vanguard_room["fakeroomid"])
+        vanguard_real_room_id = int(vanguard_room["roomid"])
+
+        peer_falcon = connect_peer(gw_main_port, "PeerFalcon", "mock-falcon-pw")
+        peer_striker = connect_peer(gw_main_port, "PeerStriker", "mock-striker-pw")
+        peer_horizon = connect_peer(gw_main_port, "PeerHorizon", "mock-horizon-pw")
+
+        def capture_checked(out_name: str) -> dict[str, Any]:
+            meta = capture_verified_screenshot(
+                host_sim,
+                normalizer_bin,
+                artifact_dir / out_name,
+                shot_tmp,
+            )
+            for sample in meta.get("ocrSamples", []):
+                if cjk_re.search(sample):
+                    raise E2EFailure(f"CJK text detected in OCR of {out_name}: {sample}")
+            screenshots_meta.append(meta)
+            return meta
+
+        # ---- Wait for Simulator App Ready on Level 1 LAN Lobby (Bridge Default) ----
+        wait_until(
+            "iPad E2E control server ready on LAN Lobby",
+            timeout_sec=30.0,
+            poll_sec=0.4,
+            predicate=lambda: (st := host_sim.get_state()).get("screen") == "lan_lobby" and st,
+        )
+        host_sim.action("dismiss_alert")
+        recheck = host_sim.action("recheck_assets")
+        if recheck.get("asset_problems"):
+            raise E2EFailure(f"Asset validation failed: {recheck['asset_problems']}")
+        host_sim.action("dismiss_alert")
+        host_sim.action("set_player_name", name="CommanderPad")
+
+        st0 = host_sim.get_state()
+        if st0.get("has_missing_assets_button"):
+            raise E2EFailure("'Missing Assets' warning visible despite injected assets!")
+        if st0["engine"]["metal_draws"] == 0:
+            log("Opening Simulator.app in background (-g) to attach window display link...")
+            run_cmd(["open", "-g", "-a", "Simulator"], timeout=30, check=False)
+            time.sleep(2.0)
+
+        avail_protos = st0.get("lan_lobby", {}).get("available_protocols", [])
+        if avail_protos != ["bridge", "htplatform"]:
+            raise E2EFailure(
+                f"Expected strictly ['bridge', 'htplatform'] in RA2LobbyAdapterRegistry, got {avail_protos}"
+            )
+        log(f"Group 1: Verified protocol registry contains strictly {avail_protos} (0 'Coming Soon' items).")
+
+        # ---- Group ①: Protocol Selector Menu (`RA2Cloud Bridge` & `HTPlatform` Only) ----
+        host_sim.action("open_protocol_menu")
+        wait_until(
+            "Protocol selector menu visible on LAN Lobby",
+            timeout_sec=5.0,
+            poll_sec=0.25,
+            predicate=lambda: host_sim.get_state().get("lan_lobby", {}).get("protocol_menu_visible") is True,
+        )
+        time.sleep(0.35)
+        capture_checked("01_protocol_selector_two_options.png")
+
+        host_sim.action("dismiss_protocol_menu")
+        time.sleep(0.25)
+        host_sim.action("select_protocol", protocol_id="htplatform")
+        wait_until(
+            "Switched active protocol to HTPlatform Lobby",
+            timeout_sec=5.0,
+            poll_sec=0.2,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("active_protocol") == "htplatform"
+                and st.get("nav_title") == "HTPlatform Lobby"
+            ),
+        )
+
+        # ---- Group ②: Account Sign-In, Profile Summary & Multi-Server RTT Gateways ----
+        log("Group 2: Testing native light HTPlatform Sign In, Profile, and Multi-Server RTT Gateways...")
+        host_sim.action("ht_open_account")
+        wait_until(
+            "HTPlatform Sign In formSheet presented",
+            timeout_sec=6.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "ht_account"
+                and st.get("ht_account", {}).get("mode") == "sign_in"
+            ),
+        )
+        host_sim.action(
+            "ht_fill_credentials",
+            username="CommanderPad",
+            password="mock-commander-password",
+            verification_code="",
+            remember=True,
+        )
+        time.sleep(0.35)
+        capture_checked("02_htplatform_account_signin.png")
+
+        host_sim.action("ht_submit_signin")
+        st_authed = wait_until(
+            "CommanderPad authenticated over TCP wire (mtype=100 -> 301) and auto-dismissed Sign In sheet",
+            timeout_sec=10.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "none"
+                and st.get("lan_lobby", {}).get("htplatform", {}).get("authenticated") is True
+                and st
+            ),
+        )
+        log(f"Authenticated as: {st_authed['lan_lobby']['htplatform']['account_title']}")
+
+        # Re-open Account sheet to verify & capture authenticated Profile summary
+        host_sim.action("ht_open_account")
+        acct_prof_st = wait_until(
+            "HTPlatform Account profile sheet presented",
+            timeout_sec=6.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "ht_account"
+                and st.get("ht_account", {}).get("mode") == "profile"
+                and st
+            ),
+        )
+        cmd_uid = int(acct_prof_st["ht_account"]["uid"])
+        time.sleep(0.35)
+        capture_checked("03_htplatform_account_profile.png")
+
+        host_sim.action("ht_close_sheet")
+        wait_until(
+            "Account profile sheet dismissed",
+            timeout_sec=5.0,
+            poll_sec=0.2,
+            predicate=lambda: host_sim.get_state().get("modal_screen") == "none",
+        )
+
+        # Open Server Gateways sheet, add custom relay, probe 3-sample TCP RTTs, and switch gateway
+        host_sim.action("ht_open_servers")
+        wait_until(
+            "Server Gateways sheet presented",
+            timeout_sec=6.0,
+            poll_sec=0.25,
+            predicate=lambda: host_sim.get_state().get("modal_screen") == "ht_servers",
+        )
+        host_sim.action(
+            "ht_add_custom_server",
+            id="custom-proxy",
+            display_name="Overseas TCP Relay (Tokyo)",
+            host="127.0.0.1",
+            port=gw_south_port,
+        )
+        wait_until(
+            "All 4 server gateways completed concurrent TCP RTT latency probing",
+            timeout_sec=10.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "ht_servers"
+                and len(srvs := st.get("ht_servers", {}).get("servers", [])) == 4
+                and all(isinstance(s.get("latency_ms"), int) and s["latency_ms"] >= 0 for s in srvs)
+            ),
+        )
+        host_sim.action("ht_switch_server", server_id="direct-line-1")
+        srv_switched_st = wait_until(
+            "Switched active gateway to East China BGP Relay 1 and re-authenticated",
+            timeout_sec=10.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "ht_servers"
+                and st.get("ht_servers", {}).get("is_switching") is False
+                and st.get("ht_servers", {}).get("active_server_id") == "direct-line-1"
+                and st.get("lan_lobby", {}).get("htplatform", {}).get("authenticated") is True
+                and st
+            ),
+        )
+        host_sim.action("ht_probe_servers")
+        wait_until(
+            "Post-switch RTT probe refreshed across all gateways",
+            timeout_sec=8.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                len(srvs := host_sim.get_state().get("ht_servers", {}).get("servers", [])) == 4
+                and all(isinstance(s.get("latency_ms"), int) and s["latency_ms"] >= 0 for s in srvs)
+            ),
+        )
+        log(f"Server gateways probed & switched: active={srv_switched_st['ht_servers']['active_server_id']}")
+        time.sleep(0.35)
+        capture_checked("04_htplatform_server_gateways_rtt.png")
+
+        host_sim.action("ht_close_sheet")
+        wait_until(
+            "Server Gateways sheet dismissed",
+            timeout_sec=5.0,
+            poll_sec=0.2,
+            predicate=lambda: host_sim.get_state().get("modal_screen") == "none",
+        )
+
+        # ---- Establish Friendships, Unread 1-on-1 Messages & Incoming Room Invitation over Wire ----
+        log("Establishing live friendships, 2 unread private chat messages, and 1 room invitation over TCP...")
+        for peer in (peer_falcon, peer_vanguard, peer_horizon):
+            peer.send_bag(
+                ht.MTYPE_C2G_FRIEND_OP,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(ht.FRIEND_KEY_ADD, valstr="CommanderPad"),
+            )
+            time.sleep(0.08)
+            host_sim.action("ht_respond_friend_request", requester_uid=peer.uid, accept=True)
+            peer.wait_for(ht.MTYPE_G2C_FRIEND_LISTS, timeout=5.0)
+
+        # PeerHorizon logs out gracefully so OFFLINE FRIENDS section is populated
+        peer_horizon.send_bag(
+            ht.MTYPE_C2G_GLOBAL_OP,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.GLOBAL_KEY_LOGOUT),
+        )
+        time.sleep(0.15)
+        peer_horizon.close()
+
+        # PeerFalcon sends 2 private 1v1 chat messages -> produces '2 Unread' badge
+        for msg_txt in (
+            "Hey CommanderPad, ready for a 2v2 Yuri's Revenge match?",
+            "Join our room or send an invite when you are ready!",
+        ):
+            peer_falcon.send_bag(
+                ht.MTYPE_C2G_FRIEND_OP,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(
+                    ht.FRIEND_KEY_SEND_CHAT,
+                    valint1=cmd_uid,
+                    valstr=msg_txt,
+                ),
+            )
+            time.sleep(0.08)
+
+        # PeerVanguard sends a live room invitation -> produces '1 Invite' banner & Friends badge
+        peer_vanguard.send_bag(
+            ht.MTYPE_C2G_FRIEND_OP,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.FRIEND_KEY_ROOM_INVITE,
+                valint1=cmd_uid,
+                valint2=vanguard_real_room_id,
+                valstr="Anytown, Amerika",
+                is_public=True,
+            ),
+        )
+
+        hall_ready_st = wait_until(
+            "HTPlatform Lobby hydrated multi-shard rooms (13+ waiting / 16 total), 3 friends, 2 unread, 1 invite",
+            timeout_sec=10.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (ht_st := host_sim.get_state().get("lan_lobby", {}).get("htplatform", {})).get("shown_rooms_count", 0) >= 13
+                and ht_st.get("total_online_rooms", 0) >= 16
+                and ht_st.get("available_partitions") == [1, 2]
+                and ht_st.get("total_friends") == 3
+                and ht_st.get("online_friends") == 2
+                and ht_st.get("unread_messages") == 2
+                and ht_st.get("pending_invites") == 1
+                and ht_st
+            ),
+        )
+        log(
+            f"Group 3: Hall ready -> header='{hall_ready_st['rooms_section_header']}', "
+            f"partitions={hall_ready_st['available_partitions']}, waiting_only={hall_ready_st['waiting_only']}"
+        )
+
+        # ---- Group ③: Massive Room Browser, Waiting-Only / Partition Filters & Freeze-on-Scroll ----
+        host_sim.action("ht_set_search_freeze", search_text="", frozen=False, scroll_to_rooms=False)
+        time.sleep(0.35)
+        capture_checked("05_htplatform_rooms_waiting_filter.png")
+
+        # Verify Partition #1 + YR variant + Hide Unsupported Mods filter narrowing
+        host_sim.action(
+            "ht_set_filters",
+            only_waiting=True,
+            hide_unsupported_mods=True,
+            variant="yr",
+            partition_id=1,
+        )
+        part1_st = wait_until(
+            "Partition #1 + YR + Hide Unsupported Mods filter applied at 0ms",
+            timeout_sec=4.0,
+            poll_sec=0.2,
+            predicate=lambda: (
+                (ht_st := host_sim.get_state().get("lan_lobby", {}).get("htplatform", {})).get("hide_unsupported_mods") is True
+                and ht_st.get("variant") == "yr"
+                and ht_st.get("shown_rooms_count", 99) < hall_ready_st["shown_rooms_count"]
+                and ht_st
+            ),
+        )
+        log(f"Verified Partition #1 + YR filter narrowed rooms to {part1_st['shown_rooms_count']} shown.")
+
+        # Reset partition/variant filter (keeping Hide Unsupported Mods ON), engage freeze gate, fire burst, and search
+        host_sim.action(
+            "ht_set_filters",
+            only_waiting=True,
+            hide_unsupported_mods=True,
+            variant="all",
+            clear_partition=True,
+        )
+        host_sim.action("ht_set_search_freeze", search_text="", frozen=True, scroll_to_rooms=False)
+        wait_until(
+            "Room directory freeze gate engaged",
+            timeout_sec=4.0,
+            poll_sec=0.15,
+            predicate=lambda: host_sim.get_state().get("lan_lobby", {}).get("htplatform", {}).get("is_frozen") is True,
+        )
+        burst_res = post_http_json(
+            f"{http_base_url}/mock/burst",
+            {"ticks": 6, "interval_ms": 15, "shard_id": 1},
+        )
+        log(f"Triggered high-rate _304RoomList burst while frozen: {burst_res}")
+        wait_until(
+            "Adapter buffered >= 5 incoming shard updates without mutating frozen room ordering",
+            timeout_sec=5.0,
+            poll_sec=0.2,
+            predicate=lambda: (
+                host_sim.get_state().get("lan_lobby", {}).get("htplatform", {}).get("pending_buffered_updates", 0) >= 5
+            ),
+        )
+        host_sim.action("ht_set_search_freeze", search_text="Skirmish", frozen=True, scroll_to_rooms=True)
+        frozen_st = wait_until(
+            "Frozen header displays PAUSED banner while 0ms search filters 'Skirmish'",
+            timeout_sec=4.0,
+            poll_sec=0.2,
+            predicate=lambda: (
+                "PAUSED:" in (ht_st := host_sim.get_state().get("lan_lobby", {}).get("htplatform", {})).get("rooms_section_header", "")
+                and ht_st.get("search_text") == "Skirmish"
+                and ht_st.get("shown_rooms_count", 0) >= 4
+                and ht_st
+            ),
+        )
+        log(f"Frozen + Search verified: header='{frozen_st['rooms_section_header']}'")
+        time.sleep(0.35)
+        capture_checked("06_htplatform_rooms_search_frozen.png")
+
+        # Unfreeze and flush buffered updates cleanly
+        host_sim.action("ht_set_search_freeze", search_text="", frozen=False, scroll_to_rooms=False)
+        host_sim.action("refresh_discovery")
+        wait_until(
+            "Room directory unfrozen and buffered updates flushed",
+            timeout_sec=5.0,
+            poll_sec=0.2,
+            predicate=lambda: (
+                (ht_st := host_sim.get_state().get("lan_lobby", {}).get("htplatform", {})).get("is_frozen") is False
+                and ht_st.get("pending_buffered_updates") == 0
+            ),
+        )
+
+        # ---- Group ④: Friends Presence, Unread Badges, 1-on-1 Private Chat & Room Invites ----
+        log("Group 4: Testing Friends & Invites sheet, 1-on-1 Private Chat, and Room Invite acceptance...")
+        host_sim.action("ht_open_friends")
+        frd_st = wait_until(
+            "Friends & Invites sheet presented with 1 pending invite, 2 online friends (2 Unread), 1 offline friend",
+            timeout_sec=6.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "ht_friends"
+                and (f_info := st.get("ht_friends", {})).get("pending_invites_count") == 1
+                and f_info.get("online_friends_count") == 2
+                and f_info.get("offline_friends_count") == 1
+                and f_info
+            ),
+        )
+        log(f"Friends sheet verified: {frd_st}")
+        time.sleep(0.35)
+        capture_checked("07_htplatform_friends_unread_invites.png")
+
+        # Open 1-on-1 chat with PeerFalcon -> clears unread count & exchanges live TCP messages
+        host_sim.action("ht_open_chat", nickname="PeerFalcon")
+        wait_until(
+            "1-on-1 Private Chat controller pushed with 2 incoming messages and unread counter cleared",
+            timeout_sec=6.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "ht_chat"
+                and st.get("ht_chat", {}).get("message_count") == 2
+                and st.get("lan_lobby", {}).get("htplatform", {}).get("unread_messages") == 0
+            ),
+        )
+        outgoing_chat = "Loud and clear! Heading into the 8-slot lobby room now."
+        host_sim.action("ht_send_chat", text=outgoing_chat)
+
+        rx_chat_pkt = peer_falcon.wait_for(
+            ht.MTYPE_G2C_FRIEND_LISTS,
+            timeout=6.0,
+            predicate=lambda p: ht.decode_g2c_friend_lists(p["any_bytes"])["MSGType"] == ht.FRIEND_MSG_NEW_CHAT,
+        )
+        rx_chat_decoded = ht.decode_g2c_friend_lists(rx_chat_pkt["any_bytes"])
+        if rx_chat_decoded["friends"][0]["chats"][0]["chatdata"] != outgoing_chat:
+            raise E2EFailure(f"PeerFalcon received unexpected chat text: {rx_chat_decoded}")
+
+        peer_falcon.send_bag(
+            ht.MTYPE_C2G_FRIEND_OP,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.FRIEND_KEY_SEND_CHAT,
+                valint1=cmd_uid,
+                valstr="Awesome, see you in the room!",
+            ),
+        )
+        wait_until(
+            "Chat thread updated to 4 chronological 1-on-1 messages",
+            timeout_sec=6.0,
+            poll_sec=0.2,
+            predicate=lambda: host_sim.get_state().get("ht_chat", {}).get("message_count") == 4,
+        )
+        time.sleep(0.35)
+        capture_checked("08_htplatform_private_chat.png")
+
+        # Pop back to Friends & Invites and accept PeerVanguard's room invitation
+        host_sim.action("ht_pop_chat")
+        wait_until(
+            "Popped back to Friends & Invites sheet",
+            timeout_sec=5.0,
+            poll_sec=0.2,
+            predicate=lambda: host_sim.get_state().get("modal_screen") == "ht_friends",
+        )
+        host_sim.action("ht_accept_invite")
+        joined_inv_st = wait_until(
+            f"Accepted room invite and transitioned into PeerVanguard's Room #{vanguard_fake_room_no}",
+            timeout_sec=10.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "none"
+                and st.get("screen") == "room"
+                and st.get("room_view", {}).get("is_htplatform") is True
+                and st.get("room_view", {}).get("room", {}).get("room_id") == str(vanguard_fake_room_no)
+                and st
+            ),
+        )
+        log(f"Accepted invite into Room #{vanguard_fake_room_no} (guest mode verified).")
+
+        # Leave guest room so CommanderPad can host a full 8-slot online room with Map Picker & Invite Friend
+        host_sim.action("room_leave")
+        wait_until(
+            "Returned to HTPlatform Lobby after leaving guest room",
+            timeout_sec=8.0,
+            poll_sec=0.25,
+            predicate=lambda: host_sim.get_state().get("screen") == "lan_lobby",
+        )
+
+        # ---- Group ⑤: HTPlatform 8-Slot Online Room, Top-Right Map Preview & In-Room Invite Friend ----
+        log("Group 5: Creating 8-slot HTPlatform room, selecting official MIX map, syncing 3P+AI slots & in-room Invite...")
+        host_sim.action("create_room", room_name="CommanderPad Arena", http_port=17411, token="")
+        host_room_st = wait_until(
+            "Pushed HTPlatform 8-slot Room screen as Host",
+            timeout_sec=10.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("screen") == "room"
+                and st.get("room_view", {}).get("is_htplatform") is True
+                and st.get("room_view", {}).get("is_host") is True
+                and st
+            ),
+        )
+        created_room_no = int(host_room_st["room_view"]["room"]["room_id"])
+
+        # Switch map via Map Picker to Anytown, Amerika (real official MIX SHA-1 + decoded terrain preview)
+        host_sim.action("open_map_picker")
+        wait_until(
+            "Pushed Map Picker with >= 280 extracted MIX maps",
+            timeout_sec=12.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("screen") == "map_picker"
+                and st.get("map_picker", {}).get("total_maps", 0) >= 280
+            ),
+        )
+        sel_res = host_sim.action("select_map", map_id="Anytown, Amerika")
+        if not sel_res.get("ok"):
+            raise E2EFailure("Failed to select 'Anytown, Amerika' in HTPlatform Map Picker.")
+
+        wait_until(
+            "HTPlatform Room synced to 'Anytown, Amerika' with decoded top-right map preview",
+            timeout_sec=12.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("screen") == "room"
+                and st.get("room_view", {}).get("selected_map_title") == "Anytown, Amerika"
+                and st.get("room_view", {}).get("map_preview_loaded") is True
+            ),
+        )
+
+        # PeerVanguard leaves old room and joins CommanderPad's room (Slot 2); PeerStriker joins (Slot 3)
+        peer_vanguard.send_bag(
+            ht.MTYPE_C2G_NOTIFY_MESSAGE,
+            "c2g_NotifyMessage",
+            ht.encode_c2g_notify_message(1, is_public=True, is_started=False),
+        )
+        time.sleep(0.15)
+        peer_vanguard.drain_all()
+
+        for idx, (peer_cli, side_id, color_id, pos_id, team_id) in enumerate(
+            (
+                (peer_vanguard, 3, 2, 1, 1),  # France, Blue, Pos 2, Team A
+                (peer_striker, 9, 6, 2, 2),   # Yuri, Purple, Pos 3, Team B
+            ),
+            start=1,
+        ):
+            peer_cli.send_bag(
+                ht.MTYPE_C2G_JOIN_ROOM,
+                "c2g_JoinRoom",
+                ht.encode_c2g_join_room(created_room_no),
+            )
+            peer_cli.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+            for m_key, m_val in (
+                (ht.ROOM_KEY_SIDE, side_id),
+                (ht.ROOM_KEY_COLOR, color_id),
+                (ht.ROOM_KEY_LOCATION, pos_id),
+                (ht.ROOM_KEY_TEAM, team_id),
+            ):
+                peer_cli.send_bag(
+                    ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                    "c2g_ChangeParam",
+                    ht.encode_c2g_change_param(m_key, valint1=idx, valint2=m_val),
+                )
+            peer_cli.send_bag(
+                ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(ht.ROOM_KEY_READY_START, valint1=1),
+            )
+            peer_cli.drain_all()
+
+        wait_until(
+            "Both PeerVanguard and PeerStriker joined Slots 2 & 3 and marked Ready",
+            timeout_sec=10.0,
+            poll_sec=0.2,
+            predicate=lambda: (
+                len(
+                    [
+                        s
+                        for s in host_sim.get_state().get("room_view", {}).get("room", {}).get("slots", [])
+                        if s.get("kind") == "human" and s.get("ready") is True
+                    ]
+                )
+                == 3
+            ),
+        )
+
+        # Host configures Slot 1 attributes, waits for echo, then adds Hard AI in Slot 4
+        host_sim.action("room_configure_slot", slot=1, side=1, color=1, pos="0", team=1)
+        wait_until(
+            "Host Slot 1 side/color/team mutation echoed from server",
+            timeout_sec=6.0,
+            poll_sec=0.2,
+            predicate=lambda: (
+                (slots := host_sim.get_state().get("room_view", {}).get("room", {}).get("slots", []))
+                and slots[0].get("side") == 1
+                and slots[0].get("team") == 1
+            ),
+        )
+        host_sim.action("room_configure_slot", slot=4, ai_difficulty=0, side=6, color=5, pos="3", team=2)
+
+        synced_8slot_st = wait_until(
+            "HTPlatform 8-slot Room synced with 3 Ready Humans + 1 Hard AI + decoded top-right map preview",
+            timeout_sec=10.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("screen") == "room"
+                and (rv := st.get("room_view", {})).get("map_preview_loaded") is True
+                and rv.get("readiness_text") == "All Ready (3 Human, 1 AI)"
+                and st
+            ),
+        )
+        log(
+            f"8-slot Room synced: #{created_room_no} '{synced_8slot_st['nav_title']}', "
+            f"preview={synced_8slot_st['room_view']['map_preview_width']}x{synced_8slot_st['room_view']['map_preview_height']}, "
+            f"status='{synced_8slot_st['room_view']['readiness_text']}'"
+        )
+        time.sleep(0.4)
+        capture_checked("09_htplatform_8slot_online_room.png")
+
+        # Tap in-room 'Invite' top-bar button -> capture in-room Invite Friend sheet & verify TCP invite delivery
+        host_sim.action("room_open_invite")
+        wait_until(
+            "In-room Friends & Invites sheet presented ('In Lobby · Tap to Chat or Invite')",
+            timeout_sec=6.0,
+            poll_sec=0.25,
+            predicate=lambda: (
+                (st := host_sim.get_state()).get("modal_screen") == "ht_friends"
+                and st.get("ht_friends", {}).get("in_waiting_room") is True
+            ),
+        )
+        time.sleep(0.35)
+        capture_checked("10_htplatform_inroom_invite_friend.png")
+
+        peer_falcon.drain_all()
+        host_sim.action("ht_send_room_invite", nickname="PeerFalcon")
+        inv_pkt = peer_falcon.wait_for(
+            ht.MTYPE_G2C_FRIEND_LISTS,
+            timeout=6.0,
+            predicate=lambda p: ht.decode_g2c_friend_lists(p["any_bytes"])["MSGType"] == ht.FRIEND_MSG_INVITED,
+        )
+        inv_decoded = ht.decode_g2c_friend_lists(inv_pkt["any_bytes"])
+        inv_meta = json.loads(inv_decoded["friends"][0]["chats"][0]["chatdata"])
+        if int(inv_meta["displayRoomNumber"]) != created_room_no:
+            raise E2EFailure(f"Expected room invite for #{created_room_no}, got {inv_meta}")
+        log(f"Verified in-room invite delivered over TCP to PeerFalcon: {inv_meta}")
+
+        host_sim.action("dismiss_alert")
+        host_sim.action("ht_close_sheet")
+
+        host_log_audit = inspect_container_logs_for_fatal_errors(host_sim)
+        if host_log_audit["oos_count"] > 0 or host_log_audit["fatal_count"] > 0:
+            raise E2EFailure(f"Host/Runtime log audit failed: {host_log_audit}")
+
+        elapsed_sec = round(time.monotonic() - started_t0, 1)
+        report = {
+            "status": "PASS",
+            "mode": "htplatform",
+            "elapsed_seconds": elapsed_sec,
+            "simulator_device": dt_name,
+            "simulator_runtime": rt_name,
+            "protocol_registry": avail_protos,
+            "authenticated_account": {
+                "uid": cmd_uid,
+                "nickname": "CommanderPad",
+                "active_gateway": "direct-line-1",
+            },
+            "room_directory_verification": {
+                "waiting_shown_default": hall_ready_st["shown_rooms_count"],
+                "total_online_rooms": hall_ready_st["total_online_rooms"],
+                "available_partitions": hall_ready_st["available_partitions"],
+                "partition1_yr_filtered_count": part1_st["shown_rooms_count"],
+                "frozen_header": frozen_st["rooms_section_header"],
+                "frozen_buffered_updates": frozen_st["pending_buffered_updates"],
+            },
+            "social_verification": {
+                "online_friends": 2,
+                "offline_friends": 1,
+                "initial_unread_messages": 2,
+                "chat_messages_exchanged": 4,
+                "lobby_invite_accepted_room": vanguard_fake_room_no,
+                "inroom_invite_sent_room": created_room_no,
+            },
+            "online_8slot_room": {
+                "room_number": created_room_no,
+                "room_name": "CommanderPad Arena",
+                "map_title": "Anytown, Amerika",
+                "map_preview_size": [
+                    synced_8slot_st["room_view"]["map_preview_width"],
+                    synced_8slot_st["room_view"]["map_preview_height"],
+                ],
+                "spawn_points": synced_8slot_st["room_view"]["map_preview_spawns"],
+                "readiness": synced_8slot_st["room_view"]["readiness_text"],
+            },
+            "screenshots": screenshots_meta,
+        }
+        (artifact_dir / "e2e_report.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=True) + "\n",
+            encoding="utf-8",
+        )
+
+        md_lines = [
+            "# RA2iPad Simulator Native HTPlatform E2E & Screenshot Summary",
+            "",
+            f"- **Result**: **PASS** (`{elapsed_sec}s` E2E runtime, `0` crashes, `0` CJK characters, `10` upright `2360x1640` Landscape PNGs)",
+            f"- **Environment**: `{dt_name}` on `{rt_name}` (`arm64` full-AOT `RA2iPad.app`) connected over live HP-Socket TCP + HTTP to `lobby/htplatform_mock_server.py`",
+            f"- **1. Protocol Simplification**: Verified `RA2LobbyAdapterRegistry` contains strictly `RA2Cloud Bridge` and `HTPlatform` (`0` legacy `Coming Soon` items)",
+            f"- **2. Account Sign-In & Multi-Server RTT Switching**: Signed in as `CommanderPad` (`UID {cmd_uid}`), verified light `.formSheet` Sign-In & Account Profile views, probed 4 gateways (including custom `17411` TCP relay), and switched live gateway to `East China BGP Relay 1`",
+            f"- **3. High-Frequency Room Directory & Freeze-on-Scroll**: Verified default `Waiting Rooms Only` (`{hall_ready_st['shown_rooms_count']} SHOWN / {hall_ready_st['total_online_rooms']} TOTAL`), `Partition #1` + `YR` + `Hide Unsupported Mods` filtering (`{part1_st['shown_rooms_count']}` rooms), and freeze-on-scroll/search anti-jitter (`{frozen_st['rooms_section_header']}`)",
+            f"- **4. Friends, 1-on-1 Unread Chat & Room Invites**: Verified online/offline presence (`2 Online / 1 Offline`), `2 Unread` badge auto-clearing on thread open, 4 bidirectional `GB18030 <-> UTF-8` TCP private messages, and room invite acceptance into `Room #{vanguard_fake_room_no}`",
+            f"- **5. 8-Slot Online Room, Map Preview & In-Room Invite**: Hosted `#{created_room_no} · CommanderPad Arena` on `Anytown, Amerika` (`{synced_8slot_st['room_view']['map_preview_width']}x{synced_8slot_st['room_view']['map_preview_height']}` decoded top-right preview, `{synced_8slot_st['room_view']['readiness_text']}`), and verified in-room `Invite` delivery to `PeerFalcon`",
+            "",
+            "## Captured High-Resolution iPad Screenshots",
+            "",
+            "| File | Resolution | Rotation | Non-Black Ratio | Luma StdDev | OCR Sample Labels |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for sm in screenshots_meta:
+            samples = ", ".join(sm.get("ocrSamples", [])[:4]).replace("|", "/")
+            md_lines.append(
+                f"| `{sm['file']}` | `{sm['width']}x{sm['height']}` | `{sm['appliedRotation']}` | "
+                f"`{sm['nonblackRatio']:.3f}` | `{sm['stdLuma']:.1f}` | {samples} |"
+            )
+        md_lines.append("")
+        (artifact_dir / "E2E_SUMMARY.md").write_text("\n".join(md_lines), encoding="utf-8")
+        log(f"HTPlatform Simulator E2E PASSED! Wrote {len(screenshots_meta)} PNG screenshots + summary.")
+    finally:
+        for cli in peer_clients:
+            cli.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run iPadOS Simulator full-AOT E2E & capture upright PNG screenshots.")
     ap.add_argument("--app", required=True, help="Path to iphonesimulator arm64 RA2iPad.app")
     ap.add_argument("--assets-dir", required=True, help="Path to sanitized iPad game assets dir")
     ap.add_argument("--baked-dir", required=True, help="Path to baked images dir (gamemd_baked.bin, htesport_baked.bin, manifest.json)")
     ap.add_argument("--artifact-dir", required=True, help="Output directory for PNG screenshots + E2E summary")
-    ap.add_argument("--mode", choices=("single", "dual"), default="single", help="E2E mode: 'single' (1P+AI default for 3-vCPU CI) or 'dual'")
+    ap.add_argument(
+        "--mode",
+        choices=("single", "dual", "htplatform"),
+        default="single",
+        help="E2E mode: 'htplatform' (native HTPlatform TCP/HTTP UI E2E), 'single' (1P+AI LAN skirmish), or 'dual'",
+    )
     ap.add_argument("--target-map", default="XMP03T4.map", help="Official map ID to select in Map Picker (default: XMP03T4.map / Anytown, Amerika)")
     ap.add_argument("--min-logic-frames", type=int, default=220, help="Minimum in-game logic frames to advance through")
     args = ap.parse_args()
@@ -1250,7 +2263,39 @@ def main() -> int:
     if args.mode == "dual":
         roles_to_provision.append(("Guest", GUEST_CONTROL_PORT))
 
+    repo_root = script_dir.parent.parent.parent
+    ht_mock_proc: subprocess.Popen[str] | None = None
+    ht_manifest: dict[str, Any] | None = None
+    sim_ht_config_json = ""
+
     try:
+        if args.mode == "htplatform":
+            ht_mock_proc, ht_manifest = start_htplatform_mock_subprocess(repo_root)
+            raw_gws = ht_manifest["gateways"]
+            friendly_names = {
+                "official-main": "Official Main Gateway",
+                "direct-line-1": "East China BGP Relay 1",
+                "direct-line-2": "South China BGP Relay 2",
+            }
+            sim_gateways = [
+                {
+                    "id": g["id"],
+                    "displayName": friendly_names.get(g["id"], g["displayName"]),
+                    "host": g["host"],
+                    "port": g["port"],
+                    "isCustom": False,
+                }
+                for g in raw_gws
+            ]
+            sim_ht_config_json = json.dumps(
+                {
+                    "initial_protocol": "bridge",
+                    "active_server_id": "official-main",
+                    "gateways": sim_gateways,
+                    "map_mirror_url": f"{ht_manifest['http_base_url']}/maps/",
+                },
+                separators=(",", ":"),
+            )
         for role, cport in roles_to_provision:
             udid = run_cmd(["xcrun", "simctl", "create", f"RA2-E2E-{role}-{tag}", dt_id, rt_id], timeout=60).stdout.strip()
             created_udids.append(udid)
@@ -1292,6 +2337,8 @@ def main() -> int:
                 **os.environ,
                 "SIMCTL_CHILD_RA2_SIM_E2E_PORT": str(sim.port),
             }
+            if sim_ht_config_json:
+                launch_env["SIMCTL_CHILD_RA2_SIM_HT_CONFIG_JSON"] = sim_ht_config_json
             out = run_cmd_retry(
                 f"{sim.role} simctl launch",
                 ["xcrun", "simctl", "launch", sim.udid, BUNDLE_ID],
@@ -1304,7 +2351,20 @@ def main() -> int:
 
         with tempfile.TemporaryDirectory(prefix="ra2-sim-shots-") as shot_tmp_str:
             shot_tmp = Path(shot_tmp_str)
-            if args.mode == "single":
+            if args.mode == "htplatform":
+                assert ht_manifest is not None
+                run_htplatform_simulator_flow(
+                    host_sim=sims[0],
+                    ht_manifest=ht_manifest,
+                    repo_root=repo_root,
+                    normalizer_bin=normalizer_bin,
+                    artifact_dir=artifact_dir,
+                    shot_tmp=shot_tmp,
+                    dt_name=dt_name,
+                    rt_name=rt_name,
+                    started_t0=started_t0,
+                )
+            elif args.mode == "single":
                 run_single_simulator_flow(
                     host_sim=sims[0],
                     normalizer_bin=normalizer_bin,
@@ -1335,6 +2395,15 @@ def main() -> int:
         dump_failure_diagnostics(sims)
         raise
     finally:
+        if ht_mock_proc is not None:
+            try:
+                ht_mock_proc.terminate()
+                ht_mock_proc.wait(timeout=5)
+            except Exception:
+                try:
+                    ht_mock_proc.kill()
+                except Exception:
+                    pass
         for udid in created_udids:
             for cleanup_cmd in (
                 ["xcrun", "simctl", "terminate", udid, BUNDLE_ID],

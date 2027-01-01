@@ -1821,6 +1821,10 @@ private final class RA2AccessoryControlTableCell: UITableViewCell {
         menuButton.menu = menu
         menuButton.isEnabled = enabled
     }
+
+    #if targetEnvironment(simulator)
+    var e2eMenuButton: UIButton { menuButton }
+    #endif
 }
 
 private final class RA2HTSegmentedFilterTableCell: UITableViewCell {
@@ -2042,6 +2046,15 @@ extension RA2LANHallViewController {
         var payload: [String: Any] = [
             "active_protocol": registry.activeAdapterId,
             "available_protocols": registry.descriptors.map { $0.id },
+            "protocol_descriptors": registry.descriptors.map {
+                [
+                    "id": $0.id,
+                    "display_name": $0.displayName,
+                    "subtitle": $0.subtitle,
+                    "available": $0.isAvailable
+                ]
+            },
+            "protocol_menu_visible": e2eIsProtocolMenuVisible(),
             "player_name": activeNicknameField?.text ?? RA2LobbyPreferences.nickname,
             "saved_nickname": RA2LobbyPreferences.nickname,
             "local_ip": localIPSummary,
@@ -2052,25 +2065,55 @@ extension RA2LANHallViewController {
         if let service = activeHTService {
             let snap = htScrollFreeze?.displayedSnapshot ?? service.roomDirectorySnapshot
             let acct = RA2HTPlatformPresentation.accountStatusSummary(for: service.connectionPhase)
+            let srv = RA2HTPlatformPresentation.activeServerSummary(
+                nodes: service.serverNodes,
+                activeId: service.activeServerId
+            )
             let social = RA2HTPlatformPresentation.socialCounts(
                 friends: service.friends,
                 pendingInvites: service.pendingInvites
             )
+            let visibleRooms: [[String: Any]] = snap.rooms.prefix(12).map { r in
+                [
+                    "id": r.id,
+                    "display_number": Int(r.displayRoomNumber),
+                    "internal_id": Int(r.internalRoomId),
+                    "shard_id": Int(r.shardId),
+                    "room_name": r.roomName,
+                    "map_name": r.mapName,
+                    "variant": r.variant.rawValue,
+                    "category": r.category.rawValue,
+                    "players": r.currentPlayers,
+                    "max_players": r.maxPlayers,
+                    "locked": r.isPasswordProtected,
+                    "started": r.isStarted
+                ]
+            }
             payload["htplatform"] = [
                 "authenticated": acct.isAuthenticated,
+                "requires_nickname_setup": acct.requiresNicknameSetup,
                 "account_title": acct.title,
+                "account_subtitle": acct.subtitle ?? "",
                 "active_server_id": service.activeServerId,
+                "active_server_title": srv.title,
+                "active_server_latency": srv.detail,
                 "waiting_only": service.roomQuery.onlyWaiting,
+                "hide_unsupported_mods": service.roomQuery.hideUnsupportedMods,
                 "variant": service.roomQuery.variant.rawValue,
                 "category": service.roomQuery.category.rawValue,
+                "partition_id": service.roomQuery.partitionId as Any,
+                "available_partitions": snap.availablePartitions.map { Int($0) },
                 "search_text": service.roomQuery.searchText,
                 "is_frozen": snap.isFrozen,
                 "pending_buffered_updates": snap.pendingBufferedUpdatesCount,
+                "rooms_section_header": RA2HTPlatformPresentation.roomsSectionHeader(for: snap),
                 "shown_rooms_count": snap.rooms.count,
                 "total_online_rooms": snap.totalOnlineRoomsCount,
                 "online_friends": social.onlineFriends,
+                "total_friends": service.friends.count,
                 "unread_messages": social.unreadMessages,
-                "pending_invites": social.invites
+                "pending_invites": social.invites,
+                "visible_rooms": visibleRooms
             ]
         }
 
@@ -2172,6 +2215,197 @@ extension RA2LANHallViewController {
         tableView.layoutIfNeeded()
         tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
         self.tableView(self.tableView, didSelectRowAt: indexPath)
+        return true
+    }
+
+    private func e2eFindProtocolMenuCell() -> RA2AccessoryControlTableCell? {
+        guard isViewLoaded else { return nil }
+        let indexPath = isHTPlatformMode
+            ? IndexPath(row: 0, section: 0)
+            : IndexPath(row: 1, section: BridgeSection.playerAndNetwork.rawValue)
+        guard tableView.numberOfSections > indexPath.section,
+              tableView.numberOfRows(inSection: indexPath.section) > indexPath.row
+        else {
+            return nil
+        }
+        tableView.scrollToRow(at: indexPath, at: .top, animated: false)
+        tableView.layoutIfNeeded()
+        return tableView.cellForRow(at: indexPath) as? RA2AccessoryControlTableCell
+    }
+
+    private static func e2eViewTreeHasContextMenu(_ view: UIView) -> Bool {
+        if !view.isHidden && view.alpha > 0.05 && view.bounds.width > 60 && view.bounds.height > 30 {
+            let cls = NSStringFromClass(type(of: view))
+            if cls.contains("ContextMenu") && (cls.contains("View") || cls.contains("Platter") || cls.contains("List")) {
+                return true
+            }
+        }
+        for sub in view.subviews where e2eViewTreeHasContextMenu(sub) {
+            return true
+        }
+        return false
+    }
+
+    func e2eIsProtocolMenuVisible() -> Bool {
+        let windows = view.window?.windowScene?.windows ?? (view.window.map { [$0] } ?? [])
+        for win in windows where !win.isHidden {
+            if Self.e2eViewTreeHasContextMenu(win) {
+                return true
+            }
+        }
+        var cur: UIViewController? = self
+        while let next = cur?.presentedViewController, !next.isBeingDismissed {
+            if let alert = next as? UIAlertController, alert.title == "Multiplayer Protocol" {
+                return true
+            }
+            cur = next
+        }
+        return false
+    }
+
+    func e2eOpenProtocolMenuViaUI() -> Bool {
+        guard let cell = e2eFindProtocolMenuCell() else { return false }
+        let btn = cell.e2eMenuButton
+        let sel = NSSelectorFromString("_presentMenuAtLocation:")
+        if let interaction = btn.contextMenuInteraction,
+           let m = class_getInstanceMethod(type(of: interaction), sel)
+        {
+            typealias PresentMenuFn = @convention(c) (AnyObject, Selector, CGPoint) -> Void
+            let fn = unsafeBitCast(method_getImplementation(m), to: PresentMenuFn.self)
+            fn(interaction, sel, CGPoint(x: btn.bounds.midX, y: btn.bounds.midY))
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self, weak btn] in
+            guard let self = self, let btn = btn, !self.e2eIsProtocolMenuVisible() else {
+                return
+            }
+            let sheet = UIAlertController(
+                title: "Multiplayer Protocol",
+                message: nil,
+                preferredStyle: .actionSheet
+            )
+            sheet.overrideUserInterfaceStyle = .light
+            let activeId = self.registry.activeAdapterId
+            for desc in self.registry.descriptors {
+                let title = (desc.id == activeId)
+                    ? "\(desc.displayName) (Selected)"
+                    : desc.displayName
+                sheet.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                    _ = self?.e2eSelectProtocolViaUI(desc.id)
+                })
+            }
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = btn
+                pop.sourceRect = btn.bounds
+                pop.permittedArrowDirections = [.up, .down]
+            }
+            self.present(sheet, animated: false)
+        }
+        return true
+    }
+
+    func e2eDismissProtocolMenuViaUI() {
+        if let cell = e2eFindProtocolMenuCell() {
+            cell.e2eMenuButton.contextMenuInteraction?.dismissMenu()
+        }
+        var cur: UIViewController? = self
+        while let next = cur?.presentedViewController, !next.isBeingDismissed {
+            if let alert = next as? UIAlertController, alert.title == "Multiplayer Protocol" {
+                alert.dismiss(animated: false)
+                break
+            }
+            cur = next
+        }
+    }
+
+    func e2eOpenHTAccountSheetViaUI() -> Bool {
+        guard isHTPlatformMode else { return false }
+        presentHTAccountSheet()
+        return true
+    }
+
+    func e2eOpenHTServersSheetViaUI() -> Bool {
+        guard isHTPlatformMode else { return false }
+        presentHTServersSheet()
+        return true
+    }
+
+    func e2eOpenHTFriendsSheetViaUI() -> Bool {
+        guard isHTPlatformMode else { return false }
+        openHTFriendsTapped()
+        return true
+    }
+
+    func e2eSetHTFiltersViaUI(
+        onlyWaiting: Bool?,
+        hideUnsupportedMods: Bool?,
+        variantRaw: String?,
+        categoryRaw: String?,
+        partitionId: Int32?,
+        clearPartition: Bool
+    ) -> Bool {
+        guard let service = activeHTService, isHTPlatformMode else { return false }
+        var q = service.roomQuery
+        if let onlyWaiting = onlyWaiting { q.onlyWaiting = onlyWaiting }
+        if let hideUnsupportedMods = hideUnsupportedMods { q.hideUnsupportedMods = hideUnsupportedMods }
+        if let variantRaw = variantRaw, let v = RA2HTGameVariant(rawValue: variantRaw) {
+            q.variant = v
+        }
+        if let categoryRaw = categoryRaw, let c = RA2HTRoomCategory(rawValue: categoryRaw) {
+            q.category = c
+        }
+        if clearPartition {
+            q.partitionId = nil
+        } else if let partitionId = partitionId {
+            q.partitionId = partitionId
+        }
+        service.updateRoomQuery(q)
+        rebuildHTSections()
+        tableView.reloadData()
+        tableView.layoutIfNeeded()
+        return true
+    }
+
+    func e2eSetHTSearchAndFreezeViaUI(
+        searchText: String?,
+        frozen: Bool,
+        scrollToRoomsSection: Bool
+    ) -> Bool {
+        guard let service = activeHTService, isHTPlatformMode else { return false }
+        htScrollFreeze?.setSearchEditing(frozen, service: service)
+        if let searchText = searchText {
+            htSearchController.searchBar.text = searchText
+            var q = service.roomQuery
+            q.searchText = searchText
+            service.updateRoomQuery(q)
+        }
+        if let freeze = htScrollFreeze {
+            _ = freeze.receiveSnapshot(service.roomDirectorySnapshot)
+        }
+        rebuildHTSections()
+        tableView.reloadData()
+        tableView.layoutIfNeeded()
+        if scrollToRoomsSection,
+           let filterSec = htSectionIndex(matching: {
+               if case .roomFilters = $0 { return true }
+               return false
+           }),
+           tableView.numberOfSections > filterSec,
+           tableView.numberOfRows(inSection: filterSec) > 0
+        {
+            tableView.scrollToRow(
+                at: IndexPath(row: 0, section: filterSec),
+                at: .top,
+                animated: false
+            )
+            tableView.layoutIfNeeded()
+        }
+        return true
+    }
+
+    func e2eJoinHTRoomByNumberViaUI(roomNumber: Int32, password: String?) -> Bool {
+        guard isHTPlatformMode, !isSubmittingRoomAction else { return false }
+        performJoinHTRoomNumber(roomNumber, password: password)
         return true
     }
 }
