@@ -51,6 +51,13 @@ enum RA2GameViewportLayout {
 
         static let zero = SafeInsets(top: 0, left: 0, bottom: 0, right: 0)
 
+        init(top: Double, left: Double, bottom: Double, right: Double) {
+            self.top = top
+            self.left = left
+            self.bottom = bottom
+            self.right = right
+        }
+
         #if canImport(UIKit)
         init(_ insets: UIEdgeInsets) {
             self.top = Double(insets.top)
