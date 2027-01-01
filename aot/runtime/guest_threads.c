@@ -129,6 +129,68 @@ static void host_sleep_ns(uint64_t ns) {
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
 }
 
+void ra2_tls_init_thread_static(CPU *c, uint32_t teb_va) {
+    if (!c || !c->mem) return;
+    uint32_t tls_arr_va = teb_va + 0x1000u;
+    uint32_t tls_blk_base = teb_va + 0x1100u;
+    uint32_t next_blk_va = tls_blk_base;
+    uint32_t blk_limit_va = teb_va + 0x1F00u;
+
+    memset(c->mem + tls_arr_va, 0, 0x100u);
+    memset(c->mem + tls_blk_base, 0, blk_limit_va - tls_blk_base);
+    mem_w32(c, teb_va + 0x2Cu, tls_arr_va);
+    /* Ensure slot 0 is never NULL even before/without PE TLS metadata. */
+    mem_w32(c, tls_arr_va + 0u, tls_blk_base);
+
+    static const uint32_t mod_bases[2] = { 0x00400000u, 0x10000000u };
+    for (size_t m = 0; m < 2u; m++) {
+        uint32_t base = mod_bases[m];
+        if (mem_r16(c, base) != 0x5A4Du) continue;
+        uint32_t pe_off = mem_r32(c, base + 0x3Cu);
+        if (pe_off < 0x40u || pe_off >= 0x1000u) continue;
+        if (mem_r32(c, base + pe_off) != 0x00004550u) continue;
+        if (mem_r16(c, base + pe_off + 24u) != 0x010Bu) continue;
+        uint32_t num_dirs = mem_r32(c, base + pe_off + 24u + 92u);
+        if (num_dirs <= 9u) continue;
+        uint32_t tls_rva = mem_r32(c, base + pe_off + 24u + 96u + 9u * 8u);
+        uint32_t tls_dir_sz = mem_r32(c, base + pe_off + 24u + 96u + 9u * 8u + 4u);
+        if (tls_rva == 0u || tls_rva >= 0x01000000u || tls_dir_sz < 24u) continue;
+
+        uint32_t start_va = mem_r32(c, base + tls_rva + 0u);
+        uint32_t end_va   = mem_r32(c, base + tls_rva + 4u);
+        uint32_t idx_va   = mem_r32(c, base + tls_rva + 8u);
+        uint32_t zfill    = mem_r32(c, base + tls_rva + 16u);
+        if (end_va < start_va || start_va < base || end_va - base > 0x02000000u) continue;
+
+        uint32_t tls_idx = 0u;
+        if (idx_va >= base && idx_va - base <= 0x02000000u) {
+            tls_idx = mem_r32(c, idx_va);
+        }
+        if (tls_idx >= 64u) continue;
+
+        uint32_t raw_len = end_va - start_va;
+        uint32_t max_avail = (next_blk_va < blk_limit_va) ? (blk_limit_va - next_blk_va) : 0u;
+        if (max_avail < 16u) break;
+        if (raw_len > max_avail) raw_len = max_avail;
+        uint32_t total_len = raw_len;
+        if (zfill > 0u && total_len < max_avail) {
+            uint32_t add_z = (zfill <= max_avail - total_len) ? zfill : (max_avail - total_len);
+            total_len += add_z;
+        }
+        uint32_t blk_va = next_blk_va;
+        if (raw_len > 0u) {
+            memcpy(c->mem + blk_va, c->mem + start_va, raw_len);
+        }
+        if (total_len > raw_len) {
+            memset(c->mem + blk_va + raw_len, 0, total_len - raw_len);
+        }
+        mem_w32(c, tls_arr_va + tls_idx * 4u, blk_va);
+        uint32_t step = (total_len + 15u) & ~15u;
+        if (step == 0u) step = 16u;
+        next_blk_va += step;
+    }
+}
+
 /* ---------------- kernel objects ---------------- */
 
 static kobj_t *kobj_slot(uint32_t h) {
@@ -602,7 +664,7 @@ uint32_t ra2_thread_create(CPU *c, uint32_t stack_size, uint32_t entry, uint32_t
     mem_w32(&t->cpu, teb + 0x18u, teb);
     mem_w32(&t->cpu, teb + 0x20u, 0x00001000u);
     mem_w32(&t->cpu, teb + 0x24u, t->tid);
-    mem_w32(&t->cpu, teb + 0x2Cu, teb + 0x1000u);
+    ra2_tls_init_thread_static(&t->cpu, teb);
 
     uint32_t h = kobj_alloc(KO_THREAD);
     if (h) g_ko[h - KOBJ_HANDLE_BASE].thread_index = slot;

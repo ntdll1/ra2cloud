@@ -1695,12 +1695,24 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
         if (strcmp(sym, "LocalFree") == 0) { stdcall_ret(c, 1, 0u); return; }
         if (strcmp(sym, "VirtualAlloc") == 0) {
             uint32_t addr = arg(c, 1), sz = arg(c, 2);
+            if (sz > 0x70000000u) {
+                stdcall_ret(c, 4, 0u);
+                return;
+            }
             uint32_t ps = (sz + 4095u) & ~4095u;
             if (ps == 0) ps = 4096u;
             if (addr != 0) {
                 /* Commit or reserve at requested address inside 4GB arena */
                 uint32_t base = addr & ~4095u;
+                if (base < 0x00010000u || ps > 0xFFFFFFFFu - base) {
+                    stdcall_ret(c, 4, 0u);
+                    return;
+                }
                 stdcall_ret(c, 4, base);
+                return;
+            }
+            if (g_valloc_ptr >= 0x70000000u || ps > 0x70000000u - g_valloc_ptr) {
+                stdcall_ret(c, 4, 0u);
                 return;
             }
             uint32_t ret = g_valloc_ptr;
@@ -1709,7 +1721,21 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 4, ret);
             return;
         }
-        if (strcmp(sym, "VirtualFree") == 0) { stdcall_ret(c, 3, 1u); return; }
+        if (strcmp(sym, "VirtualFree") == 0) {
+            uint32_t addr = arg(c, 1), sz = arg(c, 2), ftype = arg(c, 3);
+            /* Win32 MEM_DECOMMIT (0x4000) discards physical pages so a subsequent
+             * VirtualAlloc(MEM_COMMIT) at the same address observes zeroed memory
+             * (relied upon by MSVC6 SBH group decommit/recommit @ 0x007cfa41 / 0x007d02e2). */
+            if ((ftype & 0x4000u) != 0u && sz != 0u &&
+                addr >= 0x50000000u && addr < g_valloc_ptr) {
+                uint32_t base = addr & ~4095u;
+                uint64_t end64 = ((uint64_t)addr + (uint64_t)sz + 4095ull) & ~4095ull;
+                uint32_t end = (end64 > (uint64_t)g_valloc_ptr) ? g_valloc_ptr : (uint32_t)end64;
+                if (end > base) memset(c->mem + base, 0, end - base);
+            }
+            stdcall_ret(c, 3, 1u);
+            return;
+        }
         if (strcmp(sym, "VirtualProtect") == 0) {
             uint32_t oldp = arg(c, 4);
             if (oldp) mem_w32(c, oldp, 0x40u); /* PAGE_EXECUTE_READWRITE */

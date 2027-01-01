@@ -157,6 +157,8 @@ lib-test: softfloat
 	$(LIB_TEST_DIR)/test_ra2_touch_hide_cursor
 	gcc $(LIB_TEST_CF) tests/test_ra2_tooltip_timer.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_tooltip_timer
 	$(LIB_TEST_DIR)/test_ra2_tooltip_timer
+	gcc $(LIB_TEST_CF) tests/test_ra2_win32_tls_valloc.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_win32_tls_valloc
+	$(LIB_TEST_DIR)/test_ra2_win32_tls_valloc
 
 lib-test-aarch64:
 	$(MAKE) ARCH=aarch64 softfloat
@@ -182,6 +184,7 @@ lib-test-aarch64:
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_keyboard_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_touch_hide_cursor_a64
 	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_tooltip_timer_a64
+	qemu-aarch64 -L /usr/aarch64-linux-gnu $(LIB_TEST_DIR)/test_ra2_win32_tls_valloc_a64
 
 lib-test-a64-build:
 	mkdir -p $(LIB_TEST_DIR)
@@ -206,6 +209,7 @@ lib-test-a64-build:
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_keyboard.c $(LIB_TEST_RT) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_keyboard_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_touch_hide_cursor.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_touch_hide_cursor_a64
 	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_tooltip_timer.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_tooltip_timer_a64
+	aarch64-linux-gnu-gcc $(LIB_TEST_CF) tests/test_ra2_win32_tls_valloc.c $(LIB_TEST_RT_NOSTUB) ra2_ctx_ucontext.c $(SF_LIB) -pthread -lm -o $(LIB_TEST_DIR)/test_ra2_win32_tls_valloc_a64
 
 # fn_005cafc0 divide-by-zero regression. Needs the real lifted library:
 #   make cpu-speed-test [ARCH=aarch64] LIFTED_LIB=/path/to/libra2_lifted.a
