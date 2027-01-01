@@ -1412,6 +1412,7 @@ def start_htplatform_mock_subprocess(repo_root: Path) -> tuple[subprocess.Popen[
         raise E2EFailure(f"htplatform_mock_server.py not found at {mock_script}")
     cmd = [
         sys.executable,
+        "-u",
         str(mock_script),
         "--host",
         "127.0.0.1",
@@ -1421,30 +1422,47 @@ def start_htplatform_mock_subprocess(repo_root: Path) -> tuple[subprocess.Popen[
         "0",
         "--print-ready-json",
     ]
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "NO_PROXY": "127.0.0.1,localhost"}
     proc = subprocess.Popen(
         cmd,
+        cwd=str(repo_root),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        bufsize=1,
+        env=env,
     )
     ready_holder: list[str] = []
+    err_lines: list[str] = []
 
     def _read_ready() -> None:
         assert proc.stdout is not None
-        line = proc.stdout.readline()
-        if line:
-            ready_holder.append(line.strip())
+        for raw_line in proc.stdout:
+            s = raw_line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                ready_holder.append(s)
+                return
 
-    t = threading.Thread(target=_read_ready, daemon=True)
-    t.start()
-    t.join(timeout=15.0)
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        for raw_err in proc.stderr:
+            if len(err_lines) < 50:
+                err_lines.append(raw_err.rstrip())
+
+    t_out = threading.Thread(target=_read_ready, daemon=True)
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+    t_out.join(timeout=60.0)
     if not ready_holder:
-        err_out = ""
-        if proc.poll() is not None and proc.stderr is not None:
-            err_out = proc.stderr.read()[-600:]
+        rc = proc.poll()
         proc.kill()
-        raise E2EFailure(f"htplatform_mock_server.py did not emit ready JSON within 15s. stderr={err_out}")
+        t_err.join(timeout=2.0)
+        err_out = "\n".join(err_lines)[-800:]
+        raise E2EFailure(
+            f"htplatform_mock_server.py did not emit ready JSON within 60s (rc={rc}). stderr={err_out}"
+        )
 
     manifest = json.loads(ready_holder[0])
     log(
@@ -2244,29 +2262,14 @@ def main() -> int:
     shutil.rmtree(artifact_dir, ignore_errors=True)
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
-    normalizer_bin = Path(tempfile.gettempdir()) / f"ra2_normalize_sim_screenshot_{os.getpid()}"
-    log(f"Pre-compiling screenshot normalizer: {normalizer_bin}")
-    run_cmd(["xcrun", "swiftc", "-O", str(normalizer_script), "-o", str(normalizer_bin)], timeout=120)
-
-    log(f"Ad-hoc signing simulator app bundle: {app_path}")
-    run_cmd(["codesign", "--force", "--deep", "--sign", "-", "--timestamp=none", str(app_path)], timeout=60)
-
-    dt_id, dt_name, rt_id, rt_name = select_ipad_device_and_runtime()
-    log(f"Mode='{args.mode}' | Device='{dt_name}' ({dt_id}) | Runtime='{rt_name}' ({rt_id})")
-
-    tag = str(int(time.time()))
-    created_udids: list[str] = []
-    sims: list[SimClient] = []
-    started_t0 = time.monotonic()
-
-    roles_to_provision: list[tuple[str, int]] = [("Host", HOST_CONTROL_PORT)]
-    if args.mode == "dual":
-        roles_to_provision.append(("Guest", GUEST_CONTROL_PORT))
-
     repo_root = script_dir.parent.parent.parent
     ht_mock_proc: subprocess.Popen[str] | None = None
     ht_manifest: dict[str, Any] | None = None
     sim_ht_config_json = ""
+    normalizer_bin = Path(tempfile.gettempdir()) / f"ra2_normalize_sim_screenshot_{os.getpid()}"
+    created_udids: list[str] = []
+    sims: list[SimClient] = []
+    started_t0 = time.monotonic()
 
     try:
         if args.mode == "htplatform":
@@ -2296,6 +2299,20 @@ def main() -> int:
                 },
                 separators=(",", ":"),
             )
+
+        log(f"Pre-compiling screenshot normalizer: {normalizer_bin}")
+        run_cmd(["xcrun", "swiftc", "-O", str(normalizer_script), "-o", str(normalizer_bin)], timeout=120)
+
+        log(f"Ad-hoc signing simulator app bundle: {app_path}")
+        run_cmd(["codesign", "--force", "--deep", "--sign", "-", "--timestamp=none", str(app_path)], timeout=60)
+
+        dt_id, dt_name, rt_id, rt_name = select_ipad_device_and_runtime()
+        log(f"Mode='{args.mode}' | Device='{dt_name}' ({dt_id}) | Runtime='{rt_name}' ({rt_id})")
+
+        tag = str(int(time.time()))
+        roles_to_provision: list[tuple[str, int]] = [("Host", HOST_CONTROL_PORT)]
+        if args.mode == "dual":
+            roles_to_provision.append(("Guest", GUEST_CONTROL_PORT))
         for role, cport in roles_to_provision:
             udid = run_cmd(["xcrun", "simctl", "create", f"RA2-E2E-{role}-{tag}", dt_id, rt_id], timeout=60).stdout.strip()
             created_udids.append(udid)
