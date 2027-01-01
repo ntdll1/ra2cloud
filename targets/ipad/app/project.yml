@@ -92,6 +92,7 @@ targets:
       - sdk: AVFoundation.framework
       - sdk: AudioToolbox.framework
       - sdk: GameController.framework
+      - sdk: Network.framework
       - sdk: UIKit.framework
       - sdk: Security.framework
 

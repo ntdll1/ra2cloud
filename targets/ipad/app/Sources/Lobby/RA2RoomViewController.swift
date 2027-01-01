@@ -1,0 +1,1369 @@
+import UIKit
+
+/// Level 2 of the unified iPadOS multiplayer interface: pure native Light Grouped Table `Room` screen.
+/// Renders two side-by-side standard `UITableView(frame: .zero, style: .grouped)` columns separated
+/// by a single 1px `UIColor.separator` divider:
+///   - Left (~62%): `PLAYERS (1-8)` + `GAME RULES` (13 standard `UISwitch` rows)
+///   - Right (~38%): `MATCH SETTINGS` (`Map` -> `RA2MapPickerViewController`, `Starting Units`,
+///     `Starting Credits`, `Game Speed`) + `NETWORK & STATUS`
+/// Supports Host Mode, Room Guest Mode, and Direct Bridge Guest Mode (`POST /api/room/join -> 404`).
+final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+    private enum LeftSection: Int, CaseIterable {
+        case players = 0
+        case gameRules = 1
+    }
+
+    private enum RightSection: Int, CaseIterable {
+        case matchSettings = 0
+        case networkAndStatus = 1
+    }
+
+    private static let slotCellId = "RA2RoomPlayerSlotCell"
+    private static let ruleCellId = "RA2RoomRuleSwitchCell"
+    private static let mapPreviewCellId = "RA2RoomMapPreviewCell"
+    private static let settingMenuCellId = "RA2RoomSettingMenuCell"
+    private static let basicCellId = "RA2RoomBasicValueCell"
+
+    private let adapter: RA2LobbyProtocolAdapter
+    private let isHost: Bool
+    private var snapshot: RA2RoomStateSnapshot
+    private var isSubmittingPrimaryAction = false
+    private var isLeavingRoom = false
+
+    private var loadedPreviewKey = ""
+    private var loadedMapPreview: RA2DecodedMapPreview?
+    private var isLoadingMapPreview = false
+    private var previewRequestGeneration: UInt64 = 0
+
+    private let leftTableView = UITableView(frame: .zero, style: .grouped)
+    private let rightTableView = UITableView(frame: .zero, style: .grouped)
+    private let verticalSeparator = UIView()
+
+    init(
+        adapter: RA2LobbyProtocolAdapter,
+        initialSnapshot: RA2RoomStateSnapshot,
+        isHost: Bool
+    ) {
+        self.adapter = adapter
+        self.snapshot = initialSnapshot
+        self.isHost = isHost
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        overrideUserInterfaceStyle = .light
+        view.backgroundColor = .systemGroupedBackground
+        navigationItem.hidesBackButton = true
+
+        setupSplitGroupedTables()
+        bindAdapterCallbacks()
+        refreshAllUI()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if let latest = adapter.currentRoomSnapshot {
+            snapshot = latest
+        }
+        refreshAllUI()
+    }
+
+    // MARK: - Layout & Adapter Binding
+
+    private func setupSplitGroupedTables() {
+        leftTableView.translatesAutoresizingMaskIntoConstraints = false
+        leftTableView.dataSource = self
+        leftTableView.delegate = self
+        leftTableView.register(RA2PlayerSlotTableCell.self, forCellReuseIdentifier: Self.slotCellId)
+        leftTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.ruleCellId)
+        leftTableView.rowHeight = UITableView.automaticDimension
+        leftTableView.estimatedRowHeight = 44
+
+        rightTableView.translatesAutoresizingMaskIntoConstraints = false
+        rightTableView.dataSource = self
+        rightTableView.delegate = self
+        rightTableView.register(RA2RoomMapPreviewTableCell.self, forCellReuseIdentifier: Self.mapPreviewCellId)
+        rightTableView.register(RA2RightMenuTableCell.self, forCellReuseIdentifier: Self.settingMenuCellId)
+        rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.basicCellId)
+        rightTableView.rowHeight = UITableView.automaticDimension
+        rightTableView.estimatedRowHeight = 44
+
+        verticalSeparator.translatesAutoresizingMaskIntoConstraints = false
+        verticalSeparator.backgroundColor = .separator
+
+        view.addSubview(leftTableView)
+        view.addSubview(verticalSeparator)
+        view.addSubview(rightTableView)
+
+        let hairlineWidth = 1.0 / max(traitCollection.displayScale, 2.0)
+
+        NSLayoutConstraint.activate([
+            leftTableView.topAnchor.constraint(equalTo: view.topAnchor),
+            leftTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            leftTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            leftTableView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.62),
+
+            verticalSeparator.topAnchor.constraint(equalTo: view.topAnchor),
+            verticalSeparator.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            verticalSeparator.leadingAnchor.constraint(equalTo: leftTableView.trailingAnchor),
+            verticalSeparator.widthAnchor.constraint(equalToConstant: hairlineWidth),
+
+            rightTableView.topAnchor.constraint(equalTo: view.topAnchor),
+            rightTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            rightTableView.leadingAnchor.constraint(equalTo: verticalSeparator.trailingAnchor),
+            rightTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ])
+    }
+
+    private func bindAdapterCallbacks() {
+        adapter.onRoomStateChanged = { [weak self] updated in
+            guard let self = self else { return }
+            guard let snap = updated else {
+                if !self.isLeavingRoom {
+                    self.isLeavingRoom = true
+                    self.navigationController?.popToRootViewController(animated: true)
+                }
+                return
+            }
+            self.snapshot = snap
+            self.refreshAllUI()
+        }
+
+        adapter.onRoomError = { [weak self] errorMessage in
+            guard let self = self, !self.isLeavingRoom else { return }
+            self.presentErrorAlert(
+                title: "Room Error",
+                message: errorMessage,
+                replaceExistingAlert: false
+            )
+        }
+    }
+
+    private var canEditRoomSettings: Bool {
+        isHost && !snapshot.isDirectBridgeMode && snapshot.status == .waiting && !isSubmittingPrimaryAction
+    }
+
+    private var currentGuestReadyState: Bool {
+        if snapshot.isDirectBridgeMode {
+            return snapshot.slots.first?.ready ?? false
+        }
+        return snapshot.slots.first(where: { $0.kind == .human && $0.clientId == adapter.clientId })?.ready ?? false
+    }
+
+    private func refreshAllUI() {
+        title = snapshot.roomName
+        configureNavigationBarItems()
+        syncCurrentMapPreviewIfNeeded()
+        leftTableView.reloadData()
+        rightTableView.reloadData()
+    }
+
+    private func syncCurrentMapPreviewIfNeeded() {
+        if snapshot.isDirectBridgeMode {
+            loadedPreviewKey = "__direct__"
+            loadedMapPreview = nil
+            isLoadingMapPreview = false
+            return
+        }
+
+        let targetMap = snapshot.settings.mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextKey = "\(snapshot.roomId)|\(targetMap.lowercased())"
+        guard nextKey != loadedPreviewKey else {
+            return
+        }
+
+        loadedPreviewKey = nextKey
+        loadedMapPreview = nil
+        isLoadingMapPreview = true
+        previewRequestGeneration &+= 1
+        let generation = previewRequestGeneration
+        let allowRemote = !isHost && !snapshot.isDirectBridgeMode
+
+        adapter.loadMapPreview(
+            mapName: targetMap,
+            allowRemoteFallback: allowRemote
+        ) { [weak self] decoded in
+            guard let self = self, self.previewRequestGeneration == generation else {
+                return
+            }
+            self.loadedMapPreview = decoded
+            self.isLoadingMapPreview = false
+            guard self.isViewLoaded else { return }
+            let previewIndexPath = IndexPath(row: 0, section: RightSection.matchSettings.rawValue)
+            if self.rightTableView.numberOfSections > previewIndexPath.section,
+               self.rightTableView.numberOfRows(inSection: previewIndexPath.section) > previewIndexPath.row
+            {
+                self.rightTableView.reloadRows(at: [previewIndexPath], with: .none)
+            } else {
+                self.rightTableView.reloadData()
+            }
+        }
+    }
+
+    private func currentMapPreviewCaption() -> String {
+        if snapshot.isDirectBridgeMode {
+            return "Remote Cloud Bridge assigns map on launch"
+        }
+        let mapTitle = snapshot.selectedMapDisplayTitle
+        let matchedItem = snapshot.maps.first {
+            $0.id.caseInsensitiveCompare(snapshot.settings.mapName) == .orderedSame
+        }
+        var parts: [String] = [mapTitle]
+        if let item = matchedItem {
+            parts.append(item.playerRangeText)
+            if !item.gameMode.isEmpty {
+                parts.append(item.gameMode)
+            }
+        }
+        if let preview = loadedMapPreview {
+            parts.append("\(preview.width)x\(preview.height)")
+        } else if isLoadingMapPreview {
+            parts.append("Loading...")
+        }
+        if canEditRoomSettings {
+            parts.append("Tap to Change")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func configureNavigationBarItems() {
+        let leaveTitle = isHost ? "Close Room" : "Leave"
+        let leaveItem = UIBarButtonItem(
+            title: leaveTitle,
+            style: .plain,
+            target: self,
+            action: #selector(leaveTapped)
+        )
+        leaveItem.isEnabled = !isSubmittingPrimaryAction
+        navigationItem.leftBarButtonItem = leaveItem
+
+        let copyItem = UIBarButtonItem(
+            title: "Copy URL",
+            style: .plain,
+            target: self,
+            action: #selector(copyURLTapped)
+        )
+
+        let primaryItem: UIBarButtonItem
+        if isHost {
+            let startTitle = isSubmittingPrimaryAction ? "Starting..." : "Start Match"
+            primaryItem = UIBarButtonItem(
+                title: startTitle,
+                style: .done,
+                target: self,
+                action: #selector(primaryActionTapped)
+            )
+            // Keep Start Match enabled while waiting so tapping ALWAYS either launches
+            // or surfaces an explicit UIAlertController explaining what is blocking start.
+            primaryItem.isEnabled = !isSubmittingPrimaryAction && (snapshot.status == .waiting)
+        } else {
+            let ready = currentGuestReadyState
+            let guestTitle: String
+            if isSubmittingPrimaryAction {
+                guestTitle = "Updating..."
+            } else {
+                guestTitle = ready ? "Unready" : "Ready"
+            }
+            primaryItem = UIBarButtonItem(
+                title: guestTitle,
+                style: ready ? .plain : .done,
+                target: self,
+                action: #selector(primaryActionTapped)
+            )
+            primaryItem.isEnabled = !isSubmittingPrimaryAction && (snapshot.status == .waiting)
+        }
+
+        navigationItem.rightBarButtonItems = [primaryItem, copyItem]
+    }
+
+    // MARK: - Navigation & Primary Actions
+
+    @objc private func leaveTapped() {
+        guard !isLeavingRoom else { return }
+        isLeavingRoom = true
+        adapter.leaveOrCloseRoom { [weak self] in
+            self?.navigationController?.popToRootViewController(animated: true)
+        }
+    }
+
+    @objc private func copyURLTapped() {
+        let urlText = snapshot.joinURLString
+        UIPasteboard.general.string = urlText
+        presentErrorAlert(
+            title: "Address Copied",
+            message: "\(urlText) has been copied to the clipboard.",
+            replaceExistingAlert: true
+        )
+    }
+
+    @objc private func primaryActionTapped() {
+        guard !isSubmittingPrimaryAction else { return }
+
+        if isHost {
+            isSubmittingPrimaryAction = true
+            configureNavigationBarItems()
+
+            adapter.startMatch { [weak self] result in
+                guard let self = self else { return }
+                self.isSubmittingPrimaryAction = false
+                self.configureNavigationBarItems()
+
+                if case .failure(let err) = result {
+                    self.presentErrorAlert(
+                        title: "Unable to Start Match",
+                        message: err.localizedDescription,
+                        replaceExistingAlert: true
+                    )
+                }
+            }
+        } else {
+            let targetReady = !currentGuestReadyState
+            isSubmittingPrimaryAction = true
+            configureNavigationBarItems()
+
+            adapter.setReady(targetReady) { [weak self] result in
+                guard let self = self else { return }
+                self.isSubmittingPrimaryAction = false
+                switch result {
+                case .success(let updated):
+                    self.snapshot = updated
+                    self.refreshAllUI()
+                case .failure(let err):
+                    self.configureNavigationBarItems()
+                    self.presentErrorAlert(
+                        title: "Unable to Update Ready State",
+                        message: err.localizedDescription,
+                        replaceExistingAlert: true
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Host Room Mutations
+
+    private func sendRoomMutation(_ mutation: RA2LobbyRoomUpdateMutation) {
+        adapter.updateRoom(mutation) { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let updated):
+                self.snapshot = updated
+                self.refreshAllUI()
+            case .failure(let err):
+                self.refreshAllUI()
+                self.presentErrorAlert(
+                    title: "Unable to Update Room",
+                    message: err.localizedDescription,
+                    replaceExistingAlert: true
+                )
+            }
+        }
+    }
+
+    private func mutateSlot(at index: Int, transform: (inout RA2RoomSlot) -> Void) {
+        guard canEditRoomSettings, index >= 0, index < snapshot.slots.count else { return }
+        var slotsCopy = snapshot.slots
+        transform(&slotsCopy[index])
+        sendRoomMutation(RA2LobbyRoomUpdateMutation(slots: slotsCopy))
+    }
+
+    private func mutateSettings(transform: (inout RA2RoomMatchSettings) -> Void) {
+        guard canEditRoomSettings else { return }
+        var settingsCopy = snapshot.settings
+        transform(&settingsCopy)
+        sendRoomMutation(RA2LobbyRoomUpdateMutation(settings: settingsCopy))
+    }
+
+    @objc private func ruleSwitchChanged(_ sender: UISwitch) {
+        let idx = sender.tag
+        guard canEditRoomSettings,
+              idx >= 0,
+              idx < RA2LobbyCatalog.allRuleDescriptors.count
+        else {
+            sender.setOn(!sender.isOn, animated: true)
+            return
+        }
+        let descriptor = RA2LobbyCatalog.allRuleDescriptors[idx]
+        let newValue = sender.isOn
+        mutateSettings { settings in
+            settings.setRuleValue(newValue, forKey: descriptor.key)
+        }
+    }
+
+    private func pushMapPicker() {
+        guard canEditRoomSettings else { return }
+        let picker = RA2MapPickerViewController(
+            maps: snapshot.maps,
+            selectedMapId: snapshot.settings.mapName,
+            adapter: adapter
+        ) { [weak self] chosenMap in
+            self?.mutateSettings { settings in
+                settings.mapName = chosenMap.id
+            }
+        }
+        navigationController?.pushViewController(picker, animated: true)
+    }
+
+    private func presentErrorAlert(
+        title: String,
+        message: String,
+        replaceExistingAlert: Bool
+    ) {
+        var presenter: UIViewController = self
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+            presenter = presented
+        }
+        if presenter is UIAlertController {
+            if !replaceExistingAlert {
+                return
+            }
+            presenter.dismiss(animated: false) { [weak self] in
+                self?.presentErrorAlert(title: title, message: message, replaceExistingAlert: false)
+            }
+            return
+        }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        presenter.present(alert, animated: true)
+    }
+
+    // MARK: - Menus for Match & Network Settings
+
+    private func makeStartingUnitsMenu() -> UIMenu {
+        let current = snapshot.settings.unitCount
+        let actions = (0...10).map { count in
+            UIAction(
+                title: "\(count)",
+                state: (count == current) ? .on : .off
+            ) { [weak self] _ in
+                self?.mutateSettings { $0.unitCount = count }
+            }
+        }
+        return UIMenu(title: "Starting Units", children: actions)
+    }
+
+    private func makeStartingCreditsMenu() -> UIMenu {
+        let current = snapshot.settings.credits
+        let actions = RA2LobbyCatalog.creditPresets.map { amount in
+            UIAction(
+                title: Self.formatCredits(amount),
+                state: (amount == current) ? .on : .off
+            ) { [weak self] _ in
+                self?.mutateSettings { $0.credits = amount }
+            }
+        }
+        return UIMenu(title: "Starting Credits", children: actions)
+    }
+
+    private func makeGameSpeedMenu() -> UIMenu {
+        let current = snapshot.settings.gameSpeed
+        let actions = RA2LobbyCatalog.gameSpeeds.map { item in
+            UIAction(
+                title: item.name,
+                state: (item.id == current) ? .on : .off
+            ) { [weak self] _ in
+                self?.mutateSettings { $0.gameSpeed = item.id }
+            }
+        }
+        return UIMenu(title: "Game Speed", children: actions)
+    }
+
+    private func makeConnectionModeMenu() -> UIMenu {
+        let current = snapshot.networkMode
+        let modes: [RA2LobbyNetworkMode] = [.tunnel, .direct]
+        let actions = modes.map { mode in
+            UIAction(
+                title: mode.displayTitle,
+                state: (mode == current) ? .on : .off
+            ) { [weak self] _ in
+                self?.sendRoomMutation(RA2LobbyRoomUpdateMutation(networkMode: mode))
+            }
+        }
+        return UIMenu(title: "Connection Mode", children: actions)
+    }
+
+    private func makeHostInterfaceMenu() -> UIMenu {
+        let currentIP = snapshot.tunnelIP
+        let actions = snapshot.availableLanIPs.map { iface in
+            UIAction(
+                title: iface.label,
+                state: (iface.ip == currentIP) ? .on : .off
+            ) { [weak self] _ in
+                self?.sendRoomMutation(RA2LobbyRoomUpdateMutation(tunnelIP: iface.ip))
+            }
+        }
+        return UIMenu(title: "Advertise Host IP", children: actions)
+    }
+
+    private func readinessStatusText() -> String {
+        if snapshot.status == .inGame {
+            return "Match in Progress"
+        }
+        if snapshot.isDirectBridgeMode {
+            return currentGuestReadyState ? "Polling /api/launch..." : "Connected (Tap Ready)"
+        }
+        if !snapshot.allGuestsReady {
+            return "Waiting: \(snapshot.unreadyHumanGuestNames.joined(separator: ", "))"
+        }
+        if snapshot.participantCount < 2 {
+            return "Add AI or Wait for Guest"
+        }
+        return "All Ready (\(snapshot.humanCount) Human, \(snapshot.aiCount) AI)"
+    }
+
+    private static func formatCredits(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    // MARK: - UITableViewDataSource & UITableViewDelegate
+
+    func numberOfSections(in tableView: UITableView) -> Int {
+        if tableView === leftTableView {
+            return LeftSection.allCases.count
+        }
+        return RightSection.allCases.count
+    }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        if tableView === leftTableView {
+            guard let sec = LeftSection(rawValue: section) else { return nil }
+            switch sec {
+            case .players:
+                return "PLAYERS (1-8)"
+            case .gameRules:
+                return "GAME RULES"
+            }
+        } else {
+            guard let sec = RightSection(rawValue: section) else { return nil }
+            switch sec {
+            case .matchSettings:
+                return "MATCH SETTINGS"
+            case .networkAndStatus:
+                return "NETWORK & STATUS"
+            }
+        }
+    }
+
+    func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        if tableView === leftTableView {
+            if section == LeftSection.players.rawValue && snapshot.isDirectBridgeMode {
+                return "Connected to a launch-only remote bridge. Player slots and match rules are assigned by the remote server."
+            }
+            return nil
+        }
+
+        guard let sec = RightSection(rawValue: section), sec == .networkAndStatus else {
+            return nil
+        }
+        if snapshot.isDirectBridgeMode {
+            return "Direct Bridge Guest Mode (\(snapshot.joinURLString)). Tap Ready in the top-right bar to poll /api/launch; after the match ends, results are reported to /api/done and you return here automatically."
+        }
+        return "Windows PC players on the same network can join with PowerShell:\npowershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \(snapshot.joinURLString)"
+    }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        if tableView === leftTableView {
+            guard let sec = LeftSection(rawValue: section) else { return 0 }
+            switch sec {
+            case .players:
+                return 8
+            case .gameRules:
+                return RA2LobbyCatalog.allRuleDescriptors.count
+            }
+        } else {
+            guard let sec = RightSection(rawValue: section) else { return 0 }
+            switch sec {
+            case .matchSettings:
+                return 5
+            case .networkAndStatus:
+                return snapshot.isDirectBridgeMode ? 3 : 4
+            }
+        }
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        if tableView === leftTableView {
+            return configureLeftCell(at: indexPath)
+        }
+        return configureRightCell(at: indexPath)
+    }
+
+    private func configureLeftCell(at indexPath: IndexPath) -> UITableViewCell {
+        guard let sec = LeftSection(rawValue: indexPath.section) else {
+            return UITableViewCell()
+        }
+
+        switch sec {
+        case .players:
+            let cell = leftTableView.dequeueReusableCell(
+                withIdentifier: Self.slotCellId,
+                for: indexPath
+            ) as! RA2PlayerSlotTableCell
+            let slotIndex = indexPath.row
+            let slot = (slotIndex < snapshot.slots.count)
+                ? snapshot.slots[slotIndex]
+                : RA2RoomSlot.emptySlot(number: slotIndex + 1)
+            cell.configure(
+                slot: slot,
+                editableByHost: canEditRoomSettings,
+                isDirectBridgeMode: snapshot.isDirectBridgeMode,
+                onSelectOccupant: { [weak self] action in
+                    self?.mutateSlot(at: slotIndex) { s in
+                        switch action {
+                        case .open:
+                            s = RA2RoomSlot.emptySlot(number: slotIndex + 1)
+                        case .ai(let diff):
+                            let prevSide = s.side
+                            let prevColor = s.color
+                            let prevPos = s.pos
+                            let prevTeam = s.team
+                            s = RA2RoomSlot.aiSlot(
+                                number: slotIndex + 1,
+                                difficulty: diff,
+                                side: prevSide,
+                                color: prevColor
+                            )
+                            s.pos = prevPos
+                            s.team = prevTeam
+                        }
+                    }
+                },
+                onSelectSide: { [weak self] sideId in
+                    self?.mutateSlot(at: slotIndex) { $0.side = sideId }
+                },
+                onSelectColor: { [weak self] colorId in
+                    self?.mutateSlot(at: slotIndex) { $0.color = colorId }
+                },
+                onSelectPos: { [weak self] posRaw in
+                    self?.mutateSlot(at: slotIndex) { $0.pos = posRaw }
+                },
+                onSelectTeam: { [weak self] teamId in
+                    self?.mutateSlot(at: slotIndex) { $0.team = teamId }
+                }
+            )
+            return cell
+
+        case .gameRules:
+            let cell = leftTableView.dequeueReusableCell(withIdentifier: Self.ruleCellId, for: indexPath)
+            let descriptor = RA2LobbyCatalog.allRuleDescriptors[indexPath.row]
+            var content = UIListContentConfiguration.cell()
+            content.text = descriptor.title
+            content.textProperties.color = snapshot.isDirectBridgeMode ? .secondaryLabel : .label
+            cell.contentConfiguration = content
+            cell.selectionStyle = .none
+
+            let toggle = UISwitch()
+            toggle.tag = indexPath.row
+            toggle.isOn = snapshot.settings.ruleValue(forKey: descriptor.key)
+            toggle.isEnabled = canEditRoomSettings
+            toggle.addTarget(self, action: #selector(ruleSwitchChanged(_:)), for: .valueChanged)
+            cell.accessoryView = toggle
+            return cell
+        }
+    }
+
+    private func configureRightCell(at indexPath: IndexPath) -> UITableViewCell {
+        guard let sec = RightSection(rawValue: indexPath.section) else {
+            return UITableViewCell()
+        }
+
+        switch sec {
+        case .matchSettings:
+            switch indexPath.row {
+            case 0:
+                let cell = rightTableView.dequeueReusableCell(
+                    withIdentifier: Self.mapPreviewCellId,
+                    for: indexPath
+                ) as! RA2RoomMapPreviewTableCell
+                let previewImage = RA2MapPreviewImageRenderer.renderRoomPreview(
+                    forMapKey: loadedPreviewKey,
+                    preview: loadedMapPreview,
+                    slots: snapshot.slots,
+                    isDirectBridgeMode: snapshot.isDirectBridgeMode,
+                    isLoading: isLoadingMapPreview
+                )
+                cell.configure(
+                    image: previewImage,
+                    caption: currentMapPreviewCaption(),
+                    tappable: canEditRoomSettings
+                )
+                return cell
+
+            case 1:
+                let cell = rightTableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.valueCell()
+                content.text = "Map"
+                content.secondaryText = snapshot.selectedMapDisplayTitle
+                content.secondaryTextProperties.color = canEditRoomSettings ? .systemBlue : .secondaryLabel
+                content.secondaryTextProperties.numberOfLines = 1
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = canEditRoomSettings ? .disclosureIndicator : .none
+                cell.selectionStyle = canEditRoomSettings ? .default : .none
+                return cell
+
+            case 2:
+                let valText = snapshot.isDirectBridgeMode ? "Remote" : "\(snapshot.settings.unitCount)"
+                if canEditRoomSettings {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Starting Units", valueTitle: valText, menu: makeStartingUnitsMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Starting Units", value: valText, at: indexPath)
+
+            case 3:
+                let valText = snapshot.isDirectBridgeMode
+                    ? "Remote"
+                    : Self.formatCredits(snapshot.settings.credits)
+                if canEditRoomSettings {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Starting Credits", valueTitle: valText, menu: makeStartingCreditsMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Starting Credits", value: valText, at: indexPath)
+
+            default:
+                let valText = snapshot.isDirectBridgeMode
+                    ? "Remote"
+                    : RA2LobbyCatalog.gameSpeedName(for: snapshot.settings.gameSpeed)
+                if canEditRoomSettings {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Game Speed", valueTitle: valText, menu: makeGameSpeedMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Game Speed", value: valText, at: indexPath)
+            }
+
+        case .networkAndStatus:
+            switch indexPath.row {
+            case 0:
+                let modeText = snapshot.isDirectBridgeMode
+                    ? "Remote Cloud Bridge"
+                    : snapshot.networkMode.displayTitle
+                if canEditRoomSettings {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Connection Mode", valueTitle: modeText, menu: makeConnectionModeMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Connection Mode", value: modeText, at: indexPath)
+
+            case 1:
+                let urlText = snapshot.joinURLString
+                if canEditRoomSettings && snapshot.availableLanIPs.count > 1 {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Host Address", valueTitle: urlText, menu: makeHostInterfaceMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Host Address", value: urlText, at: indexPath)
+
+            case 2:
+                return makeReadOnlyRightValueCell(title: "Status", value: readinessStatusText(), at: indexPath)
+
+            default:
+                let cell = rightTableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.cell()
+                content.text = "Copy Windows Join Command"
+                content.textProperties.color = .systemBlue
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = .none
+                cell.selectionStyle = .default
+                return cell
+            }
+        }
+    }
+
+    private func makeReadOnlyRightValueCell(
+        title: String,
+        value: String,
+        at indexPath: IndexPath
+    ) -> UITableViewCell {
+        let cell = rightTableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+        var content = UIListContentConfiguration.valueCell()
+        content.text = title
+        content.secondaryText = value
+        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.numberOfLines = 1
+        cell.contentConfiguration = content
+        cell.accessoryView = nil
+        cell.accessoryType = .none
+        cell.selectionStyle = .none
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard tableView === rightTableView, let sec = RightSection(rawValue: indexPath.section) else {
+            return
+        }
+        switch sec {
+        case .matchSettings:
+            if (indexPath.row == 0 || indexPath.row == 1) && canEditRoomSettings {
+                pushMapPicker()
+            }
+        case .networkAndStatus:
+            if indexPath.row == 3 && !snapshot.isDirectBridgeMode {
+                let cmd = "powershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \"\(snapshot.joinURLString)\""
+                UIPasteboard.general.string = cmd
+                presentErrorAlert(
+                    title: "Command Copied",
+                    message: "Copied Windows PowerShell join command to the clipboard:\n\n\(cmd)",
+                    replaceExistingAlert: true
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Native Flat Grouped Cells for Room View
+
+private final class RA2RoomMapPreviewTableCell: UITableViewCell {
+    private let previewImageView = UIImageView()
+    private let captionLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        previewImageView.contentMode = .scaleAspectFit
+        previewImageView.clipsToBounds = true
+
+        captionLabel.translatesAutoresizingMaskIntoConstraints = false
+        captionLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        captionLabel.textColor = .secondaryLabel
+        captionLabel.textAlignment = .center
+        captionLabel.numberOfLines = 1
+        captionLabel.lineBreakMode = .byTruncatingMiddle
+
+        contentView.addSubview(previewImageView)
+        contentView.addSubview(captionLabel)
+
+        let guide = contentView.layoutMarginsGuide
+        let imageHeight = previewImageView.heightAnchor.constraint(equalToConstant: 146)
+        imageHeight.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            previewImageView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 10),
+            previewImageView.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            previewImageView.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            imageHeight,
+
+            captionLabel.topAnchor.constraint(equalTo: previewImageView.bottomAnchor, constant: 6),
+            captionLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            captionLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            captionLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -9)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(image: UIImage, caption: String, tappable: Bool) {
+        previewImageView.image = image
+        captionLabel.text = caption
+        selectionStyle = tappable ? .default : .none
+    }
+}
+
+private final class RA2RightMenuTableCell: UITableViewCell {
+    private let titleLabel = UILabel()
+    private let menuButton = UIButton(type: .system)
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 16, weight: .regular)
+        titleLabel.textColor = .label
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        menuButton.translatesAutoresizingMaskIntoConstraints = false
+        menuButton.showsMenuAsPrimaryAction = true
+        menuButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .regular)
+        menuButton.titleLabel?.lineBreakMode = .byTruncatingMiddle
+        menuButton.contentHorizontalAlignment = .trailing
+
+        contentView.addSubview(titleLabel)
+        contentView.addSubview(menuButton)
+
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            titleLabel.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 11),
+            titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -11),
+
+            menuButton.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 12),
+            menuButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            menuButton.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(title: String, valueTitle: String, menu: UIMenu) {
+        titleLabel.text = title
+        menuButton.setTitle(valueTitle, for: .normal)
+        menuButton.menu = menu
+    }
+}
+
+private final class RA2PlayerSlotTableCell: UITableViewCell {
+    enum OccupantSelection {
+        case open
+        case ai(Int)
+    }
+
+    private static var cachedColorCircleImages: [UInt32: UIImage] = [:]
+
+    private static func circleSwatchImage(rgbHex: UInt32) -> UIImage {
+        if let existing = cachedColorCircleImages[rgbHex] {
+            return existing
+        }
+        let r = CGFloat((rgbHex >> 16) & 0xFF) / 255.0
+        let g = CGFloat((rgbHex >> 8) & 0xFF) / 255.0
+        let b = CGFloat(rgbHex & 0xFF) / 255.0
+        let color = UIColor(red: r, green: g, blue: b, alpha: 1.0)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 10))
+        let img = renderer.image { ctx in
+            color.setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 0.5, y: 0.5, width: 9.0, height: 9.0))
+            UIColor.separator.setStroke()
+            ctx.cgContext.setLineWidth(0.5)
+            ctx.cgContext.strokeEllipse(in: CGRect(x: 0.5, y: 0.5, width: 9.0, height: 9.0))
+        }.withRenderingMode(.alwaysOriginal)
+        cachedColorCircleImages[rgbHex] = img
+        return img
+    }
+
+    private let slotNumberLabel = UILabel()
+
+    private let occupantButton = UIButton(type: .system)
+    private let occupantReadOnlyLabel = UILabel()
+
+    private let statusLabel = UILabel()
+
+    private let countryButton = UIButton(type: .system)
+    private let countryReadOnlyLabel = UILabel()
+
+    private let colorButton = UIButton(type: .system)
+    private let colorReadOnlyStack = UIStackView()
+    private let colorReadOnlyDot = UIImageView()
+    private let colorReadOnlyLabel = UILabel()
+
+    private let posButton = UIButton(type: .system)
+    private let posReadOnlyLabel = UILabel()
+
+    private let teamButton = UIButton(type: .system)
+    private let teamReadOnlyLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        slotNumberLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        slotNumberLabel.textColor = .secondaryLabel
+        slotNumberLabel.widthAnchor.constraint(equalToConstant: 18).isActive = true
+
+        Self.stylePullDownButton(occupantButton)
+        Self.styleReadOnlyLabel(occupantReadOnlyLabel)
+
+        let occupantContainer = Self.makeSwappableContainer(button: occupantButton, label: occupantReadOnlyLabel)
+
+        statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        statusLabel.textColor = .secondaryLabel
+        statusLabel.widthAnchor.constraint(equalToConstant: 68).isActive = true
+
+        Self.stylePullDownButton(countryButton)
+        Self.styleReadOnlyLabel(countryReadOnlyLabel)
+        let countryContainer = Self.makeSwappableContainer(button: countryButton, label: countryReadOnlyLabel)
+        countryContainer.widthAnchor.constraint(equalToConstant: 96).isActive = true
+
+        Self.stylePullDownButton(colorButton)
+        colorButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 4)
+        colorButton.titleEdgeInsets = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
+
+        colorReadOnlyDot.contentMode = .scaleAspectFit
+        colorReadOnlyDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            colorReadOnlyDot.widthAnchor.constraint(equalToConstant: 10),
+            colorReadOnlyDot.heightAnchor.constraint(equalToConstant: 10)
+        ])
+        Self.styleReadOnlyLabel(colorReadOnlyLabel)
+        colorReadOnlyStack.axis = .horizontal
+        colorReadOnlyStack.spacing = 4
+        colorReadOnlyStack.alignment = .center
+        colorReadOnlyStack.addArrangedSubview(colorReadOnlyDot)
+        colorReadOnlyStack.addArrangedSubview(colorReadOnlyLabel)
+
+        let colorContainer = Self.makeSwappableContainer(button: colorButton, customReadOnly: colorReadOnlyStack)
+        colorContainer.widthAnchor.constraint(equalToConstant: 86).isActive = true
+
+        Self.stylePullDownButton(posButton)
+        Self.styleReadOnlyLabel(posReadOnlyLabel)
+        let posContainer = Self.makeSwappableContainer(button: posButton, label: posReadOnlyLabel)
+        posContainer.widthAnchor.constraint(equalToConstant: 56).isActive = true
+
+        Self.stylePullDownButton(teamButton)
+        Self.styleReadOnlyLabel(teamReadOnlyLabel)
+        let teamContainer = Self.makeSwappableContainer(button: teamButton, label: teamReadOnlyLabel)
+        teamContainer.widthAnchor.constraint(equalToConstant: 48).isActive = true
+
+        let rowStack = UIStackView(arrangedSubviews: [
+            slotNumberLabel,
+            occupantContainer,
+            statusLabel,
+            countryContainer,
+            colorContainer,
+            posContainer,
+            teamContainer
+        ])
+        rowStack.translatesAutoresizingMaskIntoConstraints = false
+        rowStack.axis = .horizontal
+        rowStack.spacing = 8
+        rowStack.alignment = .center
+
+        contentView.addSubview(rowStack)
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            rowStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            rowStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            rowStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            rowStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    private static func stylePullDownButton(_ button: UIButton) {
+        button.showsMenuAsPrimaryAction = true
+        button.contentHorizontalAlignment = .leading
+        button.titleLabel?.font = .systemFont(ofSize: 13, weight: .regular)
+        button.titleLabel?.lineBreakMode = .byTruncatingTail
+        button.setTitleColor(.systemBlue, for: .normal)
+    }
+
+    private static func styleReadOnlyLabel(_ label: UILabel) {
+        label.font = .systemFont(ofSize: 13, weight: .regular)
+        label.textColor = .label
+        label.lineBreakMode = .byTruncatingTail
+    }
+
+    private static func makeSwappableContainer(button: UIButton, label: UILabel) -> UIView {
+        makeSwappableContainer(button: button, customReadOnly: label)
+    }
+
+    private static func makeSwappableContainer(button: UIButton, customReadOnly: UIView) -> UIView {
+        let box = UIView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        button.translatesAutoresizingMaskIntoConstraints = false
+        customReadOnly.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(button)
+        box.addSubview(customReadOnly)
+        NSLayoutConstraint.activate([
+            button.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            button.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            button.topAnchor.constraint(equalTo: box.topAnchor),
+            button.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+
+            customReadOnly.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            customReadOnly.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            customReadOnly.topAnchor.constraint(equalTo: box.topAnchor),
+            customReadOnly.bottomAnchor.constraint(equalTo: box.bottomAnchor)
+        ])
+        return box
+    }
+
+    func configure(
+        slot: RA2RoomSlot,
+        editableByHost: Bool,
+        isDirectBridgeMode: Bool,
+        onSelectOccupant: @escaping (OccupantSelection) -> Void,
+        onSelectSide: @escaping (Int) -> Void,
+        onSelectColor: @escaping (Int) -> Void,
+        onSelectPos: @escaping (String) -> Void,
+        onSelectTeam: @escaping (Int) -> Void
+    ) {
+        slotNumberLabel.text = "\(slot.slot)"
+
+        // 1. Occupant (Player / AI / Open)
+        let occupantTitle: String
+        switch slot.kind {
+        case .empty:
+            occupantTitle = "Open"
+        case .ai:
+            occupantTitle = RA2LobbyCatalog.aiDifficultyName(for: slot.difficulty ?? 2)
+        case .human:
+            let base = slot.name ?? slot.playerId ?? "Player \(slot.slot)"
+            let badge = slot.platformBadgeText
+            occupantTitle = badge.isEmpty ? base : "\(base) \(badge)"
+        }
+
+        let canChangeOccupant = editableByHost && !(slot.kind == .human && slot.isHost)
+        if canChangeOccupant {
+            occupantButton.isHidden = false
+            occupantReadOnlyLabel.isHidden = true
+            occupantButton.setTitle(occupantTitle, for: .normal)
+
+            var actions: [UIAction] = []
+            if slot.kind == .human {
+                actions.append(UIAction(
+                    title: "Remove Player (Set Open)",
+                    attributes: .destructive
+                ) { _ in
+                    onSelectOccupant(.open)
+                })
+            } else {
+                actions.append(UIAction(
+                    title: "Open",
+                    state: (slot.kind == .empty) ? .on : .off
+                ) { _ in
+                    onSelectOccupant(.open)
+                })
+                for ai in RA2LobbyCatalog.aiDifficulties {
+                    let isSelected = (slot.kind == .ai) && ((slot.difficulty ?? 2) == ai.id)
+                    actions.append(UIAction(
+                        title: ai.name,
+                        state: isSelected ? .on : .off
+                    ) { _ in
+                        onSelectOccupant(.ai(ai.id))
+                    })
+                }
+            }
+            occupantButton.menu = UIMenu(title: "Slot \(slot.slot)", children: actions)
+        } else {
+            occupantButton.isHidden = true
+            occupantReadOnlyLabel.isHidden = false
+            occupantReadOnlyLabel.text = occupantTitle
+            occupantReadOnlyLabel.font = .systemFont(
+                ofSize: 13,
+                weight: (slot.kind == .human && slot.isHost) ? .semibold : .regular
+            )
+            occupantReadOnlyLabel.textColor = (slot.kind == .empty) ? .tertiaryLabel : .label
+        }
+
+        // 2. Status (plain text: Host / Ready / Not Ready / AI / -)
+        statusLabel.text = slot.statusDisplayText
+        switch slot.kind {
+        case .empty:
+            statusLabel.textColor = .tertiaryLabel
+        case .ai:
+            statusLabel.textColor = .secondaryLabel
+        case .human:
+            if slot.isHost {
+                statusLabel.textColor = .secondaryLabel
+            } else {
+                statusLabel.textColor = slot.ready ? .systemGreen : .systemOrange
+            }
+        }
+
+        // Empty slots or Direct Bridge slots show dashes for Country / Color / Pos / Team
+        let showAttributes = (slot.kind != .empty) && !isDirectBridgeMode
+        guard showAttributes else {
+            countryButton.isHidden = true
+            countryReadOnlyLabel.isHidden = false
+            countryReadOnlyLabel.text = "-"
+            countryReadOnlyLabel.textColor = .tertiaryLabel
+
+            colorButton.isHidden = true
+            colorReadOnlyStack.isHidden = false
+            colorReadOnlyDot.isHidden = true
+            colorReadOnlyLabel.text = "-"
+            colorReadOnlyLabel.textColor = .tertiaryLabel
+
+            posButton.isHidden = true
+            posReadOnlyLabel.isHidden = false
+            posReadOnlyLabel.text = "-"
+            posReadOnlyLabel.textColor = .tertiaryLabel
+
+            teamButton.isHidden = true
+            teamReadOnlyLabel.isHidden = false
+            teamReadOnlyLabel.text = "-"
+            teamReadOnlyLabel.textColor = .tertiaryLabel
+            return
+        }
+
+        let sideText = RA2LobbyCatalog.countryName(for: slot.side)
+        let colorItem = RA2LobbyCatalog.colorItem(for: slot.color)
+        let colorCircle = Self.circleSwatchImage(rgbHex: colorItem.rgbHex)
+        let posLabel = RA2LobbyCatalog.positionLabel(for: slot.pos)
+        let posDisplay = (posLabel == "Random") ? "Random" : "Pos \(posLabel)"
+        let teamShort = RA2LobbyCatalog.teamShortName(for: slot.team)
+        let teamDisplay = (teamShort == "None") ? "None" : "Team \(teamShort)"
+
+        if editableByHost {
+            // Country pull-down
+            countryButton.isHidden = false
+            countryReadOnlyLabel.isHidden = true
+            countryButton.setTitle(sideText, for: .normal)
+            countryButton.menu = UIMenu(
+                title: "Country",
+                children: RA2LobbyCatalog.countries.map { item in
+                    UIAction(
+                        title: item.name,
+                        state: (item.id == slot.side) ? .on : .off
+                    ) { _ in
+                        onSelectSide(item.id)
+                    }
+                }
+            )
+
+            // Color pull-down with vector circle swatch
+            colorButton.isHidden = false
+            colorReadOnlyStack.isHidden = true
+            colorButton.setImage(colorCircle, for: .normal)
+            colorButton.setTitle(colorItem.name, for: .normal)
+            colorButton.menu = UIMenu(
+                title: "Color",
+                children: RA2LobbyCatalog.colors.map { item in
+                    UIAction(
+                        title: item.name,
+                        image: Self.circleSwatchImage(rgbHex: item.rgbHex),
+                        state: (item.id == slot.color) ? .on : .off
+                    ) { _ in
+                        onSelectColor(item.id)
+                    }
+                }
+            )
+
+            // Position pull-down (Random or 1-8 stored as "" or "0".."7")
+            posButton.isHidden = false
+            posReadOnlyLabel.isHidden = true
+            posButton.setTitle(posDisplay, for: .normal)
+            var posActions: [UIAction] = [
+                UIAction(
+                    title: "Random",
+                    state: (posLabel == "Random") ? .on : .off
+                ) { _ in
+                    onSelectPos("")
+                }
+            ]
+            for idx in 0...7 {
+                let rawVal = String(idx)
+                posActions.append(UIAction(
+                    title: "Position \(idx + 1)",
+                    state: (slot.pos == rawVal) ? .on : .off
+                ) { _ in
+                    onSelectPos(rawVal)
+                })
+            }
+            posButton.menu = UIMenu(title: "Starting Position", children: posActions)
+
+            // Team pull-down (None or A-D)
+            teamButton.isHidden = false
+            teamReadOnlyLabel.isHidden = true
+            teamButton.setTitle(teamDisplay, for: .normal)
+            teamButton.menu = UIMenu(
+                title: "Team",
+                children: RA2LobbyCatalog.teams.map { item in
+                    UIAction(
+                        title: item.name,
+                        state: (item.id == slot.team) ? .on : .off
+                    ) { _ in
+                        onSelectTeam(item.id)
+                    }
+                }
+            )
+        } else {
+            countryButton.isHidden = true
+            countryReadOnlyLabel.isHidden = false
+            countryReadOnlyLabel.text = sideText
+            countryReadOnlyLabel.textColor = .label
+
+            colorButton.isHidden = true
+            colorReadOnlyStack.isHidden = false
+            colorReadOnlyDot.isHidden = false
+            colorReadOnlyDot.image = colorCircle
+            colorReadOnlyLabel.text = colorItem.name
+            colorReadOnlyLabel.textColor = .label
+
+            posButton.isHidden = true
+            posReadOnlyLabel.isHidden = false
+            posReadOnlyLabel.text = posDisplay
+            posReadOnlyLabel.textColor = .label
+
+            teamButton.isHidden = true
+            teamReadOnlyLabel.isHidden = false
+            teamReadOnlyLabel.text = teamDisplay
+            teamReadOnlyLabel.textColor = .label
+        }
+    }
+}
+
+#if targetEnvironment(simulator)
+extension RA2RoomViewController {
+    func e2eStateSnapshot() -> [String: Any] {
+        if isViewLoaded {
+            leftTableView.layoutIfNeeded()
+            rightTableView.layoutIfNeeded()
+        }
+        return [
+            "is_host": isHost,
+            "can_edit": canEditRoomSettings,
+            "submitting_primary": isSubmittingPrimaryAction,
+            "guest_ready": currentGuestReadyState,
+            "readiness_text": readinessStatusText(),
+            "selected_map_id": snapshot.settings.mapName,
+            "selected_map_title": snapshot.selectedMapDisplayTitle,
+            "map_preview_loaded": loadedMapPreview != nil,
+            "map_preview_loading": isLoadingMapPreview,
+            "map_preview_width": loadedMapPreview?.width ?? 0,
+            "map_preview_height": loadedMapPreview?.height ?? 0,
+            "map_preview_spawns": loadedMapPreview?.spawnPoints.count ?? 0,
+            "map_preview_caption": currentMapPreviewCaption(),
+            "room": snapshot.toJSON()
+        ]
+    }
+
+    func e2eOpenMapPickerViaUI() -> Bool {
+        guard canEditRoomSettings else { return false }
+        let indexPath = IndexPath(row: 1, section: RightSection.matchSettings.rawValue)
+        rightTableView.scrollToRow(at: indexPath, at: .middle, animated: false)
+        rightTableView.layoutIfNeeded()
+        rightTableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
+        self.tableView(self.rightTableView, didSelectRowAt: indexPath)
+        return true
+    }
+
+    func e2eTapPrimaryActionViaUI() -> Bool {
+        guard let item = navigationItem.rightBarButtonItems?.first,
+              item.isEnabled,
+              let action = item.action
+        else {
+            return false
+        }
+        return UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+    }
+}
+#endif

@@ -10,23 +10,18 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         RA2HostLog.start()
-        // RA2GameViewController reports any directory creation errors in its UI.
         _ = RA2Assets.prepareDirectories()
-        let win = UIWindow(frame: UIScreen.main.bounds)
-        // host/port from UserDefaults, token from Keychain (migrates any legacy
-        // UserDefaults token and deletes it).
-        let settings = RA2BridgeSettings.load()
+        RA2BridgeSettings.migrateLegacyTokenIfNeeded()
 
-        let vc = RA2GameViewController(
-            bridgeHost: settings.host,
-            bridgePort: settings.port,
-            token: settings.token,
-            useHTTPS: settings.useHTTPS
-        )
+        let win = UIWindow(frame: UIScreen.main.bounds)
+        let vc = RA2GameViewController()
         gameViewController = vc
         win.rootViewController = vc
         win.makeKeyAndVisible()
         window = win
+        #if targetEnvironment(simulator)
+        RA2SimulatorE2EDriver.shared.startIfConfigured(window: win, gameViewController: vc)
+        #endif
         return true
     }
 
@@ -51,6 +46,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationWillTerminate(_ application: UIApplication) {
         RA2HostLog.log("app will terminate")
+        #if targetEnvironment(simulator)
+        RA2SimulatorE2EDriver.shared.stop()
+        #endif
         gameViewController?.shutdownForTermination()
     }
 }

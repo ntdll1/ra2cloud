@@ -3,8 +3,8 @@ import Foundation
 /// Owns the RA2 iPad runtime lifecycle:
 ///   1. Initializes C11 HAL (video + audio + input)
 ///   2. Starts CoreAudio render engine (RA2AudioEngine)
-///   3. Polls RA2BridgeSession for launch jobs (spawn.ini / mp.dat / spawner.xdp)
-///   4. Runs ra2_aot_run() on a dedicated 8 MB stack thread and reports match completion
+///   3. Runs matches prepared by the unified Native Lobby (`launchPreparedMatch`)
+///      on a dedicated 8 MB stack thread and reports match completion.
 final class RA2EngineController {
     /// Host-side launch parameters passed to ra2_aot_run().
     struct AOTLaunch {
@@ -19,16 +19,20 @@ final class RA2EngineController {
     }
 
     typealias AOTEntryPoint = (_ launch: AOTLaunch) -> Int32
+    typealias MatchReportHandler = (
+        _ jobId: String,
+        _ exitCode: Int32,
+        _ completion: @escaping (Bool) -> Void
+    ) -> Void
 
     private let audioEngine = RA2AudioEngine()
-    private let bridge: RA2BridgeSession
     private var engineThread: Thread?
     private(set) var isHALReady = false
 
     /// Guards engineRunning / matchActive / stopRequested.
     private let stateLock = NSCondition()
     private var engineRunning = false
-    /// True from launchMatch until reportDone completes (including retries).
+    /// True from launchPreparedMatch until reportCompletion finishes (including retries).
     private var matchActive = false
     private var stopRequested = false
 
@@ -37,33 +41,23 @@ final class RA2EngineController {
 
     var onStatusUpdate: ((String) -> Void)?
     var onAssetProblems: (([String]) -> Void)?
+    var onMatchRunningChanged: ((Bool) -> Void)?
     private(set) var assetsBlocked = true
-    /// Last non-zero ra2_aot_run result, kept visible in the status badge. Main thread only.
-    private var lastEngineError: String?
+    private(set) var latestAssetProblems: [String] = ["Checking game assets..."]
 
-    /// Called on the main thread. Bridge polling starts only after assets pass validation.
+    var isMatchRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return engineRunning || matchActive
+    }
+
+    /// Updates cached asset validation results on the main thread.
     func setAssetProblems(_ problems: [String]) {
+        latestAssetProblems = problems
         assetsBlocked = !problems.isEmpty
-        if assetsBlocked {
-            bridge.stopPolling()
-        } else {
-            startBridgePolling()
-        }
     }
 
-    init(bridgeConfig: RA2BridgeSession.Config) {
-        self.bridge = RA2BridgeSession(config: bridgeConfig)
-        self.bridge.onStateChange = { [weak self] state, detail in
-            RA2HostLog.log("bridge \(state.rawValue): \(detail)")
-            guard let self = self else { return }
-            var text = "\(state.rawValue): \(detail)"
-            if let err = self.lastEngineError { text += " | " + err }
-            self.onStatusUpdate?(text)
-        }
-        self.bridge.onLaunchJob = { [weak self] job in
-            self?.launchMatch(job: job)
-        }
-    }
+    init() {}
 
     func startHAL(width: UInt32 = 800, height: UInt32 = 600) {
         guard !isHALReady else { return }
@@ -75,8 +69,6 @@ final class RA2EngineController {
         // iPad starts in touch mode; mouse/trackpad activity switches to mouse.
         ra2_input_set_default_device(RA2_INPUT_DEVICE_TOUCH)
         let rc = ra2_hal_init(&cfg)
-        // Host fallback cursor: the runtime registers its cursor-state provider
-        // with ra2_input_set_cursor_state_provider(); until then it stays hidden.
         RA2HostLog.log("ra2_hal_init(\(width)x\(height) RGB565) rc=\(rc)")
         guard rc == 0 else {
             onStatusUpdate?("HAL init failed (\(rc))")
@@ -113,8 +105,6 @@ final class RA2EngineController {
         }
         touchParkWidth = w
         touchParkHeight = h
-        // Move the cursor to the sidebar flag area after each touch gesture so
-        // hover highlights do not stick.
         var x: Int32 = 0
         var y: Int32 = 0
         if ra2_input_touch_park_default_for(w, h, &x, &y) {
@@ -131,40 +121,9 @@ final class RA2EngineController {
         audioEngine.resumeIfNeeded()
     }
 
-    func startBridgePolling() {
-        guard !assetsBlocked else { return }
-        stateLock.lock()
-        let canPoll = !matchActive && !stopRequested
-        stateLock.unlock()
-        guard canPoll else { return }
-        bridge.startPolling()
-    }
-
-    /// Applies new bridge host/port/token/protocol. While a match or its result report is
-    /// in flight, the config is deferred in RA2BridgeSession and polling is not
-    /// restarted until reportDone finishes.
-    func updateBridgeConfig(host: String, port: Int32, token: String, useHTTPS: Bool = false) {
-        let cfg = RA2BridgeSession.Config(
-            host: host,
-            port: port,
-            token: token,
-            userDir: RA2EngineController.defaultUserDirectory(),
-            useHTTPS: useHTTPS
-        )
-        bridge.updateConfig(cfg)
-        stateLock.lock()
-        let busy = matchActive || stopRequested
-        stateLock.unlock()
-        guard !busy else { return }
-        bridge.stopPolling()
-        startBridgePolling()
-    }
-
-    /// Stops the bridge, asks the game to stop, waits until the engine thread has
-    /// returned, and only then shuts the HAL down.
+    /// Asks the game to stop, waits until the engine thread has returned,
+    /// and only then shuts the HAL down.
     func stopAll() {
-        bridge.stopPolling()
-
         stateLock.lock()
         stopRequested = true
         let running = engineRunning
@@ -188,7 +147,15 @@ final class RA2EngineController {
         }
     }
 
-    private func launchMatch(job: RA2BridgeSession.LaunchJob) {
+    /// Executes an already staged match (`spawn.ini`, `mp.dat`, `spawner.xdp` committed in `user_dir`)
+    /// on the 8 MB AOT engine thread, invokes `reportCompletion` (`/api/done/<job_id>`), and finally
+    /// calls `onMatchFinished` on the main thread (returning automatically to the Room View).
+    func launchPreparedMatch(
+        job: RA2BridgeSession.LaunchJob,
+        onMatchStarted: (() -> Void)? = nil,
+        reportCompletion: @escaping MatchReportHandler,
+        onMatchFinished: @escaping (_ exitCode: Int32) -> Void
+    ) {
         RA2HostLog.log("launch job id=\(job.jobId) files=\(job.filesWritten) cmd='\(job.commandLine)'")
         RA2HostLog.logDirectory(RA2Assets.userURL, label: "user dir")
         RA2HostLog.logTextFile(RA2Assets.userURL.appendingPathComponent("spawn.ini"))
@@ -196,17 +163,20 @@ final class RA2EngineController {
         let problems = RA2Assets.validate()
         if !problems.isEmpty {
             RA2HostLog.log("asset validation failed at launch: \(problems)")
+            latestAssetProblems = problems
             assetsBlocked = true
-            bridge.stopPolling()
             onAssetProblems?(problems)
             stateLock.lock()
             matchActive = true
             stateLock.unlock()
-            bridge.reportDone(jobId: job.jobId, exitCode: -1) { [weak self] _ in
+            reportCompletion(job.jobId, -1) { [weak self] _ in
                 guard let self = self else { return }
                 self.stateLock.lock()
                 self.matchActive = false
                 self.stateLock.unlock()
+                DispatchQueue.main.async {
+                    onMatchFinished(-1)
+                }
             }
             return
         }
@@ -218,14 +188,17 @@ final class RA2EngineController {
             let wasStopping = stopRequested
             stateLock.unlock()
             RA2HostLog.log("job \(job.jobId) rejected: engineRunning=\(wasRunning) matchActive=\(wasActive) stopRequested=\(wasStopping)")
-            // Always report rejected jobs so the cloud lobby does not wait forever on job_id.
-            bridge.reportDone(jobId: job.jobId, exitCode: -1) { _ in }
+            reportCompletion(job.jobId, -1) { _ in }
             return
         }
         engineRunning = true
         matchActive = true
         stateLock.unlock()
-        lastEngineError = nil
+
+        DispatchQueue.main.async { [weak self] in
+            self?.onMatchRunningChanged?(true)
+            onMatchStarted?()
+        }
 
         let launch = AOTLaunch(
             gameDir: Self.defaultGameDirectory(),
@@ -251,9 +224,8 @@ final class RA2EngineController {
             RA2HostLog.mark("ra2_aot_run returned \(exitCode) [\(RA2HostLog.aotResultName(exitCode))] after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
             guard let self = self else { return }
             if exitCode != 0 {
-                let msg = "引擎退出 rc=\(exitCode) \(RA2HostLog.aotResultName(exitCode))"
+                let msg = "Engine exited rc=\(exitCode) \(RA2HostLog.aotResultName(exitCode))"
                 DispatchQueue.main.async {
-                    self.lastEngineError = msg
                     self.onStatusUpdate?(msg)
                 }
             }
@@ -261,14 +233,18 @@ final class RA2EngineController {
             let stopping = self.stopRequested
             self.stateLock.unlock()
             let reportedExitCode: Int32 = stopping ? (exitCode != 0 ? exitCode : -1) : exitCode
-            self.bridge.reportDone(jobId: job.jobId, exitCode: reportedExitCode) { [weak self] _ in
+            reportCompletion(job.jobId, reportedExitCode) { [weak self] _ in
                 guard let self = self else { return }
                 self.stateLock.lock()
                 self.matchActive = false
                 let stillStopping = self.stopRequested
                 self.stateLock.unlock()
-                if !stillStopping && !self.assetsBlocked {
-                    self.bridge.startPolling()
+                DispatchQueue.main.async {
+                    self.onMatchRunningChanged?(false)
+                    if !stillStopping {
+                        self.renderStandbyPattern()
+                        onMatchFinished(reportedExitCode)
+                    }
                 }
             }
             self.stateLock.lock()
@@ -312,8 +288,9 @@ final class RA2EngineController {
         }
     }
 
-    /// Renders a simple RGB565 standby gradient so Metal presentation can be verified before AOT attaches.
-    private func renderStandbyPattern() {
+    /// Renders a simple RGB565 standby gradient before AOT attaches.
+    func renderStandbyPattern() {
+        guard isHALReady else { return }
         var lock = ra2_surface_lock_t()
         guard ra2_video_lock(&lock) == 0, let raw = lock.pixels else { return }
         let px = raw.assumingMemoryBound(to: UInt16.self)

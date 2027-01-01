@@ -1,0 +1,355 @@
+name: iPadOS Simulator Full-AOT E2E (RA2iPad)
+
+on:
+  push:
+    branches:
+      - 'wip/ipad-sim-e2e'
+    paths:
+      - 'targets/ipad/**'
+      - '.github/workflows/ios-sim-e2e.yml'
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Apple Silicon macOS runner label"
+        required: true
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-latest
+      e2e_mode:
+        description: "Simulator E2E mode ('single' 1P+AI default for 3-vCPU runners, 'dual' 2-iPad LAN lockstep)"
+        required: true
+        default: "single"
+        type: choice
+        options:
+          - single
+          - dual
+      target_map:
+        description: "Official MIX map ID to select in Map Picker during E2E"
+        required: true
+        default: "XMP03T4.map"
+        type: string
+      min_logic_frames:
+        description: "Minimum in-game logic frames the iPad simulator match must advance"
+        required: true
+        default: "220"
+        type: string
+      proxy:
+        description: "Optional HTTP/SOCKS5 proxy URL(s) if upstream game archive fallback is needed"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  RA2_GAMEMD_MD5: 4ba642ae693d31be6055ab599c9efd43
+  RA2_HTESPORT_MD5: 8bbe92017e41457dd6adf3d1de7a517b
+  RA2_CAPSTONE_VERSION: 5.0.7
+  RA2_LIFTED_SEED_ASSET_ID: ${{ vars.RA2_LIFTED_SEED_ASSET_ID || '965069143' }}
+
+concurrency:
+  group: ios-sim-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dual-ipad-sim-e2e:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 90
+    permissions:
+      # contents: write allows GITHUB_TOKEN to read the repository's private draft-release cache if needed;
+      # packages: read allows streaming pre-assembled game archives from ghcr.io/<owner>/ra2cloud.
+      contents: write
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon macOS and Simulator environment
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "Host architecture: $ARCH"
+          if [ "$ARCH" != "arm64" ]; then
+            echo "::error::Dual iPadOS Simulator full-AOT E2E requires an Apple Silicon (arm64) runner (e.g. macos-15)."
+            exit 1
+          fi
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-path
+          xcrun simctl list runtimes
+          {
+            echo "RA2_BAKED_DIR=$RUNNER_TEMP/baked"
+            echo "RA2_LIFTED_DIR=$RUNNER_TEMP/lifted"
+            echo "RA2_IPAD_ASSETS_DIR=$RUNNER_TEMP/ipad-assets"
+            echo "GAME_DIR=$RUNNER_TEMP/HTRA2Game"
+            echo "DL_DIR=$RUNNER_TEMP/dl"
+          } >> "$GITHUB_ENV"
+
+      - name: Run iPad unit test suites
+        run: |
+          swift targets/ipad/tests/test_bridge_https.swift
+          swift targets/ipad/tests/test_ipad_lobby.swift
+
+      - name: Install XcodeGen
+        env:
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+        shell: bash
+        run: |
+          set -euo pipefail
+          use_preinstalled=false
+          if command -v xcodegen >/dev/null 2>&1; then
+            installed="$(xcodegen --version 2>/dev/null || true)"
+            if [[ "$installed" =~ ^Version:\ 2\.[0-9]+\.[0-9]+$ ]]; then
+              use_preinstalled=true
+            fi
+          fi
+          if [ "$use_preinstalled" = true ]; then
+            echo "Using preinstalled XcodeGen: $(command -v xcodegen)"
+          else
+            dest="$RUNNER_TEMP/xcodegen-$XCODEGEN_VERSION"
+            archive="$RUNNER_TEMP/xcodegen-$XCODEGEN_VERSION.zip"
+            mkdir -p "$dest"
+            curl --fail --silent --show-error --location --retry 3 \
+              --proto '=https' --proto-redir '=https' \
+              --output "$archive" \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+            printf '%s  %s\n' "$XCODEGEN_SHA256" "$archive" | shasum -a 256 -c -
+            unzip -oq "$archive" -d "$dest"
+            echo "$dest/xcodegen/bin" >> "$GITHUB_PATH"
+            export PATH="$dest/xcodegen/bin:$PATH"
+            rm -f "$archive"
+          fi
+          xcodegen --version
+
+      - name: Clone Berkeley SoftFloat 3e (outside repository)
+        run: |
+          git clone --depth 1 https://github.com/ucb-bar/berkeley-softfloat-3.git "$RUNNER_TEMP/softfloat-3e"
+
+      # Reuse the existing `ra2-lifted-v2-*` baked/lifted cache read-only without altering device cache keys.
+      - name: Compute lift key
+        id: liftkey
+        run: |
+          set -euo pipefail
+          {
+            echo "gamemd_md5=$RA2_GAMEMD_MD5"
+            echo "htesport_md5=$RA2_HTESPORT_MD5"
+            echo "capstone=$RA2_CAPSTONE_VERSION"
+            for f in bake_image.py pe_utils.py discover_cfg.py lift_c.py lift_imm.py lift_missing.py; do
+              echo "$f=$(git hash-object "aot/tools/$f")"
+            done
+          } > "$RUNNER_TEMP/lift_key.txt"
+          cat "$RUNNER_TEMP/lift_key.txt"
+          echo "key=ra2-lifted-v2-$(shasum -a 256 "$RUNNER_TEMP/lift_key.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore baked/lifted cache
+        id: lifted-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/baked
+            ${{ runner.temp }}/lifted
+          key: ${{ steps.liftkey.outputs.key }}
+
+      - name: Bake and restore lifted seed on cache miss
+        if: ${{ steps.lifted-cache.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RA2_GAME_CACHE_ASSET_ID: ${{ vars.RA2_GAME_CACHE_ASSET_ID || '964874391' }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "capstone==$RA2_CAPSTONE_VERSION"
+          mkdir -p "$GAME_DIR" "$DL_DIR" "$RA2_BAKED_DIR" "$RA2_LIFTED_DIR"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${RA2_GAME_CACHE_ASSET_ID}" \
+            -o "$DL_DIR/game-cache.bin"
+          tar -xzf "$DL_DIR/game-cache.bin" -C "$GAME_DIR"
+          rm -f "$DL_DIR/game-cache.bin"
+          [ "$(md5 -q "$GAME_DIR/gamemd-spawn.exe")" = "$RA2_GAMEMD_MD5" ]
+          [ "$(md5 -q "$GAME_DIR/HTEsport.dll")" = "$RA2_HTESPORT_MD5" ]
+          "$RUNNER_TEMP/venv/bin/python3" aot/tools/bake_image.py --game-dir "$GAME_DIR" --out-dir "$RA2_BAKED_DIR"
+
+          SEED_HIT=0
+          if [ -n "$RA2_LIFTED_SEED_ASSET_ID" ]; then
+            SEED_DIR="$RUNNER_TEMP/seed"; mkdir -p "$SEED_DIR"
+            command -v zstd >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
+            if curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
+                 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+                 -H "X-GitHub-Api-Version: 2022-11-28" \
+                 "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/assets/${RA2_LIFTED_SEED_ASSET_ID}" \
+                 -o "$RUNNER_TEMP/seed.tar.zst"; then
+              zstd -dc "$RUNNER_TEMP/seed.tar.zst" | tar -xf - -C "$SEED_DIR"
+              rm -f "$RUNNER_TEMP/seed.tar.zst"
+              if diff <(grep -v '^base_commit=' "$SEED_DIR/SEED_KEY.txt" | sort) <(sort "$RUNNER_TEMP/lift_key.txt"); then
+                cp "$SEED_DIR"/baked/*.json "$RA2_BAKED_DIR/"
+                rm -rf "$RA2_LIFTED_DIR" && cp -R "$SEED_DIR/lifted" "$RA2_LIFTED_DIR"
+                SEED_HIT=1
+              fi
+            fi
+            rm -rf "$SEED_DIR"
+          fi
+          if [ "$SEED_HIT" -ne 1 ]; then
+            "$RUNNER_TEMP/venv/bin/python3" aot/tools/discover_cfg.py
+            "$RUNNER_TEMP/venv/bin/python3" aot/tools/lift_c.py
+            "$RUNNER_TEMP/venv/bin/python3" aot/tools/lift_imm.py
+            "$RUNNER_TEMP/venv/bin/python3" aot/tools/lift_missing.py
+          fi
+
+      # Dedicated simulator archive cache key (`ra2-xcf-sim-v1-*`) so real-device `ra2-xcf-v1-*` is untouched.
+      - name: Compute simulator xcframework archive cache key
+        id: simxcfkey
+        run: |
+          set -euo pipefail
+          {
+            echo "lift_key=${{ steps.liftkey.outputs.key }}"
+            echo "slices=ios-arm64-simulator"
+            echo "deployment_target=16.0"
+            echo "sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)"
+            echo "clang=$(xcrun --sdk iphonesimulator clang --version | head -n 1)"
+            echo "softfloat=$(git -C "$RUNNER_TEMP/softfloat-3e" rev-parse HEAD)"
+            for f in aot/runtime/cpu_state.h aot/runtime/mem.h aot/runtime/x87_fpu.h targets/ipad/scripts/build_xcframework.sh; do
+              echo "$f=$(git hash-object "$f")"
+            done
+          } > "$RUNNER_TEMP/xcf_sim_key.txt"
+          cat "$RUNNER_TEMP/xcf_sim_key.txt"
+          echo "key=ra2-xcf-sim-v1-$(shasum -a 256 "$RUNNER_TEMP/xcf_sim_key.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore simulator xcframework archive cache
+        id: sim-xcf-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/xcf-sim-cache
+          key: ${{ steps.simxcfkey.outputs.key }}
+
+      - name: Build full-AOT RA2AOT.xcframework (ios-arm64-simulator)
+        run: |
+          set -euo pipefail
+          export RA2_SOFTFLOAT_SRC="$RUNNER_TEMP/softfloat-3e"
+          export RA2_BUILD_JOBS="$(sysctl -n hw.ncpu)"
+          export RA2_LIFTED_DIR="$RUNNER_TEMP/lifted"
+          export RA2_BAKED_DIR="$RUNNER_TEMP/baked"
+          export RA2_XCFRAMEWORK_SLICES="ios-arm64-simulator"
+          export RA2_XCFRAMEWORK_CACHE_DIR="$RUNNER_TEMP/xcf-sim-cache"
+          bash targets/ipad/scripts/build_xcframework.sh
+
+      - name: Save simulator xcframework archive cache
+        if: ${{ steps.sim-xcf-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/xcf-sim-cache
+          key: ${{ steps.sim-xcf-cache.outputs.cache-primary-key }}
+
+      - name: Generate Xcode project and build full-AOT Simulator RA2iPad.app
+        run: |
+          set -euo pipefail
+          (cd targets/ipad/app && xcodegen generate)
+          xcodebuild \
+            -project targets/ipad/app/RA2iPad.xcodeproj \
+            -scheme RA2iPad \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd-sim" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+          test -d "$RUNNER_TEMP/dd-sim/Build/Products/Release-iphonesimulator/RA2iPad.app"
+
+      # Cache sanitized iPad game assets privately in Actions cache (never uploaded as an artifact).
+      - name: Compute iPad game assets cache key
+        id: assetskey
+        run: |
+          set -euo pipefail
+          {
+            echo "gamemd_md5=$RA2_GAMEMD_MD5"
+            echo "packer=$(git hash-object aot/tools/pack_ipad_assets.py)"
+          } > "$RUNNER_TEMP/ipad_assets_key.txt"
+          echo "key=ra2-ipad-assets-v1-$(shasum -a 256 "$RUNNER_TEMP/ipad_assets_key.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore sanitized iPad game assets cache
+        id: assets-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ipad-assets
+          key: ${{ steps.assetskey.outputs.key }}
+
+      - name: Fetch and sanitize iPad game assets on cache miss
+        if: ${{ steps.assets-cache.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PROXY: ${{ inputs.proxy }}
+          RA2OL_PROXY: ${{ secrets.RA2OL_PROXY }}
+        run: |
+          python3 targets/ipad/scripts/fetch_ipad_game_assets.py \
+            --out-dir "$RA2_IPAD_ASSETS_DIR" \
+            --repo "$GITHUB_REPOSITORY"
+
+      - name: Save sanitized iPad game assets cache
+        if: ${{ steps.assets-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ipad-assets
+          key: ${{ steps.assets-cache.outputs.cache-primary-key }}
+
+      - name: Run iPadOS Simulator full-AOT E2E & capture screenshots
+        run: |
+          set -euo pipefail
+          python3 targets/ipad/scripts/run_dual_sim_e2e.py \
+            --mode "${{ inputs.e2e_mode || 'single' }}" \
+            --app "$RUNNER_TEMP/dd-sim/Build/Products/Release-iphonesimulator/RA2iPad.app" \
+            --assets-dir "$RA2_IPAD_ASSETS_DIR" \
+            --baked-dir "$RA2_BAKED_DIR" \
+            --artifact-dir "$RUNNER_TEMP/sim-e2e-artifacts" \
+            --target-map "${{ inputs.target_map || 'XMP03T4.map' }}" \
+            --min-logic-frames "${{ inputs.min_logic_frames || '220' }}"
+
+      - name: Audit artifact staging directory (strict PNG + summary allowlist)
+        run: |
+          set -euo pipefail
+          ART="$RUNNER_TEMP/sim-e2e-artifacts"
+          test -f "$ART/E2E_SUMMARY.md"
+          test -f "$ART/e2e_report.json"
+
+          png_count=0
+          while IFS= read -r -d '' f; do
+            base="$(basename "$f")"
+            case "$base" in
+              *.png)
+                png_count=$((png_count + 1))
+                ;;
+              E2E_SUMMARY.md|e2e_report.json)
+                ;;
+              *)
+                echo "::error::Forbidden file in E2E artifact directory: $base"
+                exit 1
+                ;;
+            esac
+          done < <(find "$ART" -type f -print0)
+
+          if [ "$png_count" -lt 6 ]; then
+            echo "::error::Expected at least 6 PNG screenshots in $ART, found $png_count"
+            exit 1
+          fi
+          ls -lh "$ART"
+          cat "$ART/E2E_SUMMARY.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload iPad Simulator E2E screenshots and summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: RA2iPad-sim-e2e-screenshots
+          path: ${{ runner.temp }}/sim-e2e-artifacts/
+          if-no-files-found: error
+          retention-days: 14

@@ -4,14 +4,26 @@
 .DESCRIPTION
     Place this script in the Windows HTRA2Game directory and run:
       powershell -ExecutionPolicy Bypass -File .\ra2ol_win_client.ps1 -Server http://<LAN_IP>:16080
+    Or auto-discover an iPad Host room or Python LAN lobby via UDP port 16081:
+      powershell -ExecutionPolicy Bypass -File .\ra2ol_win_client.ps1 -Discover
+      powershell -ExecutionPolicy Bypass -File .\ra2ol_win_client.ps1
     Long-polls GET /api/launch?target=<id>&name=<name>&timeout=<sec>, writes
     spawn.ini / mp.dat / spawner.xdp into the game directory, decodes Base64 cmd,
     launches gamemd-spawn.exe -SPAWN, and posts stats.dmp to POST /api/done/<job_id>.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$Server,
+    [string]$Server = "",
+
+    [switch]$Discover,
+
+    [int]$DiscoveryPort = 16081,
+
+    [string]$DiscoveryHost = "",
+
+    [int]$DiscoveryTimeoutMs = 1200,
+
+    [int]$RoomIndex = 0,
 
     [string]$Name = $env:COMPUTERNAME,
 
@@ -43,7 +55,7 @@ if (-not $WineBin -and $isLinuxHost) {
     }
 }
 
-$Server = $Server.TrimEnd("/")
+$Server = ([string]$Server).Trim().TrimEnd("/")
 if (-not $Name) {
     $Name = "WinPlayer"
 }
@@ -52,6 +64,223 @@ if (-not $Target) {
     if (-not $safeHost) { $safeHost = "pc" }
     $suffix = ([Guid]::NewGuid().ToString("N")).Substring(0, 4)
     $Target = "win-$safeHost-$suffix"
+}
+
+function Get-LanDiscoveryTargets {
+    param([string]$ExplicitHost, [int]$DefaultPort)
+    $endpoints = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    function Add-Endpoint([string]$HostAddr, [int]$PortNum) {
+        if (-not $HostAddr -or $PortNum -le 0 -or $PortNum -gt 65535) { return }
+        $key = "${HostAddr}:${PortNum}"
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = $true
+            $endpoints.Add(@{ Host = $HostAddr; Port = $PortNum })
+        }
+    }
+    if ($ExplicitHost) {
+        foreach ($part in ($ExplicitHost -split ",")) {
+            $item = $part.Trim()
+            if (-not $item) { continue }
+            $colon = $item.LastIndexOf(":")
+            if ($colon -gt 0 -and ($item.Substring($colon + 1) -match '^\d+$')) {
+                $epHost = $item.Substring(0, $colon)
+                $epPort = [int]($item.Substring($colon + 1))
+                Add-Endpoint -HostAddr $epHost -PortNum $epPort
+            } else {
+                Add-Endpoint -HostAddr $item -PortNum $DefaultPort
+            }
+        }
+        return $endpoints
+    }
+    Add-Endpoint -HostAddr "255.255.255.255" -PortNum $DefaultPort
+    try {
+        $nics = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object { $_.OperationalStatus -eq 'Up' }
+        foreach ($nic in $nics) {
+            foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
+                if ($ua.Address.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) { continue }
+                $ipBytes = $ua.Address.GetAddressBytes()
+                if ($ipBytes[0] -eq 127) { continue }
+                $mask = $ua.IPv4Mask
+                if ($null -eq $mask) { continue }
+                $maskBytes = $mask.GetAddressBytes()
+                if ($maskBytes.Length -ne 4) { continue }
+                $bcast = New-Object int[] 4
+                $allZero = $true
+                for ($i = 0; $i -lt 4; $i++) {
+                    if ($maskBytes[$i] -ne 0) { $allZero = $false }
+                    $inv = ([int]255) -bxor ([int]$maskBytes[$i])
+                    $bcast[$i] = (([int]$ipBytes[$i] -band [int]$maskBytes[$i]) -bor $inv)
+                }
+                if (-not $allZero) {
+                    $bAddr = "{0}.{1}.{2}.{3}" -f $bcast[0], $bcast[1], $bcast[2], $bcast[3]
+                    Add-Endpoint -HostAddr $bAddr -PortNum $DefaultPort
+                }
+            }
+        }
+    } catch {
+        # Fallback to limited broadcast and loopback
+    }
+    Add-Endpoint -HostAddr "127.0.0.1" -PortNum $DefaultPort
+    return $endpoints
+}
+
+function Find-LanRooms {
+    param(
+        [string]$ClientId,
+        [int]$Port,
+        [string]$ExplicitHost,
+        [int]$TimeoutMs
+    )
+    $targets = @(Get-LanDiscoveryTargets -ExplicitHost $ExplicitHost -DefaultPort $Port)
+    $probeJson = @{
+        magic = "RA2BRIDGE_DISCOVER_V1"
+        client_id = $ClientId
+    } | ConvertTo-Json -Compress
+    $probeBytes = [Text.Encoding]::UTF8.GetBytes($probeJson)
+
+    $roomsByKey = @{}
+    $order = New-Object System.Collections.Generic.List[string]
+    $udp = $null
+    try {
+        $udp = New-Object System.Net.Sockets.UdpClient(0)
+        $udp.EnableBroadcast = $true
+        foreach ($ep in $targets) {
+            try {
+                [void]$udp.Send($probeBytes, $probeBytes.Length, [string]$ep.Host, [int]$ep.Port)
+            } catch {
+                # Ignore unreachable interface broadcast targets
+            }
+        }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+            $remMs = $TimeoutMs - [int]$sw.ElapsedMilliseconds
+            if ($remMs -le 0) { break }
+            $waitUs = [Math]::Min($remMs, 100) * 1000
+            if (-not $udp.Client.Poll($waitUs, [System.Net.Sockets.SelectMode]::SelectRead)) {
+                continue
+            }
+            $remoteEP = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+            $rxBytes = $null
+            try {
+                $rxBytes = $udp.Receive([ref]$remoteEP)
+            } catch {
+                continue
+            }
+            if (-not $rxBytes -or $rxBytes.Length -eq 0) { continue }
+            $msg = $null
+            try {
+                $msg = ([Text.Encoding]::UTF8.GetString($rxBytes)) | ConvertFrom-Json
+            } catch {
+                continue
+            }
+            if ($null -eq $msg -or [string]$msg.magic -ne "RA2BRIDGE_ROOM_V1") { continue }
+            $httpPort = 0
+            if ($null -ne $msg.PSObject.Properties["http_port"]) {
+                $httpPort = [int]$msg.http_port
+            }
+            if ($httpPort -le 0 -or $httpPort -gt 65535) { continue }
+            $useHttps = ($null -ne $msg.PSObject.Properties["use_https"] -and [bool]$msg.use_https)
+            $scheme = if ($useHttps) { "https" } else { "http" }
+            $senderIp = $remoteEP.Address.ToString()
+            $url = "${scheme}://${senderIp}:${httpPort}"
+            $roomId = if ($null -ne $msg.PSObject.Properties["room_id"] -and [string]$msg.room_id) { [string]$msg.room_id } else { $url }
+            $entry = @{
+                RoomId = $roomId
+                RoomName = if ($null -ne $msg.PSObject.Properties["room_name"] -and [string]$msg.room_name) { [string]$msg.room_name } else { "RA2 Room" }
+                HostName = if ($null -ne $msg.PSObject.Properties["host_name"] -and [string]$msg.host_name) { [string]$msg.host_name } else { $senderIp }
+                MapName = if ($null -ne $msg.PSObject.Properties["map_name"] -and [string]$msg.map_name) { [string]$msg.map_name } else { "mp.dat" }
+                HumanCount = if ($null -ne $msg.PSObject.Properties["human_count"]) { [int]$msg.human_count } else { 0 }
+                AiCount = if ($null -ne $msg.PSObject.Properties["ai_count"]) { [int]$msg.ai_count } else { 0 }
+                MaxSlots = if ($null -ne $msg.PSObject.Properties["max_slots"]) { [int]$msg.max_slots } else { 8 }
+                Status = if ($null -ne $msg.PSObject.Properties["status"] -and [string]$msg.status) { [string]$msg.status } else { "waiting" }
+                RequiresToken = ($null -ne $msg.PSObject.Properties["requires_token"] -and [bool]$msg.requires_token)
+                SenderIp = $senderIp
+                Url = $url
+            }
+            if (-not $roomsByKey.ContainsKey($roomId)) {
+                $roomsByKey[$roomId] = $entry
+                $order.Add($roomId)
+            } else {
+                $existing = $roomsByKey[$roomId]
+                if ($existing.SenderIp.StartsWith("127.") -and -not $senderIp.StartsWith("127.")) {
+                    $roomsByKey[$roomId] = $entry
+                }
+            }
+        }
+    } finally {
+        if ($udp) { $udp.Close() }
+    }
+    $result = @()
+    foreach ($k in $order) {
+        $result += $roomsByKey[$k]
+    }
+    if ($result.Count -gt 1) {
+        $result = @(
+            $result | Sort-Object -Property `
+                @{ Expression = { [string]$_["RoomName"] } }, `
+                @{ Expression = { [string]$_["Url"] } }, `
+                @{ Expression = { [string]$_["RoomId"] } }
+        )
+    }
+    return @($result)
+}
+
+function Select-DiscoveredRoom {
+    $rooms = @()
+    while ($true) {
+        Write-Host "[ra2ol-win] Scanning LAN via UDP port $DiscoveryPort for RA2 rooms..."
+        $rooms = @(Find-LanRooms -ClientId $Target -Port $DiscoveryPort -ExplicitHost $DiscoveryHost -TimeoutMs $DiscoveryTimeoutMs)
+        if ($rooms.Count -gt 0) { break }
+        if ($Once) {
+            throw "No RA2 LAN rooms discovered on UDP port $DiscoveryPort. Start an iPad/Python room first or pass -Server http://<LAN_IP>:16080."
+        }
+        Write-Host "[ra2ol-win] No rooms found yet; retrying in 2s... (Ctrl+C to quit)"
+        Start-Sleep -Seconds 2
+    }
+
+    if ($rooms.Count -eq 1) {
+        if ($RoomIndex -gt 1 -or $RoomIndex -lt 0) {
+            throw "Invalid -RoomIndex $RoomIndex (only 1 room was discovered)."
+        }
+        $r = $rooms[0]
+        Write-Host "[ra2ol-win] Discovered room '$($r.RoomName)' hosted by $($r.HostName) [$($r.HumanCount)/$($r.MaxSlots) humans, +$($r.AiCount) AI, map=$($r.MapName), status=$($r.Status)] -> $($r.Url)"
+        return [string]$r.Url
+    }
+
+    Write-Host "[ra2ol-win] Discovered $($rooms.Count) RA2 LAN rooms:"
+    for ($idx = 0; $idx -lt $rooms.Count; $idx++) {
+        $r = $rooms[$idx]
+        $lockTag = if ($r.RequiresToken) { " [token]" } else { "" }
+        Write-Host ("  [{0}] {1} | Host: {2} | Players: {3}/{4} (+{5} AI) | Map: {6} | Status: {7}{8} | {9}" -f `
+            ($idx + 1), $r.RoomName, $r.HostName, $r.HumanCount, $r.MaxSlots, $r.AiCount, $r.MapName, $r.Status, $lockTag, $r.Url)
+    }
+
+    if ($RoomIndex -ne 0) {
+        if ($RoomIndex -lt 1 -or $RoomIndex -gt $rooms.Count) {
+            throw "Invalid -RoomIndex $RoomIndex (must be between 1 and $($rooms.Count))."
+        }
+        $chosen = $rooms[$RoomIndex - 1]
+        Write-Host "[ra2ol-win] Selected room [$RoomIndex]: $($chosen.RoomName) -> $($chosen.Url)"
+        return [string]$chosen.Url
+    }
+
+    $rawChoice = Read-Host "[ra2ol-win] Enter room number [1-$($rooms.Count)] (press Enter for 1)"
+    $trimmedChoice = ([string]$rawChoice).Trim()
+    $pick = 1
+    if ($trimmedChoice) {
+        if (-not [int]::TryParse($trimmedChoice, [ref]$pick) -or $pick -lt 1 -or $pick -gt $rooms.Count) {
+            throw "Invalid room selection '$trimmedChoice' (must be between 1 and $($rooms.Count))."
+        }
+    }
+    $chosen = $rooms[$pick - 1]
+    Write-Host "[ra2ol-win] Selected room [$pick]: $($chosen.RoomName) -> $($chosen.Url)"
+    return [string]$chosen.Url
+}
+
+if ($Discover -or (-not $Server) -or ($Server -ieq "auto")) {
+    $Server = (Select-DiscoveredRoom).TrimEnd("/")
 }
 
 if (-not (Test-Path -LiteralPath $GameDir -PathType Container)) {

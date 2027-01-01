@@ -10,24 +10,30 @@
 | HAL | `aot/hal/` | 视频、音频混音、输入和单调时钟；仅依赖 C11 + POSIX（`pthread`、`clock_gettime(CLOCK_MONOTONIC)`），不依赖 Apple/UIKit/Metal/SDL |
 | AOT 工具与数据 | `aot/tools/`、`aot/fixtures/`、`aot/third_party/` | 烘焙、lift、测试工具，测试场景预设，以及本地 SoftFloat（不入库） |
 | Linux 宿主 | `targets/linux/` | 基于 HAL 和 SDL2 的桌面及无头前端 |
-| iPadOS 宿主 | `targets/ipad/` | UIKit / Metal / CoreAudio 宿主、HTTP/HTTPS 双协议桥接会话（`RA2BridgeSession` / `RA2BridgeCore`）、XcodeGen 工程、`build_xcframework.sh` 和 `pack_for_mac.sh` |
-| 大厅 | `lobby/lan_lobby.py`、`lobby/wine_shims/` | 8 槽位局域网 Web 大厅及 UDP 中继；原 Docker 大厅使用的 `htesport.dll` 空壳（容器配置在 `docker/`） |
-| 桌面客户端 | `game-client/ra2ol_game_cli.py`、`game-client/ra2ol_win_client.ps1` | Linux/Wine 和 Windows 客户端 |
+| iPadOS 宿主 | `targets/ipad/` | UIKit / Metal / CoreAudio 宿主、全英文原生浅色 `UITableView(style: .grouped)` 双层大厅与多适配器协议层（`Sources/Lobby/`，内嵌 HTTP `16080` + UDP `16081` / Bonjour 发现 + UDP `50000` 中继 + `RA2MixArchive`/`RA2MixCatalog` `.mix` 地图与 `spawner.xdp` 自动提取，并兼容无房间云桥接 `404 -> /api/health` Direct Bridge 模式）、HTTP/HTTPS 双通道会话（`RA2BridgeSession` / `RA2BridgeCore`）、XcodeGen 工程、`build_xcframework.sh` 和 `pack_for_mac.sh` |
+| 大厅 | `lobby/lan_lobby.py`、`lobby/wine_shims/` | 8 槽位局域网 Web 大厅、Bridge Room & Discovery Protocol v1（`/api/room/*` + UDP `16081` 发现）及 UDP `50000` 中继；原 Docker 大厅使用的 `htesport.dll` 空壳（容器配置在 `docker/`） |
+| 桌面客户端 | `game-client/ra2ol_game_cli.py`、`game-client/ra2ol_win_client.ps1` | Linux/Wine 和 Windows 客户端（`ra2ol_win_client.ps1` 支持 `-Discover` / `-Server auto` UDP `16081` 局域网房间自动发现与直连） |
 
 宿主先初始化 HAL，再调用 `aot/runtime/ra2_aot.h` 中的 `ra2_aot_run()`。运行时通过 HAL 输出画面和音频、读取输入；平台相关的窗口、渲染和设备代码留在 `targets/{linux,ipad}/`。构建时通过 `-I` 传入 HAL 目录，运行时直接包含 `ra2_hal.h`。
 
 运行时合并同一逻辑帧内的多次 primary present，只向 HAL 提交一次画面，Linux 与 iPadOS 宿主共用这一层。详见 [ra2-aot.md](ra2-aot.md#渲染优化合并同帧-present)。
 
-## 局域网大厅
+## 局域网大厅与 iPad 原生双层大厅
 
-`lobby/lan_lobby.py` 是独立的 Python 服务，提供内置英文 Web UI、8 槽位房间和 HTTP 桥接（默认 TCP `16080`）。iPad App、Windows 的 `game-client/ra2ol_win_client.ps1` 和 Linux/Wine 的 `game-client/ra2ol_game_cli.py` 轮询后自动加入房间。
+局域网联机由桌面端 `lobby/lan_lobby.py` 与 iPad 原生双层 UIKit 大厅（`targets/ipad/app/Sources/Lobby/`）共同遵循统一的 **Bridge Room & Discovery Protocol v1**（完整契约见 [ipad-lan-lobby-protocol.md](ipad-lan-lobby-protocol.md)）：
 
-- Windows 客户端以 `/api/launch?target=...&name=...&timeout=...&platform=win` 注册；其他客户端也可以用 `client_id` 定向领取任务。不带标识的客户端按来源 IP 注册。
-- 主机开始对局后，大厅为每个玩家生成独立的 `spawn.ini`，并连同地图和 spawner 一起投递。
-- 默认 **LAN Direct**：玩家之间直接发送游戏 UDP 包。可选 **UDP Tunnel Relay**：游戏 UDP 包经大厅中继（默认 UDP `50000`）。
-- Windows HTPlatform 的 `Binkw64.dll` 将 `[Tunnel] Ip` 按大端十进制 `uint32` 解析。大厅可按客户端类型生成隧道地址；若收到的是点分地址且游戏目录中有 `Binkw64.dll`，Windows 客户端会先把它转换为这种十进制形式，不去改动 `[OtherN]`。
+- **双主机形态互通**：
+  - **桌面/服务器主机（`lobby/lan_lobby.py`）**：独立 Python 服务，提供内置英文 Web UI、8 槽位权威房间状态机（`/api/room/{info,join,ready,leave,state,update,start}`）、HTTP 桥接（默认 TCP `16080`）、UDP `16081` 局域网发现应答器（`RA2BRIDGE_DISCOVER_V1` → `RA2BRIDGE_ROOM_V1`）以及可选 UDP `50000` 隧道中继。
+  - **iPad 原生主机与从机（`Sources/Lobby/`）**：基于可插拔协议接口 `RA2LobbyProtocolAdapter` + `RA2LobbyAdapterRegistry`（默认激活 `bridge`，并预留 `cncnet`、`hongtu`、`lanbowan`、`battlenet`、`ipx_udp` 扩展桩），采用全英文原生浅色 `UINavigationController` + `UITableView(style: .grouped)` 双层界面（局内 HUD 仅保留 `F-Atk`、`F-Move`、`Home`，移除旧独立桥接设置页）：
+    1. **第一层：局域网大厅（`RA2LANHallViewController`）**：通过 Bonjour `_ra2bridge._tcp.` + UDP `16081` 广播与本机 `/24` 网段单播探测列出局域网内的 iPad 或 Python 房间；支持修改 `Player Name`、切换协议适配器、**`Create Room`**（启动内嵌多线程 `RA2EmbeddedBridgeServer` + `RA2UDPTunnelRelay`）、**点击房间加入**，或通过 **`Join Address...`** 输入 `IP:Port` / HTTP(S) URL 直连（若远端为旧无房间云桥接 `POST /api/room/join -> 404` 且 `GET /api/health -> 200`，自动以 Direct Bridge Guest Mode 进入同一 `Room` 页轮询 `/api/launch`）。
+    2. **第二层：主客共用房间页（`RA2RoomViewController` + `RA2MapPickerViewController`）**：左右双 `UITableView(style: .grouped)` 分栏展示 8 槽位（`1..8` 真人/AI/空位、国家、颜色、位置、队伍与准备状态）、13 项游戏规则以及可搜索官方纯英文地图列表（`UISearchController`）/初始单位/资金/速度/联机状态。**仅主机可修改槽位与全部设置并点击导航栏 `Start Match`**（须 `>= 2` 参战方且全部交互式从机已准备，任何阻塞或缺资源均弹出英文 `UIAlertController`）；**从机共用同一界面实时同步只读设置**（`GET /api/room/state?since_rev=...` 长轮询秒级唤醒），仅操作导航栏 `Ready` 与返回离开。对局期间主机内嵌 HTTP 服务与 UDP 中继在后台保持存活，完赛上报 `POST /api/done/<job_id>` 后自动退回房间页并将交互式从机重置为未准备。
+- **跨端对战与无头客户端兼容**：
+  - Windows `game-client/ra2ol_win_client.ps1` 支持 `-Discover`（或省略 `-Server` / `-Server auto`）通过 UDP `16081` 自动发现 iPad 主机或 Python 大厅房间（多房间支持列表选择或 `-RoomIndex`），并以 `/api/launch?target=...&name=...&timeout=...&platform=win` 轮询自动入座且默认置 `ready=true`（`auto_ready`），不阻塞主机开局；Linux/Wine `game-client/ra2ol_game_cli.py` 同样兼容领取定向或 FIFO 任务。
+  - 主机开始对局后，按玩家视角轮转生成独立的 `spawn.ini`（`RA2SpawnIniBuilder` 与 `lan_lobby.py` 1:1 对齐），连同 `mp.dat`（iPad 端由纯 C11 Westwood RSA-40 + Blowfish 解密器 `RA2MixArchive` 与 `RA2MixCatalog` 直接从 `Documents/RA2/` 下 `langmd.mix`/`multimd.mix`/`ra2.mix`/`multi.mix` 提取）与 `spawner.xdp`（优先读取用户 `Documents/RA2/spawner.xdp` 覆盖，否则从 `ra2md.mix -> localmd.mix -> rulesmd.ini` 应用 28 节 YR 1.001 确定性补丁生成字节级一致的 `743,207 B` `spawner.xdp`）一起下发。
+  - 支持 **UDP Tunnel Relay**（默认 UDP `50000`，iPad 内嵌主机的推荐默认模式，规避跨设备防火墙与端口映射问题）与 **LAN Direct**（玩家间直接互发游戏 UDP 包）。
+  - Windows HTPlatform 的 `Binkw64.dll` 将 `[Tunnel] Ip` 按大端十进制 `uint32` 解析。Python 大厅与 iPad 内嵌主机均按客户端 `platform=win` 自动下发大端十进制 `uint32` 隧道地址（向 iPad 下发点分 IPv4）；若 Windows 客户端收到点分地址且游戏目录存在 `Binkw64.dll`，也会在本地自动转换，不改动 `[OtherN]`。
 
-局域网大厅不需要 Docker 或 Redis。下面的第 1、2 节说明大厅与游戏的解耦及原 Docker 大厅；第 3 节的 HTTP 桥接协议为两种大厅共用。
+局域网大厅与 iPad 内嵌主机均不需要 Docker 或 Redis。下面的第 1、2 节说明大厅与游戏的解耦及原 Docker 云大厅；第 3 节的基础 HTTP 桥接协议（`/api/{health,launch,done}`）为所有大厅形态共用。
 
 ## 1. 解耦目标
 

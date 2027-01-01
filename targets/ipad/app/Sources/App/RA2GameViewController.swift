@@ -1,10 +1,12 @@
 import UIKit
 
 /// Root full-screen landscape view controller hosting:
-///  - RA2MetalView (framebuffer presentation)
-///  - RA2TouchInputView (multi-touch + external keyboard/mouse)
-///  - Compact HUD overlay for RA2 tactical modes (Force-Attack, Force-Move,
-///    Home) + bridge status badge + live FPS/CPU/MEM indicator.
+///  - RA2MetalView (framebuffer presentation during active matches)
+///  - RA2TouchInputView (multi-touch + external keyboard/mouse during active matches)
+///  - Compact 3-button tactical HUD overlay (F-Atk, F-Move, Home) + live FPS/CPU/MEM indicator
+///  - Unified full-screen Native iPadOS Light Grouped Table Lobby (`UINavigationController`:
+///    `RA2LANHallViewController` -> `RA2RoomViewController` -> `RA2MapPickerViewController`),
+///    always visible whenever a match is not running.
 private final class RA2HUDButton: UIButton {
     override var canBecomeFocused: Bool { false }
 
@@ -31,42 +33,45 @@ final class RA2GameViewController: UIViewController {
     private var perfLastGameFrame: UInt32 = 0
     private var modeButtons: [(mode: ra2_input_mode_t, button: UIButton)] = []
     private var hudActionButtons: [UIButton] = []
-    private let assetPanel = UIView()
-    private let assetTextView = UITextView()
-    private let assetRetryButton = UIButton(type: .system)
     private var checkingAssets = false
 
-    private let engineController: RA2EngineController
+    private let engineController = RA2EngineController()
+    private let lobbyBridgeAdapter: RA2BridgeLobbyAdapter
+    private let lobbyRegistry: RA2LobbyAdapterRegistry
+    private let lobbyContainerView = UIView()
+    private var lobbyNavController: UINavigationController?
+    private weak var lobbyHallVC: RA2LANHallViewController?
+    private var isLobbyVisible = true
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
-    // Landscape only (matches Info.plist; UIRequiresFullScreen keeps it enforced on iPad).
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
     override var shouldAutorotate: Bool { true }
-    // Top/bottom edges are RA2 edge-scroll zones: make Notification/Control Centre
-    // and the Home indicator need a second swipe.
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
-    // Lock the iPadOS pointer while the game is shown; RA2TouchInputView then reads
-    // raw GCMouse deltas and buttons (no system cursor, no edge gestures, no rotation).
-    override var prefersPointerLocked: Bool { true }
-    override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool { !assetPanel.isHidden }
+
+    /// Lock the iPadOS pointer ONLY while an active match canvas is shown; while the Native Lobby
+    /// or any modal alert is visible, unlock the pointer so UIKit controls work naturally.
+    override var prefersPointerLocked: Bool {
+        let modalActive = (presentedViewController != nil && presentedViewController?.isBeingDismissed != true)
+        return !isLobbyVisible && !modalActive
+    }
+
+    override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool {
+        isLobbyVisible
+    }
+
     private var pointerLockObserver: NSObjectProtocol?
 
-    init(
-        bridgeHost: String = "127.0.0.1",
-        bridgePort: Int32 = 18080,
-        token: String = "",
-        useHTTPS: Bool = false
-    ) {
-        let cfg = RA2BridgeSession.Config(
-            host: bridgeHost,
-            port: bridgePort,
-            token: token,
-            userDir: RA2EngineController.defaultUserDirectory(),
-            useHTTPS: useHTTPS
-        )
-        self.engineController = RA2EngineController(bridgeConfig: cfg)
+    init() {
+        let bridgeAdapter = RA2BridgeLobbyAdapter(configuration: .init(
+            clientId: RA2LobbyPreferences.clientId,
+            assetDirectoriesProvider: { [RA2Assets.assetsURL] },
+            userDirectoryProvider: { RA2Assets.userURL },
+            logger: { RA2HostLog.log($0) }
+        ))
+        self.lobbyBridgeAdapter = bridgeAdapter
+        self.lobbyRegistry = RA2LobbyAdapterRegistry(primaryBridgeAdapter: bridgeAdapter)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -76,17 +81,24 @@ final class RA2GameViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = .systemGroupedBackground
 
         setupCanvasViews()
         setupHUDOverlay()
+        setupNativeLobbyOverlay()
 
         engineController.onStatusUpdate = { [weak self] text in
             self?.statusLabel.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        setupAssetPanel()
         engineController.onAssetProblems = { [weak self] problems in
-            self?.showAssetProblems(problems)
+            guard let self = self else { return }
+            self.lobbyHallVC?.notifyAssetsUpdated()
+            if !problems.isEmpty {
+                self.presentTopLobbyAlert(
+                    title: "Missing Game Assets",
+                    message: RA2Assets.importInstructions + "\n\n" + problems.map { "- " + $0 }.joined(separator: "\n")
+                )
+            }
         }
         engineController.startHAL(width: 800, height: 600)
         metalView.onBeforeFrame = { [weak self] in
@@ -96,6 +108,9 @@ final class RA2GameViewController: UIViewController {
             self?.engineController.syncTouchPark()
         }
         metalView.syncViewportBounds()
+
+        bindLobbyMatchCallbacks()
+
         let nc = NotificationCenter.default
         nc.addObserver(
             self,
@@ -127,13 +142,16 @@ final class RA2GameViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         metalView.syncViewportBounds()
-        keepCursorOverlayOnTop()
+        keepTopLayersOrdered()
         publishHUDRects()
     }
 
-    /// The host cursor is drawn above everything, including views added later.
-    private func keepCursorOverlayOnTop() {
-        if cursorOverlay.superview === view, view.subviews.last !== cursorOverlay {
+    /// Ensures the Native Lobby overlay sits above everything when not in a match,
+    /// and the host cursor overlay stays topmost during gameplay.
+    private func keepTopLayersOrdered() {
+        if lobbyContainerView.superview === view && !lobbyContainerView.isHidden {
+            view.bringSubviewToFront(lobbyContainerView)
+        } else if cursorOverlay.superview === view, view.subviews.last !== cursorOverlay {
             view.bringSubviewToFront(cursorOverlay)
         }
     }
@@ -141,6 +159,10 @@ final class RA2GameViewController: UIViewController {
     /// HUD buttons in touch-view coordinates, in hudActionButtons order, for
     /// locked mouse hit testing in the HAL.
     private func publishHUDRects() {
+        if isLobbyVisible {
+            ra2_input_set_hud_rects(nil, 0)
+            return
+        }
         var rects: [ra2_hud_rect_t] = []
         for button in hudActionButtons {
             let r = button.convert(button.bounds, to: touchView)
@@ -150,8 +172,10 @@ final class RA2GameViewController: UIViewController {
     }
 
     private func activateHUDButton(at index: Int) {
-        guard index >= 0, index < hudActionButtons.count else { return }
-        hudActionButtons[index].sendActions(for: .touchUpInside)
+        guard !isLobbyVisible, index >= 0, index < hudActionButtons.count else { return }
+        let btn = hudActionButtons[index]
+        guard btn.isEnabled else { return }
+        btn.sendActions(for: .touchUpInside)
     }
 
     override func viewWillTransition(
@@ -170,6 +194,10 @@ final class RA2GameViewController: UIViewController {
         stopPerfTimer()
         metalView.isPaused = true
         touchView.releaseAllInputs()
+        for adapter in lobbyRegistry.adapters {
+            adapter.stopDiscovery()
+            adapter.leaveOrCloseRoom(completion: nil)
+        }
         engineController.stopAll()
     }
 
@@ -192,7 +220,6 @@ final class RA2GameViewController: UIViewController {
     }
 
     @objc private func appDidEnterBackground() {
-        // iPadOS kills apps that commit Metal command buffers in the background.
         stopPerfTimer()
         metalView.isPaused = true
         touchView.releaseAllInputs()
@@ -203,71 +230,142 @@ final class RA2GameViewController: UIViewController {
     @objc private func recheckAssets() {
         guard !checkingAssets else { return }
         checkingAssets = true
-        assetRetryButton.isEnabled = false
-        if !assetPanel.isHidden {
-            assetTextView.text = "Checking game assets..."
-        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let problems = RA2Assets.validate()
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.checkingAssets = false
-                self.assetRetryButton.isEnabled = true
                 self.engineController.setAssetProblems(problems)
-                self.showAssetProblems(problems)
+                self.lobbyHallVC?.notifyAssetsUpdated()
             }
         }
     }
 
-    private func setupAssetPanel() {
-        assetPanel.translatesAutoresizingMaskIntoConstraints = false
-        assetPanel.backgroundColor = UIColor.black.withAlphaComponent(0.92)
-        assetPanel.layer.cornerRadius = 12
-        assetPanel.isHidden = true
-        view.addSubview(assetPanel)
+    // MARK: - Unified Native Lobby Overlay & Match Transitions
 
-        assetTextView.translatesAutoresizingMaskIntoConstraints = false
-        assetTextView.backgroundColor = .clear
-        assetTextView.textColor = .white
-        assetTextView.font = .systemFont(ofSize: 17)
-        assetTextView.isEditable = false
-        assetPanel.addSubview(assetTextView)
-
-        assetRetryButton.translatesAutoresizingMaskIntoConstraints = false
-        assetRetryButton.setTitle("Check Again", for: .normal)
-        assetRetryButton.titleLabel?.font = .boldSystemFont(ofSize: 17)
-        assetRetryButton.addTarget(self, action: #selector(recheckAssets), for: .touchUpInside)
-        assetPanel.addSubview(assetRetryButton)
+    private func setupNativeLobbyOverlay() {
+        lobbyContainerView.translatesAutoresizingMaskIntoConstraints = false
+        lobbyContainerView.overrideUserInterfaceStyle = .light
+        lobbyContainerView.backgroundColor = .systemGroupedBackground
+        view.addSubview(lobbyContainerView)
 
         NSLayoutConstraint.activate([
-            assetPanel.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
-            assetPanel.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
-            assetPanel.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.72),
-            assetPanel.heightAnchor.constraint(equalTo: view.safeAreaLayoutGuide.heightAnchor, multiplier: 0.78),
-
-            assetTextView.topAnchor.constraint(equalTo: assetPanel.topAnchor, constant: 16),
-            assetTextView.leadingAnchor.constraint(equalTo: assetPanel.leadingAnchor, constant: 16),
-            assetTextView.trailingAnchor.constraint(equalTo: assetPanel.trailingAnchor, constant: -16),
-            assetTextView.bottomAnchor.constraint(equalTo: assetRetryButton.topAnchor, constant: -8),
-
-            assetRetryButton.centerXAnchor.constraint(equalTo: assetPanel.centerXAnchor),
-            assetRetryButton.bottomAnchor.constraint(equalTo: assetPanel.bottomAnchor, constant: -12),
-            assetRetryButton.heightAnchor.constraint(equalToConstant: 44)
+            lobbyContainerView.topAnchor.constraint(equalTo: view.topAnchor),
+            lobbyContainerView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            lobbyContainerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            lobbyContainerView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
+
+        let hallVC = RA2LANHallViewController(registry: lobbyRegistry)
+        hallVC.assetProblemsProvider = { [weak self] in
+            self?.engineController.latestAssetProblems ?? []
+        }
+        hallVC.onRequestAssetCheck = { [weak self] completion in
+            guard let self = self else {
+                completion?([])
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let problems = RA2Assets.validate()
+                DispatchQueue.main.async {
+                    self.engineController.setAssetProblems(problems)
+                    self.lobbyHallVC?.notifyAssetsUpdated()
+                    completion?(problems)
+                }
+            }
+        }
+
+        let nav = UINavigationController(rootViewController: hallVC)
+        nav.overrideUserInterfaceStyle = .light
+        nav.setNavigationBarHidden(false, animated: false)
+        addChild(nav)
+        nav.view.translatesAutoresizingMaskIntoConstraints = false
+        lobbyContainerView.addSubview(nav.view)
+        NSLayoutConstraint.activate([
+            nav.view.topAnchor.constraint(equalTo: lobbyContainerView.topAnchor),
+            nav.view.bottomAnchor.constraint(equalTo: lobbyContainerView.bottomAnchor),
+            nav.view.leadingAnchor.constraint(equalTo: lobbyContainerView.leadingAnchor),
+            nav.view.trailingAnchor.constraint(equalTo: lobbyContainerView.trailingAnchor)
+        ])
+        nav.didMove(toParent: self)
+
+        self.lobbyHallVC = hallVC
+        self.lobbyNavController = nav
+        setLobbyVisible(true)
     }
 
-    private func showAssetProblems(_ problems: [String]) {
-        if problems.isEmpty {
-            assetPanel.isHidden = true
-            restoreGameKeyFocus()
-            return
+    private func bindLobbyMatchCallbacks() {
+        for adapter in lobbyRegistry.adapters {
+            adapter.onMatchLaunch = { [weak self, weak adapter] launchCtx in
+                guard let self = self else { return }
+                self.startMatchFromNativeLobby(context: launchCtx, adapter: adapter)
+            }
         }
-        let nl = "\n"
-        let lines = problems.map { "• " + $0 }.joined(separator: nl)
-        assetTextView.text = "Unable to start the game" + nl + nl + RA2Assets.importInstructions + nl + nl + lines
-        assetPanel.isHidden = false
-        view.bringSubviewToFront(assetPanel)
-        keepCursorOverlayOnTop()
+    }
+
+    private func setLobbyVisible(_ visible: Bool) {
+        isLobbyVisible = visible
+        lobbyContainerView.isHidden = !visible
+        hudStack.isHidden = visible
+        statusLabel.isHidden = visible
+        perfLabel.isHidden = visible
+        touchView.isUserInteractionEnabled = !visible
+        if visible {
+            touchView.releaseAllInputs()
+            ra2_input_set_mode(RA2_INPUT_MODE_NORMAL, false)
+            updateModeButtonStyles()
+        }
+        keepTopLayersOrdered()
+        publishHUDRects()
+        setNeedsUpdateOfPrefersPointerLocked()
+        setNeedsFocusUpdate()
+        if !visible {
+            restoreGameKeyFocus()
+        }
+    }
+
+    private func startMatchFromNativeLobby(
+        context: RA2LobbyLaunchContext,
+        adapter: RA2LobbyProtocolAdapter?
+    ) {
+        engineController.launchPreparedMatch(
+            job: context.job,
+            onMatchStarted: { [weak self] in
+                // Hide the Lobby overlay while keeping RA2RoomViewController + embedded
+                // HTTP server & UDP tunnel relay alive in the background during gameplay.
+                self?.setLobbyVisible(false)
+            },
+            reportCompletion: { jobId, exitCode, done in
+                guard let adapter = adapter else {
+                    done(false)
+                    return
+                }
+                adapter.reportMatchDone(jobId: jobId, exitCode: exitCode, completion: done)
+            },
+            onMatchFinished: { [weak self] exitCode in
+                guard let self = self else { return }
+                self.setLobbyVisible(true)
+                self.lobbyHallVC?.notifyAssetsUpdated()
+                if exitCode != 0 && !self.engineController.assetsBlocked {
+                    self.presentTopLobbyAlert(
+                        title: "Match Exited",
+                        message: "The game engine exited with code \(exitCode) (\(RA2HostLog.aotResultName(exitCode))). Check Documents/ra2_host.log for details."
+                    )
+                }
+            }
+        )
+    }
+
+    private func presentTopLobbyAlert(title: String, message: String) {
+        guard isLobbyVisible, let nav = lobbyNavController else { return }
+        var top: UIViewController = nav
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        if top is UIAlertController { return }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        top.present(alert, animated: true)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -288,7 +386,9 @@ final class RA2GameViewController: UIViewController {
         let locked = view.window?.windowScene?.pointerLockState?.isLocked ?? false
         RA2HostLog.log("[ptr] viewDidAppear pointer locked=\(locked)")
         touchView.pointerLockChanged(locked: locked)
-        touchView.becomeFirstResponder()
+        if !isLobbyVisible {
+            touchView.becomeFirstResponder()
+        }
         ra2_input_set_app_active(true)
     }
 
@@ -304,7 +404,6 @@ final class RA2GameViewController: UIViewController {
         touchView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(metalView)
         view.addSubview(touchView)
-        // Above the game and the (transparent) input view; never hit-tested.
         cursorOverlay.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(cursorOverlay)
         touchView.onHUDButtonActivated = { [weak self] index in
@@ -356,10 +455,9 @@ final class RA2GameViewController: UIViewController {
         view.addSubview(hudStack)
 
         let buttons: [(String, Selector, ra2_input_mode_t?)] = [
-            ("F-Atk",  #selector(tapForceAttack),    RA2_INPUT_MODE_FORCE_ATTACK),
-            ("F-Move", #selector(tapForceMove),      RA2_INPUT_MODE_FORCE_MOVE),
-            ("Home",   #selector(tapHome),           nil),
-            ("Bridge", #selector(tapBridgeSettings), nil)
+            ("F-Atk",  #selector(tapForceAttack), RA2_INPUT_MODE_FORCE_ATTACK),
+            ("F-Move", #selector(tapForceMove),   RA2_INPUT_MODE_FORCE_MOVE),
+            ("Home",   #selector(tapHome),        nil)
         ]
         for (title, action, mode) in buttons {
             let btn = RA2HUDButton(type: .system)
@@ -445,7 +543,7 @@ final class RA2GameViewController: UIViewController {
 
     private var isGameKeyInputActive: Bool {
         let modalActive = (presentedViewController != nil && presentedViewController?.isBeingDismissed != true)
-        return !modalActive && assetPanel.isHidden
+        return !isLobbyVisible && !modalActive
     }
 
     private func restoreGameKeyFocus() {
@@ -498,26 +596,8 @@ final class RA2GameViewController: UIViewController {
         }
     }
 
-    @objc private func tapForceAttack()    { toggleInputMode(RA2_INPUT_MODE_FORCE_ATTACK) }
-    @objc private func tapForceMove()      { toggleInputMode(RA2_INPUT_MODE_FORCE_MOVE) }
-
-    @objc private func tapBridgeSettings() {
-        let settings = RA2BridgeSettingsViewController()
-        settings.onSave = { [weak self] values in
-            self?.engineController.updateBridgeConfig(
-                host: values.host,
-                port: values.port,
-                token: values.token,
-                useHTTPS: values.useHTTPS
-            )
-        }
-        settings.onDismiss = { [weak self] in
-            self?.restoreGameKeyFocus()
-        }
-        let nav = UINavigationController(rootViewController: settings)
-        nav.modalPresentationStyle = .formSheet
-        present(nav, animated: true)
-    }
+    @objc private func tapForceAttack() { toggleInputMode(RA2_INPUT_MODE_FORCE_ATTACK) }
+    @objc private func tapForceMove()   { toggleInputMode(RA2_INPUT_MODE_FORCE_MOVE) }
 
     @objc private func tapHome() {
         ra2_input_tap_command_key(UInt8(ascii: "H"), UInt32(UnicodeScalar("h").value))
@@ -525,3 +605,33 @@ final class RA2GameViewController: UIViewController {
         restoreGameKeyFocus()
     }
 }
+
+#if targetEnvironment(simulator)
+extension RA2GameViewController {
+    var e2eLobbyNavigationController: UINavigationController? { lobbyNavController }
+    var e2eIsLobbyVisible: Bool { isLobbyVisible }
+    var e2eIsMatchRunning: Bool { engineController.isMatchRunning }
+    var e2eAssetProblems: [String] { engineController.latestAssetProblems }
+    var e2eStatusText: String { statusLabel.text ?? "" }
+    var e2ePerfText: String { perfLabel.text ?? "" }
+    var e2eHUDButtonTitles: [String] { hudActionButtons.compactMap { $0.title(for: .normal) } }
+    var e2eBridgeAdapter: RA2BridgeLobbyAdapter { lobbyBridgeAdapter }
+
+    func e2eRecheckAssetsSync() -> [String] {
+        let problems = RA2Assets.validate()
+        engineController.setAssetProblems(problems)
+        lobbyHallVC?.notifyAssetsUpdated()
+        return problems
+    }
+
+    func e2eRefreshPerfHUDNow() {
+        refreshPerfHUD()
+    }
+
+    func e2eRequestStopMatch() -> Bool {
+        guard engineController.isMatchRunning else { return false }
+        ra2_shell_aot_request_stop(0)
+        return true
+    }
+}
+#endif
