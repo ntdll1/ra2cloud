@@ -1716,6 +1716,149 @@ class BridgeRoomAndDiscoveryProtocolTest(unittest.TestCase):
         _, _, res3_raw = http_req(f"{base2}/api/results")
         self.assertTrue(json.loads(res3_raw)["results"][job3_id]["ok"])
 
+    def test_room_map_preview_active_query_auth_and_unavailable(self):
+        """GET /api/room/map-preview returns lightweight preview INI sections, 404 when absent, and enforces auth."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mlh_preview", HARNESS)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Direct unit checks on extract_map_preview_ini (CRLF/LF, BOM, Latin-1, section filtering, rejections).
+        self.assertIsNone(mod.extract_map_preview_ini(b""))
+        self.assertIsNone(mod.extract_map_preview_ini(b"ROOM-PROTO-MAP" * 8))
+        self.assertIsNone(mod.extract_map_preview_ini(
+            b"[Header]\nWidth=60\n[Preview]\nSize=0,0,0,0\n[PreviewPack]\n1=AAAA\n"
+        ))
+        self.assertIsNone(mod.extract_map_preview_ini(
+            b"[Preview]\nSize=0,0,116,59\n[PreviewPack]\n1= ; empty\n"
+        ))
+
+        lf_bom_sample = (
+            b"\xef\xbb\xbf; map banner\n"
+            b"[preview]\nSize=0,0,116,59\n\n"
+            b"[IsoMapPack5]\n1=" + (b"Z" * 2048) + b"\n"
+            b"[basic]\nName=Caf\xe9 Ridge\nMaxPlayer=4\n"
+            b"[waypoints]\n0=85025\n1=76136\n;************ Other Settings ***********\n"
+            b"[header]\nWidth=73\nHeight=69\nWaypoint1=226,55\nWaypoint2=286,106\n"
+            b"[OverlayPack]\n1=BBBB\n"
+            b"[PREVIEWPACK]\n1=xxIAIAaiqFCjp1Cjp1BAAUo=\n2=ABSABAAUgAQAFIAEABSABAA=\n"
+        )
+        extracted = mod.extract_map_preview_ini(lf_bom_sample)
+        self.assertIsNotNone(extracted)
+        self.assertNotIn("\n", extracted.replace("\r\n", ""))
+        self.assertTrue(extracted.endswith("\r\n"))
+        for wanted in (
+            "[Header]\r\nWidth=73\r\nHeight=69\r\nWaypoint1=226,55\r\nWaypoint2=286,106\r\n",
+            "[Basic]\r\nName=Caf\xe9 Ridge\r\nMaxPlayer=4\r\n",
+            "[Waypoints]\r\n0=85025\r\n1=76136\r\n",
+            "[Preview]\r\nSize=0,0,116,59\r\n",
+            "[PreviewPack]\r\n1=xxIAIAaiqFCjp1Cjp1BAAUo=\r\n2=ABSABAAUgAQAFIAEABSABAA=\r\n",
+        ):
+            self.assertIn(wanted, extracted)
+        for excluded in ("IsoMapPack5", "OverlayPack", "Other Settings", "map banner"):
+            self.assertNotIn(excluded, extracted)
+
+        official_sample = "/workspace/ra2-dl/ht/x_all/RA2/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        if os.path.isfile(official_sample):
+            with open(official_sample, "rb") as f:
+                real_raw = f.read()
+            real_prev = mod.extract_map_preview_ini(real_raw)
+            self.assertIsNotNone(real_prev)
+            self.assertLess(len(real_prev), len(real_raw))
+            self.assertIn("[Preview]\r\nSize=0,0,160,80\r\n", real_prev)
+            self.assertIn("[PreviewPack]\r\n1=", real_prev)
+            self.assertNotIn("[IsoMapPack5]", real_prev)
+
+        # 2. HTTP endpoint checks: default previewless mp.dat -> 404 preview_unavailable.
+        _, base, _, _, _ = self._spawn_lobby()
+        c0, _, r0 = http_req(f"{base}/api/room/map-preview")
+        self.assertEqual(c0, 404, r0)
+        self.assertEqual(json.loads(r0), {"ok": False, "error": "preview_unavailable"})
+
+        # Write custom_2p.yrm (with preview), bare.map (no preview), and Maps/sub_2p.map (with preview).
+        custom_path = os.path.join(self.game_dir, "custom_2p.yrm")
+        with open(custom_path, "wb") as f:
+            f.write(
+                b"[Header]\r\nWidth=80\r\nHeight=80\r\nWaypoint1=120,40\r\nWaypoint2=220,90\r\n"
+                b"[Basic]\r\nName=Custom Arena\r\nMinPlayer=2\r\nMaxPlayer=2\r\nGameMode=standard\r\n"
+                b"[Map]\r\nSize=0,0,80,80\r\nLocalSize=2,4,76,72\r\n"
+                b"[Waypoints]\r\n0=40030\r\n1=60070\r\n"
+                b"[IsoMapPack5]\r\n1=" + (b"Q" * 4096) + b"\r\n"
+                b"[Preview]\r\nSize=0,0,116,59\r\n"
+                b"[PreviewPack]\r\n1=xxIAIAaiqFCjp1Cjp1BAAUoAo6d4AUABSAA=\r\n2=ABSABAAUgAQAFIAEABSABAA=\r\n"
+            )
+        bare_path = os.path.join(self.game_dir, "bare.map")
+        with open(bare_path, "wb") as f:
+            f.write(b"[Header]\r\nWidth=50\r\nHeight=50\r\n[Basic]\r\nName=NoPreview\r\n")
+        sub_dir = os.path.join(self.game_dir, "Maps")
+        os.makedirs(sub_dir, exist_ok=True)
+        with open(os.path.join(sub_dir, "sub_2p.map"), "wb") as f:
+            f.write(
+                b"[Preview]\r\nSize=0,0,64,32\r\n"
+                b"[PreviewPack]\r\n1=SUBMAP_PACK_DATA=\r\n"
+            )
+
+        # Host switches active room map to custom_2p.yrm -> GET /api/room/map-preview returns 200.
+        cu, _, ru = http_req(f"{base}/api/room/update", "POST", {
+            "settings": {"map_name": "custom_2p.yrm"},
+        })
+        self.assertEqual(cu, 200, ru)
+
+        c1, _, r1 = http_req(f"{base}/api/room/map-preview")
+        self.assertEqual(c1, 200, r1)
+        p1 = json.loads(r1)
+        self.assertTrue(p1["ok"])
+        self.assertEqual(p1["map_name"], "custom_2p.yrm")
+        self.assertIn("[Header]\r\n", p1["preview_ini"])
+        self.assertIn("[Basic]\r\n", p1["preview_ini"])
+        self.assertIn("[Waypoints]\r\n0=40030\r\n1=60070\r\n", p1["preview_ini"])
+        self.assertIn("[Preview]\r\nSize=0,0,116,59\r\n", p1["preview_ini"])
+        self.assertIn("[PreviewPack]\r\n1=xxIAIAaiqFCjp1Cjp1BAAUoAo6d4AUABSAA=\r\n", p1["preview_ini"])
+        self.assertNotIn("[IsoMapPack5]", p1["preview_ini"])
+        self.assertNotIn("[Map]", p1["preview_ini"])
+
+        # Host switches active map to bare.map -> active preview returns 404, while ?map= queries still resolve.
+        http_req(f"{base}/api/room/update", "POST", {"settings": {"map_name": "bare.map"}})
+        cb, _, rb = http_req(f"{base}/api/room/map-preview")
+        self.assertEqual(cb, 404, rb)
+        self.assertEqual(json.loads(rb)["error"], "preview_unavailable")
+
+        for q, expected_name, expected_size in (
+            ("CUSTOM_2P.YRM", "custom_2p.yrm", "Size=0,0,116,59"),
+            (custom_path, "custom_2p.yrm", "Size=0,0,116,59"),
+            ("sub_2p.map", "sub_2p.map", "Size=0,0,64,32"),
+            ("Maps/sub_2p.map", "sub_2p.map", "Size=0,0,64,32"),
+        ):
+            cq, _, rq = http_req(f"{base}/api/room/map-preview?map=" + urllib.parse.quote(q))
+            self.assertEqual(cq, 200, (q, rq))
+            pq = json.loads(rq)
+            self.assertTrue(pq["ok"])
+            self.assertEqual(pq["map_name"], expected_name)
+            self.assertIn(expected_size, pq["preview_ini"])
+
+        # Non-existent and path-traversal ?map= probes must return 404 preview_unavailable.
+        for bad_q in ("missing_map.yrm", "../../etc/passwd", "/etc/passwd"):
+            cbad, _, rbad = http_req(f"{base}/api/room/map-preview?map=" + urllib.parse.quote(bad_q))
+            self.assertEqual(cbad, 404, (bad_q, rbad))
+            self.assertEqual(json.loads(rbad), {"ok": False, "error": "preview_unavailable"})
+
+        # 3. Bearer / X-Token auth enforcement when a server token is configured.
+        ctok, _, _ = http_req(f"{base}/api/ui/config", "POST", {"token": "preview-tok-1"})
+        self.assertEqual(ctok, 200)
+        cunauth, _, _ = http_req(f"{base}/api/room/map-preview?map=custom_2p.yrm")
+        self.assertEqual(cunauth, 401)
+        cbearer, _, rbearer = http_req(
+            f"{base}/api/room/map-preview?map=custom_2p.yrm",
+            headers={"Authorization": "Bearer preview-tok-1"},
+        )
+        self.assertEqual(cbearer, 200, rbearer)
+        self.assertEqual(json.loads(rbearer)["map_name"], "custom_2p.yrm")
+        cx, _, rx = http_req(
+            f"{base}/api/room/map-preview?map=custom_2p.yrm",
+            headers={"X-Token": "preview-tok-1"},
+        )
+        self.assertEqual(cx, 200, rx)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

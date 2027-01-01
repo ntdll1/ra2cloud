@@ -25,6 +25,7 @@ Implements the exact ra2cloud single-port HTTP bridge contract:
   - POST /api/room/ready                  -> guest ready toggle
   - POST /api/room/leave                  -> guest leave room and clear slot
   - GET  /api/room/state                  -> long-poll room state snapshot (since_rev & heartbeat)
+  - GET  /api/room/map-preview            -> lightweight map preview INI sections for non-local maps
   - POST /api/room/update                 -> host mutation of room settings and 8 slots
   - POST /api/room/start                  -> start match from current authoritative room state
 
@@ -1845,6 +1846,82 @@ def _discover_maps(fixture_dir: str, game_dir: str):
     return out[:200]
 
 
+PREVIEW_INI_SECTION_ORDER = ("Header", "Basic", "Waypoints", "Preview", "PreviewPack")
+PREVIEW_INI_SECTIONS = {name.lower(): name for name in PREVIEW_INI_SECTION_ORDER}
+
+
+def _decode_ini_line(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin1")
+
+
+def extract_map_preview_ini(raw_bytes: bytes):
+    """Extract lightweight INI sections ([Header], [Basic], [Waypoints], [Preview], [PreviewPack])
+    needed to decode a Westwood RA2/YR map preview. Returns CRLF string or None if unavailable."""
+    if not raw_bytes:
+        return None
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raw_bytes = raw_bytes[3:]
+    collected = {name: [] for name in PREVIEW_INI_SECTION_ORDER}
+    current_section = None
+    for raw_line in raw_bytes.splitlines():
+        trimmed = raw_line.strip()
+        if not trimmed or trimmed.startswith((b";", b"#")):
+            continue
+        if trimmed.startswith(b"["):
+            header_line = _decode_ini_line(trimmed)
+            m = re.match(r"^\[([^\[\]]+)\]\s*(?:[;#].*)?$", header_line)
+            if m:
+                current_section = PREVIEW_INI_SECTIONS.get(m.group(1).strip().lower())
+                continue
+        if current_section is None:
+            continue
+        line_text = _decode_ini_line(trimmed)
+        if "=" in line_text:
+            collected[current_section].append(line_text)
+
+    preview_lines = collected["Preview"]
+    pack_lines = collected["PreviewPack"]
+    if not preview_lines or not pack_lines:
+        return None
+
+    has_valid_size = False
+    for pline in preview_lines:
+        k, v = pline.split("=", 1)
+        if k.strip().lower() == "size":
+            parts = [p.strip() for p in v.split(";", 1)[0].split(",")]
+            if len(parts) >= 4:
+                try:
+                    w = int(parts[2])
+                    h = int(parts[3])
+                    if w > 0 and h > 0:
+                        has_valid_size = True
+                        break
+                except ValueError:
+                    pass
+    if not has_valid_size:
+        return None
+
+    has_pack_data = any(
+        pline.split("=", 1)[1].split(";", 1)[0].strip() != ""
+        for pline in pack_lines
+        if "=" in pline
+    )
+    if not has_pack_data:
+        return None
+
+    out_lines = []
+    for sec_name in PREVIEW_INI_SECTION_ORDER:
+        sec_lines = collected[sec_name]
+        if not sec_lines:
+            continue
+        out_lines.append(f"[{sec_name}]")
+        out_lines.extend(sec_lines)
+    return "\r\n".join(out_lines) + "\r\n"
+
+
 
 ALLY_KEYS = (
     "HouseAllyOne",
@@ -2535,6 +2612,110 @@ class LobbyState:
                 "pending_launch_for_client": bool(pending),
             }
 
+    def _resolve_room_map_path(self, map_query: str = ""):
+        with self.lock:
+            fixture_dir = self.fixture_dir
+            game_dir = self.game_dir
+            room_map = (self.room_settings.get("map_name") or "").strip()
+            cli_map = (self.map_name or "").strip()
+        active_configured = room_map or cli_map
+
+        search_dirs = [
+            d for d in (
+                game_dir,
+                os.path.join(game_dir, "Maps") if game_dir else "",
+                fixture_dir,
+                *OFFICIAL_MAP_DIRS,
+            )
+            if d and os.path.isdir(d)
+        ]
+        allowed_dirs = []
+        for d in search_dirs:
+            real_d = os.path.realpath(d)
+            if real_d not in allowed_dirs:
+                allowed_dirs.append(real_d)
+
+        allowed_files = set()
+        for cfg_path in (room_map, cli_map):
+            if cfg_path and os.path.isfile(cfg_path):
+                allowed_files.add(os.path.realpath(cfg_path))
+
+        def _is_allowed_file(candidate_path: str) -> bool:
+            if not candidate_path or not os.path.isfile(candidate_path):
+                return False
+            real_p = os.path.realpath(candidate_path)
+            if real_p in allowed_files:
+                return True
+            for real_d in allowed_dirs:
+                try:
+                    if os.path.commonpath([real_d, real_p]) == real_d:
+                        return True
+                except ValueError:
+                    continue
+            return False
+
+        query = (map_query or "").strip()
+        if query:
+            target = query
+        elif active_configured:
+            target = active_configured
+        else:
+            discovered = _discover_maps(fixture_dir, game_dir)
+            target = discovered[0]["path"] if discovered else "mp.dat"
+
+        if _is_allowed_file(target):
+            short_name = os.path.basename(target.replace("\\", "/")) or "mp.dat"
+            return target, short_name
+
+        norm_target = target.replace("\\", "/")
+        if ".." in norm_target.split("/"):
+            return None, ""
+        base_name = os.path.basename(norm_target)
+        if not base_name:
+            return None, ""
+
+        for cfg_path in (room_map, cli_map):
+            if cfg_path and os.path.isfile(cfg_path):
+                cfg_base = os.path.basename(cfg_path.replace("\\", "/"))
+                if cfg_base.lower() == base_name.lower():
+                    return cfg_path, cfg_base
+
+        if not os.path.isabs(target) and "/" in norm_target:
+            for d in search_dirs:
+                rel_cand = os.path.join(d, norm_target)
+                if _is_allowed_file(rel_cand):
+                    return rel_cand, os.path.basename(rel_cand)
+            return None, ""
+
+        if "/" in norm_target:
+            return None, ""
+
+        for d in search_dirs:
+            found = _find_ci(d, [base_name])
+            if found and _is_allowed_file(found):
+                return found, os.path.basename(found)
+        return None, ""
+
+    def room_map_preview(self, map_query: str = ""):
+        map_path, short_name = self._resolve_room_map_path(map_query=map_query)
+        if not map_path:
+            return None
+        try:
+            if os.path.getsize(map_path) > 16 * 1024 * 1024:
+                return None
+            with open(map_path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            return None
+        preview_ini = extract_map_preview_ini(raw)
+        if not preview_ini:
+            return None
+        return {
+            "ok": True,
+            "map_name": short_name,
+            "preview_ini": preview_ini,
+        }
+
     def room_join(self, client_id: str, name: str, raw_platform: str, client_ip: str):
         cid = (client_id or "").strip()
         if not cid or cid == "__default__":
@@ -3179,6 +3360,15 @@ def make_handler(state: LobbyState, tunnel):
                 return
             if not self._auth_ok():
                 self._send_json(401, {"error": "unauthorized"})
+                return
+            if parsed.path == "/api/room/map-preview":
+                qs = parse_qs(parsed.query)
+                req_map = (qs.get("map", [""])[0] or "").strip()
+                preview = state.room_map_preview(map_query=req_map)
+                if preview is None:
+                    self._send_json(404, {"ok": False, "error": "preview_unavailable"})
+                    return
+                self._send_json(200, preview)
                 return
             if parsed.path == "/api/room/state":
                 qs = parse_qs(parsed.query)
