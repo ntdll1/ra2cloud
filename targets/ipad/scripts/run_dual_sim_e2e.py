@@ -1214,6 +1214,7 @@ class HTWirePeerClient:
         self.host = host
         self.port = port
         self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.sock.settimeout(None)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.uid: int = 0
         self.token: str = ""
