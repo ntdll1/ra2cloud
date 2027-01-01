@@ -219,18 +219,49 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ht.HPSocketFrameStreamDecoder().feed(bad_flag_hdr)
 
-    def test_protobuf_wire_roundtrip_gb18030_and_unpacked_repeated_compat(self):
-        """Protobuf codec round-trips GB18030 text, UTF-8 DynamicData, negative int32s, and unpacked arrays."""
+    def test_protobuf_wire_roundtrip_utf8_primary_gb18030_fallback_and_unpacked_repeated_compat(self):
+        """Protobuf codec emits UTF-8 wire bytes, decodes UTF-8 first with GB18030 fallback, and handles negative/unpacked arrays."""
         cn_room = "\u9e3f\u56fe\u51b0\u5929\u5bf9\u6218 #8801"
         cn_map = "\u51b0\u5929\u96ea\u5730 [8]"
         cn_nick = "\u6307\u6325\u5b98\u4e00\u53f7"
+        cn_wrong_pw = "\u5bc6\u7801\u9519\u8bef"
 
-        # Verify wire bytes are actually GB18030/GBK (2 bytes per common CJK char), not 3-byte UTF-8
+        # 1. Authoritative wire text encoding is UTF-8 (12 bytes for 4 CJK chars, NOT 8-byte GBK)
+        utf8_wrong_pw = ht.encode_wire_text(cn_wrong_pw)
+        self.assertEqual(utf8_wrong_pw, bytes.fromhex("e5af86e7a081e99499e8afaf"))
+        self.assertEqual(len(utf8_wrong_pw), 12)
+        self.assertEqual(ht.decode_wire_text(utf8_wrong_pw), cn_wrong_pw)
+        self.assertEqual(ht.decode_gb(utf8_wrong_pw), cn_wrong_pw)
+
+        # Demonstrate why GB18030-first decoding caused real-device mojibake on 12-byte UTF-8 restext
+        mojibake_if_gb_first = utf8_wrong_pw.decode("gb18030", errors="replace")
+        self.assertNotEqual(mojibake_if_gb_first, cn_wrong_pw)
+
+        # 2. Strict UTF-8-first decoder cleanly falls back to GB18030/GBK on non-UTF-8 legacy bytes
+        gb_wrong_pw = ht.encode_gb(cn_wrong_pw)
+        self.assertEqual(len(gb_wrong_pw), 8)
+        with self.assertRaises(UnicodeDecodeError):
+            gb_wrong_pw.decode("utf-8")
+        self.assertEqual(ht.decode_wire_text(gb_wrong_pw), cn_wrong_pw)
+        self.assertEqual(ht.decode_gb(gb_wrong_pw), cn_wrong_pw)
+
         gb_raw = ht.encode_gb("\u51b0\u5929")
         self.assertEqual(len(gb_raw), 4)
-        self.assertEqual(ht.decode_gb(gb_raw), "\u51b0\u5929")
+        self.assertEqual(ht.decode_wire_text(gb_raw), "\u51b0\u5929")
 
-        # RoomInfo with negative int32 fields (location = -1, occupied = -1)
+        # Legacy GBK-encoded LoginReturn / RoomList / FriendLists frames also decode losslessly via fallback
+        legacy_gb_lr = ht.pb_field_varint(1, ht.LOGIN_RES_PASSWORD_ERROR) + ht.pb_field_bytes(2, gb_wrong_pw)
+        self.assertEqual(ht.decode_g2c_login_return(legacy_gb_lr)["restext"], cn_wrong_pw)
+        legacy_gb_room_item = (
+            ht.pb_field_varint(1, 301)
+            + ht.pb_field_bytes(2, ht.encode_gb(cn_room))
+            + ht.pb_field_bytes(3, ht.encode_gb(cn_map))
+        )
+        legacy_gb_rl = ht.decode_r2g_roomlist(ht.pb_field_bytes(1, legacy_gb_room_item))
+        self.assertEqual(legacy_gb_rl["rooms"][0]["roomname"], cn_room)
+        self.assertEqual(legacy_gb_rl["rooms"][0]["mapname"], cn_map)
+
+        # RoomInfo with UTF-8 wire bytes and negative int32 fields (location = -1, occupied = -1)
         ri_raw = ht.encode_r2g_roominfo({
             "roomid": 20055,
             "fakeroomid": 85055,
@@ -246,6 +277,8 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
                 {"uid": 0, "nick": "", "location": -1, "occupied": -1, "isready": 0},
             ],
         })
+        self.assertIn(cn_room.encode("utf-8"), ri_raw)
+        self.assertIn(cn_nick.encode("utf-8"), ri_raw)
         ri_dec = ht.decode_r2g_roominfo(ri_raw)
         self.assertEqual(ri_dec["roomname"], cn_room)
         self.assertEqual(ri_dec["mapname"], cn_map)
@@ -255,13 +288,14 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertEqual(ri_dec["players"][1]["occupied"], -1)
         self.assertEqual(ri_dec["params"], ht.DEFAULT_PARAMS_29)
 
-        # Compatibility with non-packed repeated int32 (wire_type=0 per element)
+        # Compatibility with non-packed repeated int32 (wire_type=0 per element) + GBK fallback field
         unpacked_params = b"".join(
             ht.pb_field_varint(4, v, emit_default=True) for v in [1, 0, 1, 1, -1, 10000]
         )
         cr_dec = ht.decode_c2g_create_room(
             ht.pb_field_bytes(1, ht.encode_gb(cn_room)) + unpacked_params
         )
+        self.assertEqual(cr_dec["roomname"], cn_room)
         self.assertEqual(cr_dec["params"], [1, 0, 1, 1, -1, 10000])
 
         # UTF-8 DynamicData inside LoginReturn + negative extra (-1) in NetBagReturn
@@ -283,6 +317,7 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertEqual(ret_dec["extra"], -1)
         self.assertEqual(ret_dec["any_type"], "g2c_LoginReturn")
         lr_dec = ht.decode_g2c_login_return(ret_dec["any_bytes"])
+        self.assertEqual(lr_dec["nick"], cn_nick)
         self.assertEqual(lr_dec["DynamicData"]["DownHead"], "http://127.0.0.1/avatars/")
         self.assertEqual(lr_dec["DynamicData"]["JSON"], b'{"ok":true}')
 
@@ -309,9 +344,12 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertEqual(upd["Version"], ht.DEFAULT_PROTOCOL_VERSION_INT)
         self.assertTrue(upd["MapURL"].startswith(cluster.http_base_url))
 
-        # 2. Wrong password, banned account, and verifycode challenge
-        _, bad_pw = cli.login("commander_alpha", "wrong-pass")
+        # 2. Wrong password (authentic 12-byte UTF-8 restext), banned account, and verifycode challenge
+        bad_pw_outer, bad_pw = cli.login("commander_alpha", "wrong-pass")
         self.assertEqual(bad_pw["loginres"], ht.LOGIN_RES_PASSWORD_ERROR)
+        self.assertEqual(bad_pw["restext"], "\u5bc6\u7801\u9519\u8bef")
+        raw_restext_wire = ht.pb_parse_fields(bad_pw_outer["any_bytes"])[2][-1][1]
+        self.assertEqual(raw_restext_wire, bytes.fromhex("e5af86e7a081e99499e8afaf"))
 
         _, banned = cli.login("banned_tester", "mock-banned-password")
         self.assertEqual(banned["loginres"], ht.LOGIN_RES_BANNED)
@@ -478,7 +516,45 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertEqual(mc_rej["loginres"], ht.LOGIN_RES_PASSWORD_ERROR)
         self.assertIn("machinecode", mc_rej["restext"])
 
-        # 3. Authentic c2g_Login (only fields 1, 2, 4 emitted on wire) + clientver='50' succeeds
+        # 3. Authentic c2g_Login (only fields 1, 2, 4 emitted on wire) + UTF-8 MD5 password + clientver='50' succeeds
+        non_ascii_pw = "Pass\u7ea2\u8b66123"
+        expected_utf8_md5 = hashlib.md5(non_ascii_pw.encode("utf-8")).hexdigest().lower()
+        gb_md5 = hashlib.md5(non_ascii_pw.encode("gb18030")).hexdigest().lower()
+        self.assertNotEqual(expected_utf8_md5, gb_md5)
+        self.assertEqual(ht.md5_password_hex(non_ascii_pw), expected_utf8_md5)
+
+        with cluster.lock:
+            cluster.accounts_by_username["utf8_pw_tester"] = ht.MockAccount(
+                uid=19999,
+                username="utf8_pw_tester",
+                password=non_ascii_pw,
+                nick="\u6d4b\u8bd5UTF8",
+            )
+            cluster.accounts_by_uid[19999] = cluster.accounts_by_username["utf8_pw_tester"]
+
+        cli_utf8_pw = self._connect(cluster.host, cluster.primary_tcp_port)
+        cli_utf8_pw.wait_for(ht.MTYPE_G2C_UPDATE_DATA)
+        # GBK-hashed MD5 for non-ASCII password MUST fail with authentic 12-byte UTF-8 \u5bc6\u7801\u9519\u8bef
+        cli_utf8_pw.send_bag(
+            ht.MTYPE_C2G_LOGIN,
+            "c2g_Login",
+            ht.encode_c2g_login("utf8_pw_tester", gb_md5, hash_password=False),
+        )
+        gb_pw_rej = ht.decode_g2c_login_return(cli_utf8_pw.wait_for(ht.MTYPE_G2C_LOGIN_RETURN)["any_bytes"])
+        self.assertEqual(gb_pw_rej["loginres"], ht.LOGIN_RES_PASSWORD_ERROR)
+        self.assertEqual(gb_pw_rej["restext"], "\u5bc6\u7801\u9519\u8bef")
+        # UTF-8-hashed MD5 succeeds and returns UTF-8 nick on wire
+        ok_utf8_outer, ok_utf8_lr = cli_utf8_pw.login("utf8_pw_tester", non_ascii_pw)
+        self.assertEqual(ok_utf8_lr["loginres"], ht.LOGIN_RES_SUCCESS)
+        self.assertEqual(ok_utf8_lr["nick"], "\u6d4b\u8bd5UTF8")
+        self.assertIn("\u6d4b\u8bd5UTF8".encode("utf-8"), ok_utf8_outer["any_bytes"])
+        cli_utf8_pw.close()
+
+        # Unknown account returns UTF-8 \u8d26\u53f7\u4e0d\u5b58\u5728
+        _, unknown_acc_rej = cli.login("nonexistent_commander", "some-pass")
+        self.assertEqual(unknown_acc_rej["loginres"], ht.LOGIN_RES_PASSWORD_ERROR)
+        self.assertEqual(unknown_acc_rej["restext"], "\u8d26\u53f7\u4e0d\u5b58\u5728")
+
         authentic_login_bytes = ht.encode_c2g_login("commander_alpha", "mock-alpha-password")
         parsed_login_fields = ht.pb_parse_fields(authentic_login_bytes)
         self.assertEqual(sorted(parsed_login_fields.keys()), [1, 2, 4])
@@ -678,46 +754,66 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         host.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
         guest.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
 
-        # 1. Host creates public 8-slot room on official SHA-1 map
-        official_map = next(m for m in cluster.maps_catalog.values() if m["is_official"])
+        # 1. Host creates public 8-slot room on official 8P SHA-1 map (player_open=6 -> slots 6..7 occupied=2 Closed!)
+        official_map = next(
+            m for m in cluster.maps_catalog.values() if m["is_official"] and m["max_players"] == 8
+        )
         host.send_bag(
             ht.MTYPE_C2G_CREATE_ROOM,
             "c2g_CreateRoom",
             ht.encode_c2g_create_room(
                 "\u51b0\u5929\u51a0\u519b\u623f",
                 official_map["key"],
+                gamemode=2,
                 player_open=6,
             ),
         )
         r_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
         self.assertTrue(r_init["isInit"])
+        self.assertEqual(r_init["datatype"], ht.ROOM_INFO_DATATYPE_FULL)
         self.assertEqual(len(r_init["players"]), 8)
         self.assertEqual(r_init["players"][0]["uid"], host.uid)
-        self.assertEqual(r_init["players"][5]["occupied"], 0)
-        self.assertEqual(r_init["players"][6]["occupied"], -1)
+        self.assertEqual(r_init["players"][0]["isai"], ht.SLOT_ISAI_HUMAN_OR_NONE)
+        self.assertEqual(r_init["players"][0]["side"], ht.SIDE_RANDOM_ALL)
+        self.assertEqual(r_init["players"][0]["color"], ht.COLOR_RANDOM)
+        self.assertEqual(r_init["players"][0]["location"], ht.LOCATION_RANDOM)
+        self.assertEqual(r_init["players"][5]["occupied"], ht.SLOT_OCCUPIED_OPEN)
+        self.assertEqual(r_init["players"][6]["occupied"], ht.SLOT_OCCUPIED_CLOSED)
+        self.assertEqual(r_init["players"][7]["occupied"], ht.SLOT_OCCUPIED_CLOSED)
+        host_state = ht.apply_r2g_roominfo_delta(None, r_init)
 
-        # 2. Guest joins by fakeroomid
+        # 2. Guest joins by fakeroomid -> Guest gets full datatype=20 isInit=True; Host gets single-slot datatype=1!
         guest.send_bag(
             ht.MTYPE_C2G_JOIN_ROOM,
             "c2g_JoinRoom",
             ht.encode_c2g_join_room(r_init["fakeroomid"]),
         )
         g_init = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertTrue(g_init["isInit"])
+        self.assertEqual(g_init["datatype"], ht.ROOM_INFO_DATATYPE_FULL)
         self.assertEqual(g_init["roomid"], r_init["roomid"])
-        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        guest_state = ht.apply_r2g_roominfo_delta(None, g_init)
 
-        # 3. Host tries starting before Guest is ready -> ROOM_EVENT_NOT_READY (10)
+        h_join_delta = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertFalse(h_join_delta["isInit"])
+        self.assertEqual(h_join_delta["datatype"], 1)
+        self.assertEqual(len(h_join_delta["players"]), 1)
+        host_state = ht.apply_r2g_roominfo_delta(host_state, h_join_delta)
+        self.assertEqual(host_state["players"][0]["uid"], host.uid)
+        self.assertEqual(host_state["players"][1]["uid"], guest.uid)
+
+        # 3. Host tries starting (key=43 ROOM_KEY_START_MATCH) before Guest is ready -> ROOM_EVENT_NOT_READY (10)
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
-            ht.encode_c2g_change_param(ht.ROOM_KEY_READY_START, valint1=1),
+            ht.encode_c2g_change_param(ht.ROOM_KEY_START_MATCH, valint1=0, valint2=0),
         )
         not_rdy = ht.decode_r2g_roomevent(host.wait_for(ht.MTYPE_R2G_ROOM_EVENT)["any_bytes"])
         self.assertEqual(not_rdy["eventid"], ht.ROOM_EVENT_NOT_READY)
 
-        # 4. Slot mutations: sides, colors, locations, teams, Easy AI in slot 2, Credits=15000, UnitCount=6
+        # 4. Slot mutations: 0-based sides, colors, locations, teams, Easy AI (valint2=3 -> isai=2) in slot 2, Credits=15000 (key=40), UnitCount=6 (key=40)
         for cli, slot_idx, side, color, loc, team in (
-            (host, 0, 1, 1, 0, 1),
+            (host, 0, 0, 1, 0, 1),
             (guest, 1, 6, 4, 3, 2),
         ):
             for key, val in (
@@ -732,7 +828,7 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
                     ht.encode_c2g_change_param(key, valint1=slot_idx, valint2=val),
                 )
 
-        # Host adds Easy AI in slot 2 & allies AI with Host (team=1), sets Credits=15000 & UnitCount=6
+        # Host adds Easy AI in slot 2 (key=38, valint2=3 -> isai=2), sets AI explicit location=2 & team=1, sets Credits=15000 & UnitCount=6
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
@@ -743,28 +839,37 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_LOCATION, valint1=2, valint2=2),
+        )
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
             ht.encode_c2g_change_param(ht.ROOM_KEY_TEAM, valint1=2, valint2=1),
         )
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
-            ht.encode_c2g_change_param(ht.ROOM_KEY_PARAM_RULE, valint1=27, valint2=15000),
+            ht.encode_c2g_change_param(ht.ROOM_KEY_PARAM_COMBO, valint1=27, valint2=15000),
         )
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
-            ht.encode_c2g_change_param(ht.ROOM_KEY_PARAM_RULE, valint1=26, valint2=6),
+            ht.encode_c2g_change_param(ht.ROOM_KEY_PARAM_COMBO, valint1=26, valint2=6),
         )
 
-        # Guest marks Ready, then Host switches to custom .ra2mp map -> must reset Guest ready to 0!
+        # Guest marks Ready (key=35, valint1=1, valint2=1), then Host switches to custom .ra2mp map -> must reset Guest ready to 0!
         guest.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
-            ht.encode_c2g_change_param(ht.ROOM_KEY_READY_START, valint1=1),
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1),
         )
         time.sleep(0.05)
-        host.drain_mtype(ht.MTYPE_R2G_ROOM_INFO)
-        guest.drain_mtype(ht.MTYPE_R2G_ROOM_INFO)
+        for pkt in host.drain_mtype(ht.MTYPE_R2G_ROOM_INFO):
+            host_state = ht.apply_r2g_roominfo_delta(host_state, ht.decode_r2g_roominfo(pkt["any_bytes"]))
+        for pkt in guest.drain_mtype(ht.MTYPE_R2G_ROOM_INFO):
+            guest_state = ht.apply_r2g_roominfo_delta(guest_state, ht.decode_r2g_roominfo(pkt["any_bytes"]))
+        self.assertEqual(host_state["players"][2]["isai"], ht.SLOT_ISAI_EASY)
+        self.assertEqual(host_state["params"][27], 15000)
 
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
@@ -782,6 +887,7 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         )
         after_map = ht.decode_r2g_roominfo(after_map_pkt["any_bytes"])
         self.assertEqual(after_map["players"][1]["isready"], 0)
+        self.assertEqual(after_map["players"][4]["occupied"], ht.SLOT_OCCUPIED_CLOSED)
 
         # 5. Guest downloads & unpacks custom_urban_duel.ra2mp over companion HTTP
         st_code, ra2mp_raw = http_bytes(f"{cluster.http_base_url}/maps/custom_urban_duel.ra2mp")
@@ -814,20 +920,28 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         )
         self.assertIn("Map synced, ready!", guest_chat_echo["eventtext"])
 
-        # 6. Guest marks Ready -> Host clicks Start -> both receive mtype=305 r2g_gameStart
+        # 6. Guest marks Ready (key=35) -> Host receives single-slot datatype=1 delta -> Host clicks Start (key=43)!
         guest.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
-            ht.encode_c2g_change_param(ht.ROOM_KEY_READY_START, valint1=1),
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1),
         )
-        host.wait_for(
+        rdy_delta_pkt = host.wait_for(
             ht.MTYPE_R2G_ROOM_INFO,
-            predicate=lambda p: ht.decode_r2g_roominfo(p["any_bytes"])["players"][1]["isready"] == 1,
+            predicate=lambda p: (
+                ht.decode_r2g_roominfo(p["any_bytes"])["datatype"] == 1
+                and ht.decode_r2g_roominfo(p["any_bytes"])["players"][0]["isready"] == 1
+            ),
         )
+        host_state = ht.apply_r2g_roominfo_delta(
+            host_state, ht.decode_r2g_roominfo(rdy_delta_pkt["any_bytes"])
+        )
+        self.assertEqual(host_state["players"][1]["isready"], 1)
+
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
-            ht.encode_c2g_change_param(ht.ROOM_KEY_READY_START, valint1=1),
+            ht.encode_c2g_change_param(ht.ROOM_KEY_START_MATCH, valint1=0, valint2=0),
         )
         gs_host = ht.decode_r2g_gamestart(host.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
         gs_guest = ht.decode_r2g_gamestart(guest.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
@@ -836,6 +950,8 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertEqual(gs_host["Seed"], gs_guest["Seed"])
         self.assertEqual(gs_host["PlayerCount"], 2)
         self.assertEqual(gs_host["AIPlayers"], 1)
+        self.assertEqual(gs_host["Players"][0]["isai"], ht.SLOT_ISAI_HUMAN_OR_NONE)
+        self.assertEqual(gs_host["Players"][2]["isai"], ht.SLOT_ISAI_EASY)
         self.assertEqual(gs_host["Tunnel"], "127.0.0.1")
         self.assertEqual(gs_host["TunnelPort"], cluster.udp_relay.port)
 
@@ -846,6 +962,7 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
 
         self.assertIn(f"[Tunnel]\r\nIp=127.0.0.1\r\nPort={cluster.udp_relay.port}\r\n", ini_host)
         self.assertIn(f"[Tunnel]\r\nIp=2130706433\r\nPort={cluster.udp_relay.port}\r\n", ini_win)
+        self.assertIn("Side=0\r\n", ini_host)
         self.assertIn("Port=28581\r\n", ini_host)
         self.assertIn("[Other1]\r\n", ini_host)
         self.assertIn("Port=28582\r\n", ini_host.split("[Other1]", 1)[1])
@@ -858,14 +975,14 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertIn("[HouseHandicaps]\r\nMulti3=2\r\n", ini_host)
         self.assertIn("[Multi1_Alliances]\r\nHouseAllyOne=2\r\n", ini_host)
 
-        # Reversed human Color + interleaved AI + random Location (-1) omission parity with Assign_Houses
+        # Reversed human Color + interleaved AI (isai=0 Hard, isai=2 Easy) + random Location (20 & -1) omission parity with MakeSpawn & Assign_Houses
         gs_color_order = dict(
             gs_host,
             Players=[
-                {"Nick": "HostC6", "Side": 1, "Color": 6, "Location": 4, "Team": 1, "isai": 0, "Port": 28581, "UID": host.uid},
-                {"Nick": "BotSlot2", "Side": 3, "Color": 0, "Location": -1, "Team": 2, "isai": 1, "Port": 28582, "UID": 0},
-                {"Nick": "GuestC2", "Side": 8, "Color": 2, "Location": 1, "Team": 1, "isai": 0, "Port": 28583, "UID": guest.uid},
-                {"Nick": "BotSlot4", "Side": 7, "Color": 4, "Location": 6, "Team": 2, "isai": 3, "Port": 28584, "UID": 0},
+                {"Nick": "HostC6", "Side": 0, "Color": 6, "Location": 4, "Team": 1, "isai": -1, "Port": 28581, "UID": host.uid},
+                {"Nick": "", "Side": 3, "Color": 0, "Location": 20, "Team": 2, "isai": 0, "Port": 28582, "UID": 0},
+                {"Nick": "GuestC2", "Side": 8, "Color": 2, "Location": 1, "Team": 1, "isai": -1, "Port": 28583, "UID": guest.uid},
+                {"Nick": "", "Side": 7, "Color": 4, "Location": 6, "Team": 2, "isai": 2, "Port": 28584, "UID": 0},
             ],
             PlayerCount=2,
             AIPlayers=2,
@@ -907,7 +1024,7 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             pkt_h, _ = s_host.recvfrom(1024)
             self.assertEqual(pkt_h[4:], b"FRAME_ACK_1")
 
-        # 9. Post-match return (key=45) resets room waiting state, then kick & disband
+        # 9. Post-match return (key=45) resets room waiting state, then kick guest via key=38 SLOT_ACTION_OPEN (1)
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
@@ -922,19 +1039,196 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertFalse(reset_info["isStarted"])
         self.assertEqual(reset_info["players"][1]["isready"], 0)
 
-        # Kick guest (key=38, SLOT_ACTION_KICK) -> ROOM_EVENT_KICKED (2)
+        # Kick guest via NickMenuSelect (key=38, valint1=1, valint2=SLOT_ACTION_OPEN=1) -> ROOM_EVENT_KICKED (2)
         host.send_bag(
             ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
             "c2g_ChangeParam",
             ht.encode_c2g_change_param(
-                ht.ROOM_KEY_SLOT_ADMIN, valint1=1, valint2=ht.SLOT_ACTION_KICK
+                ht.ROOM_KEY_SLOT_ADMIN, valint1=1, valint2=ht.SLOT_ACTION_OPEN
             ),
         )
         kicked_evt = ht.decode_r2g_roomevent(guest.wait_for(ht.MTYPE_R2G_ROOM_EVENT)["any_bytes"])
         self.assertEqual(kicked_evt["eventid"], ht.ROOM_EVENT_KICKED)
 
+    def test_2p_private_room_incremental_302_datatypes_and_1p_vs_1ai_start(self):
+        """Reproduces BOSS real-device 2P private room (The Alamo [2]) + datatype=0..7/21/22 deltas + 1P vs 1AI key=43 start."""
+        cluster = self._make_cluster(seed_massive_rooms=4)
+        host = self._connect(cluster.host, cluster.primary_tcp_port)
+        watcher = self._connect(cluster.host, cluster.primary_tcp_port)
+        host.login("commander_alpha", "mock-alpha-password")
+        watcher.login("commander_bravo", "mock-bravo-password")
+        host.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+        watcher.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        alamo_map = next(
+            m for m in cluster.maps_catalog.values() if m["title"] == "The Alamo [2]"
+        )
+        self.assertEqual(alamo_map["max_players"], 2)
+
+        # 1. Host creates a password-protected private room (ispublic=False, gamemode=2 YR, player_open=2)
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room(
+                "Alamo Private 1vAI",
+                alamo_map["key"],
+                password="alamo-secret",
+                gamemode=2,
+                ispublic=False,
+                player_open=2,
+            ),
+        )
+        init_info = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertTrue(init_info["isInit"])
+        self.assertFalse(init_info["isPublic"])
+        self.assertEqual(init_info["datatype"], ht.ROOM_INFO_DATATYPE_FULL)
+        self.assertEqual(init_info["mapmaxplayers"], 2)
+
+        # Private room MUST NOT appear in public hall _304RoomList pushes
+        watcher.send_bag(
+            ht.MTYPE_C2G_NOTIFY_MESSAGE,
+            "c2g_NotifyMessage",
+            ht.encode_c2g_notify_message(0),
+        )
+        hall_lists = [
+            ht.decode_r2g_roomlist(ht.extract_roomlist_payload(p))
+            for p in [watcher.wait_for(ht.MTYPE_R2G_ROOM_LIST)] + watcher.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+        ]
+        listed_fakes = {r["fakeroomid"] for rl in hall_lists for r in rl["rooms"]}
+        self.assertNotIn(init_info["fakeroomid"], listed_fakes)
+
+        # Verify initial 8-slot layout matches live server on 2P map:
+        # Slot 0 = Host (occupied=1, isai=-1, side=20, color=20, location=20, isready=1)
+        # Slot 1 = Open (occupied=0, uid=0, isai=-1)
+        # Slots 2..7 = Closed (occupied=2, uid=0, isai=-1) -- NEVER phantom human players!
+        self.assertEqual(init_info["players"][0]["occupied"], ht.SLOT_OCCUPIED_ACTIVE)
+        self.assertEqual(init_info["players"][0]["uid"], host.uid)
+        self.assertEqual(init_info["players"][0]["isai"], ht.SLOT_ISAI_HUMAN_OR_NONE)
+        self.assertEqual(init_info["players"][0]["side"], ht.SIDE_RANDOM_ALL)
+        self.assertEqual(init_info["players"][0]["color"], ht.COLOR_RANDOM)
+        self.assertEqual(init_info["players"][0]["location"], ht.LOCATION_RANDOM)
+        self.assertEqual(init_info["players"][0]["isready"], 1)
+        self.assertEqual(init_info["players"][1]["occupied"], ht.SLOT_OCCUPIED_OPEN)
+        for closed_idx in range(2, 8):
+            self.assertEqual(init_info["players"][closed_idx]["occupied"], ht.SLOT_OCCUPIED_CLOSED)
+            self.assertEqual(init_info["players"][closed_idx]["uid"], 0)
+            self.assertEqual(init_info["players"][closed_idx]["isai"], ht.SLOT_ISAI_HUMAN_OR_NONE)
+
+        room_cache = ht.apply_r2g_roominfo_delta(None, init_info)
+
+        # 2. Host sends OnMapLoaded (key=44, valint1=2) + server pushes incremental datatype=0, 21, 22 frames (isInit=False)
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_SYNC_MAP_INFO,
+                valint1=2,
+                valint2=0,
+                valint3=0,
+                valstr="The Alamo [2]",
+                is_public=False,
+            ),
+        )
+        sync_pkt = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        room_cache = ht.apply_r2g_roominfo_delta(room_cache, sync_pkt)
+
+        # Inject background single-slot ping delta (datatype=0, 1-element players), params-only delta (21), and map-only delta (22)
+        for dt_body, expected_dt, expected_plen in (
+            ({"room_id": init_info["roomid"], "datatype": 0, "delay_ms": 23}, 0, 1),
+            ({"room_id": init_info["roomid"], "datatype": 21}, 21, 0),
+            ({"room_id": init_info["roomid"], "datatype": 22}, 22, 0),
+        ):
+            st_code, delta_ack = http_json(
+                f"{cluster.http_base_url}/mock/room_delta", method="POST", body=dt_body
+            )
+            self.assertEqual(st_code, 200)
+            self.assertEqual(delta_ack["pushed"], 1)
+            delta_info = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+            self.assertFalse(delta_info["isInit"])
+            self.assertEqual(delta_info["datatype"], expected_dt)
+            self.assertEqual(len(delta_info["players"]), expected_plen)
+            room_cache = ht.apply_r2g_roominfo_delta(room_cache, delta_info)
+
+        # Incremental deltas MUST preserve all 8 slots, closed slots 2..7, host uid, map, and 29 params!
+        self.assertEqual(len(room_cache["players"]), 8)
+        self.assertEqual(room_cache["players"][0]["uid"], host.uid)
+        self.assertEqual(room_cache["players"][0]["delay"], 23)
+        self.assertEqual(room_cache["players"][1]["occupied"], ht.SLOT_OCCUPIED_OPEN)
+        for closed_idx in range(2, 8):
+            self.assertEqual(room_cache["players"][closed_idx]["occupied"], ht.SLOT_OCCUPIED_CLOSED)
+        self.assertEqual(room_cache["map"], alamo_map["key"])
+        self.assertEqual(len(room_cache["params"]), 29)
+
+        # 3. Host adds Hard AI in slot 1 (key=38, valint1=1, valint2=5 -> occupied=1, isai=0)
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_SLOT_ADMIN,
+                valint1=1,
+                valint2=ht.SLOT_ACTION_ADD_AI_HARD,
+                is_public=False,
+            ),
+        )
+        ai_delta = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertFalse(ai_delta["isInit"])
+        self.assertEqual(ai_delta["datatype"], 1)
+        self.assertEqual(len(ai_delta["players"]), 1)
+        room_cache = ht.apply_r2g_roominfo_delta(room_cache, ai_delta)
+        self.assertEqual(room_cache["players"][1]["occupied"], ht.SLOT_OCCUPIED_ACTIVE)
+        self.assertEqual(room_cache["players"][1]["uid"], 0)
+        self.assertEqual(room_cache["players"][1]["isai"], ht.SLOT_ISAI_HARD)
+
+        # 4. Sending key=40 (ROOM_KEY_PARAM_COMBO) mutates params (datatype=21) and MUST NOT start match;
+        #    sending key=43 (ROOM_KEY_START_MATCH) triggers mtype=305 r2g_gameStart for 1P vs 1AI!
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_PARAM_COMBO, valint1=27, valint2=12500, is_public=False
+            ),
+        )
+        param_delta = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertEqual(param_delta["datatype"], ht.ROOM_INFO_DATATYPE_PARAMS_ONLY)
+        self.assertEqual(param_delta["players"], [])
+        room_cache = ht.apply_r2g_roominfo_delta(room_cache, param_delta)
+        self.assertEqual(room_cache["params"][27], 12500)
+        self.assertEqual(host.drain_mtype(ht.MTYPE_R2G_GAME_START, quiet_sec=0.05), [])
+
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_START_MATCH, valint1=0, valint2=0, is_public=False
+            ),
+        )
+        gs_1p_ai = ht.decode_r2g_gamestart(host.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
+        self.assertTrue(gs_1p_ai["isSinglePlayer"])
+        self.assertEqual(gs_1p_ai["PlayerCount"], 1)
+        self.assertEqual(gs_1p_ai["AIPlayers"], 1)
+        self.assertEqual(len(gs_1p_ai["Players"]), 2)
+        # Random Side=20 & Color=20 resolved to concrete 0..9 and unique 0..7; Random Location=20 kept as 20 on wire!
+        self.assertTrue(0 <= gs_1p_ai["Players"][0]["Side"] <= 9)
+        self.assertTrue(0 <= gs_1p_ai["Players"][1]["Side"] <= 9)
+        self.assertTrue(0 <= gs_1p_ai["Players"][0]["Color"] <= 7)
+        self.assertTrue(0 <= gs_1p_ai["Players"][1]["Color"] <= 7)
+        self.assertNotEqual(gs_1p_ai["Players"][0]["Color"], gs_1p_ai["Players"][1]["Color"])
+        self.assertEqual(gs_1p_ai["Players"][0]["Location"], ht.LOCATION_RANDOM)
+        self.assertEqual(gs_1p_ai["Players"][1]["Location"], ht.LOCATION_RANDOM)
+        self.assertEqual(gs_1p_ai["Players"][0]["isai"], ht.SLOT_ISAI_HUMAN_OR_NONE)
+        self.assertEqual(gs_1p_ai["Players"][1]["isai"], ht.SLOT_ISAI_HARD)
+
+        # Synthesize 1P vs 1AI spawn.ini: no [Tunnel], no [SpawnLocations] for Location=20, [HouseHandicaps] Multi2=0
+        ini_1p_ai = ht.synthesize_ht_spawn_ini(gs_1p_ai, host.uid, platform="ipad")
+        self.assertIn("PlayerCount=1\r\n", ini_1p_ai)
+        self.assertIn("AIPlayers=1\r\n", ini_1p_ai)
+        self.assertIn("Credits=12500\r\n", ini_1p_ai)
+        self.assertNotIn("[Tunnel]", ini_1p_ai)
+        self.assertNotIn("[SpawnLocations]", ini_1p_ai)
+        self.assertIn("[HouseHandicaps]\r\nMulti2=0\r\n", ini_1p_ai)
+
     def test_friends_presence_private_chat_offline_queue_blacklist_and_room_invites(self):
-        """Covers _308FriendInfo MSGType 1..7, 1v1 GB18030 chat, offline queue, blacklist, and room invites."""
+        """Covers _308FriendInfo MSGType 1..7, 1v1 UTF-8 chat, offline queue, blacklist, and room invites."""
         cluster = self._make_cluster(seed_massive_rooms=2)
         alpha = self._connect(cluster.host, cluster.primary_tcp_port)
         bravo = self._connect(cluster.host, cluster.primary_tcp_port)
