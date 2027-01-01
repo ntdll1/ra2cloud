@@ -70,11 +70,15 @@ final class RA2GameViewController: UIViewController {
             userDirectoryProvider: { RA2Assets.userURL },
             logger: { RA2HostLog.log($0) }
         ))
-        let htAdapter = RA2HTPlatformLobbyAdapter(configuration: .init(
+        var htConfig = RA2HTPlatformLobbyAdapter.Configuration(
             clientId: RA2LobbyPreferences.clientId,
             assetDirectoriesProvider: { [RA2Assets.assetsURL] },
             userDirectoryProvider: { RA2Assets.userURL }
-        ))
+        )
+        #if targetEnvironment(simulator)
+        Self.applySimulatorE2EHTConfiguration(&htConfig)
+        #endif
+        let htAdapter = RA2HTPlatformLobbyAdapter(configuration: htConfig)
         self.lobbyBridgeAdapter = bridgeAdapter
         self.lobbyRegistry = RA2LobbyAdapterRegistry(
             primaryBridgeAdapter: bridgeAdapter,
@@ -616,7 +620,69 @@ final class RA2GameViewController: UIViewController {
 
 #if targetEnvironment(simulator)
 extension RA2GameViewController {
+    static func applySimulatorE2EHTConfiguration(_ config: inout RA2HTPlatformLobbyAdapter.Configuration) {
+        guard let rawJSON = ProcessInfo.processInfo.environment["RA2_SIM_HT_CONFIG_JSON"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawJSON.isEmpty,
+              let data = rawJSON.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            return
+        }
+
+        let initialProtocol = (dict["initial_protocol"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "bridge"
+        if !initialProtocol.isEmpty {
+            RA2LobbyPreferences.selectedAdapterId = initialProtocol
+        }
+
+        if let gwArray = dict["gateways"] as? [[String: Any]] {
+            var parsedNodes: [RA2HTServerNode] = []
+            for item in gwArray {
+                guard let id = item["id"] as? String,
+                      let name = item["displayName"] as? String,
+                      let host = item["host"] as? String,
+                      let portNum = (item["port"] as? NSNumber)?.intValue,
+                      portNum >= 1 && portNum <= 65535
+                else {
+                    continue
+                }
+                parsedNodes.append(RA2HTServerNode(
+                    id: id,
+                    displayName: name,
+                    host: host,
+                    port: UInt16(portNum),
+                    latencyMs: nil,
+                    isCustom: (item["isCustom"] as? Bool) ?? false
+                ))
+            }
+            if !parsedNodes.isEmpty {
+                config.initialServerNodes = parsedNodes
+                if let wantedActive = dict["active_server_id"] as? String,
+                   parsedNodes.contains(where: { $0.id == wantedActive })
+                {
+                    config.initialActiveServerId = wantedActive
+                } else {
+                    config.initialActiveServerId = parsedNodes[0].id
+                }
+            }
+        }
+
+        if let mirrorList = dict["map_mirror_urls"] as? [String], !mirrorList.isEmpty {
+            config.mapMirrorBaseURLs = mirrorList
+        } else if let singleMirror = dict["map_mirror_url"] as? String, !singleMirror.isEmpty {
+            config.mapMirrorBaseURLs = [singleMirror]
+        }
+
+        config.keychainStore = RA2HTInMemoryKeychainStore()
+        if let ephemeralDefaults = UserDefaults(suiteName: "com.ra2ipad.sim-e2e.ht.\(getpid())") {
+            config.userDefaults = ephemeralDefaults
+        }
+        config.roomListCoalesceInterval = 0.20
+    }
+
     var e2eLobbyNavigationController: UINavigationController? { lobbyNavController }
+    var e2eLobbyRegistry: RA2LobbyAdapterRegistry { lobbyRegistry }
     var e2eIsLobbyVisible: Bool { isLobbyVisible }
     var e2eIsMatchRunning: Bool { engineController.isMatchRunning }
     var e2eAssetProblems: [String] { engineController.latestAssetProblems }

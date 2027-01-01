@@ -1496,5 +1496,57 @@ extension RA2RoomViewController {
         }
         return UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
     }
+
+    func e2eOpenInRoomInviteFriendsViaUI() -> Bool {
+        guard isHTPlatformRoom else { return false }
+        inviteHTFriendsTapped()
+        return true
+    }
+
+    func e2eConfigureSlotViaUI(
+        slotNumber: Int,
+        setOpen: Bool,
+        aiDifficulty: Int?,
+        side: Int?,
+        color: Int?,
+        pos: String?,
+        team: Int?
+    ) -> Bool {
+        let idx = slotNumber - 1
+        guard idx >= 0, idx < snapshot.slots.count else { return false }
+        var slotsCopy = snapshot.slots
+        if setOpen {
+            guard canEditRoomSettings else { return false }
+            slotsCopy[idx] = RA2RoomSlot.emptySlot(number: slotNumber)
+        } else if let diff = aiDifficulty {
+            guard canEditRoomSettings else { return false }
+            let prevSide = side ?? slotsCopy[idx].side
+            let prevColor = color ?? slotsCopy[idx].color
+            let prevPos = pos ?? slotsCopy[idx].pos
+            let prevTeam = team ?? slotsCopy[idx].team
+            var ai = RA2RoomSlot.aiSlot(
+                number: slotNumber,
+                difficulty: diff,
+                side: prevSide,
+                color: prevColor
+            )
+            ai.pos = prevPos
+            ai.team = prevTeam
+            slotsCopy[idx] = ai
+        } else {
+            guard canEditSlotAttributes(at: idx) else { return false }
+            if let side = side { slotsCopy[idx].side = side }
+            if let color = color { slotsCopy[idx].color = color }
+            if let pos = pos { slotsCopy[idx].pos = pos }
+            if let team = team { slotsCopy[idx].team = team }
+        }
+        sendRoomMutation(RA2LobbyRoomUpdateMutation(slots: slotsCopy))
+        return true
+    }
+
+    func e2eLeaveOrCloseRoomViaUI() -> Bool {
+        leaveTapped()
+        return true
+    }
 }
 #endif

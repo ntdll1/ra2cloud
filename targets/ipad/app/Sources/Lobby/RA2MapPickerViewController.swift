@@ -364,6 +364,13 @@ extension RA2MapPickerViewController {
                 return IndexPath(row: rIdx, section: sIdx)
             }
         }
+        for (sIdx, section) in sections.enumerated() {
+            if let rIdx = section.items.firstIndex(where: {
+                $0.label.caseInsensitiveCompare(trimmed) == .orderedSame
+            }) {
+                return IndexPath(row: rIdx, section: sIdx)
+            }
+        }
         return nil
     }
 }

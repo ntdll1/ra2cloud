@@ -1726,3 +1726,272 @@ final class RA2HTChatViewController: UIViewController, UITableViewDataSource, UI
         }
     }
 }
+
+#if targetEnvironment(simulator)
+extension RA2HTAccountViewController {
+    func e2eStateSnapshot() -> [String: Any] {
+        if isViewLoaded {
+            tableView.layoutIfNeeded()
+        }
+        let modeName: String
+        var uidVal = 0
+        var nickVal = ""
+        var expVal = 0
+        switch currentMode {
+        case .signIn:
+            modeName = "sign_in"
+        case .nicknameSetup(let uid):
+            modeName = "nickname_setup"
+            uidVal = Int(uid)
+        case .profile(let prof):
+            modeName = "profile"
+            uidVal = Int(prof.uid)
+            nickVal = prof.nickname
+            expVal = Int(prof.experience)
+        }
+        return [
+            "mode": modeName,
+            "title": title ?? "",
+            "username_draft": usernameDraft,
+            "has_password_draft": !passwordDraft.isEmpty,
+            "remember_in_keychain": rememberInKeychainDraft,
+            "nickname_draft": nicknameDraft,
+            "is_submitting": isSubmitting,
+            "uid": uidVal,
+            "nickname": nickVal,
+            "experience": expVal
+        ]
+    }
+
+    func e2eFillCredentialsViaUI(
+        username: String,
+        password: String,
+        verificationCode: String,
+        rememberInKeychain: Bool
+    ) {
+        usernameDraft = username
+        passwordDraft = password
+        verifyCodeDraft = verificationCode
+        rememberInKeychainDraft = rememberInKeychain
+        RA2HTUIPreferences.rememberInKeychain = rememberInKeychain
+        if isViewLoaded {
+            tableView.reloadData()
+            tableView.layoutIfNeeded()
+        }
+    }
+
+    func e2eSubmitSignInViaUI() -> Bool {
+        guard case .signIn = currentMode, !isSubmitting else { return false }
+        performSignIn()
+        return true
+    }
+
+    func e2eSubmitNicknameViaUI(_ nickname: String) -> Bool {
+        guard case .nicknameSetup = currentMode, !isSubmitting else { return false }
+        nicknameDraft = nickname
+        if isViewLoaded {
+            tableView.reloadData()
+            tableView.layoutIfNeeded()
+        }
+        performSubmitNickname()
+        return true
+    }
+
+    func e2eTapDoneViaUI() {
+        doneTapped()
+    }
+}
+
+extension RA2HTServerListViewController {
+    func e2eStateSnapshot() -> [String: Any] {
+        if isViewLoaded {
+            tableView.layoutIfNeeded()
+        }
+        let nodesPayload: [[String: Any]] = service.serverNodes.map { node in
+            [
+                "id": node.id,
+                "display_name": node.displayName,
+                "host": node.host,
+                "port": Int(node.port),
+                "latency_ms": node.latencyMs as Any,
+                "latency_text": RA2HTPlatformPresentation.latencyText(for: node.latencyMs),
+                "is_custom": node.isCustom,
+                "is_active": node.id == service.activeServerId
+            ]
+        }
+        return [
+            "title": title ?? "",
+            "active_server_id": service.activeServerId,
+            "is_switching": isSwitchingServer,
+            "servers": nodesPayload
+        ]
+    }
+
+    func e2eProbeLatenciesViaUI() {
+        probeTapped()
+    }
+
+    func e2eAddCustomGatewayViaUI(id: String, displayName: String, host: String, port: Int) -> Bool {
+        switch RA2HTPlatformPresentation.validateCustomServer(
+            id: id,
+            displayName: displayName,
+            host: host,
+            portText: String(port)
+        ) {
+        case .failure:
+            return false
+        case .success(let node):
+            service.upsertCustomServer(node)
+            service.probeServerLatencies()
+            if isViewLoaded {
+                tableView.reloadData()
+                tableView.layoutIfNeeded()
+            }
+            return true
+        }
+    }
+
+    func e2eSwitchGatewayViaUI(serverId: String) -> Bool {
+        guard !isSwitchingServer,
+              let idx = service.serverNodes.firstIndex(where: { $0.id == serverId })
+        else {
+            return false
+        }
+        selectGateway(service.serverNodes[idx])
+        return true
+    }
+
+    func e2eTapDoneViaUI() {
+        doneTapped()
+    }
+}
+
+extension RA2HTFriendsViewController {
+    func e2eStateSnapshot() -> [String: Any] {
+        if isViewLoaded {
+            tableView.layoutIfNeeded()
+        }
+        let partitioned = RA2HTPlatformPresentation.partitionFriends(service.friends)
+        let friendsPayload: [[String: Any]] = service.friends.map { f in
+            [
+                "uid": Int(f.uid),
+                "nickname": f.nickname,
+                "display_name": RA2HTPlatformPresentation.friendDisplayName(f),
+                "presence": RA2HTPlatformPresentation.presenceTitle(f.presence),
+                "presence_raw": f.presence.rawValue,
+                "room_id": f.currentRoomId as Any,
+                "unread_count": f.unreadMessageCount
+            ]
+        }
+        let invitesPayload: [[String: Any]] = service.pendingInvites.map { inv in
+            [
+                "id": inv.id,
+                "sender_uid": Int(inv.senderUid),
+                "sender_nickname": inv.senderNickname,
+                "internal_room_id": Int(inv.internalRoomId),
+                "display_room_number": Int(inv.displayRoomNumber),
+                "map_name": inv.mapName,
+                "mode_summary": inv.modeSummary
+            ]
+        }
+        return [
+            "title": title ?? "",
+            "in_waiting_room": localPlayerInWaitingRoom,
+            "pending_invites_count": service.pendingInvites.count,
+            "online_friends_count": partitioned.online.count,
+            "offline_friends_count": partitioned.offline.count,
+            "friends": friendsPayload,
+            "invites": invitesPayload
+        ]
+    }
+
+    func e2eOpenChatForFriendViaUI(nickname: String) -> Bool {
+        let wanted = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wanted.isEmpty else { return false }
+        for (sIdx, sec) in sections.enumerated() {
+            switch sec {
+            case .onlineFriends(let list), .offlineFriends(let list):
+                if let rIdx = list.firstIndex(where: {
+                    $0.nickname.caseInsensitiveCompare(wanted) == .orderedSame
+                }) {
+                    let indexPath = IndexPath(row: rIdx, section: sIdx)
+                    tableView.scrollToRow(at: indexPath, at: .middle, animated: false)
+                    tableView.layoutIfNeeded()
+                    self.tableView(self.tableView, didSelectRowAt: indexPath)
+                    return true
+                }
+            case .pendingInvites:
+                continue
+            }
+        }
+        return false
+    }
+
+    func e2eSendRoomInviteToFriendViaUI(nickname: String) -> Bool {
+        let wanted = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard localPlayerInWaitingRoom,
+              let target = service.friends.first(where: {
+                  $0.nickname.caseInsensitiveCompare(wanted) == .orderedSame
+              })
+        else {
+            return false
+        }
+        sendRoomInvite(to: target)
+        return true
+    }
+
+    func e2eAcceptFirstInviteViaUI(password: String?) -> Bool {
+        guard !isPerformingRoomJoin, let first = service.pendingInvites.first else {
+            return false
+        }
+        executeAcceptInvite(first, password: password)
+        return true
+    }
+
+    func e2eTapDoneViaUI() {
+        doneTapped()
+    }
+}
+
+extension RA2HTChatViewController {
+    func e2eStateSnapshot() -> [String: Any] {
+        if isViewLoaded {
+            tableView.layoutIfNeeded()
+        }
+        let msgsPayload: [[String: Any]] = messages.map { m in
+            [
+                "id": m.id,
+                "text": m.text,
+                "is_outgoing": m.isOutgoing
+            ]
+        }
+        return [
+            "title": title ?? "",
+            "friend_uid": Int(friend.uid),
+            "friend_nickname": friend.nickname,
+            "presence": RA2HTPlatformPresentation.presenceTitle(friend.presence),
+            "quick_actions_count": availableQuickActions().count,
+            "message_count": messages.count,
+            "messages": msgsPayload,
+            "is_sending": isSending
+        ]
+    }
+
+    func e2eSendMessageViaUI(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isSending, !trimmed.isEmpty else { return false }
+        messageField.text = trimmed
+        draftEditingChanged()
+        sendTapped()
+        return true
+    }
+
+    func e2ePopBackViaUI() -> Bool {
+        guard let nav = navigationController, nav.viewControllers.count > 1 else {
+            return false
+        }
+        nav.popViewController(animated: false)
+        return true
+    }
+}
+#endif

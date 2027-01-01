@@ -252,6 +252,29 @@ final class RA2SimulatorE2EDriver {
             hallInfo = hall.e2eStateSnapshot()
         }
 
+        let modalChain = presentedChain(from: gvc)
+        var modalScreenName = "none"
+        var htAccountInfo: [String: Any]?
+        var htServersInfo: [String: Any]?
+        var htFriendsInfo: [String: Any]?
+        var htChatInfo: [String: Any]?
+
+        if let modalTop = findTopModalContentController(in: modalChain) {
+            if let acct = modalTop as? RA2HTAccountViewController {
+                modalScreenName = "ht_account"
+                htAccountInfo = acct.e2eStateSnapshot()
+            } else if let srv = modalTop as? RA2HTServerListViewController {
+                modalScreenName = "ht_servers"
+                htServersInfo = srv.e2eStateSnapshot()
+            } else if let frd = modalTop as? RA2HTFriendsViewController {
+                modalScreenName = "ht_friends"
+                htFriendsInfo = frd.e2eStateSnapshot()
+            } else if let chat = modalTop as? RA2HTChatViewController {
+                modalScreenName = "ht_chat"
+                htChatInfo = chat.e2eStateSnapshot()
+            }
+        }
+
         var alertInfo: [String: Any]?
         if let alert = findTopPresentedAlert(from: gvc) {
             alertInfo = [
@@ -293,7 +316,9 @@ final class RA2SimulatorE2EDriver {
             "ok": true,
             "pid": Int(getpid()),
             "client_id": gvc.e2eBridgeAdapter.clientId,
+            "active_protocol": gvc.e2eLobbyRegistry.activeAdapterId,
             "screen": screenName,
+            "modal_screen": modalScreenName,
             "lobby_visible": gvc.e2eIsLobbyVisible,
             "match_running": gvc.e2eIsMatchRunning,
             "window_size_pt": [Double(winBounds.width), Double(winBounds.height)],
@@ -327,6 +352,10 @@ final class RA2SimulatorE2EDriver {
         if let hallInfo = hallInfo { payload["lan_lobby"] = hallInfo }
         if let roomInfo = roomInfo { payload["room_view"] = roomInfo }
         if let pickerInfo = pickerInfo { payload["map_picker"] = pickerInfo }
+        if let htAccountInfo = htAccountInfo { payload["ht_account"] = htAccountInfo }
+        if let htServersInfo = htServersInfo { payload["ht_servers"] = htServersInfo }
+        if let htFriendsInfo = htFriendsInfo { payload["ht_friends"] = htFriendsInfo }
+        if let htChatInfo = htChatInfo { payload["ht_chat"] = htChatInfo }
         if let alertInfo = alertInfo { payload["presented_alert"] = alertInfo }
         if let relayDict = relayDict { payload["udp_relay"] = relayDict }
         return payload
@@ -441,12 +470,291 @@ final class RA2SimulatorE2EDriver {
             let requested = gvc.e2eRequestStopMatch()
             return (200, ["ok": true, "requested": requested])
 
+        case "select_protocol":
+            guard let hall = topVC as? RA2LANHallViewController else {
+                return (409, ["ok": false, "error": "not_on_lan_lobby"])
+            }
+            let pid = (params["protocol_id"] as? String) ?? "bridge"
+            let ok = hall.e2eSelectProtocolViaUI(pid)
+            return (ok ? 200 : 409, ["ok": ok, "active_protocol": gvc.e2eLobbyRegistry.activeAdapterId])
+
+        case "open_protocol_menu":
+            guard let hall = topVC as? RA2LANHallViewController else {
+                return (409, ["ok": false, "error": "not_on_lan_lobby"])
+            }
+            let ok = hall.e2eOpenProtocolMenuViaUI()
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "dismiss_protocol_menu":
+            if let hall = topVC as? RA2LANHallViewController {
+                hall.e2eDismissProtocolMenuViaUI()
+            }
+            return (200, ["ok": true])
+
+        case "ht_open_account":
+            guard let hall = topVC as? RA2LANHallViewController else {
+                return (409, ["ok": false, "error": "not_on_lan_lobby"])
+            }
+            let ok = hall.e2eOpenHTAccountSheetViaUI()
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_fill_credentials":
+            guard let acct = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTAccountViewController else {
+                return (409, ["ok": false, "error": "ht_account_not_open"])
+            }
+            let user = (params["username"] as? String) ?? ""
+            let pwd = (params["password"] as? String) ?? ""
+            let vcode = (params["verification_code"] as? String) ?? ""
+            let rem = (params["remember"] as? Bool) ?? true
+            acct.e2eFillCredentialsViaUI(
+                username: user,
+                password: pwd,
+                verificationCode: vcode,
+                rememberInKeychain: rem
+            )
+            return (200, ["ok": true])
+
+        case "ht_submit_signin":
+            guard let acct = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTAccountViewController else {
+                return (409, ["ok": false, "error": "ht_account_not_open"])
+            }
+            let ok = acct.e2eSubmitSignInViaUI()
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_submit_nickname":
+            guard let acct = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTAccountViewController else {
+                return (409, ["ok": false, "error": "ht_account_not_open"])
+            }
+            let nick = (params["nickname"] as? String) ?? ""
+            let ok = acct.e2eSubmitNicknameViaUI(nick)
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_open_servers":
+            guard let hall = topVC as? RA2LANHallViewController else {
+                return (409, ["ok": false, "error": "not_on_lan_lobby"])
+            }
+            let ok = hall.e2eOpenHTServersSheetViaUI()
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_probe_servers":
+            guard let srv = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTServerListViewController else {
+                return (409, ["ok": false, "error": "ht_servers_not_open"])
+            }
+            srv.e2eProbeLatenciesViaUI()
+            return (200, ["ok": true])
+
+        case "ht_add_custom_server":
+            guard let srv = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTServerListViewController else {
+                return (409, ["ok": false, "error": "ht_servers_not_open"])
+            }
+            let cid = (params["id"] as? String) ?? "custom-proxy"
+            let name = (params["display_name"] as? String) ?? "Overseas TCP Relay"
+            let host = (params["host"] as? String) ?? "127.0.0.1"
+            let port = (params["port"] as? NSNumber)?.intValue ?? 17411
+            let ok = srv.e2eAddCustomGatewayViaUI(id: cid, displayName: name, host: host, port: port)
+            return (ok ? 200 : 400, ["ok": ok])
+
+        case "ht_switch_server":
+            guard let srv = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTServerListViewController else {
+                return (409, ["ok": false, "error": "ht_servers_not_open"])
+            }
+            let serverId = (params["server_id"] as? String) ?? ""
+            let ok = srv.e2eSwitchGatewayViaUI(serverId: serverId)
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_close_sheet":
+            let chain = presentedChain(from: gvc)
+            if let modalTop = findTopModalContentController(in: chain) {
+                if let acct = modalTop as? RA2HTAccountViewController {
+                    acct.e2eTapDoneViaUI()
+                } else if let srv = modalTop as? RA2HTServerListViewController {
+                    srv.e2eTapDoneViaUI()
+                } else if let frd = modalTop as? RA2HTFriendsViewController {
+                    frd.e2eTapDoneViaUI()
+                } else {
+                    modalTop.dismiss(animated: false)
+                }
+                return (200, ["ok": true, "closed": true])
+            }
+            return (200, ["ok": true, "closed": false])
+
+        case "ht_set_filters":
+            guard let hall = topVC as? RA2LANHallViewController else {
+                return (409, ["ok": false, "error": "not_on_lan_lobby"])
+            }
+            let pid = (params["partition_id"] as? NSNumber).map { Int32($0.intValue) }
+            let ok = hall.e2eSetHTFiltersViaUI(
+                onlyWaiting: params["only_waiting"] as? Bool,
+                hideUnsupportedMods: params["hide_unsupported_mods"] as? Bool,
+                variantRaw: params["variant"] as? String,
+                categoryRaw: params["category"] as? String,
+                partitionId: pid,
+                clearPartition: (params["clear_partition"] as? Bool) ?? false
+            )
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_set_search_freeze":
+            guard let hall = topVC as? RA2LANHallViewController else {
+                return (409, ["ok": false, "error": "not_on_lan_lobby"])
+            }
+            let searchText = params["search_text"] as? String
+            let frozen = (params["frozen"] as? Bool) ?? false
+            let scrollToRooms = (params["scroll_to_rooms"] as? Bool) ?? false
+            let ok = hall.e2eSetHTSearchAndFreezeViaUI(
+                searchText: searchText,
+                frozen: frozen,
+                scrollToRoomsSection: scrollToRooms
+            )
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_join_room_number":
+            guard let hall = topVC as? RA2LANHallViewController else {
+                return (409, ["ok": false, "error": "not_on_lan_lobby"])
+            }
+            let roomNo = Int32((params["room_number"] as? NSNumber)?.intValue ?? 0)
+            let pwd = params["password"] as? String
+            let ok = hall.e2eJoinHTRoomByNumberViaUI(roomNumber: roomNo, password: pwd)
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_respond_friend_request":
+            guard let htSvc = gvc.e2eLobbyRegistry.htPlatformService else {
+                return (500, ["ok": false, "error": "ht_service_missing"])
+            }
+            let uid = Int32((params["requester_uid"] as? NSNumber)?.intValue ?? 0)
+            let accept = (params["accept"] as? Bool) ?? true
+            htSvc.respondToFriendRequest(requesterUid: uid, accept: accept) { _ in }
+            return (200, ["ok": true])
+
+        case "ht_open_friends":
+            guard let hall = topVC as? RA2LANHallViewController else {
+                return (409, ["ok": false, "error": "not_on_lan_lobby"])
+            }
+            let ok = hall.e2eOpenHTFriendsSheetViaUI()
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_open_chat":
+            guard let frd = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTFriendsViewController else {
+                return (409, ["ok": false, "error": "ht_friends_not_open"])
+            }
+            let nick = (params["nickname"] as? String) ?? ""
+            let ok = frd.e2eOpenChatForFriendViaUI(nickname: nick)
+            return (ok ? 200 : 404, ["ok": ok])
+
+        case "ht_send_chat":
+            guard let chat = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTChatViewController else {
+                return (409, ["ok": false, "error": "ht_chat_not_open"])
+            }
+            let msg = (params["text"] as? String) ?? ""
+            let ok = chat.e2eSendMessageViaUI(msg)
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_pop_chat":
+            guard let chat = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTChatViewController else {
+                return (409, ["ok": false, "error": "ht_chat_not_open"])
+            }
+            let ok = chat.e2ePopBackViaUI()
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_accept_invite":
+            guard let frd = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTFriendsViewController else {
+                return (409, ["ok": false, "error": "ht_friends_not_open"])
+            }
+            let pwd = params["password"] as? String
+            let ok = frd.e2eAcceptFirstInviteViaUI(password: pwd)
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "ht_send_room_invite":
+            guard let frd = findTopModalContentController(in: presentedChain(from: gvc)) as? RA2HTFriendsViewController else {
+                return (409, ["ok": false, "error": "ht_friends_not_open"])
+            }
+            let nick = (params["nickname"] as? String) ?? ""
+            let ok = frd.e2eSendRoomInviteToFriendViaUI(nickname: nick)
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "room_open_invite":
+            guard let room = topVC as? RA2RoomViewController else {
+                return (409, ["ok": false, "error": "not_on_room_screen"])
+            }
+            let ok = room.e2eOpenInRoomInviteFriendsViaUI()
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "room_configure_slot":
+            guard let room = topVC as? RA2RoomViewController else {
+                return (409, ["ok": false, "error": "not_on_room_screen"])
+            }
+            let slotNo = (params["slot"] as? NSNumber)?.intValue ?? 2
+            let setOpen = (params["set_open"] as? Bool) ?? false
+            let aiDiff = (params["ai_difficulty"] as? NSNumber)?.intValue
+            let side = (params["side"] as? NSNumber)?.intValue
+            let color = (params["color"] as? NSNumber)?.intValue
+            let pos = params["pos"] as? String
+            let team = (params["team"] as? NSNumber)?.intValue
+            let ok = room.e2eConfigureSlotViaUI(
+                slotNumber: slotNo,
+                setOpen: setOpen,
+                aiDifficulty: aiDiff,
+                side: side,
+                color: color,
+                pos: pos,
+                team: team
+            )
+            return (ok ? 200 : 409, ["ok": ok])
+
+        case "room_leave":
+            guard let room = topVC as? RA2RoomViewController else {
+                return (409, ["ok": false, "error": "not_on_room_screen"])
+            }
+            let ok = room.e2eLeaveOrCloseRoomViaUI()
+            return (ok ? 200 : 409, ["ok": ok])
+
         default:
             return (400, ["ok": false, "error": "unknown_action:\(action)"])
         }
     }
 
+    private func presentedChain(from gvc: RA2GameViewController) -> [UIViewController] {
+        var roots: [UIViewController] = [gvc]
+        if let nav = gvc.e2eLobbyNavigationController {
+            roots.append(nav)
+            if let top = nav.topViewController {
+                roots.append(top)
+            }
+        }
+        var seen = Set<ObjectIdentifier>()
+        var chain: [UIViewController] = []
+        for r in roots {
+            var cur = r.presentedViewController
+            while let vc = cur, !vc.isBeingDismissed {
+                let oid = ObjectIdentifier(vc)
+                if !seen.contains(oid) {
+                    seen.insert(oid)
+                    chain.append(vc)
+                }
+                cur = vc.presentedViewController
+            }
+        }
+        return chain
+    }
+
+    private func findTopModalContentController(in chain: [UIViewController]) -> UIViewController? {
+        for vc in chain.reversed() {
+            if vc is UIAlertController { continue }
+            if let nav = vc as? UINavigationController {
+                return nav.topViewController ?? nav
+            }
+            return vc
+        }
+        return nil
+    }
+
     private func findTopPresentedAlert(from root: UIViewController) -> UIAlertController? {
+        if let gvc = root as? RA2GameViewController {
+            for vc in presentedChain(from: gvc).reversed() {
+                if let alert = vc as? UIAlertController {
+                    return alert
+                }
+            }
+        }
         var cur: UIViewController = root
         while let next = cur.presentedViewController, !next.isBeingDismissed {
             if let alert = next as? UIAlertController {
