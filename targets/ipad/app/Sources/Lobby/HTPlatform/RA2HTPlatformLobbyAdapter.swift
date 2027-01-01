@@ -176,7 +176,7 @@ enum RA2HTRA2MPArchiveCodec {
     private static let magicHeader = Data([0x52, 0x41, 0x32, 0x4D, 0x50, 0x31, 0x00, 0x00]) // "RA2MP1\0\0"
 
     static func deriveKey(mapId: String) -> [UInt8] {
-        let seed = RA2HTGB18030Codec.encode(RA2HTProtocolDefaults.ra2mpKeyPrefix + mapId)
+        let seed = Data((RA2HTProtocolDefaults.ra2mpKeyPrefix + mapId).utf8)
         return [UInt8](RA2HTCrypto.sha256(seed))
     }
 
@@ -442,44 +442,66 @@ enum RA2HTSpawnSynthesizer {
             let player: RA2HTWireGameStartPlayer
             let isHuman: Bool
             let isSpectator: Bool
+            let resolvedSide: Int32
             let resolvedColor: Int
             let explicitLocation: Int?
             let team: Int32
         }
 
         let players = gameStart.players
-        guard let localIdx = players.firstIndex(where: { $0.isai == 0 && $0.uid == localUid }) else {
+        guard let localIdx = players.firstIndex(where: { ($0.uid > 0 || $0.isai < 0) && $0.uid == localUid }) else {
             throw RA2LobbyError.invalidConfiguration(
                 "Local player UID \(localUid) is missing from the match launch roster."
             )
         }
 
-        let aiRequestedColors = Set(players.filter { $0.isai > 0 }.map { min(max(Int($0.color), 0), 7) })
+        let aiRequestedColors = Set(
+            players
+                .filter { $0.uid == 0 && $0.isai >= 0 && $0.color >= 0 && $0.color <= 7 }
+                .map { Int($0.color) }
+        )
         var usedHumanColors: Set<Int> = []
         var seenExplicitLocations: Set<Int> = []
         var normHumans: [NormalizedHTHouse] = []
         var normAIs: [NormalizedHTHouse] = []
 
         for (idx, p) in players.enumerated() {
-            let isHuman = (p.isai == 0)
-            let isSpec = (isHuman && p.side == 10)
-            let rawColor = min(max(Int(p.color), 0), 7)
+            let isHuman = (p.uid > 0 || p.isai < 0)
+            let isSpec = (isHuman && p.side == RA2HTWireSlotState.sideSpectator)
+            let resolvedSide: Int32
+            if isSpec {
+                resolvedSide = 0
+            } else if p.side >= 0 && p.side <= 9 {
+                resolvedSide = p.side
+            } else if p.side == RA2HTWireSlotState.sideRandomAllies {
+                resolvedSide = Int32(abs(Int(gameStart.seed) &+ idx) % 5)
+            } else if p.side == RA2HTWireSlotState.sideRandomSoviet {
+                resolvedSide = Int32(5 + (abs(Int(gameStart.seed) &+ idx) % 4))
+            } else {
+                resolvedSide = Int32(abs(Int(gameStart.seed) &+ idx) % 10)
+            }
+
+            let candidateColor: Int = (p.color >= 0 && p.color <= 7)
+                ? Int(p.color)
+                : (abs(Int(gameStart.seed) &+ idx) % 8)
             let resolvedColor: Int
             if isHuman {
-                if !usedHumanColors.contains(rawColor) {
-                    resolvedColor = rawColor
+                if !usedHumanColors.contains(candidateColor) {
+                    resolvedColor = candidateColor
                 } else if let freeNonAIColor = (0..<8).first(where: { !usedHumanColors.contains($0) && !aiRequestedColors.contains($0) }) {
                     resolvedColor = freeNonAIColor
                 } else if let freeHumanColor = (0..<8).first(where: { !usedHumanColors.contains($0) }) {
                     resolvedColor = freeHumanColor
                 } else {
-                    resolvedColor = rawColor
+                    resolvedColor = candidateColor
                 }
                 usedHumanColors.insert(resolvedColor)
             } else {
-                resolvedColor = rawColor
+                resolvedColor = candidateColor
             }
 
+            // Verified in MakeSpawn (0x529cf5): random location remains Location = 20 in _305GameStart
+            // and MUST omit its MultiX key in [SpawnLocations] without throwing an error.
             let explicitLoc: Int?
             if !isSpec && p.location >= 0 && p.location <= 7 {
                 let loc = Int(p.location)
@@ -499,6 +521,7 @@ enum RA2HTSpawnSynthesizer {
                 player: p,
                 isHuman: isHuman,
                 isSpectator: isSpec,
+                resolvedSide: resolvedSide,
                 resolvedColor: resolvedColor,
                 explicitLocation: explicitLoc,
                 team: p.team
@@ -530,7 +553,7 @@ enum RA2HTSpawnSynthesizer {
             "[Settings]",
             "Name=\(sanitizedLocalName)",
             "Scenario=mp.dat",
-            "Side=\(localPlayer.side)",
+            "Side=\(localHouse.resolvedSide)",
             "IsSpectator=\(localHouse.isSpectator ? "True" : "False")",
             "Color=\(localHouse.resolvedColor)",
             "CustomLoadScreen=",
@@ -585,7 +608,7 @@ enum RA2HTSpawnSynthesizer {
             lines += [
                 "[Other\(otherIndex)]",
                 "Name=\(peerName)",
-                "Side=\(peer.side)",
+                "Side=\(peerHouse.resolvedSide)",
                 "IsSpectator=\(peerHouse.isSpectator ? "True" : "False")",
                 "Color=\(peerHouse.resolvedColor)",
                 "Ip=0.0.0.0",
@@ -613,10 +636,10 @@ enum RA2HTSpawnSynthesizer {
         var colors: [String] = []
         for (aiOffset, aiHouse) in normAIs.enumerated() {
             let multiIdx = orderedHumans.count + 1 + aiOffset
-            // HTPlatform AI wire code: 1=Hard(0), 2=Normal(1), 3=Easy(2)
-            let handicap = max(0, min(2, Int(aiHouse.player.isai) - 1))
+            // HTPlatform AI wire code (0x528fa0): 0=Hard(0), 1=Normal(1), 2=Easy(2)
+            let handicap = max(0, min(2, Int(aiHouse.player.isai)))
             handicaps.append("Multi\(multiIdx)=\(handicap)")
-            countries.append("Multi\(multiIdx)=\(aiHouse.player.side)")
+            countries.append("Multi\(multiIdx)=\(aiHouse.resolvedSide)")
             colors.append("Multi\(multiIdx)=\(aiHouse.resolvedColor)")
         }
 
@@ -1316,18 +1339,24 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     private var latestWireRoomInfo: RA2HTWireRoomInfo?
     private var roomSnapshotRev: Int = 0
+    private var pendingRoomEntryIsHost: Bool?
+    private var pendingRoomEntryPassword: String = ""
+    private var pendingRoomEntryIsPublic: Bool?
     private var localMapSHA1Index: [String: Data] = [:]
     private var localMapItemsCache: [RA2LobbyMapItem] = []
     private var localMapsIndexed = false
 
     // Pending RPC completions (stateQueue)
     private var pendingLoginCompletion: ((Result<RA2HTUserProfile, RA2LobbyError>) -> Void)?
+    private var pendingLoginFallbackNodes: [RA2HTServerNode] = []
+    private var activeConnectionReceivedPacket = false
     private var pendingNicknameCandidate: String?
     private var pendingNicknameCompletion: ((Result<RA2HTUserProfile, RA2LobbyError>) -> Void)?
     private var pendingRebindCompletion: ((Bool) -> Void)?
     private var pendingRoomEntryCompletion: ((Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void)?
     private var pendingRoomUpdateCompletions: [((Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void)] = []
     private var pendingStartMatchCompletion: ((Result<Void, RA2LobbyError>) -> Void)?
+    private var pendingStartMatchGeneration: UInt64 = 0
     private var reconnectInFlight = false
 
     // MARK: - Public Callbacks
@@ -1495,6 +1524,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
             if let prev = self.pendingLoginCompletion {
                 self.pendingLoginCompletion = nil
+                self.pendingLoginFallbackNodes.removeAll()
                 self.deliverMain {
                     prev(.failure(.networkError("Superseded by a newer sign-in request.")))
                 }
@@ -1507,42 +1537,110 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
 
-            self.ensureConnectedOnQueue(to: targetNode) { [weak self] connResult in
-                guard let self = self else { return }
-                switch connResult {
-                case .failure(let err):
-                    self.updateConnectionPhaseOnQueue(.disconnected(reason: err.localizedDescription))
-                    self.deliverMain { completion(.failure(err)) }
-                case .success(let conn):
-                    self.pendingLoginCompletion = completion
-                    self.updateConnectionPhaseOnQueue(.authenticating(serverId: targetNode.id))
+            if targetNode.isCustom {
+                self.pendingLoginFallbackNodes = []
+            } else {
+                self.snapshotLock.lock()
+                let allBuiltIn = self._serverNodes.filter { !$0.isCustom && $0.id != targetNode.id }
+                self.snapshotLock.unlock()
+                self.pendingLoginFallbackNodes = allBuiltIn.sorted { lhs, rhs in
+                    let lHealthy = (lhs.latencyMs ?? 9999) >= 0 ? (lhs.latencyMs ?? 9999) : 99999
+                    let rHealthy = (rhs.latencyMs ?? 9999) >= 0 ? (rhs.latencyMs ?? 9999) : 99999
+                    if lHealthy != rHealthy { return lHealthy < rHealthy }
+                    if lhs.id == "direct-cn-2" { return true }
+                    if rhs.id == "direct-cn-2" { return false }
+                    return false
+                }
+            }
 
-                    let machineHash = RA2HTCrypto.md5Hex(Data(self.clientId.utf8))
-                    let passwordDigestHex = RA2HTCrypto.passwordWireMD5Hex(password)
-                    let req = RA2HTWireLoginRequest(
+            self.attemptLoginToNodeOnQueue(
+                node: targetNode,
+                username: username,
+                password: password,
+                verificationCode: credentials.verificationCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                completion: completion
+            )
+        }
+    }
+
+    private func selectFallbackServerOnQueue(_ nextNode: RA2HTServerNode) {
+        snapshotLock.lock()
+        _activeServerId = nextNode.id
+        let nodesCopy = _serverNodes
+        snapshotLock.unlock()
+        deliverMain {
+            self.onServerNodesChanged?(nodesCopy, nextNode.id)
+        }
+    }
+
+    private func attemptLoginToNodeOnQueue(
+        node targetNode: RA2HTServerNode,
+        username: String,
+        password: String,
+        verificationCode: String,
+        completion: @escaping (Result<RA2HTUserProfile, RA2LobbyError>) -> Void
+    ) {
+        ensureConnectedOnQueue(to: targetNode) { [weak self] connResult in
+            guard let self = self else { return }
+            switch connResult {
+            case .failure(let err):
+                if !self.pendingLoginFallbackNodes.isEmpty {
+                    let nextNode = self.pendingLoginFallbackNodes.removeFirst()
+                    self.teardownActiveConnectionOnQueue()
+                    self.selectFallbackServerOnQueue(nextNode)
+                    self.attemptLoginToNodeOnQueue(
+                        node: nextNode,
                         username: username,
-                        password: passwordDigestHex,
-                        verifycode: credentials.verificationCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-                        machinecode: machineHash
+                        password: password,
+                        verificationCode: verificationCode,
+                        completion: completion
                     )
-                    let bag = RA2HTWireNetBag(
-                        mtype: RA2HTOpcode.c2gLogin,
-                        uid: 0,
-                        token: Data(),
-                        anyTypeName: "c2g_Login",
-                        anyPayload: req.encode(),
-                        clientVersion: self.activeClientVersionString
-                    )
-                    if !conn.sendBag(bag) {
-                        self.pendingLoginCompletion = nil
-                        self.updateConnectionPhaseOnQueue(.disconnected(reason: "Failed to transmit login packet."))
-                        self.deliverMain {
-                            completion(.failure(.networkError("Failed to transmit login request to HTPlatform.")))
-                        }
+                    return
+                }
+                self.updateConnectionPhaseOnQueue(.disconnected(reason: err.localizedDescription))
+                self.deliverMain { completion(.failure(err)) }
+            case .success(let conn):
+                self.pendingLoginCompletion = completion
+                self.updateConnectionPhaseOnQueue(.authenticating(serverId: targetNode.id))
+
+                let machineHash = RA2HTCrypto.md5Hex(Data(self.clientId.utf8))
+                let passwordDigestHex = RA2HTCrypto.passwordWireMD5Hex(password)
+                let req = RA2HTWireLoginRequest(
+                    username: username,
+                    password: passwordDigestHex,
+                    verifycode: verificationCode,
+                    machinecode: machineHash
+                )
+                let bag = RA2HTWireNetBag(
+                    mtype: RA2HTOpcode.c2gLogin,
+                    uid: 0,
+                    token: Data(),
+                    anyTypeName: "c2g_Login",
+                    anyPayload: req.encode(),
+                    clientVersion: self.activeClientVersionString
+                )
+                if !conn.sendBag(bag) {
+                    self.pendingLoginCompletion = nil
+                    if !self.pendingLoginFallbackNodes.isEmpty {
+                        let nextNode = self.pendingLoginFallbackNodes.removeFirst()
+                        self.teardownActiveConnectionOnQueue()
+                        self.selectFallbackServerOnQueue(nextNode)
+                        self.attemptLoginToNodeOnQueue(
+                            node: nextNode,
+                            username: username,
+                            password: password,
+                            verificationCode: verificationCode,
+                            completion: completion
+                        )
                         return
                     }
-                    self.scheduleLoginTimeoutOnQueue()
+                    self.updateConnectionPhaseOnQueue(.disconnected(reason: "Failed to transmit login packet."))
+                    self.deliverMain {
+                        completion(.failure(.networkError("Failed to transmit login request to HTPlatform.")))
+                    }
+                    return
                 }
+                self.scheduleLoginTimeoutOnQueue()
             }
         }
     }
@@ -1976,6 +2074,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 delay: delayMs,
                 mystyle: 0
             )
+            self.pendingRoomEntryIsHost = false
+            self.pendingRoomEntryPassword = pwd
+            self.pendingRoomEntryIsPublic = isPublicHint
             self.registerPendingRoomEntryOnQueue(completion)
             if !self.sendAuthenticatedBagOnQueue(
                 conn: conn,
@@ -2004,12 +2105,19 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
 
             self.ensureLocalMapsIndexedOnQueue()
-            let defaultMapKey = self.defaultCreateRoomMapKeyOnQueue()
+            let defaultMapItem = self.defaultCreateRoomMapItemOnQueue()
+            let defaultMapKey = defaultMapItem?.id ?? ""
             let trimmedTitle = params.roomName.trimmingCharacters(in: .whitespacesAndNewlines)
             let effectiveTitle = trimmedTitle.isEmpty
                 ? "\((self.activeUserProfile?.nickname ?? "Commander"))'s Room"
                 : trimmedTitle
             let pwd = params.token.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isPublicRoom = pwd.isEmpty
+            // Verified at 0x50e8d1: playerOpen combo index 0 = auto-adjust open slots to map maxPlayers.
+            let openSlotComboIndex: Int32 = 0
+            let isClassic = defaultMapItem?.isClassicRA2 ?? false
+            let createGameMode: Int32 = isClassic ? 1 : 2
+            let createMapMode: Int32 = isClassic ? 1 : 0
             let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 12))
 
             let createReq = RA2HTWireCreateRoomRequest(
@@ -2017,19 +2125,22 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 password: pwd,
                 map: defaultMapKey,
                 params: RA2HTProtocolDefaults.defaultParams29,
-                gamemode: 0,
-                mapmode: 0,
+                gamemode: createGameMode,
+                mapmode: createMapMode,
                 roomtype: 0,
-                ispublic: true,
+                ispublic: isPublicRoom,
                 ares: 0,
                 sideonly: 0,
                 hostVer: self.activeProtocolVersionInt,
                 expLimit: 0,
-                playerOpen: 8,
+                playerOpen: openSlotComboIndex,
                 delay: delayMs,
                 oldstyle: 0
             )
 
+            self.pendingRoomEntryIsHost = true
+            self.pendingRoomEntryPassword = pwd
+            self.pendingRoomEntryIsPublic = isPublicRoom
             self.registerPendingRoomEntryOnQueue(completion)
             if !self.sendAuthenticatedBagOnQueue(
                 conn: conn,
@@ -2157,10 +2268,23 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     }
                     return
                 }
+                let mySlotIdx = liveInfo.players.firstIndex(where: {
+                    $0.occupied == RA2HTWireSlotState.occupiedActive && $0.uid == self.sessionUid
+                }) ?? 0
+                let alreadyMatches = (mySlotIdx < liveInfo.players.count)
+                    && ((liveInfo.players[mySlotIdx].isready == 1) == ready)
+                if alreadyMatches, let snap = self.currentRoomSnapshot {
+                    self.deliverMain {
+                        completion(.success(snap))
+                    }
+                    return
+                }
                 self.pendingRoomUpdateCompletions.append(completion)
+                // Verified at 0x51b909: key = 35, valint1 = mySlotIndex(0..7), valint2 = 1 toggles Ready/Unready.
                 let cmd = RA2HTWireChangeParam(
-                    key: RA2HTRoomMutationKey.readyOrStart,
-                    valint1: ready ? 1 : 0,
+                    key: RA2HTRoomMutationKey.guestReady,
+                    valint1: Int32(mySlotIdx),
+                    valint2: 1,
                     isPublic: liveInfo.isPublic,
                     isStarted: liveInfo.isStarted
                 )
@@ -2239,9 +2363,11 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
             self.pendingStartMatchCompletion = completion
 
+            // Verified at 0x51bb34: Host Start Match uses key = 43 (0x2B), valint1 = isAres(0), valint2 = 0.
             let startCmd = RA2HTWireChangeParam(
-                key: RA2HTRoomMutationKey.readyOrStart,
-                valint1: 1,
+                key: RA2HTRoomMutationKey.startMatch,
+                valint1: 0,
+                valint2: 0,
                 isPublic: info.isPublic,
                 isStarted: info.isStarted
             )
@@ -2258,12 +2384,21 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
 
-            self.stateQueue.asyncAfter(deadline: .now() + self.config.rpcTimeoutSec) { [weak self] in
-                guard let self = self, let cb = self.pendingStartMatchCompletion else { return }
-                self.pendingStartMatchCompletion = nil
-                self.deliverMain {
-                    cb(.failure(.networkError("Timed out waiting for server match launch broadcast.")))
-                }
+            self.scheduleStartMatchTimeoutOnQueue(duration: self.config.rpcTimeoutSec)
+        }
+    }
+
+    private func scheduleStartMatchTimeoutOnQueue(duration: TimeInterval) {
+        pendingStartMatchGeneration &+= 1
+        let expectedGen = pendingStartMatchGeneration
+        stateQueue.asyncAfter(deadline: .now() + duration) { [weak self] in
+            guard let self = self,
+                  self.pendingStartMatchGeneration == expectedGen,
+                  let cb = self.pendingStartMatchCompletion
+            else { return }
+            self.pendingStartMatchCompletion = nil
+            self.deliverMain {
+                cb(.failure(.networkError("Timed out waiting for server match launch broadcast.")))
             }
         }
     }
@@ -2703,6 +2838,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 delay: delayMs,
                 mystyle: 0
             )
+            self.pendingRoomEntryIsHost = false
+            self.pendingRoomEntryPassword = effectivePwd
+            self.pendingRoomEntryIsPublic = isPublic
             self.registerPendingRoomEntryOnQueue(completion)
             if !self.sendAuthenticatedBagOnQueue(
                 conn: conn,
@@ -2733,10 +2871,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     private func handleIncomingPacketOnQueue(_ bagRet: RA2HTWireNetBagReturn, generation: UInt64) {
         guard generation == connectionGeneration else { return }
+        activeConnectionReceivedPacket = true
 
         do {
             switch bagRet.mtype {
             case RA2HTOpcode.g2cLoginReturn:
+                pendingLoginFallbackNodes.removeAll()
                 let loginRet = try RA2HTWireLoginReturn.decode(bagRet.anyPayload)
                 handleLoginReturnOnQueue(loginRet, extra: bagRet.extra)
 
@@ -3060,20 +3200,41 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         }
     }
 
-    private func handleRoomInfoOnQueue(_ info: RA2HTWireRoomInfo) {
-        latestWireRoomInfo = info
-        roomSnapshotRev += 1
+    private func handleRoomInfoOnQueue(_ incoming: RA2HTWireRoomInfo) {
+        ensureLocalMapsIndexedOnQueue()
 
-        let snapshot = buildRoomStateSnapshotOnQueue(from: info, rev: roomSnapshotRev)
-        let hostFlag = (snapshot.hostClientId == "ht-\(sessionUid)" && sessionUid > 0)
+        let isNewRoomEntry = incoming.isInit
+            || latestWireRoomInfo == nil
+            || (incoming.roomid > 0 && latestWireRoomInfo?.roomid != nil && latestWireRoomInfo?.roomid != incoming.roomid)
 
-        snapshotLock.lock()
-        _currentRoomSnapshot = snapshot
-        _isHosting = hostFlag
-        snapshotLock.unlock()
+        let hostFlag: Bool
+        if let entryHost = pendingRoomEntryIsHost {
+            hostFlag = entryHost
+            pendingRoomEntryIsHost = nil
+        } else if !isNewRoomEntry {
+            // Verified at 0x50e90e / 0x521c81: incremental _302RoomInfo packets (isInit == false)
+            // MUST NEVER reset or overwrite the active room host flag.
+            hostFlag = self.isHosting
+        } else {
+            let detectedHost = incoming.players.first(where: {
+                $0.occupied == RA2HTWireSlotState.occupiedActive
+                    && ($0.uid > 0 || $0.isai < 0)
+                    && $0.extraint != 0
+            }) ?? incoming.players.first(where: {
+                $0.occupied == RA2HTWireSlotState.occupiedActive
+                    && ($0.uid > 0 || $0.isai < 0)
+            })
+            hostFlag = (sessionUid > 0 && detectedHost?.uid == sessionUid)
+        }
 
-        if info.isInit, let conn = activeConnection, sessionUid > 0 {
-            let inRoomStatus = RA2HTWireStatusChanged(status: 1, inGaming: info.isStarted, roomid: info.roomid)
+        var merged = mergeIncomingRoomInfoOnQueue(incoming, isNewRoomEntry: isNewRoomEntry)
+
+        if incoming.isInit, let conn = activeConnection, sessionUid > 0 {
+            let inRoomStatus = RA2HTWireStatusChanged(
+                status: 1,
+                inGaming: merged.isStarted,
+                roomid: merged.roomid
+            )
             _ = sendAuthenticatedBagOnQueue(
                 conn: conn,
                 mtype: RA2HTOpcode.c2gStatusChanged,
@@ -3082,9 +3243,53 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             )
         }
 
+        // Enforce map max-player slot cap on initial room entry and full/map snapshots by issuing
+        // authoritative key=38 (closeSlot) mutations for any excess open slots >= mapMaxPlayers.
+        // Do NOT send key=44 with valint1=maxPlayers/valint3=0: in HTEsport.Client (0x51f234 -> 0x52fd90),
+        // valint1 is isAres (non-zero marks the room Ares-modded) and valint3=0 resets live slots open.
+        if hostFlag,
+           let conn = activeConnection,
+           sessionUid > 0,
+           (isNewRoomEntry || incoming.datatype == RA2HTRoomInfoDataType.fullSnapshot || incoming.datatype == RA2HTRoomInfoDataType.mapAndModeOnly)
+        {
+            let cap = max(2, min(8, Int(merged.mapmaxplayers)))
+            for idx in cap..<min(8, merged.players.count)
+                where merged.players[idx].occupied == RA2HTWireSlotState.occupiedOpen
+            {
+                let closeCmd = RA2HTWireChangeParam(
+                    key: RA2HTRoomMutationKey.slotAdmin,
+                    valint1: Int32(idx),
+                    valint2: RA2HTSlotAdminAction.closeSlot,
+                    isPublic: merged.isPublic,
+                    isStarted: merged.isStarted
+                )
+                _ = sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gChangeParamRoom,
+                    anyType: "c2g_ChangeParam",
+                    payload: closeCmd.encode()
+                )
+                merged.players[idx].occupied = RA2HTWireSlotState.occupiedClosed
+            }
+        }
+
+        latestWireRoomInfo = merged
+        roomSnapshotRev += 1
+
+        let snapshot = buildRoomStateSnapshotOnQueue(
+            from: merged,
+            rev: roomSnapshotRev,
+            isLocalHost: hostFlag
+        )
+
+        snapshotLock.lock()
+        _currentRoomSnapshot = snapshot
+        _isHosting = hostFlag
+        snapshotLock.unlock()
+
         // Warm map cache in background whenever entering or switching maps in a room.
-        if !info.map.isEmpty {
-            resolveMapDataAsync(mapKey: info.map, allowRemoteDownload: true) { _ in }
+        if !merged.map.isEmpty && (isNewRoomEntry || incoming.datatype == RA2HTRoomInfoDataType.mapAndModeOnly || incoming.datatype == RA2HTRoomInfoDataType.fullSnapshot) {
+            resolveMapDataAsync(mapKey: merged.map, allowRemoteDownload: true) { _ in }
         }
 
         if let entryCB = pendingRoomEntryCompletion {
@@ -3104,6 +3309,202 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 cb(.success(snapshot))
             }
         }
+    }
+
+    /// Implements `HTEsport.Client.exe` `_302RoomInfo` (`0x52a940 -> 0x51d008..0x51d2a4`) incremental state machine:
+    /// - `datatype == 0..7`: single-slot incremental update (`incoming.players[0]` -> `cached.players[datatype]`)
+    /// - `datatype == 20` (or `isInit == true`): full 8-slot snapshot
+    /// - `datatype == 21`: 29-item `params` rule vector update only
+    /// - `datatype == 22`: `map` / `mapname` / `maptype` / `gamemode` update only
+    private func mergeIncomingRoomInfoOnQueue(
+        _ incoming: RA2HTWireRoomInfo,
+        isNewRoomEntry: Bool
+    ) -> RA2HTWireRoomInfo {
+        func makeDefaultWireSlot(occupied: Int32) -> RA2HTWireRoomPlayerInfo {
+            RA2HTWireRoomPlayerInfo(
+                uid: 0,
+                nick: "",
+                delay: 0,
+                card: "",
+                side: RA2HTWireSlotState.sideRandom,
+                color: RA2HTWireSlotState.colorRandom,
+                location: RA2HTWireSlotState.locationRandom,
+                team: 0,
+                isready: 0,
+                isai: RA2HTWireSlotState.isaiHuman,
+                occupied: occupied
+            )
+        }
+
+        func padToEightSlots(_ rawPlayers: [RA2HTWireRoomPlayerInfo], maxPlayers: Int) -> [RA2HTWireRoomPlayerInfo] {
+            var out: [RA2HTWireRoomPlayerInfo] = Array(rawPlayers.prefix(8))
+            while out.count < 8 {
+                let occ: Int32 = (out.count < maxPlayers)
+                    ? RA2HTWireSlotState.occupiedOpen
+                    : RA2HTWireSlotState.occupiedClosed
+                out.append(makeDefaultWireSlot(occupied: occ))
+            }
+            return out
+        }
+
+        if isNewRoomEntry || incoming.datatype == RA2HTRoomInfoDataType.fullSnapshot || latestWireRoomInfo == nil {
+            var next = incoming
+            if !isNewRoomEntry, let prev = latestWireRoomInfo {
+                if next.roomid == 0 { next.roomid = prev.roomid }
+                if next.fakeroomid == 0 { next.fakeroomid = prev.fakeroomid }
+                if next.roomname.isEmpty { next.roomname = prev.roomname }
+                if next.password.isEmpty { next.password = prev.password }
+                if next.map.isEmpty { next.map = prev.map }
+                if next.mapname.isEmpty { next.mapname = prev.mapname }
+                if next.params.isEmpty { next.params = prev.params }
+                if next.mapmaxplayers <= 0 { next.mapmaxplayers = prev.mapmaxplayers }
+            } else if isNewRoomEntry {
+                if next.password.isEmpty && !pendingRoomEntryPassword.isEmpty {
+                    next.password = pendingRoomEntryPassword
+                }
+                if let entryPub = pendingRoomEntryIsPublic, !next.password.isEmpty && !entryPub {
+                    next.isPublic = false
+                }
+                pendingRoomEntryPassword = ""
+                pendingRoomEntryIsPublic = nil
+            }
+
+            let resolvedMaxP = resolveEffectiveMapMaxPlayersOnQueue(for: next)
+            next.mapmaxplayers = Int32(resolvedMaxP)
+            if !next.players.isEmpty {
+                next.players = padToEightSlots(next.players, maxPlayers: resolvedMaxP)
+            } else if let prev = latestWireRoomInfo, prev.players.count == 8 {
+                next.players = prev.players
+            } else {
+                next.players = padToEightSlots([], maxPlayers: resolvedMaxP)
+            }
+            return next
+        }
+
+        var next = latestWireRoomInfo!
+        let currentMaxP = max(2, min(8, Int(next.mapmaxplayers > 0 ? next.mapmaxplayers : 8)))
+        if next.players.count < 8 {
+            next.players = padToEightSlots(next.players, maxPlayers: currentMaxP)
+        }
+        if incoming.fakeroomid != 0 {
+            next.fakeroomid = incoming.fakeroomid
+        }
+
+        switch incoming.datatype {
+        case 0...7:
+            let slotIdx = Int(incoming.datatype)
+            if let first = incoming.players.first {
+                next.players[slotIdx] = first
+            } else if slotIdx < incoming.players.count {
+                next.players[slotIdx] = incoming.players[slotIdx]
+            }
+
+        case RA2HTRoomInfoDataType.paramsOnly:
+            if !incoming.params.isEmpty {
+                next.params = incoming.params
+            }
+
+        case RA2HTRoomInfoDataType.mapAndModeOnly:
+            if !incoming.map.isEmpty { next.map = incoming.map }
+            if !incoming.mapname.isEmpty { next.mapname = incoming.mapname }
+            next.maptype = incoming.maptype
+            next.gamemode = incoming.gamemode
+            let newMaxP = resolveEffectiveMapMaxPlayersOnQueue(for: next, explicitHint: incoming.mapmaxplayers)
+            next.mapmaxplayers = Int32(newMaxP)
+
+        default:
+            if incoming.players.count == 8 {
+                next.players = incoming.players
+            }
+            if !incoming.params.isEmpty {
+                next.params = incoming.params
+            }
+            if !incoming.map.isEmpty {
+                next.map = incoming.map
+            }
+            if !incoming.mapname.isEmpty {
+                next.mapname = incoming.mapname
+            }
+            if incoming.mapmaxplayers > 0 {
+                next.mapmaxplayers = incoming.mapmaxplayers
+            }
+        }
+        return next
+    }
+
+    private func resolveEffectiveMapMaxPlayersOnQueue(
+        for info: RA2HTWireRoomInfo,
+        explicitHint: Int32 = 0
+    ) -> Int {
+        if explicitHint >= 2 && explicitHint <= 8 {
+            return Int(explicitHint)
+        }
+        if !info.map.isEmpty,
+           let exactSHA1Match = localMapItemsCache.first(where: {
+               $0.id.caseInsensitiveCompare(info.map) == .orderedSame
+           })
+        {
+            return min(max(exactSHA1Match.maxPlayers, 2), 8)
+        }
+        if info.mapmaxplayers >= 2 && info.mapmaxplayers <= 8 {
+            return Int(info.mapmaxplayers)
+        }
+        if !info.mapname.isEmpty,
+           let titleMatch = localMapItemsCache.first(where: {
+               $0.label.caseInsensitiveCompare(info.mapname) == .orderedSame
+           })
+        {
+            return min(max(titleMatch.maxPlayers, 2), 8)
+        }
+        if let inferred = Self.inferMapMaxPlayers(fromIdentifierOrTitle: info.mapname)
+            ?? Self.inferMapMaxPlayers(fromIdentifierOrTitle: info.map)
+        {
+            return inferred
+        }
+        if info.players.count == 8 && info.players.contains(where: { $0.occupied == RA2HTWireSlotState.occupiedClosed }) {
+            let nonClosed = info.players.filter {
+                $0.occupied != RA2HTWireSlotState.occupiedClosed && $0.occupied >= 0
+            }.count
+            if nonClosed >= 2 && nonClosed <= 8 {
+                return nonClosed
+            }
+        }
+        return 8
+    }
+
+    private static func inferMapMaxPlayers(fromIdentifierOrTitle raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let chars = Array(trimmed)
+        if chars.count >= 3 {
+            if (chars[0] == "(" && chars[2] == ")") || (chars[0] == "[" && chars[2] == "]"),
+               let n = chars[1].wholeNumberValue,
+               (2...8).contains(n)
+            {
+                return n
+            }
+            let tail0 = chars[chars.count - 3]
+            let tail1 = chars[chars.count - 2]
+            let tail2 = chars[chars.count - 1]
+            if ((tail0 == "[" && tail2 == "]") || (tail0 == "(" && tail2 == ")")),
+               let n = tail1.wholeNumberValue,
+               (2...8).contains(n)
+            {
+                return n
+            }
+        }
+        let stem = ((trimmed as NSString).lastPathComponent as NSString).deletingPathExtension
+        let bytes = Array(stem.utf8)
+        if bytes.count >= 4 {
+            let lastB = bytes[bytes.count - 1]
+            let prevB = bytes[bytes.count - 2]
+            let prev2B = bytes[bytes.count - 3]
+            let isT = (prevB == 0x54 || prevB == 0x74)
+            if isT && (prev2B >= 0x30 && prev2B <= 0x39) && (lastB >= 0x32 && lastB <= 0x38) {
+                return Int(lastB - 0x30)
+            }
+        }
+        return nil
     }
 
     private func handleRoomEventOnQueue(_ evt: RA2HTWireRoomEvent) {
@@ -3156,7 +3557,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
 
         case RA2HTRoomEventCode.mapDisabled:
-            let err = RA2LobbyError.invalidConfiguration("The selected map is currently disabled on HTPlatform.")
+            let err = RA2LobbyError.invalidConfiguration(Self.englishRoomEventMessage(evt))
             if pendingRoomEntryCompletion != nil {
                 failPendingRoomEntryOnQueue(err)
             } else if let startCB = pendingStartMatchCompletion {
@@ -3178,6 +3579,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             } else {
                 deliverMain { self.onRoomError?(reason) }
             }
+
+        case RA2HTRoomEventCode.startHandshake:
+            handleStartHandshakeEventOnQueue(evt)
 
         case RA2HTRoomEventCode.starting:
             if let startCB = pendingStartMatchCompletion {
@@ -3206,6 +3610,207 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         default:
             break
         }
+    }
+
+    /// Handles `mtype = 303, eventid = 11` (`_303RoomEvent` @ `0x52b48c..0x52b75e`) sent by live HTPlatform
+    /// in response to the host's `key = 43` (`StartMatch`):
+    /// - Branch A (`eventint <= 1`, single-player / `1P vs AI` @ `0x562f24..0x562f86`):
+    ///   Automatically replies with `mtype = 102, key = 42, valint1 = 0, valint2 = 0, valstr = "0"`.
+    /// - Branch B (`eventint > 1`, 2..8 human multiplayer @ `0x52b4fe..0x52b75e -> 0x5124a0`):
+    ///   Requests tunnel port allocation via HTTP GET `/request?clients=...` against primary (`tag 2`, `valint2 = 0`)
+    ///   or backup (`tag 5`, `valint2 = 1`) tunnel endpoint and replies with `key = 42, valstr = trimmedBody`.
+    private func handleStartHandshakeEventOnQueue(_ evt: RA2HTWireRoomEvent) {
+        guard isInRoom && isHosting,
+              let info = latestWireRoomInfo,
+              let conn = activeConnection,
+              sessionUid > 0
+        else { return }
+
+        if evt.eventint <= 1 {
+            scheduleStartMatchTimeoutOnQueue(duration: config.rpcTimeoutSec)
+            let confirmCmd = RA2HTWireChangeParam(
+                key: RA2HTRoomMutationKey.startConfirmOrTunnel,
+                valint1: 0,
+                valint2: 0,
+                valstr: "0",
+                isPublic: info.isPublic,
+                isStarted: info.isStarted
+            )
+            if !sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gChangeParamRoom,
+                anyType: "c2g_ChangeParam",
+                payload: confirmCmd.encode()
+            ) {
+                let err = RA2LobbyError.networkError("Failed to transmit match start confirmation.")
+                if let startCB = pendingStartMatchCompletion {
+                    pendingStartMatchCompletion = nil
+                    deliverMain { startCB(.failure(err)) }
+                } else {
+                    deliverMain { self.onRoomError?(err.localizedDescription) }
+                }
+            }
+            return
+        }
+
+        // Multiplayer (`eventint > 1`) tunnel HTTP allocation handshake.
+        scheduleStartMatchTimeoutOnQueue(duration: max(config.rpcTimeoutSec, 14.0))
+        let targetRoomId = info.roomid
+        let clients = evt.eventint
+        let primaryEndpoint = evt.eventtext
+        let backupEndpoint = evt.eventint2
+        let token = evt.eventtext2
+        let timestamp = evt.eventlong1
+        let uid = evt.eventint3
+        let r = evt.eventint4
+        let u = evt.eventtext3
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+
+            var selectedTunnelIndex: Int32 = -1
+            var allocatedPayload = ""
+
+            if let primaryReply = self.requestMultiplayerTunnelAllocationSync(
+                endpoint: primaryEndpoint,
+                clients: clients,
+                token: token,
+                timestamp: timestamp,
+                uid: uid,
+                r: r,
+                u: u
+            ) {
+                selectedTunnelIndex = 0
+                allocatedPayload = primaryReply
+            } else if let backupReply = self.requestMultiplayerTunnelAllocationSync(
+                endpoint: backupEndpoint,
+                clients: clients,
+                token: token,
+                timestamp: timestamp,
+                uid: uid,
+                r: r,
+                u: u
+            ) {
+                selectedTunnelIndex = 1
+                allocatedPayload = backupReply
+            }
+
+            self.stateQueue.async { [weak self] in
+                guard let self = self else { return }
+                guard self.isInRoom && self.isHosting,
+                      let curInfo = self.latestWireRoomInfo,
+                      curInfo.roomid == targetRoomId,
+                      let curConn = self.activeConnection,
+                      self.sessionUid > 0
+                else { return }
+
+                guard selectedTunnelIndex >= 0 && !allocatedPayload.isEmpty else {
+                    let err = RA2LobbyError.networkError(
+                        "Unable to allocate an HTPlatform multiplayer relay tunnel. Please try starting the match again."
+                    )
+                    if let startCB = self.pendingStartMatchCompletion {
+                        self.pendingStartMatchCompletion = nil
+                        self.deliverMain { startCB(.failure(err)) }
+                    } else {
+                        self.deliverMain { self.onRoomError?(err.localizedDescription) }
+                    }
+                    return
+                }
+
+                let tunnelCmd = RA2HTWireChangeParam(
+                    key: RA2HTRoomMutationKey.startConfirmOrTunnel,
+                    valint1: 0,
+                    valint2: selectedTunnelIndex,
+                    valstr: allocatedPayload,
+                    isPublic: curInfo.isPublic,
+                    isStarted: curInfo.isStarted
+                )
+                if !self.sendAuthenticatedBagOnQueue(
+                    conn: curConn,
+                    mtype: RA2HTOpcode.c2gChangeParamRoom,
+                    anyType: "c2g_ChangeParam",
+                    payload: tunnelCmd.encode()
+                ) {
+                    let err = RA2LobbyError.networkError("Failed to transmit multiplayer tunnel handshake.")
+                    if let startCB = self.pendingStartMatchCompletion {
+                        self.pendingStartMatchCompletion = nil
+                        self.deliverMain { startCB(.failure(err)) }
+                    } else {
+                        self.deliverMain { self.onRoomError?(err.localizedDescription) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func requestMultiplayerTunnelAllocationSync(
+        endpoint: String,
+        clients: Int32,
+        token: String,
+        timestamp: Int64,
+        uid: Int32,
+        r: Int32,
+        u: String
+    ) -> String? {
+        guard let url = Self.buildMultiplayerTunnelRequestURL(
+            endpoint: endpoint,
+            clients: clients,
+            token: token,
+            timestamp: timestamp,
+            uid: uid,
+            r: r,
+            u: u
+        ) else {
+            return nil
+        }
+        switch fetchHTTPResourceSync(url: url, timeoutSec: 5) {
+        case .success(let (statusCode, body)):
+            guard statusCode >= 200 && statusCode < 300, !body.isEmpty else {
+                return nil
+            }
+            let text = RA2HTGB18030Codec.decode(body).trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        case .failure:
+            return nil
+        }
+    }
+
+    static func buildMultiplayerTunnelRequestURL(
+        endpoint: String,
+        clients: Int32,
+        token: String,
+        timestamp: Int64,
+        uid: Int32,
+        r: Int32,
+        u: String
+    ) -> URL? {
+        var cleaned = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.lowercased().hasPrefix("http://") {
+            cleaned.removeFirst("http://".count)
+        } else if cleaned.lowercased().hasPrefix("https://") {
+            cleaned.removeFirst("https://".count)
+        }
+        if let slashIdx = cleaned.firstIndex(of: "/") {
+            cleaned = String(cleaned[..<slashIdx])
+        }
+        guard let colonIdx = cleaned.lastIndex(of: ":") else { return nil }
+        let host = String(cleaned[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let portStr = String(cleaned[cleaned.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, let port = Int(portStr), port > 0 && port <= 65535 else {
+            return nil
+        }
+
+        let encToken = percentEncodeURIQueryValue(token)
+        let encU = percentEncodeURIQueryValue(u)
+        let urlStr = "http://\(host):\(port)/request?clients=\(clients)&token=\(encToken)&timestamp=\(timestamp)&uid=\(uid)&r=\(r)&u=\(encU)"
+        return URL(string: urlStr)
+    }
+
+    private static func percentEncodeURIQueryValue(_ raw: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
     private func handleGameStartOnQueue(_ gameStart: RA2HTWireGameStart) {
@@ -3532,6 +4137,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     self.connectionGeneration &+= 1
                     let gen = self.connectionGeneration
                     self.activeConnection = conn
+                    self.activeConnectionReceivedPacket = false
                     self.updateServerLatencyOnQueue(serverId: node.id, latencyMs: conn.handshakeRTTMs)
 
                     conn.onPacket = { [weak self] bagRet in
@@ -3570,8 +4176,28 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         guard generation == connectionGeneration else { return }
         activeConnection = nil
 
+        if !wasIntentional,
+           !activeConnectionReceivedPacket,
+           let loginCB = pendingLoginCompletion,
+           let creds = cachedLoginCredentials,
+           !pendingLoginFallbackNodes.isEmpty
+        {
+            pendingLoginCompletion = nil
+            let nextNode = pendingLoginFallbackNodes.removeFirst()
+            selectFallbackServerOnQueue(nextNode)
+            attemptLoginToNodeOnQueue(
+                node: nextNode,
+                username: creds.username.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: creds.password,
+                verificationCode: creds.verificationCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                completion: loginCB
+            )
+            return
+        }
+
         if let loginCB = pendingLoginCompletion {
             pendingLoginCompletion = nil
+            pendingLoginFallbackNodes.removeAll()
             deliverMain {
                 loginCB(.failure(.networkError(reason ?? "Disconnected during sign-in.")))
             }
@@ -3724,11 +4350,17 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         localMapItemsCache = items
     }
 
+    private func defaultCreateRoomMapItemOnQueue() -> RA2LobbyMapItem? {
+        localMapItemsCache.first(where: {
+            !$0.isClassicRA2 && $0.maxPlayers == 2 && $0.label.localizedCaseInsensitiveContains("Alamo")
+        })
+            ?? localMapItemsCache.first(where: { !$0.isClassicRA2 && $0.maxPlayers == 2 })
+            ?? localMapItemsCache.first(where: { !$0.isClassicRA2 })
+            ?? localMapItemsCache.first
+    }
+
     private func defaultCreateRoomMapKeyOnQueue() -> String {
-        if let first = localMapItemsCache.first {
-            return first.id
-        }
-        return ""
+        defaultCreateRoomMapItemOnQueue()?.id ?? ""
     }
 
     private func resolveMapDataAsync(
@@ -3859,18 +4491,19 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         }
     }
 
-    private func fetchHTTPResourceSync(url: URL) -> Result<(Int, Data), RA2LobbyError> {
+    private func fetchHTTPResourceSync(url: URL, timeoutSec: Int = 12) -> Result<(Int, Data), RA2LobbyError> {
         if let customFetcher = config.httpFetcher {
             return customFetcher(url)
         }
         let scheme = (url.scheme ?? "http").lowercased()
+        let timeoutInterval = TimeInterval(max(1, timeoutSec))
         if scheme == "https" {
             let sem = DispatchSemaphore(value: 0)
             var outcome: Result<(Int, Data), RA2LobbyError> = .failure(.networkError("HTTPS request failed."))
             var req = URLRequest(
                 url: url,
                 cachePolicy: .reloadIgnoringLocalCacheData,
-                timeoutInterval: 15.0
+                timeoutInterval: timeoutInterval
             )
             req.httpMethod = "GET"
             let task = urlSession.dataTask(with: req) { data, resp, err in
@@ -3882,7 +4515,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 sem.signal()
             }
             task.resume()
-            _ = sem.wait(timeout: .now() + 16.0)
+            _ = sem.wait(timeout: .now() + timeoutInterval + 1.0)
             return outcome
         } else {
             guard let host = url.host, !host.isEmpty else {
@@ -3898,7 +4531,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 port: port,
                 method: "GET",
                 pathAndQuery: pathAndQuery,
-                timeoutSec: 12
+                timeoutSec: timeoutSec
             ) {
             case .success(let resp):
                 return .success((resp.statusCode, resp.body))
@@ -3933,47 +4566,159 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     // MARK: - 9. Snapshot & Mutation Builders (stateQueue)
 
+    /// Maps HTPlatform 0-based wire `side` (`0..9` YR countries, `10` Spectator, `20` Random,
+    /// `21` Random Allies, `22` Random Soviet) to UI `RA2LobbyCatalog.htPlatformCountries` IDs.
+    static func wireSideToUISide(_ wireSide: Int32) -> Int {
+        switch wireSide {
+        case 0: return 1   // America
+        case 1: return 2   // Korea
+        case 2: return 3   // France
+        case 3: return 4   // Germany
+        case 4: return 5   // Great Britain
+        case 5: return 6   // Libya
+        case 6: return 7   // Iraq
+        case 7: return 9   // Cuba (YR engine index 7 -> UI id 9)
+        case 8: return 8   // Russia (YR engine index 8 -> UI id 8)
+        case 9: return 10  // Yuri (YR engine index 9 -> UI id 10)
+        case 10: return 11 // Spectator
+        case 21: return 21 // Random Allies
+        case 22: return 22 // Random Soviet
+        default: return 0  // 20 (Random) or unset -> Random
+        }
+    }
+
+    /// Maps UI `RA2LobbyCatalog.htPlatformCountries` ID back to HTPlatform 0-based wire `side`.
+    static func uiSideToWireSide(_ uiSide: Int) -> Int32 {
+        switch uiSide {
+        case 0, 20: return RA2HTWireSlotState.sideRandom       // 20
+        case 21: return RA2HTWireSlotState.sideRandomAllies    // 21
+        case 22: return RA2HTWireSlotState.sideRandomSoviet    // 22
+        case 11: return RA2HTWireSlotState.sideSpectator       // 10
+        case 1: return 0   // America
+        case 2: return 1   // Korea
+        case 3: return 2   // France
+        case 4: return 3   // Germany
+        case 5: return 4   // Great Britain
+        case 6: return 5   // Libya
+        case 7: return 6   // Iraq
+        case 8: return 8   // Russia
+        case 9: return 7   // Cuba
+        case 10: return 9  // Yuri
+        default: return RA2HTWireSlotState.sideRandom
+        }
+    }
+
+    /// Maps HTPlatform wire `color` (`0..7` Yellow..Pink, `20` Random) to UI color ID (`-1` = Random).
+    static func wireColorToUIColor(_ wireColor: Int32) -> Int {
+        if wireColor >= 0 && wireColor <= 7 {
+            return Int(wireColor)
+        }
+        return -1
+    }
+
+    /// Maps UI color ID (`0..7` Yellow..Pink, `-1` or `20` Random) to HTPlatform wire `color`.
+    static func uiColorToWireColor(_ uiColor: Int) -> Int32 {
+        if uiColor >= 0 && uiColor <= 7 {
+            return Int32(uiColor)
+        }
+        return RA2HTWireSlotState.colorRandom // 20
+    }
+
+    /// Maps HTPlatform wire `location` (`0..7` explicit, `20` or `<0` Random) to UI `pos` string.
+    static func wireLocationToUIPos(_ wireLocation: Int32) -> String {
+        if wireLocation >= 0 && wireLocation <= 7 {
+            return String(wireLocation)
+        }
+        return ""
+    }
+
+    /// Maps UI `pos` string (`"0".."7"` explicit, `""` Random) to HTPlatform wire `location`.
+    static func uiPosToWireLocation(_ uiPos: String) -> Int32 {
+        let trimmed = uiPos.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let v = Int32(trimmed), v >= 0 && v <= 7 {
+            return v
+        }
+        return RA2HTWireSlotState.locationRandom // 20
+    }
+
+    /// Verified in `r2g_roominfo.playerinfo` (`0x51facc`): when `occupied == 1`, `uid == 0` with
+    /// `isai` in `0..2` (`0=Hard, 1=Normal, 2=Easy`) is an AI slot; `uid > 0` (or `isai < 0`) is Human.
+    static func isWireAISlot(_ p: RA2HTWireRoomPlayerInfo) -> Bool {
+        p.occupied == RA2HTWireSlotState.occupiedActive && p.uid == 0 && p.isai >= 0 && p.isai <= 2
+    }
+
     private func buildRoomStateSnapshotOnQueue(
         from info: RA2HTWireRoomInfo,
-        rev: Int
+        rev: Int,
+        isLocalHost: Bool
     ) -> RA2RoomStateSnapshot {
         ensureLocalMapsIndexedOnQueue()
 
-        let hostPlayer = info.players.first(where: { $0.occupied == 1 && $0.isai == 0 && $0.extraint != 0 })
-            ?? info.players.first(where: { $0.occupied == 1 && $0.isai == 0 })
-        let hostUid = hostPlayer?.uid ?? 0
-        let hostName = (hostPlayer?.nick.isEmpty == false) ? (hostPlayer?.nick ?? "Host") : "Host"
-        let hostClientId = hostUid > 0 ? "ht-\(hostUid)" : ""
+        let hostUid: Int32
+        let hostName: String
+        let hostClientId: String
+        if isLocalHost && sessionUid > 0 {
+            hostUid = sessionUid
+            let slotNick = info.players.first(where: {
+                $0.occupied == RA2HTWireSlotState.occupiedActive && $0.uid == sessionUid
+            })?.nick ?? ""
+            let profNick = activeUserProfile?.nickname ?? ""
+            hostName = !slotNick.isEmpty ? slotNick : (!profNick.isEmpty ? profNick : "Host")
+            hostClientId = self.clientId
+        } else {
+            let hostPlayer = info.players.first(where: {
+                $0.occupied == RA2HTWireSlotState.occupiedActive && !Self.isWireAISlot($0) && $0.extraint != 0
+            }) ?? info.players.first(where: {
+                $0.occupied == RA2HTWireSlotState.occupiedActive && !Self.isWireAISlot($0) && $0.uid != sessionUid
+            }) ?? info.players.first(where: {
+                $0.occupied == RA2HTWireSlotState.occupiedActive && !Self.isWireAISlot($0)
+            })
+            hostUid = hostPlayer?.uid ?? 0
+            hostName = (hostPlayer?.nick.isEmpty == false) ? (hostPlayer?.nick ?? "Host") : "Host"
+            if hostUid == sessionUid && sessionUid > 0 {
+                hostClientId = self.clientId
+            } else {
+                hostClientId = hostUid > 0 ? "ht-\(hostUid)" : ""
+            }
+        }
 
-        var slots = (1...8).map { RA2RoomSlot.emptySlot(number: $0) }
+        let effectiveMaxP = resolveEffectiveMapMaxPlayersOnQueue(for: info)
+        var slots: [RA2RoomSlot] = (1...8).map { num in
+            num <= effectiveMaxP ? RA2RoomSlot.emptySlot(number: num) : RA2RoomSlot.closedSlot(number: num)
+        }
+
         for idx in 0..<min(8, info.players.count) {
             let p = info.players[idx]
-            if p.occupied <= 0 {
+            if p.occupied == RA2HTWireSlotState.occupiedClosed || p.occupied < 0 {
+                slots[idx] = RA2RoomSlot.closedSlot(number: idx + 1)
+            } else if p.occupied == RA2HTWireSlotState.occupiedOpen {
                 var empty = RA2RoomSlot.emptySlot(number: idx + 1)
-                empty.side = Int(min(max(p.side, 0), 10))
-                empty.color = Int(min(max(p.color, 0), 7))
-                empty.pos = (p.location >= 0 && p.location <= 7) ? String(p.location) : ""
+                empty.side = Self.wireSideToUISide(p.side)
+                empty.color = Self.wireColorToUIColor(p.color)
+                empty.pos = Self.wireLocationToUIPos(p.location)
                 empty.team = Int(min(max(p.team, 0), 4))
                 slots[idx] = empty
-            } else if p.isai > 0 {
-                // Wire isai: 1=Hard(0), 2=Normal(1), 3=Easy(2)
-                let diff = max(0, min(2, Int(p.isai) - 1))
+            } else if Self.isWireAISlot(p) {
+                // Wire isai (0x51facc): 0=Hard(0), 1=Normal(1), 2=Easy(2)
+                let diff = max(0, min(2, Int(p.isai)))
                 var ai = RA2RoomSlot.aiSlot(
                     number: idx + 1,
                     difficulty: diff,
-                    side: Int(min(max(p.side, 0), 10)),
-                    color: Int(min(max(p.color, 0), 7))
+                    side: Self.wireSideToUISide(p.side),
+                    color: Self.wireColorToUIColor(p.color)
                 )
-                ai.pos = (p.location >= 0 && p.location <= 7) ? String(p.location) : ""
+                ai.pos = Self.wireLocationToUIPos(p.location)
                 ai.team = Int(min(max(p.team, 0), 4))
                 slots[idx] = ai
             } else {
-                let isSlotHost = (p.uid == hostUid && hostUid > 0)
-                let platformTag = (p.uid == sessionUid && sessionUid > 0) ? "ipad" : "pc"
+                let isLocalPlayer = (p.uid == sessionUid && sessionUid > 0)
+                let isSlotHost = (p.uid == hostUid && hostUid > 0) || (isLocalPlayer && isLocalHost)
+                let slotClientId = isLocalPlayer ? self.clientId : "ht-\(p.uid)"
+                let platformTag = isLocalPlayer ? "ipad" : "pc"
                 slots[idx] = RA2RoomSlot(
                     slot: idx + 1,
                     kind: .human,
-                    clientId: "ht-\(p.uid)",
+                    clientId: slotClientId,
                     playerId: String(p.uid),
                     name: p.nick.isEmpty ? "Player\(idx + 1)" : p.nick,
                     platform: platformTag,
@@ -3982,9 +4727,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     autoReady: false,
                     online: true,
                     difficulty: nil,
-                    side: Int(min(max(p.side, 0), 10)),
-                    color: Int(min(max(p.color, 0), 7)),
-                    pos: (p.location >= 0 && p.location <= 7) ? String(p.location) : "",
+                    side: Self.wireSideToUISide(p.side),
+                    color: Self.wireColorToUIColor(p.color),
+                    pos: Self.wireLocationToUIPos(p.location),
                     team: Int(min(max(p.team, 0), 4)),
                     lanIP: nil,
                     tunnelIPFormat: "dotted"
@@ -4024,7 +4769,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     id: activeMapId,
                     label: activeMapLabel,
                     minPlayers: 2,
-                    maxPlayers: max(2, Int(info.mapmaxplayers)),
+                    maxPlayers: effectiveMaxP,
                     gameMode: "HTPlatform",
                     isClassicRA2: rules.ra2Mode
                 ),
@@ -4048,7 +4793,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             httpPort: Int32(gwNode?.port ?? 17411),
             udpPort: 50000,
             useHTTPS: false,
-            requiresToken: !info.password.isEmpty,
+            requiresToken: !info.password.isEmpty || !info.isPublic,
             maps: roomMaps,
             settings: settings,
             slots: slots,
@@ -4085,39 +4830,78 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             )
         }
 
+        func isLocalSlot(_ slot: RA2RoomSlot) -> Bool {
+            if slot.clientId == self.clientId {
+                return true
+            }
+            if sessionUid > 0 {
+                let uidStr = String(sessionUid)
+                if slot.playerId == uidStr || slot.clientId == "ht-\(uidStr)" {
+                    return true
+                }
+            }
+            return false
+        }
+
         if let newSlots = mutation.slots {
             for idx in 0..<min(8, min(newSlots.count, snapshot.slots.count)) {
                 let oldSlot = snapshot.slots[idx]
                 let newSlot = newSlots[idx]
                 let slotIdx32 = Int32(idx)
 
+                // Verified at 0x51a636: key = 38, valint1 = slotIndex(0..7), valint2 = actionCode:
+                //   1 = openSlot (also kicks human / removes AI -> occupied = 0)
+                //   2 = closeSlot (also kicks human / removes AI -> occupied = 2)
+                //   3 = addAIEasy (isai = 2)
+                //   4 = addAINormal (isai = 1)
+                //   5 = addAIHard (isai = 0)
                 switch (oldSlot.kind, newSlot.kind) {
                 case (.human, .empty):
-                    if isHosting && oldSlot.clientId != "ht-\(sessionUid)" {
+                    if isHosting && !isLocalSlot(oldSlot) {
                         cmds.append(makeCmd(
                             key: RA2HTRoomMutationKey.slotAdmin,
                             v1: slotIdx32,
-                            v2: RA2HTSlotAdminAction.kickPlayer
+                            v2: RA2HTSlotAdminAction.openSlot
                         ))
                     }
                     continue
 
-                case (.ai, .empty):
+                case (.ai, .empty), (.closed, .empty):
                     if isHosting {
                         cmds.append(makeCmd(
                             key: RA2HTRoomMutationKey.slotAdmin,
                             v1: slotIdx32,
-                            v2: RA2HTSlotAdminAction.removeAI
+                            v2: RA2HTSlotAdminAction.openSlot
                         ))
                     }
                     continue
 
-                case (.empty, .ai), (.ai, .ai):
+                case (.human, .closed):
+                    if isHosting && !isLocalSlot(oldSlot) {
+                        cmds.append(makeCmd(
+                            key: RA2HTRoomMutationKey.slotAdmin,
+                            v1: slotIdx32,
+                            v2: RA2HTSlotAdminAction.closeSlot
+                        ))
+                    }
+                    continue
+
+                case (.empty, .closed), (.ai, .closed):
+                    if isHosting {
+                        cmds.append(makeCmd(
+                            key: RA2HTRoomMutationKey.slotAdmin,
+                            v1: slotIdx32,
+                            v2: RA2HTSlotAdminAction.closeSlot
+                        ))
+                    }
+                    continue
+
+                case (.empty, .ai), (.closed, .ai), (.ai, .ai):
                     let newDiff = min(max(newSlot.difficulty ?? 1, 0), 2)
                     let oldDiff = oldSlot.difficulty ?? -1
-                    if isHosting && (oldSlot.kind == .empty || newDiff != oldDiff) {
-                        // difficulty 0=Hard(1), 1=Normal(2), 2=Easy(3)
-                        let actionCode = Int32(newDiff + 1)
+                    if isHosting && (oldSlot.kind != .ai || newDiff != oldDiff) {
+                        // UI difficulty 0=Hard -> action 5, 1=Normal -> action 4, 2=Easy -> action 3
+                        let actionCode = Int32(5 - newDiff)
                         cmds.append(makeCmd(
                             key: RA2HTRoomMutationKey.slotAdmin,
                             v1: slotIdx32,
@@ -4132,37 +4916,52 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 guard newSlot.kind == .human || newSlot.kind == .ai else {
                     continue
                 }
-                let canEditSlot = (newSlot.clientId == "ht-\(sessionUid)")
-                    || (isHosting && newSlot.kind == .ai)
+                let canEditSlot = isLocalSlot(newSlot) || (isHosting && newSlot.kind == .ai)
                 guard canEditSlot else { continue }
 
-                if newSlot.side != oldSlot.side || (oldSlot.kind == .empty && newSlot.kind == .ai) {
+                let oldWireSide = Self.uiSideToWireSide(oldSlot.side)
+                let newWireSide = Self.uiSideToWireSide(newSlot.side)
+                if newWireSide != oldWireSide
+                    || (oldSlot.kind != .ai && newSlot.kind == .ai && newWireSide != RA2HTWireSlotState.sideRandom)
+                {
                     cmds.append(makeCmd(
                         key: RA2HTRoomMutationKey.side,
                         v1: slotIdx32,
-                        v2: Int32(newSlot.side)
+                        v2: newWireSide
                     ))
                 }
-                if newSlot.color != oldSlot.color {
+
+                let oldWireColor = Self.uiColorToWireColor(oldSlot.color)
+                let newWireColor = Self.uiColorToWireColor(newSlot.color)
+                if newWireColor != oldWireColor
+                    || (oldSlot.kind != .ai && newSlot.kind == .ai && newWireColor != RA2HTWireSlotState.colorRandom)
+                {
                     cmds.append(makeCmd(
                         key: RA2HTRoomMutationKey.color,
                         v1: slotIdx32,
-                        v2: Int32(newSlot.color)
+                        v2: newWireColor
                     ))
                 }
-                if newSlot.pos != oldSlot.pos {
-                    let locVal = Int32(newSlot.pos) ?? -1
+
+                let oldWireLoc = Self.uiPosToWireLocation(oldSlot.pos)
+                let newWireLoc = Self.uiPosToWireLocation(newSlot.pos)
+                if newWireLoc != oldWireLoc
+                    || (oldSlot.kind != .ai && newSlot.kind == .ai && newWireLoc != RA2HTWireSlotState.locationRandom)
+                {
                     cmds.append(makeCmd(
                         key: RA2HTRoomMutationKey.location,
                         v1: slotIdx32,
-                        v2: locVal
+                        v2: newWireLoc
                     ))
                 }
-                if newSlot.team != oldSlot.team {
+
+                if newSlot.team != oldSlot.team
+                    || (oldSlot.kind != .ai && newSlot.kind == .ai && newSlot.team != 0)
+                {
                     cmds.append(makeCmd(
                         key: RA2HTRoomMutationKey.team,
                         v1: slotIdx32,
-                        v2: Int32(newSlot.team)
+                        v2: Int32(min(max(newSlot.team, 0), 4))
                     ))
                 }
             }
@@ -4174,7 +4973,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 let matchedItem = snapshot.maps.first(where: {
                     $0.id.caseInsensitiveCompare(newSettings.mapName) == .orderedSame
                 })
-                let maxP = Int32(matchedItem?.maxPlayers ?? 8)
+                let maxP = Int32(min(max(matchedItem?.maxPlayers ?? 8, 2), 8))
                 let title = matchedItem?.label ?? newSettings.mapName
                 cmds.append(makeCmd(
                     key: RA2HTRoomMutationKey.changeMap,
@@ -4182,16 +4981,39 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     s1: newSettings.mapName,
                     s2: title
                 ))
+                cmds.append(makeCmd(
+                    key: RA2HTRoomMutationKey.syncMapMaxPlayers,
+                    v1: maxP,
+                    v2: 0,
+                    s1: title
+                ))
+                if mutation.slots == nil {
+                    let cap = max(2, min(8, Int(maxP)))
+                    for idx in cap..<min(8, wireInfo.players.count) {
+                        let p = wireInfo.players[idx]
+                        if p.occupied == RA2HTWireSlotState.occupiedOpen || Self.isWireAISlot(p) {
+                            cmds.append(makeCmd(
+                                key: RA2HTRoomMutationKey.slotAdmin,
+                                v1: Int32(idx),
+                                v2: RA2HTSlotAdminAction.closeSlot
+                            ))
+                        }
+                    }
+                }
             }
             if newSettings.rules.ra2Mode != oldSettings.rules.ra2Mode {
+                let modeVal: Int32 = newSettings.rules.ra2Mode ? 1 : 2
                 cmds.append(makeCmd(
-                    key: RA2HTRoomMutationKey.mapMode,
-                    v1: newSettings.rules.ra2Mode ? 1 : 0,
-                    v2: 1
+                    key: RA2HTRoomMutationKey.changeMap,
+                    v1: Int32(min(max(wireInfo.mapmaxplayers, 2), 8)),
+                    v2: modeVal,
+                    s1: newSettings.mapName,
+                    s2: wireInfo.mapname.isEmpty ? newSettings.mapName : wireInfo.mapname
                 ))
             }
 
-            let paramDiffs: [(Int32, Int32, Int32)] = [
+            // Verified at 0x5195dd: key = 39 for checkbox rule flags (0 or 1).
+            let checkboxDiffs: [(Int32, Int32, Int32)] = [
                 (0, oldSettings.rules.shortGame ? 1 : 0, newSettings.rules.shortGame ? 1 : 0),
                 (1, oldSettings.crates ? 1 : 0, newSettings.crates ? 1 : 0),
                 (2, oldSettings.rules.buildOffAlly ? 1 : 0, newSettings.rules.buildOffAlly ? 1 : 0),
@@ -4199,13 +5021,20 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 (5, oldSettings.rules.mcvRedeploy ? 1 : 0, newSettings.rules.mcvRedeploy ? 1 : 0),
                 (6, oldSettings.rules.multiEngineer ? 1 : 0, newSettings.rules.multiEngineer ? 1 : 0),
                 (7, oldSettings.rules.bridgeDestroy ? 1 : 0, newSettings.rules.bridgeDestroy ? 1 : 0),
-                (8, oldSettings.rules.alliesAllowed ? 1 : 0, newSettings.rules.alliesAllowed ? 1 : 0),
+                (8, oldSettings.rules.alliesAllowed ? 1 : 0, newSettings.rules.alliesAllowed ? 1 : 0)
+            ]
+            for (pIdx, oldV, newV) in checkboxDiffs where oldV != newV {
+                cmds.append(makeCmd(key: RA2HTRoomMutationKey.paramRule, v1: pIdx, v2: newV))
+            }
+
+            // Verified at 0x51b7c3: key = 40 for numeric dropdown rules (unitCount=26, credits=27, gameSpeed=28).
+            let numericDiffs: [(Int32, Int32, Int32)] = [
                 (26, Int32(oldSettings.unitCount), Int32(newSettings.unitCount)),
                 (27, Int32(oldSettings.credits), Int32(newSettings.credits)),
                 (28, Int32(oldSettings.gameSpeed), Int32(newSettings.gameSpeed))
             ]
-            for (pIdx, oldV, newV) in paramDiffs where oldV != newV {
-                cmds.append(makeCmd(key: RA2HTRoomMutationKey.paramRule, v1: pIdx, v2: newV))
+            for (pIdx, oldV, newV) in numericDiffs where oldV != newV {
+                cmds.append(makeCmd(key: RA2HTRoomMutationKey.paramNumericRule, v1: pIdx, v2: newV))
             }
         }
 
@@ -4286,6 +5115,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     private func clearActiveRoomOnQueue() {
         latestWireRoomInfo = nil
+        pendingRoomEntryIsHost = nil
+        pendingRoomEntryPassword = ""
+        pendingRoomEntryIsPublic = nil
         let hadRoom: Bool
         snapshotLock.lock()
         hadRoom = (_currentRoomSnapshot != nil)
@@ -4387,17 +5219,17 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 isCustom: false
             ),
             RA2HTServerNode(
-                id: "direct-cn-1",
-                displayName: "Direct Line 1",
-                host: "8.140.28.142",
+                id: "direct-cn-2",
+                displayName: "Direct Line 2",
+                host: "39.107.112.123",
                 port: 17411,
                 latencyMs: nil,
                 isCustom: false
             ),
             RA2HTServerNode(
-                id: "direct-cn-2",
-                displayName: "Direct Line 2",
-                host: "39.107.112.123",
+                id: "direct-cn-1",
+                displayName: "Direct Line 1",
+                host: "8.140.28.142",
                 port: 17411,
                 latencyMs: nil,
                 isCustom: false
@@ -4626,43 +5458,71 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             || trimmed.contains("\u{66f4}\u{65b0}")
             || trimmed.contains("\u{5347}\u{7ea7}")
             || trimmed.contains("\u{8fc7}\u{4f4e}")
+            || trimmed.contains("\u{8fc7}\u{65e7}")
         {
             return "Sign-in rejected by HTPlatform: client protocol version is outdated (update required)."
         }
         if trimmed.contains("\u{4e0d}\u{5b58}\u{5728}")
             || trimmed.contains("\u{672a}\u{6ce8}\u{518c}")
+            || trimmed.contains("\u{65e0}\u{6b64}\u{8d26}")
+            || trimmed.contains("\u{65e0}\u{6b64}\u{7528}\u{6237}")
         {
             return "Sign-in failed: this HTPlatform account does not exist."
         }
-        if trimmed.contains("\u{9a8c}\u{8bc1}\u{7801}") {
+        if trimmed.contains("\u{9a8c}\u{8bc1}\u{7801}")
+            || trimmed.contains("\u{6821}\u{9a8c}\u{7801}")
+        {
             return "Sign-in failed: invalid or missing verification code."
         }
         if trimmed.contains("\u{5c01}")
             || trimmed.contains("\u{51bb}\u{7ed3}")
             || trimmed.contains("\u{7981}\u{7528}")
             || trimmed.contains("\u{505c}\u{7528}")
+            || trimmed.contains("\u{9ed1}\u{540d}\u{5355}")
+            || trimmed.contains("\u{8fdd}\u{89c4}")
         {
             return "Sign-in rejected: this HTPlatform account has been suspended or frozen."
         }
         if trimmed.contains("\u{9891}\u{7e41}")
             || trimmed.contains("\u{7a0d}\u{540e}")
+            || trimmed.contains("\u{7a0d}\u{5019}")
             || trimmed.contains("\u{8fc7}\u{591a}")
+            || trimmed.contains("\u{592a}\u{5feb}")
         {
             return "Sign-in rate-limited by HTPlatform: too many attempts, please wait and try again."
         }
-        if trimmed.contains("\u{7ef4}\u{62a4}") {
+        if trimmed.contains("\u{7ef4}\u{62a4}")
+            || trimmed.contains("\u{670d}\u{52a1}\u{5668}\u{7e41}\u{5fd9}")
+        {
             return "Sign-in unavailable: HTPlatform server is currently under maintenance."
         }
         if trimmed.contains("\u{5df2}\u{767b}\u{5f55}")
+            || trimmed.contains("\u{5df2}\u{5728}\u{7ebf}")
             || trimmed.contains("\u{5176}\u{4ed6}\u{5730}\u{65b9}")
             || trimmed.contains("\u{5f02}\u{5730}")
+            || trimmed.contains("\u{91cd}\u{590d}\u{767b}\u{5f55}")
         {
             return "Sign-in rejected: this account is already active in another session."
         }
         if trimmed.contains("\u{673a}\u{5668}") || trimmed.contains("\u{8bbe}\u{5907}") {
             return "Sign-in rejected by HTPlatform device security policy."
         }
-        if trimmed.contains("\u{5bc6}\u{7801}") || trimmed.contains("\u{8d26}\u{53f7}") {
+        if trimmed.contains("\u{5bc6}\u{7801}")
+            || trimmed.contains("\u{8d26}\u{53f7}")
+            || trimmed.contains("\u{8d26}\u{6237}")
+            || trimmed.contains("\u{5e10}\u{53f7}")
+            || trimmed.contains("\u{5e10}\u{6237}")
+            || trimmed.contains("\u{7528}\u{6237}\u{540d}")
+            || trimmed.contains("\u{767b}\u{5f55}\u{5931}\u{8d25}")
+            || (
+                code == RA2HTWireLoginReturn.resultPasswordError
+                    && (
+                        trimmed.contains("\u{9519}\u{8bef}")
+                            || trimmed.contains("\u{4e0d}\u{6b63}\u{786e}")
+                            || trimmed.contains("\u{6709}\u{8bef}")
+                    )
+            )
+        {
             return "Sign-in failed: incorrect HTPlatform username or password."
         }
 
@@ -4687,13 +5547,28 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         if trimmed.contains("\u{9891}\u{7e41}") {
             return "Invite cooldown is active. Please wait before sending another hall invite."
         }
+        if trimmed.contains("\u{5df2}\u{5b58}\u{5728}")
+            || trimmed.contains("\u{88ab}\u{5360}\u{7528}")
+            || trimmed.contains("\u{91cd}\u{590d}")
+        {
+            return "That name is already taken. Please choose a different one."
+        }
+        if trimmed.contains("\u{654f}\u{611f}")
+            || trimmed.contains("\u{8fdd}\u{89c4}")
+            || trimmed.contains("\u{975e}\u{6cd5}")
+        {
+            return "Rejected by HTPlatform content filter. Please choose different wording."
+        }
+        if trimmed.contains("\u{5df2}\u{6ee1}") {
+            return "Cannot join room: room is already full."
+        }
         if trimmed.contains("\u{5bc6}\u{7801}") {
             return "Authentication failed: invalid username or password."
         }
         return fallback
     }
 
-    private static func englishRoomEventMessage(_ evt: RA2HTWireRoomEvent) -> String {
+    static func englishRoomEventMessage(_ evt: RA2HTWireRoomEvent) -> String {
         switch evt.eventid {
         case RA2HTRoomEventCode.duplicateLocation:
             return "Cannot start match: two or more players share the same starting position."
@@ -4703,8 +5578,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             return "Cannot start match: duplicate faction selection is not permitted."
         case RA2HTRoomEventCode.notReady:
             return "Cannot start match: all players must be Ready."
+        case RA2HTRoomEventCode.starting:
+            return "Match is starting..."
         case RA2HTRoomEventCode.tooManyPlayers:
             return "Cannot start match: occupied slots exceed this map's maximum player limit."
+        case RA2HTRoomEventCode.mapDisabled:
+            return "The selected map is currently disabled on HTPlatform."
         default:
             return sanitizeServerNoticeToEnglish(evt.eventtext, fallback: "Room event (\(evt.eventid)).")
         }
