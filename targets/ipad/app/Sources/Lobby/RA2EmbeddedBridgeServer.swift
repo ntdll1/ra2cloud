@@ -122,6 +122,8 @@ final class RA2EmbeddedBridgeServer: NSObject {
     private var targetedJobs: [String: [QueuedLaunchJob]] = [:]
     private var untargetedJobs: [QueuedLaunchJob] = []
     private var completedResults: [String: MatchResultRecord] = [:]
+    private let previewCacheLock = NSLock()
+    private var cachedPreviewINIByKey: [String: String] = [:]
 
     var onStateChanged: ((RA2RoomStateSnapshot) -> Void)?
 
@@ -275,6 +277,10 @@ final class RA2EmbeddedBridgeServer: NSObject {
         untargetedJobs.removeAll()
         condition.broadcast()
         condition.unlock()
+
+        previewCacheLock.lock()
+        cachedPreviewINIByKey.removeAll()
+        previewCacheLock.unlock()
 
         if lfd >= 0 {
             close(lfd)
@@ -515,6 +521,8 @@ final class RA2EmbeddedBridgeServer: NSObject {
             return handleRoomLeave(req)
         case ("GET", "/api/room/state"):
             return handleRoomState(req)
+        case ("GET", "/api/room/map-preview"):
+            return handleRoomMapPreview(req)
         case ("POST", "/api/room/update"):
             return handleRoomUpdate(req)
         case ("POST", "/api/room/start"):
@@ -732,6 +740,36 @@ final class RA2EmbeddedBridgeServer: NSObject {
         let snap = buildSnapshotLocked(forClientId: cid.isEmpty ? hostClientId : cid)
         condition.unlock()
         return (200, snap.toJSON(), false)
+    }
+
+    private func handleRoomMapPreview(_ req: HTTPRequest) -> (Int, [String: Any], Bool) {
+        let queryMap = (req.queryItems["map"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetMap: String
+        if !queryMap.isEmpty {
+            targetMap = queryMap
+        } else {
+            condition.lock()
+            targetMap = settings.mapName
+            condition.unlock()
+        }
+
+        let trimmed = targetMap.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("..")
+        else {
+            return (404, ["ok": false, "error": "preview_unavailable"], false)
+        }
+
+        guard let previewINI = extractLocalMapPreviewINI(named: trimmed) else {
+            return (404, ["ok": false, "error": "preview_unavailable"], false)
+        }
+        return (200, [
+            "ok": true,
+            "map_name": trimmed,
+            "preview_ini": previewINI
+        ], false)
     }
 
     private func handleRoomUpdate(_ req: HTTPRequest) -> (Int, [String: Any], Bool) {
@@ -1229,6 +1267,51 @@ final class RA2EmbeddedBridgeServer: NSObject {
             ))
         }
         return combined
+    }
+
+    func decodeLocalMapPreview(named mapName: String) -> RA2DecodedMapPreview? {
+        guard let raw = try? loadMapData(named: mapName), !raw.isEmpty else {
+            return nil
+        }
+        return RA2MapPreviewExtractor.decodePreview(fromMapData: raw)
+    }
+
+    func extractLocalMapPreviewINI(named mapName: String) -> String? {
+        let cacheSig = localMapSignature(named: mapName)
+        previewCacheLock.lock()
+        if let hit = cachedPreviewINIByKey[cacheSig] {
+            previewCacheLock.unlock()
+            return hit
+        }
+        previewCacheLock.unlock()
+
+        guard let raw = try? loadMapData(named: mapName),
+              let ini = RA2MapPreviewExtractor.extractPreviewINI(fromMapData: raw)
+        else {
+            return nil
+        }
+
+        previewCacheLock.lock()
+        if cachedPreviewINIByKey.count >= 64 {
+            cachedPreviewINIByKey.removeAll()
+        }
+        cachedPreviewINIByKey[cacheSig] = ini
+        previewCacheLock.unlock()
+        return ini
+    }
+
+    private func localMapSignature(named mapName: String) -> String {
+        let clean = mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+        for dir in assetSearchDirectories() {
+            if let url = locateCaseInsensitive(clean, in: dir),
+               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            {
+                let sz = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let mt = Int64(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000)
+                return "loose|\(url.path)|\(sz)|\(mt)"
+            }
+        }
+        return "mix|\(clean.lowercased())"
     }
 
     private func loadMapData(named mapName: String) throws -> Data {

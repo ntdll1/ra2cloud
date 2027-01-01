@@ -20,6 +20,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     private static let slotCellId = "RA2RoomPlayerSlotCell"
     private static let ruleCellId = "RA2RoomRuleSwitchCell"
+    private static let mapPreviewCellId = "RA2RoomMapPreviewCell"
     private static let settingMenuCellId = "RA2RoomSettingMenuCell"
     private static let basicCellId = "RA2RoomBasicValueCell"
 
@@ -28,6 +29,11 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     private var snapshot: RA2RoomStateSnapshot
     private var isSubmittingPrimaryAction = false
     private var isLeavingRoom = false
+
+    private var loadedPreviewKey = ""
+    private var loadedMapPreview: RA2DecodedMapPreview?
+    private var isLoadingMapPreview = false
+    private var previewRequestGeneration: UInt64 = 0
 
     private let leftTableView = UITableView(frame: .zero, style: .grouped)
     private let rightTableView = UITableView(frame: .zero, style: .grouped)
@@ -81,6 +87,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         rightTableView.translatesAutoresizingMaskIntoConstraints = false
         rightTableView.dataSource = self
         rightTableView.delegate = self
+        rightTableView.register(RA2RoomMapPreviewTableCell.self, forCellReuseIdentifier: Self.mapPreviewCellId)
         rightTableView.register(RA2RightMenuTableCell.self, forCellReuseIdentifier: Self.settingMenuCellId)
         rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.basicCellId)
         rightTableView.rowHeight = UITableView.automaticDimension
@@ -151,8 +158,77 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     private func refreshAllUI() {
         title = snapshot.roomName
         configureNavigationBarItems()
+        syncCurrentMapPreviewIfNeeded()
         leftTableView.reloadData()
         rightTableView.reloadData()
+    }
+
+    private func syncCurrentMapPreviewIfNeeded() {
+        if snapshot.isDirectBridgeMode {
+            loadedPreviewKey = "__direct__"
+            loadedMapPreview = nil
+            isLoadingMapPreview = false
+            return
+        }
+
+        let targetMap = snapshot.settings.mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextKey = "\(snapshot.roomId)|\(targetMap.lowercased())"
+        guard nextKey != loadedPreviewKey else {
+            return
+        }
+
+        loadedPreviewKey = nextKey
+        loadedMapPreview = nil
+        isLoadingMapPreview = true
+        previewRequestGeneration &+= 1
+        let generation = previewRequestGeneration
+        let allowRemote = !isHost && !snapshot.isDirectBridgeMode
+
+        adapter.loadMapPreview(
+            mapName: targetMap,
+            allowRemoteFallback: allowRemote
+        ) { [weak self] decoded in
+            guard let self = self, self.previewRequestGeneration == generation else {
+                return
+            }
+            self.loadedMapPreview = decoded
+            self.isLoadingMapPreview = false
+            guard self.isViewLoaded else { return }
+            let previewIndexPath = IndexPath(row: 0, section: RightSection.matchSettings.rawValue)
+            if self.rightTableView.numberOfSections > previewIndexPath.section,
+               self.rightTableView.numberOfRows(inSection: previewIndexPath.section) > previewIndexPath.row
+            {
+                self.rightTableView.reloadRows(at: [previewIndexPath], with: .none)
+            } else {
+                self.rightTableView.reloadData()
+            }
+        }
+    }
+
+    private func currentMapPreviewCaption() -> String {
+        if snapshot.isDirectBridgeMode {
+            return "Remote Cloud Bridge assigns map on launch"
+        }
+        let mapTitle = snapshot.selectedMapDisplayTitle
+        let matchedItem = snapshot.maps.first {
+            $0.id.caseInsensitiveCompare(snapshot.settings.mapName) == .orderedSame
+        }
+        var parts: [String] = [mapTitle]
+        if let item = matchedItem {
+            parts.append(item.playerRangeText)
+            if !item.gameMode.isEmpty {
+                parts.append(item.gameMode)
+            }
+        }
+        if let preview = loadedMapPreview {
+            parts.append("\(preview.width)x\(preview.height)")
+        } else if isLoadingMapPreview {
+            parts.append("Loading...")
+        }
+        if canEditRoomSettings {
+            parts.append("Tap to Change")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func configureNavigationBarItems() {
@@ -323,7 +399,8 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         guard canEditRoomSettings else { return }
         let picker = RA2MapPickerViewController(
             maps: snapshot.maps,
-            selectedMapId: snapshot.settings.mapName
+            selectedMapId: snapshot.settings.mapName,
+            adapter: adapter
         ) { [weak self] chosenMap in
             self?.mutateSettings { settings in
                 settings.mapName = chosenMap.id
@@ -505,7 +582,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             guard let sec = RightSection(rawValue: section) else { return 0 }
             switch sec {
             case .matchSettings:
-                return 4
+                return 5
             case .networkAndStatus:
                 return snapshot.isDirectBridgeMode ? 3 : 4
             }
@@ -602,6 +679,25 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         case .matchSettings:
             switch indexPath.row {
             case 0:
+                let cell = rightTableView.dequeueReusableCell(
+                    withIdentifier: Self.mapPreviewCellId,
+                    for: indexPath
+                ) as! RA2RoomMapPreviewTableCell
+                let previewImage = RA2MapPreviewImageRenderer.renderRoomPreview(
+                    forMapKey: loadedPreviewKey,
+                    preview: loadedMapPreview,
+                    slots: snapshot.slots,
+                    isDirectBridgeMode: snapshot.isDirectBridgeMode,
+                    isLoading: isLoadingMapPreview
+                )
+                cell.configure(
+                    image: previewImage,
+                    caption: currentMapPreviewCaption(),
+                    tappable: canEditRoomSettings
+                )
+                return cell
+
+            case 1:
                 let cell = rightTableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
                 var content = UIListContentConfiguration.valueCell()
                 content.text = "Map"
@@ -614,7 +710,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 cell.selectionStyle = canEditRoomSettings ? .default : .none
                 return cell
 
-            case 1:
+            case 2:
                 let valText = snapshot.isDirectBridgeMode ? "Remote" : "\(snapshot.settings.unitCount)"
                 if canEditRoomSettings {
                     let cell = rightTableView.dequeueReusableCell(
@@ -626,7 +722,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 }
                 return makeReadOnlyRightValueCell(title: "Starting Units", value: valText, at: indexPath)
 
-            case 2:
+            case 3:
                 let valText = snapshot.isDirectBridgeMode
                     ? "Remote"
                     : Self.formatCredits(snapshot.settings.credits)
@@ -725,7 +821,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         }
         switch sec {
         case .matchSettings:
-            if indexPath.row == 0 && canEditRoomSettings {
+            if (indexPath.row == 0 || indexPath.row == 1) && canEditRoomSettings {
                 pushMapPicker()
             }
         case .networkAndStatus:
@@ -743,6 +839,55 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 }
 
 // MARK: - Native Flat Grouped Cells for Room View
+
+private final class RA2RoomMapPreviewTableCell: UITableViewCell {
+    private let previewImageView = UIImageView()
+    private let captionLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        previewImageView.contentMode = .scaleAspectFit
+        previewImageView.clipsToBounds = true
+
+        captionLabel.translatesAutoresizingMaskIntoConstraints = false
+        captionLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        captionLabel.textColor = .secondaryLabel
+        captionLabel.textAlignment = .center
+        captionLabel.numberOfLines = 1
+        captionLabel.lineBreakMode = .byTruncatingMiddle
+
+        contentView.addSubview(previewImageView)
+        contentView.addSubview(captionLabel)
+
+        let guide = contentView.layoutMarginsGuide
+        let imageHeight = previewImageView.heightAnchor.constraint(equalToConstant: 146)
+        imageHeight.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            previewImageView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 10),
+            previewImageView.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            previewImageView.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            imageHeight,
+
+            captionLabel.topAnchor.constraint(equalTo: previewImageView.bottomAnchor, constant: 6),
+            captionLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            captionLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            captionLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -9)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(image: UIImage, caption: String, tappable: Bool) {
+        previewImageView.image = image
+        captionLabel.text = caption
+        selectionStyle = tappable ? .default : .none
+    }
+}
 
 private final class RA2RightMenuTableCell: UITableViewCell {
     private let titleLabel = UILabel()

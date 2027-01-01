@@ -355,6 +355,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private let previewQueue = DispatchQueue(label: "com.ra2ipad.lobby.map-preview", qos: .userInitiated)
     private let discoveryQueue = DispatchQueue(label: "com.ra2ipad.lobby.discovery", qos: .utility)
     private let urlSession: URLSession
 
@@ -367,6 +368,9 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
     private var directPollReportedError = false
     private var matchInProgress = false
     private var latestSnapshot: RA2RoomStateSnapshot?
+    private var decodedPreviewCache: [String: RA2DecodedMapPreview] = [:]
+    private var decodedPreviewOrder: [String] = []
+    private var pendingRemotePreviewCallbacks: [String: [(RA2DecodedMapPreview?) -> Void]] = [:]
 
     // Discovery state
     private var isDiscovering = false
@@ -1363,6 +1367,193 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         )
     }
 
+    func loadMapPreview(
+        mapName: String,
+        allowRemoteFallback: Bool,
+        completion: @escaping (RA2DecodedMapPreview?) -> Void
+    ) {
+        let trimmed = mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+
+        stateLock.lock()
+        let hostServer = embeddedServer
+        let guestConn = guestConnection
+        let snap = latestSnapshot
+        stateLock.unlock()
+
+        if guestConn?.isDirectBridge == true && allowRemoteFallback {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+
+        previewQueue.async { [weak self] in
+            guard let self = self else { return }
+            let assetDirs = self.config.assetDirectoriesProvider()
+
+            // 1. Host mode: resolve directly through embedded server (supports loose custom maps, MIX maps, and mp.dat fallback)
+            if let server = hostServer {
+                let cacheKey = self.buildLocalPreviewCacheKey(mapName: trimmed, assetDirs: assetDirs, hostRoomId: snap?.roomId)
+                if let hit = self.lookupCachedPreview(forKey: cacheKey) {
+                    DispatchQueue.main.async { completion(hit) }
+                    return
+                }
+                let decoded = server.decodeLocalMapPreview(named: trimmed)
+                if let decoded = decoded {
+                    self.storeCachedPreview(decoded, forKey: cacheKey)
+                }
+                DispatchQueue.main.async { completion(decoded) }
+                return
+            }
+
+            // 2. Guest or local map browsing: resolve non-`mp.dat` maps locally from Documents/RA2 or MIX catalog first
+            if trimmed.lowercased() != "mp.dat" {
+                let localKey = self.buildLocalPreviewCacheKey(mapName: trimmed, assetDirs: assetDirs, hostRoomId: nil)
+                if let hit = self.lookupCachedPreview(forKey: localKey) {
+                    DispatchQueue.main.async { completion(hit) }
+                    return
+                }
+                if let localData = self.loadLocalMapBytesForPreview(named: trimmed, assetDirs: assetDirs),
+                   let decoded = RA2MapPreviewExtractor.decodePreview(fromMapData: localData)
+                {
+                    self.storeCachedPreview(decoded, forKey: localKey)
+                    DispatchQueue.main.async { completion(decoded) }
+                    return
+                }
+            }
+
+            // 3. Guest remote fallback: `GET /api/room/map-preview?map=<name>` when Host uses a custom non-local map or `mp.dat`
+            guard allowRemoteFallback,
+                  let conn = guestConn,
+                  !conn.isDirectBridge
+            else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+
+            let scheme = conn.useHTTPS ? "https" : "http"
+            let remoteKey = "remote|\(scheme)://\(conn.host):\(conn.port)|\(snap?.roomId ?? "")|\(trimmed.lowercased())"
+
+            self.stateLock.lock()
+            if let hit = self.decodedPreviewCache[remoteKey] {
+                self.stateLock.unlock()
+                DispatchQueue.main.async { completion(hit) }
+                return
+            }
+            if self.pendingRemotePreviewCallbacks[remoteKey] != nil {
+                self.pendingRemotePreviewCallbacks[remoteKey]?.append(completion)
+                self.stateLock.unlock()
+                return
+            }
+            self.pendingRemotePreviewCallbacks[remoteKey] = [completion]
+            self.stateLock.unlock()
+
+            var queryAllowed = CharacterSet.urlQueryAllowed
+            queryAllowed.remove(charactersIn: "&=+#?")
+            let encMap = trimmed.addingPercentEncoding(withAllowedCharacters: queryAllowed) ?? trimmed
+
+            _ = self.sendRawRequest(
+                connection: conn,
+                method: "GET",
+                pathAndQuery: "/api/room/map-preview?map=\(encMap)",
+                body: nil,
+                timeoutSec: 8
+            ) { [weak self] result in
+                guard let self = self else { return }
+                self.previewQueue.async {
+                    var decoded: RA2DecodedMapPreview?
+                    if case .success(let (code, body)) = result,
+                       code == 200,
+                       let obj = (try? JSONSerialization.jsonObject(with: body, options: [])) as? [String: Any],
+                       (obj["ok"] as? Bool) == true,
+                       let previewINI = obj["preview_ini"] as? String
+                    {
+                        decoded = RA2MapPreviewExtractor.decodePreview(fromINI: previewINI)
+                    }
+
+                    self.stateLock.lock()
+                    if let valid = decoded {
+                        self.storeCachedPreviewLocked(valid, forKey: remoteKey)
+                    }
+                    let callbacks = self.pendingRemotePreviewCallbacks.removeValue(forKey: remoteKey) ?? []
+                    self.stateLock.unlock()
+
+                    DispatchQueue.main.async {
+                        for cb in callbacks {
+                            cb(decoded)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func lookupCachedPreview(forKey key: String) -> RA2DecodedMapPreview? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return decodedPreviewCache[key]
+    }
+
+    private func storeCachedPreview(_ preview: RA2DecodedMapPreview, forKey key: String) {
+        stateLock.lock()
+        storeCachedPreviewLocked(preview, forKey: key)
+        stateLock.unlock()
+    }
+
+    private func storeCachedPreviewLocked(_ preview: RA2DecodedMapPreview, forKey key: String) {
+        if decodedPreviewCache[key] == nil {
+            decodedPreviewOrder.append(key)
+            while decodedPreviewOrder.count > 340 {
+                let evicted = decodedPreviewOrder.removeFirst()
+                decodedPreviewCache.removeValue(forKey: evicted)
+            }
+        }
+        decodedPreviewCache[key] = preview
+    }
+
+    private func buildLocalPreviewCacheKey(mapName: String, assetDirs: [URL], hostRoomId: String?) -> String {
+        let fm = FileManager.default
+        for base in assetDirs {
+            for dir in [base, base.appendingPathComponent("Maps"), base.appendingPathComponent("maps")] {
+                guard let entries = try? fm.contentsOfDirectory(atPath: dir.path),
+                      let match = entries.first(where: { $0.caseInsensitiveCompare(mapName) == .orderedSame })
+                else {
+                    continue
+                }
+                let url = dir.appendingPathComponent(match)
+                if let attrs = try? fm.attributesOfItem(atPath: url.path),
+                   (attrs[.type] as? FileAttributeType) == .typeRegular
+                {
+                    let sz = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                    let mt = Int64(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000)
+                    return "local-file|\(url.path)|\(sz)|\(mt)"
+                }
+            }
+        }
+        let dirSig = assetDirs.map { $0.standardizedFileURL.path }.joined(separator: ";")
+        return "local-mix|\(hostRoomId ?? "")|\(dirSig)|\(mapName.lowercased())"
+    }
+
+    private func loadLocalMapBytesForPreview(named mapName: String, assetDirs: [URL]) -> Data? {
+        let fm = FileManager.default
+        for base in assetDirs {
+            for dir in [base, base.appendingPathComponent("Maps"), base.appendingPathComponent("maps")] {
+                guard let entries = try? fm.contentsOfDirectory(atPath: dir.path),
+                      let match = entries.first(where: { $0.caseInsensitiveCompare(mapName) == .orderedSame })
+                else {
+                    continue
+                }
+                let url = dir.appendingPathComponent(match)
+                if let data = try? Data(contentsOf: url), !data.isEmpty {
+                    return data
+                }
+            }
+        }
+        return RA2MixCatalog.shared.extractMapData(named: mapName, in: assetDirs)
+    }
+
     func leaveOrCloseRoom(completion: (() -> Void)?) {
         stateLock.lock()
         let oldServer = embeddedServer
@@ -1377,9 +1568,18 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         guestClaimingLaunch = false
         matchInProgress = false
         latestSnapshot = nil
+        let orphanPreviewCallbacks = pendingRemotePreviewCallbacks
+        pendingRemotePreviewCallbacks.removeAll()
         stateLock.unlock()
 
         oldTask?.cancel()
+        if !orphanPreviewCallbacks.isEmpty {
+            DispatchQueue.main.async {
+                for list in orphanPreviewCallbacks.values {
+                    for cb in list { cb(nil) }
+                }
+            }
+        }
         let stateCallback = onRoomStateChanged
 
         if let srv = oldServer {

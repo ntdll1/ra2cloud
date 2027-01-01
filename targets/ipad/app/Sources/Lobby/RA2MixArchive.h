@@ -49,6 +49,27 @@ void ra2_mix_encrypt_header(const uint8_t *key_source_80,
                             uint64_t plain_len,
                             uint8_t *out_enc_hdr);
 
+/* Decompresses a Base64-decoded Westwood [PreviewPack] chunk stream
+ * ([uint16_t comp_len, uint16_t uncomp_len, payload...]) using LZO1X-1
+ * (NewINIFormat=4, all official RA2/YR maps) with Format80 LCW fallback.
+ * Writes exact expected_rgb_len (width * height * 3) RGB888 bytes into out_rgb.
+ * Returns 0 on exact success, -1 on malformed, dummy, or truncated input.
+ */
+int32_t ra2_mix_decompress_preview_pack(const uint8_t *packed,
+                                        uint64_t packed_len,
+                                        uint8_t *out_rgb,
+                                        uint64_t expected_rgb_len);
+
+/* Encodes raw RGB888 preview bytes into a valid Westwood LZO1X [PreviewPack]
+ * chunk stream (<= 8192 uncompressed bytes per chunk) for unit test fixtures.
+ * When out_packed is NULL, returns the exact required buffer capacity in bytes.
+ * Returns the number of bytes written on success, or 0 on invalid arguments.
+ */
+uint64_t ra2_mix_encode_preview_pack_lzo(const uint8_t *src_rgb,
+                                         uint64_t src_rgb_len,
+                                         uint8_t *out_packed,
+                                         uint64_t out_packed_cap);
+
 #ifdef __cplusplus
 }
 #endif
