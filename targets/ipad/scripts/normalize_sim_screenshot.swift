@@ -21,6 +21,7 @@ struct MetricsOutput: Encodable {
     let meanLuma: Double
     let stdLuma: Double
     let ocrWordCount: Int
+    let ocrKeywordScore: Int
     let ocrSamples: [String]
 }
 
@@ -32,6 +33,7 @@ func fail(_ message: String) -> Never {
 var inputPath = ""
 var outputPath = ""
 var refPath = ""
+var orientationHint = ""
 
 var idx = 1
 let args = CommandLine.arguments
@@ -46,6 +48,9 @@ while idx < args.count {
     case "--ref":
         idx += 1
         if idx < args.count { refPath = args[idx] }
+    case "--orientation":
+        idx += 1
+        if idx < args.count { orientationHint = args[idx] }
     default:
         break
     }
@@ -88,11 +93,45 @@ func renderOriented(_ cg: CGImage, exifOrientation: Int32) -> CGImage {
 
 struct OCRResult {
     let horizontalCount: Int
+    let keywordScore: Int
     let samples: [String]
+}
+
+let expectedKeywords: Set<String> = [
+    "hostpad", "guestpad", "arena", "lan", "lobby", "room", "discovered",
+    "create", "refresh", "join", "address", "waiting", "select", "map",
+    "search", "standard", "team", "game", "players", "match", "settings",
+    "ready", "unready", "start", "leave", "close", "copy", "human",
+    "hal", "rgb565", "fps", "cpu", "mem", "atk", "move", "stop", "guard", "ally"
+]
+
+func scoreOCRLine(_ text: String) -> Int {
+    var score = 0
+    let lowered = text.lowercased()
+    let tokens = lowered.split { !$0.isLetter && !$0.isNumber }
+    for tok in tokens {
+        let s = String(tok)
+        if expectedKeywords.contains(s) {
+            score += 20
+        } else if s.count >= 4 && s.allSatisfy({ $0.isASCII && $0.isLetter }) {
+            score += 2
+        }
+    }
+    // Upside-down Latin text often OCRs 'i'/'l'/'t'/'c' into mid-word '!' or '?' (e.g. "6u!MS", "e6p!J8").
+    let chars = Array(text)
+    if chars.count >= 3 {
+        for i in 1..<(chars.count - 1) {
+            if (chars[i] == "!" || chars[i] == "?") && (chars[i - 1].isLetter || chars[i + 1].isLetter) {
+                score -= 6
+            }
+        }
+    }
+    return score
 }
 
 func runFastOCR(_ cg: CGImage) -> OCRResult {
     var count = 0
+    var kwScore = 0
     var samples: [String] = []
     let req = VNRecognizeTextRequest()
     req.recognitionLevel = .fast
@@ -111,6 +150,7 @@ func runFastOCR(_ cg: CGImage) -> OCRResult {
             let box = obs.boundingBox
             if box.width >= box.height * 0.8 {
                 count += 1
+                kwScore += scoreOCRLine(text)
                 if samples.count < 14 {
                     samples.append(text)
                 }
@@ -119,7 +159,7 @@ func runFastOCR(_ cg: CGImage) -> OCRResult {
     } catch {
         // Vision unavailable or failed; return 0 and rely on reference thumbnail comparison.
     }
-    return OCRResult(horizontalCount: count, samples: samples)
+    return OCRResult(horizontalCount: count, keywordScore: kwScore, samples: samples)
 }
 
 func sampleRGB(_ cg: CGImage, width: Int, height: Int) -> [UInt8] {
@@ -183,13 +223,14 @@ if workingCG.width < workingCG.height {
         refCG = CGImageSourceCreateImageAtIndex(rSrc, 0, nil)
     }
 
-    if ocrCW.horizontalCount != ocrCCW.horizontalCount && max(ocrCW.horizontalCount, ocrCCW.horizontalCount) >= 3 {
-        if ocrCW.horizontalCount > ocrCCW.horizontalCount {
-            workingCG = candCW
-            appliedRotation = "rot90_cw_ocr"
-        } else {
+    let kwDiff = ocrCCW.keywordScore - ocrCW.keywordScore
+    if abs(kwDiff) >= 10 {
+        if kwDiff > 0 {
             workingCG = candCCW
-            appliedRotation = "rot90_ccw_ocr"
+            appliedRotation = "rot90_ccw_kw"
+        } else {
+            workingCG = candCW
+            appliedRotation = "rot90_cw_kw"
         }
     } else if let ref = refCG, ref.width > ref.height {
         let sw = 160
@@ -197,16 +238,32 @@ if workingCG.width < workingCG.height {
         let refBuf = sampleRGB(ref, width: sw, height: sh)
         let cwBuf = sampleRGB(candCW, width: sw, height: sh)
         let ccwBuf = sampleRGB(candCCW, width: sw, height: sh)
-        if l1Distance(cwBuf, refBuf) <= l1Distance(ccwBuf, refBuf) {
+        let dCW = l1Distance(cwBuf, refBuf)
+        let dCCW = l1Distance(ccwBuf, refBuf)
+        if abs(dCW - dCCW) >= 1.0 {
+            if dCW < dCCW {
+                workingCG = candCW
+                appliedRotation = "rot90_cw_ref"
+            } else {
+                workingCG = candCCW
+                appliedRotation = "rot90_ccw_ref"
+            }
+        } else if orientationHint == "landscapeLeft" {
             workingCG = candCW
-            appliedRotation = "rot90_cw_ref"
+            appliedRotation = "rot90_cw_hint"
         } else {
             workingCG = candCCW
-            appliedRotation = "rot90_ccw_ref"
+            appliedRotation = "rot90_ccw_hint"
         }
+    } else if orientationHint == "landscapeLeft" {
+        workingCG = candCW
+        appliedRotation = "rot90_cw_hint"
+    } else if orientationHint == "landscapeRight" {
+        workingCG = candCCW
+        appliedRotation = "rot90_ccw_hint"
     } else {
         // Default iPad LandscapeRight inside Portrait display rotates 90 CCW to upright.
-        let chooseCW = ocrCW.horizontalCount > ocrCCW.horizontalCount
+        let chooseCW = ocrCW.keywordScore > ocrCCW.keywordScore
         workingCG = chooseCW ? candCW : candCCW
         appliedRotation = chooseCW ? "rot90_cw_default" : "rot90_ccw_default"
     }
@@ -273,6 +330,7 @@ let metrics = MetricsOutput(
     meanLuma: (meanLuma * 100.0).rounded() / 100.0,
     stdLuma: (stdLuma * 100.0).rounded() / 100.0,
     ocrWordCount: finalOCR.horizontalCount,
+    ocrKeywordScore: finalOCR.keywordScore,
     ocrSamples: finalOCR.samples
 )
 let jsonData = try! JSONEncoder().encode(metrics)

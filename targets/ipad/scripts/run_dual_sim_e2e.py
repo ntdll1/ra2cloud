@@ -13,9 +13,10 @@ Verified Stages:
      the discovered room row to join.
   2. Host opens `Map Picker` (`Select Map`), waits for `88x48 pt` preview
      thumbnails on `68pt` rows to finish async decoding, captures screenshot #2,
-     and switches map to `Tour of Egypt` (`XMP03T4.map`, 2-4P); verifies real-time
-     sync + top-right decoded map preview on both Host and Guest `Room` screens;
-     Guest taps `Ready`; captures screenshots #3 (Host Room) and #4 (Guest Room).
+     and switches map to `Anytown, Amerika` (`XMP03T4.map`, 2-4P); verifies
+     real-time sync + top-right decoded map preview on both Host and Guest
+     `Room` screens; Guest taps `Ready`; captures screenshots #3 (Host Room) and
+     #4 (Guest Room).
   3. Host taps `Start Match`; both iPad Simulators enter Red Alert 2 / Yuri's
      Revenge multiplayer battle over Host's embedded `RA2UDPTunnelRelay` (UDP
      port 50000), genuinely advancing both logic frames (`game_frame`) and Metal
@@ -32,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -56,24 +58,77 @@ class E2EFailure(RuntimeError):
 
 
 def run_cmd(cmd: list[str], timeout: int = 180, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    try:
-        res = subprocess.run(
+    # Redirect stdout/stderr to temporary files instead of OS pipes and isolate in a new process group.
+    # On macOS, `xcrun simctl` occasionally spawns background CoreSimulator helpers that inherit stdio descriptors;
+    # pipe-based `subprocess.run(capture_output=True)` can hang after TimeoutExpired waiting for inherited pipe EOF.
+    with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+            stdout=out_f,
+            stderr=err_f,
             env=env,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout_str = out_f.read().decode("utf-8", errors="replace")
+        stderr_str = err_f.read().decode("utf-8", errors="replace")
+
+    if timed_out:
         if not check:
-            return subprocess.CompletedProcess(cmd, 124, stdout="", stderr=str(exc))
-        raise E2EFailure(f"Command timed out after {timeout}s: {' '.join(cmd)}") from exc
-    if check and res.returncode != 0:
+            return subprocess.CompletedProcess(cmd, 124, stdout=stdout_str, stderr=stderr_str or f"Timed out after {timeout}s")
         raise E2EFailure(
-            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"
-            f"stdout: {res.stdout[-1200:]}\nstderr: {res.stderr[-1200:]}"
+            f"Command timed out after {timeout}s: {' '.join(cmd)}\n"
+            f"stdout: {stdout_str[-800:]}\nstderr: {stderr_str[-800:]}"
+        )
+
+    rc = proc.returncode if proc.returncode is not None else 1
+    res = subprocess.CompletedProcess(cmd, rc, stdout=stdout_str, stderr=stderr_str)
+    if check and rc != 0:
+        raise E2EFailure(
+            f"Command failed (rc={rc}): {' '.join(cmd)}\n"
+            f"stdout: {stdout_str[-1200:]}\nstderr: {stderr_str[-1200:]}"
         )
     return res
+
+
+def run_cmd_retry(
+    description: str,
+    cmd: list[str],
+    attempts: int = 3,
+    timeout: int = 120,
+    backoff_sec: float = 4.0,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    last_detail = ""
+    for attempt in range(1, attempts + 1):
+        res = run_cmd(cmd, timeout=timeout, check=False, env=env)
+        if res.returncode == 0:
+            return res
+        last_detail = (
+            f"attempt {attempt}/{attempts} rc={res.returncode} "
+            f"stderr={res.stderr.strip()[-400:]} stdout={res.stdout.strip()[-200:]}"
+        )
+        log(f"Retrying {description} ({last_detail})")
+        if attempt < attempts:
+            time.sleep(backoff_sec * attempt)
+    raise E2EFailure(f"{description} failed after {attempts} attempts: {last_detail}")
 
 
 def select_ipad_device_and_runtime() -> tuple[str, str, str, str]:
@@ -259,6 +314,12 @@ def capture_verified_screenshot(
     ref_png.unlink(missing_ok=True)
 
     has_ref = sim.get_window_thumb(ref_png)
+    orientation_hint = ""
+    try:
+        orientation_hint = str(sim.get_state(timeout=4.0).get("interface_orientation", ""))
+    except Exception:
+        orientation_hint = ""
+
     last_shot_err = ""
     for attempt in range(1, 4):
         raw_png.unlink(missing_ok=True)
@@ -278,6 +339,8 @@ def capture_verified_screenshot(
     cmd = [str(normalizer_bin), "--input", str(raw_png), "--output", str(out_png)]
     if has_ref:
         cmd += ["--ref", str(ref_png)]
+    if orientation_hint:
+        cmd += ["--orientation", orientation_hint]
     res = run_cmd(cmd, timeout=60)
     metrics = json.loads(res.stdout.strip().splitlines()[-1])
 
@@ -285,11 +348,12 @@ def capture_verified_screenshot(
     h = int(metrics["height"])
     nb = float(metrics["nonblackRatio"])
     std_l = float(metrics["stdLuma"])
+    kw_score = int(metrics.get("ocrKeywordScore", 0))
 
     log(
         f"Screenshot {out_png.name}: {w}x{h} (raw={metrics['rawWidth']}x{metrics['rawHeight']} "
         f"rot={metrics['appliedRotation']}) nonblack={nb:.3f} stdLuma={std_l:.1f} "
-        f"ocrWords={metrics['ocrWordCount']} samples={metrics['ocrSamples'][:5]}"
+        f"ocrWords={metrics['ocrWordCount']} kwScore={kw_score} samples={metrics['ocrSamples'][:5]}"
     )
 
     if w <= h or w < 1400 or h < 900:
@@ -343,7 +407,7 @@ def main() -> int:
     ap.add_argument("--assets-dir", required=True, help="Path to sanitized iPad game assets dir")
     ap.add_argument("--baked-dir", required=True, help="Path to baked images dir (gamemd_baked.bin, htesport_baked.bin, manifest.json)")
     ap.add_argument("--artifact-dir", required=True, help="Output directory for PNG screenshots + E2E summary")
-    ap.add_argument("--target-map", default="XMP03T4.map", help="Official map ID to select in Map Picker (default: XMP03T4.map / Tour of Egypt)")
+    ap.add_argument("--target-map", default="XMP03T4.map", help="Official map ID to select in Map Picker (default: XMP03T4.map / Anytown, Amerika)")
     ap.add_argument("--min-logic-frames", type=int, default=220, help="Minimum in-game logic frames both iPads must advance through")
     args = ap.parse_args()
 
@@ -387,21 +451,37 @@ def main() -> int:
         created_udids.append(guest_udid)
         log(f"Created Host UDID={host_udid}, Guest UDID={guest_udid}")
 
-        # Boot simulators SEQUENTIALLY so two cold SpringBoard launches never contend on 3-vCPU CI VMs.
-        # Note: RA2iPad enforces `.light` UI style and full-screen hidden status bar natively in code,
-        # so we skip post-boot `simctl ui appearance` / `status_bar` XPC services that block during SpringBoard warmup.
-        for role, udid in (("Host", host_udid), ("Guest", guest_udid)):
+        # Provision each simulator completely (boot -> install -> container lookup -> asset injection)
+        # BEFORE booting the second simulator so two post-boot SpringBoard/installd/containermanagerd
+        # daemon waves never contend on a 3-vCPU macOS CI runner.
+        for role, udid, cport in (("Host", host_udid, HOST_CONTROL_PORT), ("Guest", guest_udid, GUEST_CONTROL_PORT)):
             boot_t0 = time.monotonic()
             log(f"Booting {role} Simulator ({udid}) sequentially...")
             run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=240)
             log(f"{role} Simulator booted in {time.monotonic() - boot_t0:.1f}s.")
 
-        for role, udid, cport in (("Host", host_udid, HOST_CONTROL_PORT), ("Guest", guest_udid, GUEST_CONTROL_PORT)):
+            inst_t0 = time.monotonic()
             log(f"Installing RA2iPad.app onto {role} ({udid})...")
-            run_cmd(["xcrun", "simctl", "install", udid, str(app_path)], timeout=180)
+            run_cmd_retry(
+                f"{role} simctl install",
+                ["xcrun", "simctl", "install", udid, str(app_path)],
+                attempts=3,
+                timeout=180,
+                backoff_sec=4.0,
+            )
+            log(f"Installed RA2iPad.app onto {role} in {time.monotonic() - inst_t0:.1f}s.")
 
-            container_str = run_cmd(["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "data"], timeout=60).stdout.strip()
-            container_path = Path(container_str)
+            container_res = run_cmd_retry(
+                f"{role} simctl get_app_container",
+                ["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "data"],
+                attempts=4,
+                timeout=90,
+                backoff_sec=3.0,
+            )
+            container_path = Path(container_res.stdout.strip())
+            if not container_path.is_dir():
+                raise E2EFailure(f"[{role}] get_app_container returned invalid directory: '{container_path}'")
+
             injected_n = inject_assets_into_container(container_path, assets_dir, baked_dir)
             log(f"Injected {injected_n} game + baked files into {role} Documents/RA2/")
             sims.append(SimClient(role=role, udid=udid, port=cport, data_container=container_path))
@@ -413,7 +493,14 @@ def main() -> int:
                 **os.environ,
                 "SIMCTL_CHILD_RA2_SIM_E2E_PORT": str(sim.port),
             }
-            out = run_cmd(["xcrun", "simctl", "launch", sim.udid, BUNDLE_ID], timeout=120, env=launch_env).stdout.strip()
+            out = run_cmd_retry(
+                f"{sim.role} simctl launch",
+                ["xcrun", "simctl", "launch", sim.udid, BUNDLE_ID],
+                attempts=3,
+                timeout=120,
+                backoff_sec=3.0,
+                env=launch_env,
+            ).stdout.strip()
             log(f"Launched {sim.role} RA2iPad.app ({out}) on control port {sim.port}")
 
         with tempfile.TemporaryDirectory(prefix="ra2-sim-shots-") as shot_tmp_str:
@@ -926,7 +1013,11 @@ def main() -> int:
         except Exception:
             pass
         try:
-            subprocess.run(["killall", "Simulator"], capture_output=True, timeout=10)
+            subprocess.run(["xcrun", "simctl", "shutdown", "all"], capture_output=True, timeout=15)
+        except Exception:
+            pass
+        try:
+            subprocess.run(["killall", "-9", "Simulator"], capture_output=True, timeout=10)
         except Exception:
             pass
 
