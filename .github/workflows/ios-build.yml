@@ -83,6 +83,10 @@ jobs:
         run: |
           swift targets/ipad/tests/test_ipad_lobby.swift
 
+      - name: Run iPad HTPlatform adapter unit tests
+        run: |
+          swift targets/ipad/tests/test_htplatform_adapter.swift
+
       - name: Install XcodeGen
         env:
           XCODEGEN_VERSION: "2.49.1"

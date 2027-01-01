@@ -1,0 +1,4570 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+#if canImport(Security)
+import Security
+#endif
+
+// MARK: - 1. Keychain Session & Credential Storage
+
+struct RA2HTStoredCredentials: Codable, Equatable {
+    var username: String
+    var password: String
+}
+
+struct RA2HTStoredSession: Codable, Equatable {
+    var uid: Int32
+    var tokenBase64: String
+    var nickname: String
+    var serverId: String
+}
+
+protocol RA2HTKeychainStore: AnyObject {
+    func readCredentials() -> RA2HTStoredCredentials?
+    @discardableResult func writeCredentials(_ credentials: RA2HTStoredCredentials) -> Bool
+    @discardableResult func deleteCredentials() -> Bool
+
+    func readSession() -> RA2HTStoredSession?
+    @discardableResult func writeSession(_ session: RA2HTStoredSession) -> Bool
+    @discardableResult func deleteSession() -> Bool
+}
+
+final class RA2HTInMemoryKeychainStore: RA2HTKeychainStore {
+    private let lock = NSLock()
+    private var credentials: RA2HTStoredCredentials?
+    private var session: RA2HTStoredSession?
+
+    func readCredentials() -> RA2HTStoredCredentials? {
+        lock.lock()
+        defer { lock.unlock() }
+        return credentials
+    }
+
+    @discardableResult
+    func writeCredentials(_ credentials: RA2HTStoredCredentials) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        self.credentials = credentials
+        return true
+    }
+
+    @discardableResult
+    func deleteCredentials() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        credentials = nil
+        return true
+    }
+
+    func readSession() -> RA2HTStoredSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        return session
+    }
+
+    @discardableResult
+    func writeSession(_ session: RA2HTStoredSession) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        self.session = session
+        return true
+    }
+
+    @discardableResult
+    func deleteSession() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        session = nil
+        return true
+    }
+}
+
+#if canImport(Security)
+final class RA2HTSystemKeychainStore: RA2HTKeychainStore {
+    private let service: String
+    private let credentialsAccount = "htplatform_credentials"
+    private let sessionAccount = "htplatform_session"
+
+    init(service: String = "com.ra2ipad.client.htplatform") {
+        self.service = service
+    }
+
+    func readCredentials() -> RA2HTStoredCredentials? {
+        guard let raw = readData(account: credentialsAccount) else { return nil }
+        return try? JSONDecoder().decode(RA2HTStoredCredentials.self, from: raw)
+    }
+
+    @discardableResult
+    func writeCredentials(_ credentials: RA2HTStoredCredentials) -> Bool {
+        guard let data = try? JSONEncoder().encode(credentials) else { return false }
+        return writeData(data, account: credentialsAccount)
+    }
+
+    @discardableResult
+    func deleteCredentials() -> Bool {
+        deleteData(account: credentialsAccount)
+    }
+
+    func readSession() -> RA2HTStoredSession? {
+        guard let raw = readData(account: sessionAccount) else { return nil }
+        return try? JSONDecoder().decode(RA2HTStoredSession.self, from: raw)
+    }
+
+    @discardableResult
+    func writeSession(_ session: RA2HTStoredSession) -> Bool {
+        guard let data = try? JSONEncoder().encode(session) else { return false }
+        return writeData(data, account: sessionAccount)
+    }
+
+    @discardableResult
+    func deleteSession() -> Bool {
+        deleteData(account: sessionAccount)
+    }
+
+    private func baseQuery(account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+    }
+
+    private func readData(account: String) -> Data? {
+        var query = baseQuery(account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return data
+    }
+
+    private func writeData(_ data: Data, account: String) -> Bool {
+        let query = baseQuery(account: account)
+        let update: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if status == errSecSuccess {
+            return true
+        }
+        guard status == errSecItemNotFound else {
+            return false
+        }
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+
+    private func deleteData(account: String) -> Bool {
+        let status = SecItemDelete(baseQuery(account: account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+#endif
+
+// MARK: - 2. Custom .ra2mp Encrypted Map Package Unpacker & Packer
+
+enum RA2HTRA2MPArchiveCodec {
+    private static let magicHeader = Data([0x52, 0x41, 0x32, 0x4D, 0x50, 0x31, 0x00, 0x00]) // "RA2MP1\0\0"
+
+    static func deriveKey(mapId: String) -> [UInt8] {
+        let seed = RA2HTGB18030Codec.encode(RA2HTProtocolDefaults.ra2mpKeyPrefix + mapId)
+        return [UInt8](RA2HTCrypto.sha256(seed))
+    }
+
+    static func unpackArchive(mapId: String, archiveData: Data) throws -> [String: Data] {
+        let zipData: Data
+        if archiveData.count >= magicHeader.count && archiveData.prefix(magicHeader.count) == magicHeader {
+            let key = deriveKey(mapId: mapId)
+            let encBytes = [UInt8](archiveData.dropFirst(magicHeader.count))
+            var plain = [UInt8](repeating: 0, count: encBytes.count)
+            for idx in 0..<encBytes.count {
+                plain[idx] = encBytes[idx] ^ key[idx % key.count]
+            }
+            zipData = Data(plain)
+        } else {
+            zipData = archiveData
+        }
+        return try parseZipEntries(zipData)
+    }
+
+    static func packArchive(mapId: String, mapData: Data, mapTitle: String) -> Data {
+        let sha1Hex = RA2HTCrypto.sha1Hex(mapData)
+        let infoText = "[Map]\r\nName=\(mapTitle)\r\nMaxPlayers=8\r\nSHA1=\(sha1Hex)\r\n"
+        let entries: [(name: String, data: Data)] = [
+            ("\(mapId).map", mapData),
+            ("info.ini", Data(infoText.utf8))
+        ]
+        let zipRaw = buildStoredZip(entries: entries)
+        let key = deriveKey(mapId: mapId)
+        let zipBytes = [UInt8](zipRaw)
+        var out = Data(capacity: magicHeader.count + zipBytes.count)
+        out.append(magicHeader)
+        for idx in 0..<zipBytes.count {
+            out.append(zipBytes[idx] ^ key[idx % key.count])
+        }
+        return out
+    }
+
+    private static func parseZipEntries(_ zipData: Data) throws -> [String: Data] {
+        let bytes = [UInt8](zipData)
+        guard bytes.count >= 22 else {
+            throw RA2LobbyError.assetsUnavailable("Truncated .ra2mp ZIP archive.")
+        }
+
+        @inline(__always) func u16(_ off: Int) -> UInt16 {
+            UInt16(bytes[off]) | (UInt16(bytes[off + 1]) << 8)
+        }
+        @inline(__always) func u32(_ off: Int) -> UInt32 {
+            UInt32(bytes[off])
+                | (UInt32(bytes[off + 1]) << 8)
+                | (UInt32(bytes[off + 2]) << 16)
+                | (UInt32(bytes[off + 3]) << 24)
+        }
+
+        let minEOCD = max(0, bytes.count - 65_557)
+        var eocdOffset = -1
+        for pos in stride(from: bytes.count - 22, through: minEOCD, by: -1) {
+            if bytes[pos] == 0x50 && bytes[pos + 1] == 0x4B && bytes[pos + 2] == 0x05 && bytes[pos + 3] == 0x06 {
+                eocdOffset = pos
+                break
+            }
+        }
+        guard eocdOffset >= 0 else {
+            throw RA2LobbyError.assetsUnavailable("Missing ZIP End-of-Central-Directory in .ra2mp package.")
+        }
+
+        let entryCount = Int(u16(eocdOffset + 10))
+        let cdOffset = Int(u32(eocdOffset + 16))
+        guard cdOffset >= 0 && cdOffset <= bytes.count else {
+            throw RA2LobbyError.assetsUnavailable("Corrupt Central Directory offset in .ra2mp package.")
+        }
+
+        var result: [String: Data] = [:]
+        var cursor = cdOffset
+        for _ in 0..<entryCount {
+            guard cursor + 46 <= bytes.count, u32(cursor) == 0x0201_4B50 else {
+                throw RA2LobbyError.assetsUnavailable("Invalid Central Directory entry in .ra2mp package.")
+            }
+            let method = u16(cursor + 10)
+            let compSize = Int(u32(cursor + 20))
+            let uncompSize = Int(u32(cursor + 24))
+            let nameLen = Int(u16(cursor + 28))
+            let extraLen = Int(u16(cursor + 30))
+            let commentLen = Int(u16(cursor + 32))
+            let localHeaderOff = Int(u32(cursor + 42))
+
+            guard cursor + 46 + nameLen + extraLen + commentLen <= bytes.count else {
+                throw RA2LobbyError.assetsUnavailable("Truncated filename in .ra2mp Central Directory.")
+            }
+            let nameData = zipData.subdata(in: (cursor + 46)..<(cursor + 46 + nameLen))
+            let entryName = String(data: nameData, encoding: .utf8) ?? RA2HTGB18030Codec.decode(nameData)
+            cursor += 46 + nameLen + extraLen + commentLen
+
+            guard localHeaderOff + 30 <= bytes.count, u32(localHeaderOff) == 0x0403_4B50 else {
+                throw RA2LobbyError.assetsUnavailable("Invalid Local File Header in .ra2mp package.")
+            }
+            let localNameLen = Int(u16(localHeaderOff + 26))
+            let localExtraLen = Int(u16(localHeaderOff + 28))
+            let dataStart = localHeaderOff + 30 + localNameLen + localExtraLen
+            guard compSize >= 0, dataStart + compSize <= bytes.count else {
+                throw RA2LobbyError.assetsUnavailable("Truncated compressed data in .ra2mp package.")
+            }
+            if uncompSize > 64 * 1024 * 1024 {
+                throw RA2LobbyError.assetsUnavailable("Map entry in .ra2mp exceeds 64 MiB safety limit.")
+            }
+
+            let compSlice = zipData.subdata(in: dataStart..<(dataStart + compSize))
+            switch method {
+            case 0:
+                result[entryName] = compSlice
+            case 8:
+                if uncompSize == 0 && compSize == 0 {
+                    result[entryName] = Data()
+                } else {
+                    do {
+                        let inflated = try (compSlice as NSData).decompressed(using: .zlib)
+                        result[entryName] = Data(referencing: inflated)
+                    } catch {
+                        throw RA2LobbyError.assetsUnavailable("Failed to decompress DEFLATE entry in .ra2mp package.")
+                    }
+                }
+            default:
+                throw RA2LobbyError.assetsUnavailable("Unsupported ZIP compression method \(method) in .ra2mp package.")
+            }
+        }
+        return result
+    }
+
+    private static let crc32Table: [UInt32] = {
+        (0..<256).map { i -> UInt32 in
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+            }
+            return c
+        }
+    }()
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in data {
+            let idx = Int((crc ^ UInt32(b)) & 0xFF)
+            crc = crc32Table[idx] ^ (crc >> 8)
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    private static func buildStoredZip(entries: [(name: String, data: Data)]) -> Data {
+        var localSection = Data()
+        var centralSection = Data()
+
+        func put16(_ dst: inout Data, _ v: UInt16) {
+            dst.append(UInt8(v & 0xFF))
+            dst.append(UInt8((v >> 8) & 0xFF))
+        }
+        func put32(_ dst: inout Data, _ v: UInt32) {
+            dst.append(UInt8(v & 0xFF))
+            dst.append(UInt8((v >> 8) & 0xFF))
+            dst.append(UInt8((v >> 16) & 0xFF))
+            dst.append(UInt8((v >> 24) & 0xFF))
+        }
+
+        for entry in entries {
+            let localOffset = UInt32(localSection.count)
+            let nameBytes = Data(entry.name.utf8)
+            let crc = crc32(entry.data)
+            let size32 = UInt32(entry.data.count)
+
+            put32(&localSection, 0x0403_4B50)
+            put16(&localSection, 20)
+            put16(&localSection, 0)
+            put16(&localSection, 0) // Stored
+            put16(&localSection, 0)
+            put16(&localSection, 0)
+            put32(&localSection, crc)
+            put32(&localSection, size32)
+            put32(&localSection, size32)
+            put16(&localSection, UInt16(nameBytes.count))
+            put16(&localSection, 0)
+            localSection.append(nameBytes)
+            localSection.append(entry.data)
+
+            put32(&centralSection, 0x0201_4B50)
+            put16(&centralSection, 20)
+            put16(&centralSection, 20)
+            put16(&centralSection, 0)
+            put16(&centralSection, 0)
+            put16(&centralSection, 0)
+            put16(&centralSection, 0)
+            put32(&centralSection, crc)
+            put32(&centralSection, size32)
+            put32(&centralSection, size32)
+            put16(&centralSection, UInt16(nameBytes.count))
+            put16(&centralSection, 0)
+            put16(&centralSection, 0)
+            put16(&centralSection, 0)
+            put16(&centralSection, 0)
+            put32(&centralSection, 0)
+            put32(&centralSection, localOffset)
+            centralSection.append(nameBytes)
+        }
+
+        let cdOffset = UInt32(localSection.count)
+        let cdSize = UInt32(centralSection.count)
+        var out = localSection
+        out.append(centralSection)
+        put32(&out, 0x0605_4B50)
+        put16(&out, 0)
+        put16(&out, 0)
+        put16(&out, UInt16(entries.count))
+        put16(&out, UInt16(entries.count))
+        put32(&out, cdSize)
+        put32(&out, cdOffset)
+        put16(&out, 0)
+        return out
+    }
+}
+
+// MARK: - 3. Perspective-Rotated spawn.ini Synthesizer (Dotted-Quad [Tunnel] Ip)
+
+enum RA2HTSpawnSynthesizer {
+    static let allyKeys: [String] = [
+        "HouseAllyOne",
+        "HouseAllyTwo",
+        "HouseAllyThree",
+        "HouseAllyFour",
+        "HouseAllyFive",
+        "HouseAllySix",
+        "HouseAllySeven"
+    ]
+
+    /// Normalizes a tunnel address into dotted-quad IPv4 (`a.b.c.d`) required by Darwin/POSIX `aot/runtime`.
+    static func normalizeDottedTunnelIPv4(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if RA2LANInterfaceEnumerator.parseIPv4Octets(trimmed) != nil {
+            return trimmed
+        }
+        // If an integer Binkw64 representation ever appears, convert back to dotted IPv4.
+        if let signed32 = Int32(trimmed) {
+            let be = UInt32(bitPattern: signed32).bigEndian
+            return RA2LANInterfaceEnumerator.uint32ToDotted(be)
+        }
+        if let unsigned32 = UInt32(trimmed) {
+            return RA2LANInterfaceEnumerator.uint32ToDotted(unsigned32)
+        }
+        return nil
+    }
+
+    static func synthesizeSpawnIni(
+        gameStart: RA2HTWireGameStart,
+        localUid: Int32
+    ) throws -> String {
+        if gameStart.ares != 0 || gameStart.mapMode == 2 {
+            throw RA2LobbyError.invalidConfiguration(
+                "Unsupported mod room: Ares and GongHui DLL mods are not supported on the native iPadOS Yuri's Revenge 1.001 engine."
+            )
+        }
+
+        let players = gameStart.players
+        guard let localIdx = players.firstIndex(where: { $0.isai == 0 && $0.uid == localUid }) else {
+            throw RA2LobbyError.invalidConfiguration(
+                "Local player UID \(localUid) is missing from the match launch roster."
+            )
+        }
+
+        let localPlayer = players[localIdx]
+        var params = gameStart.params
+        while params.count < 29 {
+            params.append(RA2HTProtocolDefaults.defaultParams29[params.count])
+        }
+
+        func yn(_ v: Int32) -> String { v != 0 ? "Yes" : "No" }
+
+        let humans = players.filter { $0.isai == 0 }
+        let ais = players.filter { $0.isai > 0 }
+        let isSingle = gameStart.isSinglePlayer || humans.count <= 1
+        let sanitizedLocalName = sanitizeIniPlayerName(localPlayer.nick, fallback: "Player\(localIdx + 1)")
+
+        var lines: [String] = [
+            "[Settings]",
+            "Name=\(sanitizedLocalName)",
+            "Scenario=mp.dat",
+            "Side=\(localPlayer.side)",
+            "IsSpectator=\(localPlayer.side == 10 ? "True" : "False")",
+            "Color=\(localPlayer.color)",
+            "CustomLoadScreen=",
+            "AIPlayers=\(ais.count)",
+            "PlayerCount=\(humans.count)",
+            "Seed=\(gameStart.seed)",
+            "Ra2Mode=\(gameStart.mapMode == 1 ? "Yes" : "No")",
+            "GameMode=1",
+            "Bases=Yes",
+            "FogOfWar=No",
+            "SidebarHack=Yes",
+            "ShortGame=\(yn(params[0]))",
+            "Crates=\(yn(params[1]))",
+            "BuildOffAlly=\(yn(params[2]))",
+            "Superweapons=\(yn(params[3]))",
+            "MCVRedeploy=\(yn(params[5]))",
+            "MultiEngineer=\(yn(params[6]))",
+            "BridgeDestroy=\(yn(params[7]))",
+            "AlliesAllowed=\(yn(params[8]))",
+            "ally_repair=\(params[25] != 0 ? "true" : "false")",
+            "UnitCount=\(params[26])",
+            "Credits=\(params[27])",
+            "GameSpeed=\(params[28])",
+            "Port=\(localPlayer.port > 0 ? localPlayer.port : 28581)",
+            "GameID=\(gameStart.gameID)",
+            "game_version=0",
+            ""
+        ]
+
+        if !isSingle {
+            let rawTunnel = gameStart.tunnel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawTunnel.isEmpty && gameStart.tunnelPort > 0 {
+                guard let dottedIP = normalizeDottedTunnelIPv4(rawTunnel) else {
+                    throw RA2LobbyError.invalidConfiguration(
+                        "Invalid UDP tunnel relay IPv4 address: \(rawTunnel)."
+                    )
+                }
+                lines += [
+                    "[Tunnel]",
+                    "Ip=\(dottedIP)",
+                    "Port=\(gameStart.tunnelPort)",
+                    ""
+                ]
+            }
+        }
+
+        var otherIndex = 1
+        for (idx, peer) in players.enumerated() {
+            if idx == localIdx || peer.isai != 0 {
+                continue
+            }
+            let peerName = sanitizeIniPlayerName(peer.nick, fallback: "Peer\(otherIndex)")
+            let peerPort = peer.port > 0 ? peer.port : Int32(28581 + otherIndex)
+            lines += [
+                "[Other\(otherIndex)]",
+                "Name=\(peerName)",
+                "Side=\(peer.side)",
+                "IsSpectator=\(peer.side == 10 ? "True" : "False")",
+                "Color=\(peer.color)",
+                "Ip=0.0.0.0",
+                "Port=\(peerPort)",
+                ""
+            ]
+            otherIndex += 1
+        }
+
+        var spawnLocs: [String] = []
+        var handicaps: [String] = []
+        var countries: [String] = []
+        var colors: [String] = []
+        var teamByMulti: [(multiIdx: Int, team: Int32)] = []
+
+        for (slotOrder, p) in players.enumerated() {
+            let multiIdx = slotOrder + 1
+            if p.location >= 0 {
+                spawnLocs.append("Multi\(multiIdx)=\(p.location)")
+            }
+            if p.isai > 0 {
+                // HTPlatform AI wire code: 1=Hard(0), 2=Normal(1), 3=Easy(2)
+                let handicap = max(0, min(2, Int(p.isai) - 1))
+                handicaps.append("Multi\(multiIdx)=\(handicap)")
+                countries.append("Multi\(multiIdx)=\(p.side)")
+                colors.append("Multi\(multiIdx)=\(p.color)")
+            }
+            if p.team > 0 {
+                teamByMulti.append((multiIdx, p.team))
+            }
+        }
+
+        if !spawnLocs.isEmpty {
+            lines += ["[SpawnLocations]"] + spawnLocs + [""]
+        }
+        if !handicaps.isEmpty {
+            lines += ["[HouseHandicaps]"] + handicaps + [""]
+        }
+        if !countries.isEmpty {
+            lines += ["[HouseCountries]"] + countries + [""]
+        }
+        if !colors.isEmpty {
+            lines += ["[HouseColors]"] + colors + [""]
+        }
+
+        for item in teamByMulti {
+            let allies = teamByMulti
+                .filter { $0.multiIdx != item.multiIdx && $0.team == item.team }
+                .map { $0.multiIdx - 1 }
+            if !allies.isEmpty {
+                lines.append("[Multi\(item.multiIdx)_Alliances]")
+                for (k, zeroBasedHouse) in allies.prefix(allyKeys.count).enumerated() {
+                    lines.append("\(allyKeys[k])=\(zeroBasedHouse)")
+                }
+                lines.append("")
+            }
+        }
+
+        while lines.last == "" {
+            lines.removeLast()
+        }
+        return lines.joined(separator: "\r\n") + "\r\n"
+    }
+
+    private static func sanitizeIniPlayerName(_ raw: String, fallback: String) -> String {
+        let trimmed = raw
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : String(trimmed.prefix(24))
+    }
+}
+
+// MARK: - 4. Section 5.4 Massive Room Directory Anti-Jitter Store
+
+final class RA2HTRoomDirectoryStore {
+    struct StoredEntry: Equatable {
+        var summary: RA2HTRoomSummary
+        var firstSeenSeq: UInt64
+    }
+
+    private var shards: [Int32: [Int32: StoredEntry]] = [:]
+    private var shardDtime: [Int32: Int64] = [:]
+    private var firstSeenSeqByKey: [String: UInt64] = [:]
+    private var nextSeq: UInt64 = 1
+    private(set) var fakeToRealRoomId: [Int32: Int32] = [:]
+
+    private(set) var query = RA2HTRoomQuery()
+    private(set) var isFrozen: Bool = false
+    private(set) var pendingBufferedUpdatesCount: Int = 0
+    private(set) var revision: UInt64 = 0
+    private var frozenBaseEntries: [StoredEntry] = []
+
+    private(set) var currentSnapshot = RA2HTRoomDirectorySnapshot(
+        revision: 0,
+        rooms: [],
+        totalOnlineRoomsCount: 0,
+        availablePartitions: [],
+        isFrozen: false,
+        pendingBufferedUpdatesCount: 0,
+        updatedAt: Date()
+    )
+
+    func clear(now: Date = Date()) -> RA2HTRoomDirectorySnapshot {
+        shards.removeAll()
+        shardDtime.removeAll()
+        firstSeenSeqByKey.removeAll()
+        fakeToRealRoomId.removeAll()
+        nextSeq = 1
+        isFrozen = false
+        pendingBufferedUpdatesCount = 0
+        frozenBaseEntries.removeAll()
+        revision &+= 1
+        currentSnapshot = RA2HTRoomDirectorySnapshot(
+            revision: revision,
+            rooms: [],
+            totalOnlineRoomsCount: 0,
+            availablePartitions: [],
+            isFrozen: false,
+            pendingBufferedUpdatesCount: 0,
+            updatedAt: now
+        )
+        return currentSnapshot
+    }
+
+    func resolveWireRoomId(forRoomNumber roomNumber: Int32) -> Int32 {
+        fakeToRealRoomId[roomNumber] ?? roomNumber
+    }
+
+    func knownSummary(forRoomNumberOrId id: Int32) -> RA2HTRoomSummary? {
+        let resolved = resolveWireRoomId(forRoomNumber: id)
+        for shardMap in shards.values {
+            if let hit = shardMap[resolved] {
+                return hit.summary
+            }
+        }
+        return nil
+    }
+
+    /// Ingests an `r2g_roomlist` packet. Returns `false` if dropped due to stale `dtime`.
+    func ingest(_ packet: RA2HTWireRoomList, now: Date = Date()) -> Bool {
+        let shardId = packet.roomsvrid
+        let dtime = packet.dtime
+        if dtime > 0, let prev = shardDtime[shardId], prev > 0, dtime < prev {
+            return false
+        }
+        if dtime > 0 {
+            shardDtime[shardId] = dtime
+        }
+
+        var shardEntries: [Int32: StoredEntry] = [:]
+        shardEntries.reserveCapacity(packet.rooms.count)
+
+        for item in packet.rooms {
+            let rid = item.roomid
+            let dispNum = item.fakeroomid > 0 ? item.fakeroomid : rid
+            let compKey = "\(shardId):\(rid)"
+            let seq: UInt64
+            if let existingSeq = firstSeenSeqByKey[compKey] {
+                seq = existingSeq
+            } else {
+                seq = nextSeq
+                nextSeq &+= 1
+                firstSeenSeqByKey[compKey] = seq
+            }
+
+            fakeToRealRoomId[dispNum] = rid
+            fakeToRealRoomId[rid] = rid
+
+            let isStarted = (item.roomtype & 0x100) != 0
+            let isLocked = (item.roomtype & 0x200) != 0
+            let category = Self.classifyCategory(roomtype: item.roomtype)
+            let variant = Self.classifyVariant(
+                maptype: item.maptype,
+                gamemode: item.gamemode,
+                roomtype: item.roomtype
+            )
+
+            let summary = RA2HTRoomSummary(
+                internalRoomId: rid,
+                displayRoomNumber: dispNum,
+                shardId: shardId,
+                roomName: item.roomname,
+                mapName: item.mapname,
+                variant: variant,
+                category: category,
+                currentPlayers: max(0, Int(item.playersNum)),
+                maxPlayers: max(1, Int(item.maxPlayersNum)),
+                isPasswordProtected: isLocked,
+                isStarted: isStarted,
+                isClassic1006Style: item.oldstyle == 1
+            )
+            shardEntries[rid] = StoredEntry(summary: summary, firstSeenSeq: seq)
+        }
+
+        shards[shardId] = shardEntries
+
+        if isFrozen {
+            pendingBufferedUpdatesCount += 1
+            // Never mutate visible `rooms` while frozen; only update buffered counter metadata.
+            currentSnapshot = RA2HTRoomDirectorySnapshot(
+                revision: currentSnapshot.revision,
+                rooms: currentSnapshot.rooms,
+                totalOnlineRoomsCount: totalLiveRoomsCount(),
+                availablePartitions: shards.keys.sorted(),
+                isFrozen: true,
+                pendingBufferedUpdatesCount: pendingBufferedUpdatesCount,
+                updatedAt: currentSnapshot.updatedAt
+            )
+        }
+        return true
+    }
+
+    func emitLiveSnapshot(now: Date = Date()) -> RA2HTRoomDirectorySnapshot {
+        revision &+= 1
+        let snap = buildSnapshot(from: collectLiveEntries(), now: now)
+        currentSnapshot = snap
+        return snap
+    }
+
+    func setFrozen(_ frozen: Bool, now: Date = Date()) -> RA2HTRoomDirectorySnapshot {
+        if frozen && !isFrozen {
+            isFrozen = true
+            frozenBaseEntries = collectLiveEntries()
+            revision &+= 1
+            currentSnapshot = buildSnapshot(from: frozenBaseEntries, now: now)
+        } else if !frozen && isFrozen {
+            isFrozen = false
+            pendingBufferedUpdatesCount = 0
+            frozenBaseEntries.removeAll()
+            revision &+= 1
+            currentSnapshot = buildSnapshot(from: collectLiveEntries(), now: now)
+        }
+        return currentSnapshot
+    }
+
+    func updateQuery(_ newQuery: RA2HTRoomQuery, now: Date = Date()) -> RA2HTRoomDirectorySnapshot {
+        query = newQuery
+        let source = isFrozen ? frozenBaseEntries : collectLiveEntries()
+        revision &+= 1
+        currentSnapshot = buildSnapshot(from: source, now: now)
+        return currentSnapshot
+    }
+
+    private func collectLiveEntries() -> [StoredEntry] {
+        var all: [StoredEntry] = []
+        for shardId in shards.keys.sorted() {
+            if let map = shards[shardId] {
+                all.append(contentsOf: map.values)
+            }
+        }
+        return all
+    }
+
+    private func totalLiveRoomsCount() -> Int {
+        shards.values.reduce(0) { $0 + $1.count }
+    }
+
+    private func buildSnapshot(from entries: [StoredEntry], now: Date) -> RA2HTRoomDirectorySnapshot {
+        let needle = query.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var filtered: [StoredEntry] = []
+        filtered.reserveCapacity(entries.count)
+
+        for entry in entries {
+            let r = entry.summary
+            if query.onlyWaiting && r.isStarted {
+                continue
+            }
+            if query.hideUnsupportedMods && r.variant == .unsupportedMod {
+                continue
+            }
+            if query.variant != .all && r.variant != query.variant {
+                continue
+            }
+            if query.category != .all && r.category != query.category {
+                continue
+            }
+            if let pid = query.partitionId, r.shardId != pid {
+                continue
+            }
+            if !needle.isEmpty {
+                let numStr = String(r.displayRoomNumber)
+                let matchNum = numStr.lowercased().contains(needle)
+                let matchRoom = r.roomName.lowercased().contains(needle)
+                let matchMap = r.mapName.lowercased().contains(needle)
+                if !(matchNum || matchRoom || matchMap) {
+                    continue
+                }
+            }
+            filtered.append(entry)
+        }
+
+        // Deterministic anti-jumping sort:
+        // 1. Waiting (!isStarted) before In-Game (isStarted)
+        // 2. Monotonic firstSeenSeq ascending (never reorders when currentPlayers changes!)
+        // 3. displayRoomNumber ascending
+        filtered.sort { lhs, rhs in
+            if lhs.summary.isStarted != rhs.summary.isStarted {
+                return !lhs.summary.isStarted
+            }
+            if lhs.firstSeenSeq != rhs.firstSeenSeq {
+                return lhs.firstSeenSeq < rhs.firstSeenSeq
+            }
+            if lhs.summary.displayRoomNumber != rhs.summary.displayRoomNumber {
+                return lhs.summary.displayRoomNumber < rhs.summary.displayRoomNumber
+            }
+            return lhs.summary.internalRoomId < rhs.summary.internalRoomId
+        }
+
+        return RA2HTRoomDirectorySnapshot(
+            revision: revision,
+            rooms: filtered.map { $0.summary },
+            totalOnlineRoomsCount: totalLiveRoomsCount(),
+            availablePartitions: shards.keys.sorted(),
+            isFrozen: isFrozen,
+            pendingBufferedUpdatesCount: pendingBufferedUpdatesCount,
+            updatedAt: now
+        )
+    }
+
+    static func classifyCategory(roomtype: Int32) -> RA2HTRoomCategory {
+        switch roomtype & 0x0F {
+        case 1: return .coop
+        case 2: return .defense
+        case 3: return .casual
+        default: return .pvp
+        }
+    }
+
+    static func classifyVariant(maptype: Int32, gamemode: Int32, roomtype: Int32) -> RA2HTGameVariant {
+        if maptype == 2 || (roomtype & 0x400) != 0 || gamemode >= 99 {
+            return .unsupportedMod
+        }
+        if (roomtype & 0x40) != 0 || gamemode == 98 {
+            return .classicRA2
+        }
+        return .yurisRevenge
+    }
+}
+
+// MARK: - 5. POSIX Duplex TCP Client with 60s/20s Keep-Alive & RTT Probing
+
+final class RA2HTTCPConnection {
+    private let fd: Int32
+    private let sendLock = NSLock()
+    private let closeLock = NSLock()
+    private var isClosedFlag = false
+    let handshakeRTTMs: Int
+
+    var onPacket: ((RA2HTWireNetBagReturn) -> Void)?
+    var onDisconnected: ((Bool, String?) -> Void)?
+
+    private init(fd: Int32, handshakeRTTMs: Int) {
+        self.fd = fd
+        self.handshakeRTTMs = handshakeRTTMs
+    }
+
+    static func connect(
+        host: String,
+        port: UInt16,
+        timeoutMs: Int = 4000
+    ) -> Result<RA2HTTCPConnection, RA2LobbyError> {
+        switch openConnectedSocket(host: host, port: port, timeoutMs: timeoutMs) {
+        case .failure(let err):
+            return .failure(err)
+        case .success(let (sockFD, rttMs)):
+            configureKeepAliveAndOptions(fd: sockFD)
+            return .success(RA2HTTCPConnection(fd: sockFD, handshakeRTTMs: rttMs))
+        }
+    }
+
+    static func probeConnectRTT(host: String, port: UInt16, timeoutMs: Int = 900) -> Int? {
+        switch openConnectedSocket(host: host, port: port, timeoutMs: timeoutMs) {
+        case .failure:
+            return nil
+        case .success(let (sockFD, rttMs)):
+            _ = DarwinOrGlibcClose(sockFD)
+            return rttMs
+        }
+    }
+
+    func startReading() {
+        let sockFD = self.fd
+        let thread = Thread { [weak self] in
+            let decoder = RA2HTFrameStreamDecoder()
+            var buf = [UInt8](repeating: 0, count: 16_384)
+            var remoteError: String?
+
+            while true {
+                let n = recv(sockFD, &buf, buf.count, 0)
+                if n < 0 {
+                    let err = errno
+                    if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
+                        continue
+                    }
+                    remoteError = "TCP connection dropped (errno \(err))."
+                    break
+                }
+                if n == 0 {
+                    remoteError = "Server closed the TCP connection."
+                    break
+                }
+                guard let strongSelf = self else { break }
+                do {
+                    let frames = try decoder.feed(Data(buf[0..<n]))
+                    for payload in frames {
+                        let bagRet = try RA2HTWireNetBagReturn.decode(payload)
+                        strongSelf.onPacket?(bagRet)
+                    }
+                } catch {
+                    remoteError = error.localizedDescription
+                    break
+                }
+            }
+
+            guard let strongSelf = self else { return }
+            let wasIntentional = strongSelf.markClosedAndShutdown()
+            strongSelf.onDisconnected?(wasIntentional, remoteError)
+        }
+        thread.name = "com.ra2ipad.htplatform.tcp"
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    @discardableResult
+    func sendBag(_ bag: RA2HTWireNetBag) -> Bool {
+        closeLock.lock()
+        let alreadyClosed = isClosedFlag
+        closeLock.unlock()
+        if alreadyClosed {
+            return false
+        }
+
+        let framed: Data
+        do {
+            framed = try RA2HTPackFrameCodec.encodeFrame(bag.encode())
+        } catch {
+            return false
+        }
+
+        sendLock.lock()
+        defer { sendLock.unlock() }
+
+        return framed.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            var sent = 0
+            while sent < raw.count {
+                let n = send(fd, base.advanced(by: sent), raw.count - sent, 0)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    func closeGracefully() {
+        _ = markClosedAndShutdown(markIntentional: true)
+    }
+
+    @discardableResult
+    private func markClosedAndShutdown(markIntentional: Bool = false) -> Bool {
+        closeLock.lock()
+        let previouslyClosed = isClosedFlag
+        if !isClosedFlag {
+            isClosedFlag = true
+            _ = shutdown(fd, Int32(SHUT_RDWR))
+            _ = Self.DarwinOrGlibcClose(fd)
+        }
+        closeLock.unlock()
+        return markIntentional || previouslyClosed
+    }
+
+    private static func DarwinOrGlibcClose(_ fd: Int32) -> Int32 {
+        #if canImport(Darwin)
+        return Darwin.close(fd)
+        #else
+        return Glibc.close(fd)
+        #endif
+    }
+
+    private static func configureKeepAliveAndOptions(fd: Int32) {
+        var one: Int32 = 1
+        #if canImport(Darwin)
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+        _ = setsockopt(fd, Int32(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var keepIdle: Int32 = 60
+        var keepIntvl: Int32 = 20
+        #if canImport(Darwin)
+        _ = setsockopt(fd, Int32(IPPROTO_TCP), TCP_KEEPALIVE, &keepIdle, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, Int32(IPPROTO_TCP), TCP_KEEPINTVL, &keepIntvl, socklen_t(MemoryLayout<Int32>.size))
+        #elseif canImport(Glibc)
+        _ = setsockopt(fd, Int32(IPPROTO_TCP), TCP_KEEPIDLE, &keepIdle, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, Int32(IPPROTO_TCP), TCP_KEEPINTVL, &keepIntvl, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+
+        var sndTimeout = timeval(tv_sec: 10, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    private static func openConnectedSocket(
+        host: String,
+        port: UInt16,
+        timeoutMs: Int
+    ) -> Result<(Int32, Int), RA2LobbyError> {
+        let cleanHost: String
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            cleanHost = String(host.dropFirst().dropLast())
+        } else {
+            cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !cleanHost.isEmpty, port > 0 else {
+            return .failure(.invalidEndpoint("Invalid HTPlatform server address or port."))
+        }
+
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_protocol = Int32(IPPROTO_TCP)
+
+        var resPtr: UnsafeMutablePointer<addrinfo>?
+        let portStr = String(port)
+        let gaiRC = cleanHost.withCString { hPtr in
+            portStr.withCString { pPtr in
+                getaddrinfo(hPtr, pPtr, &hints, &resPtr)
+            }
+        }
+        guard gaiRC == 0, let head = resPtr else {
+            return .failure(.networkError("Could not resolve HTPlatform gateway \(cleanHost):\(port)."))
+        }
+        defer { freeaddrinfo(head) }
+
+        let clampedTimeoutMs = max(100, timeoutMs)
+        var cur: UnsafeMutablePointer<addrinfo>? = head
+
+        while let ai = cur {
+            let info = ai.pointee
+            cur = info.ai_next
+
+            let fd = socket(info.ai_family, info.ai_socktype, info.ai_protocol)
+            if fd < 0 { continue }
+
+            let origFlags = fcntl(fd, F_GETFL, 0)
+            if origFlags >= 0 {
+                _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+            }
+
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            #if canImport(Darwin)
+            let rc = Darwin.connect(fd, info.ai_addr, info.ai_addrlen)
+            #else
+            let rc = Glibc.connect(fd, info.ai_addr, info.ai_addrlen)
+            #endif
+            var connected = false
+
+            if rc == 0 {
+                connected = true
+            } else if errno == EINPROGRESS {
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let prc = poll(&pfd, 1, Int32(clampedTimeoutMs))
+                if prc > 0 && (pfd.revents & Int16(POLLOUT | POLLERR | POLLHUP)) != 0 {
+                    var soErr: Int32 = 0
+                    var soLen = socklen_t(MemoryLayout<Int32>.size)
+                    if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0 {
+                        connected = true
+                    }
+                }
+            }
+
+            if connected {
+                let t1 = DispatchTime.now().uptimeNanoseconds
+                if origFlags >= 0 {
+                    _ = fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK)
+                }
+                let rttMs = max(0, Int((t1 >= t0 ? (t1 - t0) : 0) / 1_000_000))
+                return .success((fd, rttMs))
+            }
+
+            _ = DarwinOrGlibcClose(fd)
+        }
+
+        return .failure(.networkError("Timed out connecting to HTPlatform gateway \(cleanHost):\(port)."))
+    }
+}
+
+// MARK: - 6. Native HTPlatform Lobby Protocol Adapter
+
+final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
+    struct Configuration {
+        var clientId: String
+        var initialServerNodes: [RA2HTServerNode]
+        var initialActiveServerId: String
+        var keychainStore: RA2HTKeychainStore
+        var userDefaults: UserDefaults
+        var assetDirectoriesProvider: () -> [URL]
+        var userDirectoryProvider: () -> URL
+        var mapCacheDirectoryProvider: () -> URL
+        var mapMirrorBaseURLs: [String]
+        var roomListCoalesceInterval: TimeInterval
+        var connectTimeoutMs: Int
+        var probeTimeoutMs: Int
+        var rpcTimeoutSec: TimeInterval
+        var autoReconnectEnabled: Bool
+        var maxReconnectAttempts: Int
+        var reconnectBaseDelaySec: TimeInterval
+        var allowSyntheticSpawnerXDPFallback: Bool
+        var httpFetcher: ((URL) -> Result<(Int, Data), RA2LobbyError>)?
+
+        init(
+            clientId: String = RA2LobbyPreferences.clientId,
+            initialServerNodes: [RA2HTServerNode] = RA2HTPlatformLobbyAdapter.defaultServerNodes(),
+            initialActiveServerId: String = "official-main",
+            keychainStore: RA2HTKeychainStore? = nil,
+            userDefaults: UserDefaults = .standard,
+            assetDirectoriesProvider: @escaping () -> [URL] = RA2HTPlatformLobbyAdapter.defaultAssetDirectories,
+            userDirectoryProvider: @escaping () -> URL = RA2HTPlatformLobbyAdapter.defaultUserDirectory,
+            mapCacheDirectoryProvider: @escaping () -> URL = RA2HTPlatformLobbyAdapter.defaultMapCacheDirectory,
+            mapMirrorBaseURLs: [String] = [
+                "http://nmap.ra2ol.com/",
+                "http://8.140.28.142:91/",
+                "https://map.ra2ol.com/"
+            ],
+            roomListCoalesceInterval: TimeInterval = 0.5,
+            connectTimeoutMs: Int = 4000,
+            probeTimeoutMs: Int = 800,
+            rpcTimeoutSec: TimeInterval = 8.0,
+            autoReconnectEnabled: Bool = true,
+            maxReconnectAttempts: Int = 3,
+            reconnectBaseDelaySec: TimeInterval = 0.25,
+            allowSyntheticSpawnerXDPFallback: Bool = false,
+            httpFetcher: ((URL) -> Result<(Int, Data), RA2LobbyError>)? = nil
+        ) {
+            self.clientId = clientId
+            self.initialServerNodes = initialServerNodes
+            self.initialActiveServerId = initialActiveServerId
+            #if canImport(Security)
+            self.keychainStore = keychainStore ?? RA2HTSystemKeychainStore()
+            #else
+            self.keychainStore = keychainStore ?? RA2HTInMemoryKeychainStore()
+            #endif
+            self.userDefaults = userDefaults
+            self.assetDirectoriesProvider = assetDirectoriesProvider
+            self.userDirectoryProvider = userDirectoryProvider
+            self.mapCacheDirectoryProvider = mapCacheDirectoryProvider
+            self.mapMirrorBaseURLs = mapMirrorBaseURLs
+            self.roomListCoalesceInterval = max(0.05, roomListCoalesceInterval)
+            self.connectTimeoutMs = max(200, connectTimeoutMs)
+            self.probeTimeoutMs = max(100, probeTimeoutMs)
+            self.rpcTimeoutSec = max(1.0, rpcTimeoutSec)
+            self.autoReconnectEnabled = autoReconnectEnabled
+            self.maxReconnectAttempts = max(0, maxReconnectAttempts)
+            self.reconnectBaseDelaySec = max(0.05, reconnectBaseDelaySec)
+            self.allowSyntheticSpawnerXDPFallback = allowSyntheticSpawnerXDPFallback
+            self.httpFetcher = httpFetcher
+        }
+    }
+
+    private struct InviteMetadata {
+        var passwordHint: String?
+        var isPublic: Bool
+    }
+
+    let descriptor = RA2LobbyAdapterDescriptor(
+        id: "htplatform",
+        displayName: "HTPlatform",
+        subtitle: "HTPlatform Native Online Lobby",
+        isAvailable: true,
+        supportsHosting: true,
+        supportsDiscovery: true,
+        supportsDirectJoin: true
+    )
+
+    let clientId: String
+    private let config: Configuration
+    private let stateQueue = DispatchQueue(label: "com.ra2ipad.htplatform.state", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.ra2ipad.htplatform.io", qos: .userInitiated, attributes: .concurrent)
+    private let snapshotLock = NSLock()
+    private let urlSession: URLSession
+
+    // MARK: - Observable Backing State (Thread-Safe via snapshotLock)
+
+    private var _connectionPhase: RA2HTConnectionPhase = .disconnected(reason: nil)
+    private var _serverNodes: [RA2HTServerNode]
+    private var _activeServerId: String
+    private var _roomQuery = RA2HTRoomQuery()
+    private var _roomDirectorySnapshot: RA2HTRoomDirectorySnapshot
+    private var _friends: [RA2HTFriend] = []
+    private var _pendingInvites: [RA2HTRoomInvite] = []
+    private var _chatThreads: [Int32: [RA2HTChatMessage]] = [:]
+    private var _currentRoomSnapshot: RA2RoomStateSnapshot?
+    private var _isHosting: Bool = false
+
+    // MARK: - Internal Session & Room State (stateQueue)
+
+    private var activeConnection: RA2HTTCPConnection?
+    private var connectionGeneration: UInt64 = 0
+    private var sessionUid: Int32 = 0
+    private var sessionTokenBytes = Data()
+    private var activeUserProfile: RA2HTUserProfile?
+    private var cachedLoginCredentials: RA2HTCredentials?
+    private var dynamicMapBaseURL: String?
+
+    private let roomDirectoryStore = RA2HTRoomDirectoryStore()
+    private var lastRoomDirectoryEmitUptime: TimeInterval = -1_000_000
+    private var roomDirectoryFlushScheduled = false
+
+    private var friendsByUid: [Int32: RA2HTFriend] = [:]
+    private var inviteMetaById: [String: InviteMetadata] = [:]
+    private var nextMessageSeq: UInt64 = 1
+
+    private var latestWireRoomInfo: RA2HTWireRoomInfo?
+    private var roomSnapshotRev: Int = 0
+    private var localMapSHA1Index: [String: Data] = [:]
+    private var localMapItemsCache: [RA2LobbyMapItem] = []
+    private var localMapsIndexed = false
+
+    // Pending RPC completions (stateQueue)
+    private var pendingLoginCompletion: ((Result<RA2HTUserProfile, RA2LobbyError>) -> Void)?
+    private var pendingNicknameCandidate: String?
+    private var pendingNicknameCompletion: ((Result<RA2HTUserProfile, RA2LobbyError>) -> Void)?
+    private var pendingRebindCompletion: ((Bool) -> Void)?
+    private var pendingRoomEntryCompletion: ((Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void)?
+    private var pendingRoomUpdateCompletions: [((Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void)] = []
+    private var pendingStartMatchCompletion: ((Result<Void, RA2LobbyError>) -> Void)?
+    private var reconnectInFlight = false
+
+    // MARK: - Public Callbacks
+
+    var onDiscoveredRoomsChanged: (([RA2DiscoveredRoom]) -> Void)?
+    var onRoomStateChanged: ((RA2RoomStateSnapshot?) -> Void)?
+    var onRoomError: ((String) -> Void)?
+    var onMatchLaunch: ((RA2LobbyLaunchContext) -> Void)?
+
+    var onConnectionPhaseChanged: ((RA2HTConnectionPhase) -> Void)?
+    var onServerNodesChanged: (([RA2HTServerNode], String) -> Void)?
+    var onRoomDirectoryChanged: ((RA2HTRoomDirectorySnapshot) -> Void)?
+    var onFriendsChanged: (([RA2HTFriend]) -> Void)?
+    var onChatThreadUpdated: ((Int32, [RA2HTChatMessage]) -> Void)?
+    var onRoomInviteReceived: ((RA2HTRoomInvite) -> Void)?
+
+    // MARK: - Initialization
+
+    init(configuration: Configuration = Configuration()) {
+        self.config = configuration
+        self.clientId = configuration.clientId
+
+        var nodes = configuration.initialServerNodes
+        if nodes.isEmpty {
+            nodes = Self.defaultServerNodes()
+        }
+        let persistedCustom = Self.loadPersistedCustomServers(from: configuration.userDefaults)
+        for custom in persistedCustom {
+            if let idx = nodes.firstIndex(where: { $0.id == custom.id }) {
+                nodes[idx] = custom
+            } else {
+                nodes.append(custom)
+            }
+        }
+        self._serverNodes = nodes
+        if nodes.contains(where: { $0.id == configuration.initialActiveServerId }) {
+            self._activeServerId = configuration.initialActiveServerId
+        } else {
+            self._activeServerId = nodes[0].id
+        }
+        self._roomDirectorySnapshot = RA2HTRoomDirectorySnapshot(
+            revision: 0,
+            rooms: [],
+            totalOnlineRoomsCount: 0,
+            availablePartitions: [],
+            isFrozen: false,
+            pendingBufferedUpdatesCount: 0,
+            updatedAt: Date()
+        )
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.urlCache = nil
+        sessionCfg.httpCookieStorage = nil
+        sessionCfg.httpShouldSetCookies = false
+        sessionCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.urlSession = URLSession(configuration: sessionCfg)
+
+        if let storedCreds = configuration.keychainStore.readCredentials() {
+            self.cachedLoginCredentials = RA2HTCredentials(
+                username: storedCreds.username,
+                password: storedCreds.password,
+                verificationCode: nil,
+                rememberInKeychain: true
+            )
+        }
+    }
+
+    convenience init(clientId: String) {
+        self.init(configuration: Configuration(clientId: clientId))
+    }
+
+    deinit {
+        activeConnection?.closeGracefully()
+        urlSession.invalidateAndCancel()
+    }
+
+    // MARK: - Synchronous Thread-Safe State Getters
+
+    var connectionPhase: RA2HTConnectionPhase {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _connectionPhase
+    }
+
+    var serverNodes: [RA2HTServerNode] {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _serverNodes
+    }
+
+    var activeServerId: String {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _activeServerId
+    }
+
+    var roomQuery: RA2HTRoomQuery {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _roomQuery
+    }
+
+    var roomDirectorySnapshot: RA2HTRoomDirectorySnapshot {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _roomDirectorySnapshot
+    }
+
+    var friends: [RA2HTFriend] {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _friends
+    }
+
+    var pendingInvites: [RA2HTRoomInvite] {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _pendingInvites
+    }
+
+    var isHosting: Bool {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _isHosting
+    }
+
+    var isInRoom: Bool {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _currentRoomSnapshot != nil
+    }
+
+    var currentRoomSnapshot: RA2RoomStateSnapshot? {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _currentRoomSnapshot
+    }
+
+    /// Exposes remembered Keychain username (if saved) so login forms can pre-populate safely.
+    var rememberedCredentials: RA2HTStoredCredentials? {
+        config.keychainStore.readCredentials()
+    }
+
+    // MARK: - 1. Account Login, Nickname Setup, Reconnect Re-Bind & Logout
+
+    func login(
+        with credentials: RA2HTCredentials,
+        completion: @escaping (Result<RA2HTUserProfile, RA2LobbyError>) -> Void
+    ) {
+        let username = credentials.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = credentials.password
+        guard !username.isEmpty, !password.isEmpty else {
+            deliverMain {
+                completion(.failure(.invalidConfiguration("Enter both your HTPlatform username and password.")))
+            }
+            return
+        }
+
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.cachedLoginCredentials = credentials
+            if !credentials.rememberInKeychain {
+                self.config.keychainStore.deleteCredentials()
+            }
+
+            if let prev = self.pendingLoginCompletion {
+                self.pendingLoginCompletion = nil
+                self.deliverMain {
+                    prev(.failure(.networkError("Superseded by a newer sign-in request.")))
+                }
+            }
+
+            guard let targetNode = self.currentActiveServerNodeOnQueue() else {
+                self.deliverMain {
+                    completion(.failure(.invalidEndpoint("No active HTPlatform gateway is selected.")))
+                }
+                return
+            }
+
+            self.ensureConnectedOnQueue(to: targetNode) { [weak self] connResult in
+                guard let self = self else { return }
+                switch connResult {
+                case .failure(let err):
+                    self.updateConnectionPhaseOnQueue(.disconnected(reason: err.localizedDescription))
+                    self.deliverMain { completion(.failure(err)) }
+                case .success(let conn):
+                    self.pendingLoginCompletion = completion
+                    self.updateConnectionPhaseOnQueue(.authenticating(serverId: targetNode.id))
+
+                    let machineHash = String(RA2HTCrypto.sha256Hex(Data(self.clientId.utf8)).prefix(32))
+                    let req = RA2HTWireLoginRequest(
+                        username: username,
+                        password: password,
+                        verifycode: credentials.verificationCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                        machinecode: machineHash,
+                        sku: "iPadOS-AOT",
+                        system: 10,
+                        systemver: "iPadOS",
+                        systemmaxmemory: 8192,
+                        systemvideo: "Apple Metal GPU"
+                    )
+                    let bag = RA2HTWireNetBag(
+                        mtype: RA2HTOpcode.c2gLogin,
+                        uid: 0,
+                        token: Data(),
+                        anyTypeName: "c2g_Login",
+                        anyPayload: req.encode()
+                    )
+                    if !conn.sendBag(bag) {
+                        self.pendingLoginCompletion = nil
+                        self.updateConnectionPhaseOnQueue(.disconnected(reason: "Failed to transmit login packet."))
+                        self.deliverMain {
+                            completion(.failure(.networkError("Failed to transmit login request to HTPlatform.")))
+                        }
+                        return
+                    }
+                    self.scheduleLoginTimeoutOnQueue()
+                }
+            }
+        }
+    }
+
+    func submitInitialNickname(
+        _ nickname: String,
+        completion: @escaping (Result<RA2HTUserProfile, RA2LobbyError>) -> Void
+    ) {
+        let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidHTNickname(trimmed) else {
+            deliverMain {
+                completion(.failure(.invalidConfiguration(
+                    "Nickname must be 2-16 characters without spaces or control characters."
+                )))
+            }
+            return
+        }
+
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.sessionUid > 0, !self.sessionTokenBytes.isEmpty, let conn = self.activeConnection else {
+                self.deliverMain {
+                    completion(.failure(.unauthorized))
+                }
+                return
+            }
+
+            if let prev = self.pendingNicknameCompletion {
+                self.pendingNicknameCompletion = nil
+                self.deliverMain {
+                    prev(.failure(.networkError("Superseded by a newer nickname submission.")))
+                }
+            }
+            self.pendingNicknameCandidate = trimmed
+            self.pendingNicknameCompletion = completion
+
+            // Step 1: Pre-check availability (mtype = 110, key = 1), followed by commit (mtype = 106, key = 1).
+            let checkParam = RA2HTWireChangeParam(key: RA2HTGlobalOpKey.setNickname, valstr: trimmed)
+            _ = self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gPreloginOp,
+                anyType: "c2g_ChangeParam",
+                payload: checkParam.encode()
+            )
+            let setParam = RA2HTWireChangeParam(key: RA2HTGlobalOpKey.setNickname, valstr: trimmed)
+            if !self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gGlobalOp,
+                anyType: "c2g_ChangeParam",
+                payload: setParam.encode()
+            ) {
+                self.pendingNicknameCompletion = nil
+                self.pendingNicknameCandidate = nil
+                self.deliverMain {
+                    completion(.failure(.networkError("Failed to send nickname setup packet.")))
+                }
+                return
+            }
+
+            let expectedCandidate = trimmed
+            self.stateQueue.asyncAfter(deadline: .now() + self.config.rpcTimeoutSec) { [weak self] in
+                guard let self = self,
+                      self.pendingNicknameCandidate == expectedCandidate,
+                      let cb = self.pendingNicknameCompletion
+                else { return }
+                self.pendingNicknameCompletion = nil
+                self.pendingNicknameCandidate = nil
+                self.deliverMain {
+                    cb(.failure(.networkError("Timed out waiting for nickname confirmation.")))
+                }
+            }
+        }
+    }
+
+    func logout(completion: (() -> Void)?) {
+        stateQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion?() }
+                return
+            }
+            if let conn = self.activeConnection, self.sessionUid > 0 {
+                if let room = self.latestWireRoomInfo {
+                    let quitMsg = RA2HTWireNotifyMessage(
+                        datatype: 1,
+                        isPublic: room.isPublic,
+                        isStarted: room.isStarted
+                    )
+                    _ = self.sendAuthenticatedBagOnQueue(
+                        conn: conn,
+                        mtype: RA2HTOpcode.c2gNotifyMessage,
+                        anyType: "c2g_NotifyMessage",
+                        payload: quitMsg.encode()
+                    )
+                }
+                let closeParam = RA2HTWireChangeParam(key: RA2HTGlobalOpKey.logout)
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gGlobalOp,
+                    anyType: "c2g_ChangeParam",
+                    payload: closeParam.encode()
+                )
+            }
+
+            self.teardownActiveConnectionOnQueue()
+            self.sessionUid = 0
+            self.sessionTokenBytes = Data()
+            self.activeUserProfile = nil
+            self.reconnectInFlight = false
+            self.config.keychainStore.deleteSession()
+
+            self.resetLobbyAndSocialStateOnQueue()
+            self.updateConnectionPhaseOnQueue(.disconnected(reason: nil))
+            self.deliverMain {
+                completion?()
+            }
+        }
+    }
+
+    // MARK: - 2. Multi-Server Latency Probing & Server Switching
+
+    func probeServerLatencies() {
+        let nodesToProbe = self.serverNodes
+        let timeoutMs = config.probeTimeoutMs
+
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let lock = NSLock()
+            var measuredById: [String: Int] = [:]
+            let group = DispatchGroup()
+
+            for node in nodesToProbe {
+                group.enter()
+                self.ioQueue.async {
+                    // 3-sample concurrent TCP handshake RTT probe per Section 2.3
+                    let sampleGroup = DispatchGroup()
+                    let sampleLock = NSLock()
+                    var samples: [Int] = []
+
+                    for _ in 0..<3 {
+                        sampleGroup.enter()
+                        self.ioQueue.async {
+                            if let ms = RA2HTTCPConnection.probeConnectRTT(
+                                host: node.host,
+                                port: node.port,
+                                timeoutMs: timeoutMs
+                            ) {
+                                sampleLock.lock()
+                                samples.append(ms)
+                                sampleLock.unlock()
+                            }
+                            sampleGroup.leave()
+                        }
+                    }
+                    sampleGroup.wait()
+
+                    let rttResult: Int
+                    if samples.isEmpty {
+                        rttResult = -1
+                    } else {
+                        let sorted = samples.sorted()
+                        rttResult = sorted[sorted.count / 2]
+                    }
+
+                    lock.lock()
+                    measuredById[node.id] = rttResult
+                    lock.unlock()
+                    group.leave()
+                }
+            }
+
+            group.wait()
+            self.stateQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.snapshotLock.lock()
+                var updated = self._serverNodes
+                for idx in updated.indices {
+                    if let rtt = measuredById[updated[idx].id] {
+                        updated[idx].latencyMs = rtt
+                    }
+                }
+                self._serverNodes = updated
+                let activeId = self._activeServerId
+                self.snapshotLock.unlock()
+
+                self.deliverMain {
+                    self.onServerNodesChanged?(updated, activeId)
+                }
+            }
+        }
+    }
+
+    func upsertCustomServer(_ node: RA2HTServerNode) {
+        let trimmedHost = node.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, node.port > 0 else { return }
+        var normalized = node
+        normalized.host = trimmedHost
+        if normalized.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            normalized.displayName = "\(trimmedHost):\(node.port)"
+        }
+
+        snapshotLock.lock()
+        if let idx = _serverNodes.firstIndex(where: { $0.id == normalized.id }) {
+            _serverNodes[idx] = normalized
+        } else {
+            _serverNodes.append(normalized)
+        }
+        let nodesSnapshot = _serverNodes
+        let activeId = _activeServerId
+        snapshotLock.unlock()
+
+        Self.persistCustomServers(nodesSnapshot.filter { $0.isCustom }, to: config.userDefaults)
+        deliverMain {
+            self.onServerNodesChanged?(nodesSnapshot, activeId)
+        }
+    }
+
+    func switchServer(
+        serverId: String,
+        completion: @escaping (Result<RA2HTServerNode, RA2LobbyError>) -> Void
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.latestWireRoomInfo == nil && !self.isInRoom else {
+                self.deliverMain {
+                    completion(.failure(.invalidConfiguration(
+                        "Leave your current room before switching lobby gateways."
+                    )))
+                }
+                return
+            }
+            self.snapshotLock.lock()
+            guard let targetIdx = self._serverNodes.firstIndex(where: { $0.id == serverId }) else {
+                self.snapshotLock.unlock()
+                self.deliverMain {
+                    completion(.failure(.invalidEndpoint("Unknown HTPlatform server ID: \(serverId).")))
+                }
+                return
+            }
+            let targetNode = self._serverNodes[targetIdx]
+            self.snapshotLock.unlock()
+
+            // 1. Leave active room cleanly if currently inside a room (Section 2.4).
+            if let conn = self.activeConnection, self.sessionUid > 0 {
+                if let room = self.latestWireRoomInfo {
+                    let quit = RA2HTWireNotifyMessage(
+                        datatype: 1,
+                        isPublic: room.isPublic,
+                        isStarted: room.isStarted
+                    )
+                    _ = self.sendAuthenticatedBagOnQueue(
+                        conn: conn,
+                        mtype: RA2HTOpcode.c2gNotifyMessage,
+                        anyType: "c2g_NotifyMessage",
+                        payload: quit.encode()
+                    )
+                }
+                // 2. Graceful close (mtype = 106, key = 22) on old server.
+                let closeOp = RA2HTWireChangeParam(key: RA2HTGlobalOpKey.logout)
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gGlobalOp,
+                    anyType: "c2g_ChangeParam",
+                    payload: closeOp.encode()
+                )
+            }
+
+            self.teardownActiveConnectionOnQueue()
+            self.clearActiveRoomOnQueue()
+            let emptySnap = self.roomDirectoryStore.clear()
+            self.publishRoomDirectorySnapshotOnQueue(emptySnap)
+
+            self.snapshotLock.lock()
+            self._activeServerId = serverId
+            let nodesCopy = self._serverNodes
+            self.snapshotLock.unlock()
+            self.deliverMain {
+                self.onServerNodesChanged?(nodesCopy, serverId)
+            }
+
+            // 3. Connect to new gateway and measure handshake RTT.
+            self.ensureConnectedOnQueue(to: targetNode) { [weak self] connRes in
+                guard let self = self else { return }
+                switch connRes {
+                case .failure(let err):
+                    self.updateConnectionPhaseOnQueue(.disconnected(reason: err.localizedDescription))
+                    self.deliverMain { completion(.failure(err)) }
+                case .success(let newConn):
+                    var updatedNode = targetNode
+                    updatedNode.latencyMs = newConn.handshakeRTTMs
+                    self.updateServerLatencyOnQueue(serverId: serverId, latencyMs: newConn.handshakeRTTMs)
+
+                    // 4. Re-authenticate seamlessly if we hold cached credentials or session token.
+                    if let creds = self.cachedLoginCredentials {
+                        self.login(with: creds) { loginRes in
+                            switch loginRes {
+                            case .success:
+                                completion(.success(updatedNode))
+                            case .failure(let err):
+                                completion(.failure(err))
+                            }
+                        }
+                    } else if self.sessionUid > 0 && !self.sessionTokenBytes.isEmpty {
+                        self.performSessionRebindOnQueue(conn: newConn) { ok in
+                            if ok {
+                                self.deliverMain { completion(.success(updatedNode)) }
+                            } else {
+                                self.deliverMain { completion(.failure(.unauthorized)) }
+                            }
+                        }
+                    } else {
+                        self.updateConnectionPhaseOnQueue(
+                            .connectedUnauthenticated(serverId: serverId, pingMs: newConn.handshakeRTTMs)
+                        )
+                        self.deliverMain { completion(.success(updatedNode)) }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 3. Massive Room Directory, Freeze-on-Scroll & Room-Number Direct Join
+
+    func startDiscovery() {
+        refreshDiscovery()
+    }
+
+    func refreshDiscovery() {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.roomDirectoryStore.isFrozen {
+                let unfrozen = self.roomDirectoryStore.setFrozen(false)
+                self.publishRoomDirectorySnapshotOnQueue(unfrozen)
+            } else {
+                let snap = self.roomDirectoryStore.emitLiveSnapshot()
+                self.publishRoomDirectorySnapshotOnQueue(snap)
+            }
+            if let conn = self.activeConnection, self.sessionUid > 0 {
+                let pull = RA2HTWireNotifyMessage(datatype: 0, isPublic: false, isStarted: false)
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gNotifyMessage,
+                    anyType: "c2g_NotifyMessage",
+                    payload: pull.encode()
+                )
+            }
+        }
+    }
+
+    func stopDiscovery() {
+        // Stateful TCP session stays alive across tab switches until explicit logout.
+    }
+
+    func updateRoomQuery(_ query: RA2HTRoomQuery) {
+        if Thread.isMainThread {
+            stateQueue.sync {
+                let snap = self.roomDirectoryStore.updateQuery(query)
+                self.snapshotLock.lock()
+                self._roomQuery = query
+                self._roomDirectorySnapshot = snap
+                self.snapshotLock.unlock()
+                let discovered = Self.mapToDiscoveredRooms(snap.rooms, host: self.activeGatewayHostOnQueue())
+                self.onRoomDirectoryChanged?(snap)
+                self.onDiscoveredRoomsChanged?(discovered)
+            }
+        } else {
+            stateQueue.async { [weak self] in
+                guard let self = self else { return }
+                let snap = self.roomDirectoryStore.updateQuery(query)
+                self.snapshotLock.lock()
+                self._roomQuery = query
+                self.snapshotLock.unlock()
+                self.publishRoomDirectorySnapshotOnQueue(snap)
+            }
+        }
+    }
+
+    func setRoomDirectoryFrozen(_ frozen: Bool) {
+        if Thread.isMainThread {
+            stateQueue.sync {
+                let snap = self.roomDirectoryStore.setFrozen(frozen)
+                self.snapshotLock.lock()
+                self._roomDirectorySnapshot = snap
+                self.snapshotLock.unlock()
+                let discovered = Self.mapToDiscoveredRooms(snap.rooms, host: self.activeGatewayHostOnQueue())
+                self.onRoomDirectoryChanged?(snap)
+                if !frozen {
+                    self.onDiscoveredRoomsChanged?(discovered)
+                }
+            }
+        } else {
+            stateQueue.async { [weak self] in
+                guard let self = self else { return }
+                let snap = self.roomDirectoryStore.setFrozen(frozen)
+                self.publishRoomDirectorySnapshotOnQueue(snap)
+            }
+        }
+    }
+
+    func joinRoomByNumber(
+        _ roomNumber: Int32,
+        password: String?,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        guard roomNumber > 0 else {
+            deliverMain {
+                completion(.failure(.invalidEndpoint("Room number must be a positive integer.")))
+            }
+            return
+        }
+
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain {
+                    completion(.failure(.unauthorized))
+                }
+                return
+            }
+
+            let wireRoomId = self.roomDirectoryStore.resolveWireRoomId(forRoomNumber: roomNumber)
+            let known = self.roomDirectoryStore.knownSummary(forRoomNumberOrId: roomNumber)
+            if known?.variant == .unsupportedMod {
+                self.deliverMain {
+                    completion(.failure(.invalidConfiguration(
+                        "This room requires Ares or GongHui DLL mods, which are not supported on the native iPadOS Yuri's Revenge 1.001 engine."
+                    )))
+                }
+                return
+            }
+            let pwd = password ?? ""
+            let isPublicHint = (known != nil) && pwd.isEmpty
+            let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 15))
+
+            let req = RA2HTWireJoinRoomRequest(
+                roomID: wireRoomId,
+                password: pwd,
+                isStarted: known?.isStarted ?? false,
+                isPublic: isPublicHint,
+                myVer: RA2HTProtocolDefaults.clientProtocolVersion,
+                delay: delayMs,
+                mystyle: 0
+            )
+            self.registerPendingRoomEntryOnQueue(completion)
+            if !self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gJoinRoom,
+                anyType: "c2g_JoinRoom",
+                payload: req.encode()
+            ) {
+                self.failPendingRoomEntryOnQueue(.networkError("Failed to send join room request."))
+            }
+        }
+    }
+
+    // MARK: - 4. RA2LobbyProtocolAdapter Room & Launch Operations
+
+    func createRoom(
+        _ params: RA2LobbyCreateRoomParams,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain {
+                    completion(.failure(.unauthorized))
+                }
+                return
+            }
+
+            self.ensureLocalMapsIndexedOnQueue()
+            let defaultMapKey = self.defaultCreateRoomMapKeyOnQueue()
+            let trimmedTitle = params.roomName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveTitle = trimmedTitle.isEmpty
+                ? "\((self.activeUserProfile?.nickname ?? "Commander"))'s Room"
+                : trimmedTitle
+            let pwd = params.token.trimmingCharacters(in: .whitespacesAndNewlines)
+            let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 12))
+
+            let createReq = RA2HTWireCreateRoomRequest(
+                roomname: effectiveTitle,
+                password: pwd,
+                map: defaultMapKey,
+                params: RA2HTProtocolDefaults.defaultParams29,
+                gamemode: 0,
+                mapmode: 0,
+                roomtype: 0,
+                ispublic: true,
+                ares: 0,
+                sideonly: 0,
+                hostVer: RA2HTProtocolDefaults.clientProtocolVersion,
+                expLimit: 0,
+                playerOpen: 8,
+                delay: delayMs,
+                oldstyle: 0
+            )
+
+            self.registerPendingRoomEntryOnQueue(completion)
+            if !self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gCreateRoom,
+                anyType: "c2g_CreateRoom",
+                payload: createReq.encode()
+            ) {
+                self.failPendingRoomEntryOnQueue(.networkError("Failed to send create room request."))
+            }
+        }
+    }
+
+    func joinRoom(
+        _ params: RA2LobbyJoinRoomParams,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        let trimmedHost = params.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateNumber: Int32?
+        if let parsed = Int32(trimmedHost), parsed > 0 {
+            candidateNumber = parsed
+        } else if params.port > 0 {
+            candidateNumber = params.port
+        } else {
+            candidateNumber = nil
+        }
+        guard let roomNumber = candidateNumber else {
+            deliverMain {
+                completion(.failure(.invalidEndpoint("Enter a valid numeric HTPlatform Room Number.")))
+            }
+            return
+        }
+        let pwd = params.token.isEmpty ? nil : params.token
+        joinRoomByNumber(roomNumber, password: pwd, completion: completion)
+    }
+
+    func updateRoom(
+        _ mutation: RA2LobbyRoomUpdateMutation,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection,
+                  self.sessionUid > 0,
+                  let currentInfo = self.latestWireRoomInfo,
+                  let currentSnap = self.currentRoomSnapshot
+            else {
+                self.deliverMain {
+                    completion(.failure(.notReady("Not currently inside an HTPlatform room.")))
+                }
+                return
+            }
+
+            let commands = self.buildRoomMutationCommandsOnQueue(
+                mutation: mutation,
+                wireInfo: currentInfo,
+                snapshot: currentSnap
+            )
+            if commands.isEmpty {
+                self.deliverMain {
+                    completion(.success(currentSnap))
+                }
+                return
+            }
+
+            self.pendingRoomUpdateCompletions.append(completion)
+            for cmd in commands {
+                if !self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gChangeParamRoom,
+                    anyType: "c2g_ChangeParam",
+                    payload: cmd.encode()
+                ) {
+                    let waiters = self.pendingRoomUpdateCompletions
+                    self.pendingRoomUpdateCompletions.removeAll()
+                    self.deliverMain {
+                        for cb in waiters {
+                            cb(.failure(.networkError("Failed to send room parameter mutation.")))
+                        }
+                    }
+                    return
+                }
+            }
+
+            self.stateQueue.asyncAfter(deadline: .now() + self.config.rpcTimeoutSec) { [weak self] in
+                guard let self = self, !self.pendingRoomUpdateCompletions.isEmpty else { return }
+                let waiters = self.pendingRoomUpdateCompletions
+                self.pendingRoomUpdateCompletions.removeAll()
+                let snap = self.currentRoomSnapshot
+                self.deliverMain {
+                    for cb in waiters {
+                        if let snap = snap {
+                            cb(.success(snap))
+                        } else {
+                            cb(.failure(.networkError("Timed out waiting for room update confirmation.")))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func setReady(
+        _ ready: Bool,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.activeConnection != nil,
+                  self.sessionUid > 0,
+                  let info = self.latestWireRoomInfo
+            else {
+                self.deliverMain {
+                    completion(.failure(.notReady("Not currently inside an HTPlatform room.")))
+                }
+                return
+            }
+
+            let finishToggle = { [weak self] in
+                guard let self = self,
+                      let liveConn = self.activeConnection,
+                      let liveInfo = self.latestWireRoomInfo
+                else {
+                    self?.deliverMain {
+                        completion(.failure(.networkError("Disconnected from room before toggling ready.")))
+                    }
+                    return
+                }
+                self.pendingRoomUpdateCompletions.append(completion)
+                let cmd = RA2HTWireChangeParam(
+                    key: RA2HTRoomMutationKey.readyOrStart,
+                    valint1: ready ? 1 : 0,
+                    isPublic: liveInfo.isPublic,
+                    isStarted: liveInfo.isStarted
+                )
+                if !self.sendAuthenticatedBagOnQueue(
+                    conn: liveConn,
+                    mtype: RA2HTOpcode.c2gChangeParamRoom,
+                    anyType: "c2g_ChangeParam",
+                    payload: cmd.encode()
+                ) {
+                    let waiters = self.pendingRoomUpdateCompletions
+                    self.pendingRoomUpdateCompletions.removeAll()
+                    self.deliverMain {
+                        for cb in waiters {
+                            cb(.failure(.networkError("Failed to transmit Ready command.")))
+                        }
+                    }
+                    return
+                }
+                self.stateQueue.asyncAfter(deadline: .now() + self.config.rpcTimeoutSec) { [weak self] in
+                    guard let self = self, !self.pendingRoomUpdateCompletions.isEmpty else { return }
+                    let waiters = self.pendingRoomUpdateCompletions
+                    self.pendingRoomUpdateCompletions.removeAll()
+                    let snap = self.currentRoomSnapshot
+                    self.deliverMain {
+                        for cb in waiters {
+                            if let snap = snap {
+                                cb(.success(snap))
+                            } else {
+                                cb(.failure(.networkError("Timed out waiting for Ready confirmation.")))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ready && !info.map.isEmpty {
+                self.resolveMapDataAsync(mapKey: info.map, allowRemoteDownload: true) { res in
+                    switch res {
+                    case .success:
+                        self.stateQueue.async { finishToggle() }
+                    case .failure:
+                        // Proceed if server uses an internal catalog key resolved at launch.
+                        self.stateQueue.async { finishToggle() }
+                    }
+                }
+            } else {
+                finishToggle()
+            }
+        }
+    }
+
+    func startMatch(completion: @escaping (Result<Void, RA2LobbyError>) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection,
+                  self.sessionUid > 0,
+                  let info = self.latestWireRoomInfo
+            else {
+                self.deliverMain {
+                    completion(.failure(.notReady("Not currently inside an HTPlatform room.")))
+                }
+                return
+            }
+            guard self.isHosting else {
+                self.deliverMain {
+                    completion(.failure(.notReady("Only the room host can start the match.")))
+                }
+                return
+            }
+
+            if let prev = self.pendingStartMatchCompletion {
+                self.pendingStartMatchCompletion = nil
+                self.deliverMain {
+                    prev(.failure(.networkError("Superseded by a newer Start Match command.")))
+                }
+            }
+            self.pendingStartMatchCompletion = completion
+
+            let startCmd = RA2HTWireChangeParam(
+                key: RA2HTRoomMutationKey.readyOrStart,
+                valint1: 1,
+                isPublic: info.isPublic,
+                isStarted: info.isStarted
+            )
+            if !self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gChangeParamRoom,
+                anyType: "c2g_ChangeParam",
+                payload: startCmd.encode()
+            ) {
+                self.pendingStartMatchCompletion = nil
+                self.deliverMain {
+                    completion(.failure(.networkError("Failed to transmit Start Match command.")))
+                }
+                return
+            }
+
+            self.stateQueue.asyncAfter(deadline: .now() + self.config.rpcTimeoutSec) { [weak self] in
+                guard let self = self, let cb = self.pendingStartMatchCompletion else { return }
+                self.pendingStartMatchCompletion = nil
+                self.deliverMain {
+                    cb(.failure(.networkError("Timed out waiting for server match launch broadcast.")))
+                }
+            }
+        }
+    }
+
+    func reportMatchDone(
+        jobId: String,
+        exitCode: Int32,
+        completion: @escaping (Bool) -> Void
+    ) {
+        _ = jobId
+        _ = exitCode
+        stateQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain { completion(false) }
+                return
+            }
+
+            let roomId = self.latestWireRoomInfo?.roomid ?? 0
+            let isPublic = self.latestWireRoomInfo?.isPublic ?? true
+            if roomId > 0 {
+                let endParam = RA2HTWireChangeParam(
+                    key: RA2HTRoomMutationKey.gameEnd,
+                    valint1: 0,
+                    isPublic: isPublic,
+                    isStarted: false
+                )
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gChangeParamRoom,
+                    anyType: "c2g_ChangeParam",
+                    payload: endParam.encode()
+                )
+                let status = RA2HTWireStatusChanged(status: 1, inGaming: false, roomid: roomId)
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gStatusChanged,
+                    anyType: "c2g_StatusChanged",
+                    payload: status.encode()
+                )
+            } else {
+                let status = RA2HTWireStatusChanged(status: 0, inGaming: false, roomid: 0)
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gStatusChanged,
+                    anyType: "c2g_StatusChanged",
+                    payload: status.encode()
+                )
+            }
+            self.deliverMain { completion(true) }
+        }
+    }
+
+    func loadMapPreview(
+        mapName: String,
+        allowRemoteFallback: Bool,
+        completion: @escaping (RA2DecodedMapPreview?) -> Void
+    ) {
+        resolveMapDataAsync(mapKey: mapName, allowRemoteDownload: allowRemoteFallback) { [weak self] result in
+            let preview: RA2DecodedMapPreview?
+            switch result {
+            case .success(let mapBytes):
+                preview = RA2MapPreviewExtractor.decodePreview(fromMapData: mapBytes)
+            case .failure:
+                preview = nil
+            }
+            self?.deliverMain {
+                completion(preview)
+            }
+        }
+    }
+
+    func leaveOrCloseRoom(completion: (() -> Void)?) {
+        stateQueue.async { [weak self] in
+            guard let self = self else {
+                DispatchQueue.main.async { completion?() }
+                return
+            }
+            if let conn = self.activeConnection, self.sessionUid > 0 {
+                if let room = self.latestWireRoomInfo {
+                    let quit = RA2HTWireNotifyMessage(
+                        datatype: 1,
+                        isPublic: room.isPublic,
+                        isStarted: room.isStarted
+                    )
+                    _ = self.sendAuthenticatedBagOnQueue(
+                        conn: conn,
+                        mtype: RA2HTOpcode.c2gNotifyMessage,
+                        anyType: "c2g_NotifyMessage",
+                        payload: quit.encode()
+                    )
+                }
+                let inLobby = RA2HTWireStatusChanged(status: 0, inGaming: false, roomid: 0)
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gStatusChanged,
+                    anyType: "c2g_StatusChanged",
+                    payload: inLobby.encode()
+                )
+                let pullList = RA2HTWireNotifyMessage(datatype: 0, isPublic: false, isStarted: false)
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gNotifyMessage,
+                    anyType: "c2g_NotifyMessage",
+                    payload: pullList.encode()
+                )
+            }
+            self.clearActiveRoomOnQueue()
+            self.deliverMain {
+                completion?()
+            }
+        }
+    }
+
+    // MARK: - 5. Friends, Presence, Private Chat & Room Invites
+
+    func chatMessages(forFriendUid uid: Int32) -> [RA2HTChatMessage] {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _chatThreads[uid] ?? []
+    }
+
+    func markChatThreadRead(friendUid: Int32) {
+        let applyBlock = {
+            guard var friend = self.friendsByUid[friendUid], friend.unreadMessageCount > 0 else {
+                return
+            }
+            friend.unreadMessageCount = 0
+            self.friendsByUid[friendUid] = friend
+            let sorted = Self.sortFriends(Array(self.friendsByUid.values))
+            self.snapshotLock.lock()
+            self._friends = sorted
+            self.snapshotLock.unlock()
+            self.deliverMain {
+                self.onFriendsChanged?(sorted)
+            }
+        }
+
+        if Thread.isMainThread {
+            stateQueue.sync(execute: applyBlock)
+        } else {
+            stateQueue.async(execute: applyBlock)
+        }
+    }
+
+    func sendPrivateMessage(
+        toFriendUid uid: Int32,
+        text: String,
+        completion: @escaping (Result<RA2HTChatMessage, RA2LobbyError>) -> Void
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard uid > 0, !trimmed.isEmpty else {
+            deliverMain {
+                completion(.failure(.invalidConfiguration("Message text cannot be empty.")))
+            }
+            return
+        }
+
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain { completion(.failure(.unauthorized)) }
+                return
+            }
+
+            let param = RA2HTWireChangeParam(
+                key: RA2HTFriendOpKey.sendChat,
+                valint1: uid,
+                valstr: trimmed
+            )
+            guard self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gFriendOp,
+                anyType: "c2g_ChangeParam",
+                payload: param.encode()
+            ) else {
+                self.deliverMain {
+                    completion(.failure(.networkError("Failed to transmit private message.")))
+                }
+                return
+            }
+
+            let msgId = "out-\(uid)-\(self.nextMessageSeq)"
+            self.nextMessageSeq &+= 1
+            let msg = RA2HTChatMessage(
+                id: msgId,
+                peerUid: uid,
+                isOutgoing: true,
+                text: trimmed,
+                sentAt: Date()
+            )
+
+            self.snapshotLock.lock()
+            var thread = self._chatThreads[uid] ?? []
+            thread.append(msg)
+            self._chatThreads[uid] = thread
+            self.snapshotLock.unlock()
+
+            self.deliverMain {
+                self.onChatThreadUpdated?(uid, thread)
+                completion(.success(msg))
+            }
+        }
+    }
+
+    func sendFriendRequest(
+        nickname: String,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    ) {
+        let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            deliverMain {
+                completion(.failure(.invalidConfiguration("Enter a player nickname to add as a friend.")))
+            }
+            return
+        }
+
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain { completion(.failure(.unauthorized)) }
+                return
+            }
+            if let myNick = self.activeUserProfile?.nickname,
+               myNick.caseInsensitiveCompare(trimmed) == .orderedSame
+            {
+                self.deliverMain {
+                    completion(.failure(.invalidConfiguration("You cannot send a friend request to yourself.")))
+                }
+                return
+            }
+            if self.friendsByUid.values.contains(where: { $0.nickname.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                self.deliverMain {
+                    completion(.failure(.invalidConfiguration("\(trimmed) is already in your friend list.")))
+                }
+                return
+            }
+
+            let param = RA2HTWireChangeParam(key: RA2HTFriendOpKey.addFriend, valstr: trimmed)
+            guard self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gFriendOp,
+                anyType: "c2g_ChangeParam",
+                payload: param.encode()
+            ) else {
+                self.deliverMain {
+                    completion(.failure(.networkError("Failed to send friend request.")))
+                }
+                return
+            }
+            self.deliverMain { completion(.success(())) }
+        }
+    }
+
+    func respondToFriendRequest(
+        requesterUid: Int32,
+        accept: Bool,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain { completion(.failure(.unauthorized)) }
+                return
+            }
+
+            if accept {
+                let param = RA2HTWireChangeParam(
+                    key: RA2HTFriendOpKey.acceptFriend,
+                    valint1: requesterUid
+                )
+                guard self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gFriendOp,
+                    anyType: "c2g_ChangeParam",
+                    payload: param.encode()
+                ) else {
+                    self.deliverMain {
+                        completion(.failure(.networkError("Failed to accept friend request.")))
+                    }
+                    return
+                }
+            } else {
+                self.friendsByUid.removeValue(forKey: requesterUid)
+                self.publishFriendsOnQueue()
+            }
+            self.deliverMain { completion(.success(())) }
+        }
+    }
+
+    func deleteFriend(uid: Int32, completion: @escaping (Result<Void, RA2LobbyError>) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain { completion(.failure(.unauthorized)) }
+                return
+            }
+
+            let param = RA2HTWireChangeParam(key: RA2HTFriendOpKey.deleteFriend, valint1: uid)
+            guard self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gFriendOp,
+                anyType: "c2g_ChangeParam",
+                payload: param.encode()
+            ) else {
+                self.deliverMain {
+                    completion(.failure(.networkError("Failed to send delete friend command.")))
+                }
+                return
+            }
+
+            self.friendsByUid.removeValue(forKey: uid)
+            self.snapshotLock.lock()
+            self._chatThreads.removeValue(forKey: uid)
+            self.snapshotLock.unlock()
+            self.publishFriendsOnQueue()
+            self.deliverMain { completion(.success(())) }
+        }
+    }
+
+    func sendRoomInvite(
+        toFriendUid uid: Int32,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain { completion(.failure(.unauthorized)) }
+                return
+            }
+            guard let room = self.latestWireRoomInfo, !room.isStarted else {
+                self.deliverMain {
+                    completion(.failure(.notReady("You must be inside a waiting room to invite a friend.")))
+                }
+                return
+            }
+
+            let param = RA2HTWireChangeParam(
+                key: RA2HTFriendOpKey.roomInvite,
+                valint1: uid,
+                valint2: room.roomid,
+                valstr: room.mapname.isEmpty ? room.map : room.mapname,
+                isPublic: room.isPublic,
+                valstr2: room.password,
+                isStarted: room.isStarted
+            )
+            guard self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gFriendOp,
+                anyType: "c2g_ChangeParam",
+                payload: param.encode()
+            ) else {
+                self.deliverMain {
+                    completion(.failure(.networkError("Failed to transmit room invitation.")))
+                }
+                return
+            }
+            self.deliverMain { completion(.success(())) }
+        }
+    }
+
+    func broadcastHallRoomInvite(completion: @escaping (Result<Void, RA2LobbyError>) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain { completion(.failure(.unauthorized)) }
+                return
+            }
+            guard let room = self.latestWireRoomInfo, !room.isStarted, room.isPublic else {
+                self.deliverMain {
+                    completion(.failure(.notReady("Only public waiting rooms can broadcast a hall invite.")))
+                }
+                return
+            }
+            let param = RA2HTWireChangeParam(
+                key: RA2HTGlobalOpKey.hallInvite,
+                valstr: room.roomname,
+                isPublic: true
+            )
+            guard self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gGlobalOp,
+                anyType: "c2g_ChangeParam",
+                payload: param.encode()
+            ) else {
+                self.deliverMain {
+                    completion(.failure(.networkError("Failed to broadcast hall room invitation.")))
+                }
+                return
+            }
+            self.deliverMain { completion(.success(())) }
+        }
+    }
+
+    func acceptRoomInvite(
+        _ invite: RA2HTRoomInvite,
+        password: String?,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                self.deliverMain { completion(.failure(.unauthorized)) }
+                return
+            }
+
+            let meta = self.inviteMetaById.removeValue(forKey: invite.id)
+            self.removePendingInviteOnQueue(id: invite.id)
+
+            if let activeRoom = self.latestWireRoomInfo, activeRoom.roomid != invite.internalRoomId {
+                let quit = RA2HTWireNotifyMessage(
+                    datatype: 1,
+                    isPublic: activeRoom.isPublic,
+                    isStarted: activeRoom.isStarted
+                )
+                _ = self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gNotifyMessage,
+                    anyType: "c2g_NotifyMessage",
+                    payload: quit.encode()
+                )
+                self.clearActiveRoomOnQueue()
+            }
+
+            let effectivePwd = password ?? meta?.passwordHint ?? ""
+            let isPublic = meta?.isPublic ?? effectivePwd.isEmpty
+            let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 15))
+            let req = RA2HTWireJoinRoomRequest(
+                roomID: invite.internalRoomId,
+                password: effectivePwd,
+                isStarted: false,
+                isPublic: isPublic,
+                myVer: RA2HTProtocolDefaults.clientProtocolVersion,
+                delay: delayMs,
+                mystyle: 0
+            )
+            self.registerPendingRoomEntryOnQueue(completion)
+            if !self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gJoinRoom,
+                anyType: "c2g_JoinRoom",
+                payload: req.encode()
+            ) {
+                self.failPendingRoomEntryOnQueue(.networkError("Failed to join invited room."))
+            }
+        }
+    }
+
+    func dismissRoomInvite(id: String) {
+        if Thread.isMainThread {
+            stateQueue.sync {
+                self.inviteMetaById.removeValue(forKey: id)
+                self.removePendingInviteOnQueue(id: id)
+            }
+        } else {
+            stateQueue.async { [weak self] in
+                self?.inviteMetaById.removeValue(forKey: id)
+                self?.removePendingInviteOnQueue(id: id)
+            }
+        }
+    }
+
+    // MARK: - 6. Incoming NetBagReturn Dispatch & State Reducers (stateQueue)
+
+    private func handleIncomingPacketOnQueue(_ bagRet: RA2HTWireNetBagReturn, generation: UInt64) {
+        guard generation == connectionGeneration else { return }
+
+        do {
+            switch bagRet.mtype {
+            case RA2HTOpcode.g2cLoginReturn:
+                let loginRet = try RA2HTWireLoginReturn.decode(bagRet.anyPayload)
+                handleLoginReturnOnQueue(loginRet, extra: bagRet.extra)
+
+            case RA2HTOpcode.r2gRoomInfo:
+                let roomInfo = try RA2HTWireRoomInfo.decode(bagRet.anyPayload)
+                handleRoomInfoOnQueue(roomInfo)
+
+            case RA2HTOpcode.r2gRoomEvent:
+                let roomEvt = try RA2HTWireRoomEvent.decode(bagRet.anyPayload)
+                handleRoomEventOnQueue(roomEvt)
+
+            case RA2HTOpcode.r2gRoomList:
+                let roomList = try RA2HTWireRoomList.decode(bagRet.anyPayload)
+                handleRoomListOnQueue(roomList)
+
+            case RA2HTOpcode.r2gGameStart:
+                let gameStart = try RA2HTWireGameStart.decode(bagRet.anyPayload)
+                handleGameStartOnQueue(gameStart)
+
+            case RA2HTOpcode.g2cUpdateData:
+                let upd = try RA2HTWireUpdateData.decode(bagRet.anyPayload)
+                let mapURL = upd.mapURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !mapURL.isEmpty {
+                    dynamicMapBaseURL = mapURL
+                }
+
+            case RA2HTOpcode.g2cGenericReturn:
+                let gen = try RA2HTWireGenericReturn.decode(bagRet.anyPayload)
+                handleGenericReturnOnQueue(gen)
+
+            case RA2HTOpcode.g2cFriendLists:
+                let fl = try RA2HTWireFriendLists.decode(bagRet.anyPayload)
+                handleFriendListsOnQueue(fl)
+
+            case RA2HTOpcode.g2cDynamicData:
+                let dyn = try RA2HTWireDynamicData.decode(bagRet.anyPayload)
+                ingestDynamicDataOnQueue(dyn)
+
+            case RA2HTOpcode.g2cMyInfo:
+                let info = try RA2HTWireMyInfo.decode(bagRet.anyPayload)
+                if var prof = activeUserProfile {
+                    if !info.nick.isEmpty { prof.nickname = info.nick }
+                    prof.experience = info.experience
+                    prof.avatarId = info.headimg
+                    prof.titleId = info.extratitle
+                    prof.vipExpiresAt = info.vipexpire > 0 ? Date(timeIntervalSince1970: TimeInterval(info.vipexpire)) : nil
+                    prof.svipExpiresAt = info.svipexpire > 0 ? Date(timeIntervalSince1970: TimeInterval(info.svipexpire)) : nil
+                    activeUserProfile = prof
+                    updateConnectionPhaseOnQueue(.authenticated(prof))
+                }
+
+            default:
+                break
+            }
+        } catch {
+            deliverMain {
+                self.onRoomError?("Protocol decode error (mtype \(bagRet.mtype)): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func handleLoginReturnOnQueue(_ ret: RA2HTWireLoginReturn, extra: Int32) {
+        let cb = pendingLoginCompletion
+        pendingLoginCompletion = nil
+
+        switch ret.loginres {
+        case RA2HTWireLoginReturn.resultSuccess:
+            sessionUid = ret.uid
+            sessionTokenBytes = ret.tokenBytes
+            ingestDynamicDataOnQueue(ret.dynamicData)
+
+            if let creds = cachedLoginCredentials, creds.rememberInKeychain {
+                config.keychainStore.writeCredentials(
+                    RA2HTStoredCredentials(username: creds.username, password: creds.password)
+                )
+            }
+            let trimmedNick = ret.nick.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isMuted = ret.muteRemainMatch > 0
+                || (ret.muteRemainTime > Int64(Date().timeIntervalSince1970))
+            let warning = ret.inRoomWarningReason.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let profile = RA2HTUserProfile(
+                uid: ret.uid,
+                nickname: trimmedNick,
+                experience: ret.experience,
+                vipExpiresAt: ret.vipexpire > 0 ? Date(timeIntervalSince1970: TimeInterval(ret.vipexpire)) : nil,
+                svipExpiresAt: ret.svipexpire > 0 ? Date(timeIntervalSince1970: TimeInterval(ret.svipexpire)) : nil,
+                avatarId: ret.headimg,
+                titleId: ret.extratitle,
+                isMuted: isMuted,
+                warningBanner: warning.isEmpty ? nil : Self.sanitizeServerNoticeToEnglish(warning, fallback: "Conduct warning active on account.")
+            )
+            activeUserProfile = profile
+
+            config.keychainStore.writeSession(RA2HTStoredSession(
+                uid: ret.uid,
+                tokenBase64: ret.tokenBytes.base64EncodedString(),
+                nickname: trimmedNick,
+                serverId: activeServerId
+            ))
+
+            if trimmedNick.isEmpty || extra == 2 {
+                updateConnectionPhaseOnQueue(.nicknameSetupRequired(uid: ret.uid))
+                deliverMain {
+                    cb?(.failure(.notReady("Initial nickname setup is required for this account.")))
+                }
+                return
+            }
+
+            completePostAuthHydrationOnQueue(profile: profile)
+            deliverMain {
+                cb?(.success(profile))
+            }
+
+        case RA2HTWireLoginReturn.resultPasswordError:
+            let serverId = activeServerId
+            let ping = currentActiveServerNodeOnQueue()?.latencyMs
+            updateConnectionPhaseOnQueue(.connectedUnauthenticated(serverId: serverId, pingMs: ping))
+            deliverMain {
+                cb?(.failure(.unauthorized))
+            }
+
+        case RA2HTWireLoginReturn.resultBanned:
+            let serverId = activeServerId
+            let ping = currentActiveServerNodeOnQueue()?.latencyMs
+            updateConnectionPhaseOnQueue(.connectedUnauthenticated(serverId: serverId, pingMs: ping))
+            let detail = Self.sanitizeServerNoticeToEnglish(
+                ret.restext,
+                fallback: "This account has been suspended by HTPlatform."
+            )
+            deliverMain {
+                cb?(.failure(.invalidConfiguration(detail)))
+            }
+
+        case RA2HTWireLoginReturn.resultNeedVerify:
+            let serverId = activeServerId
+            let ping = currentActiveServerNodeOnQueue()?.latencyMs
+            updateConnectionPhaseOnQueue(.connectedUnauthenticated(serverId: serverId, pingMs: ping))
+            deliverMain {
+                cb?(.failure(.notReady("Secondary verification code is required to sign in.")))
+            }
+
+        default:
+            updateConnectionPhaseOnQueue(.disconnected(reason: "Sign-in failed."))
+            deliverMain {
+                cb?(.failure(.invalidConfiguration("Sign-in rejected by HTPlatform (code \(ret.loginres)).")))
+            }
+        }
+    }
+
+    private func completePostAuthHydrationOnQueue(profile: RA2HTUserProfile) {
+        updateConnectionPhaseOnQueue(.authenticated(profile))
+        guard let conn = activeConnection else { return }
+        let statusMsg = RA2HTWireStatusChanged(status: 0, inGaming: false, roomid: 0)
+        _ = sendAuthenticatedBagOnQueue(
+            conn: conn,
+            mtype: RA2HTOpcode.c2gStatusChanged,
+            anyType: "c2g_StatusChanged",
+            payload: statusMsg.encode()
+        )
+        let pullList = RA2HTWireNotifyMessage(datatype: 0, isPublic: false, isStarted: false)
+        _ = sendAuthenticatedBagOnQueue(
+            conn: conn,
+            mtype: RA2HTOpcode.c2gNotifyMessage,
+            anyType: "c2g_NotifyMessage",
+            payload: pullList.encode()
+        )
+    }
+
+    private func handleGenericReturnOnQueue(_ gen: RA2HTWireGenericReturn) {
+        // 1. Fast reconnect re-bind (flag == 21)
+        if gen.flag == RA2HTGlobalOpKey.reconnectRebind, let rebindCB = pendingRebindCompletion {
+            pendingRebindCompletion = nil
+            rebindCB(gen.returncode == 0)
+            return
+        }
+
+        // 2. Initial nickname setup response (flag == 1)
+        if gen.flag == RA2HTGlobalOpKey.setNickname,
+           let candidate = pendingNicknameCandidate,
+           let nickCB = pendingNicknameCompletion
+        {
+            if gen.returncode != 0 {
+                pendingNicknameCandidate = nil
+                pendingNicknameCompletion = nil
+                let msg = Self.sanitizeServerNoticeToEnglish(
+                    gen.returntext,
+                    fallback: "That nickname is unavailable or invalid."
+                )
+                deliverMain {
+                    nickCB(.failure(.invalidConfiguration(msg)))
+                }
+                return
+            }
+            // Wait for the commit echo (where returntext == candidate or profile is ready).
+            if gen.returntext == candidate {
+                pendingNicknameCandidate = nil
+                pendingNicknameCompletion = nil
+                var profile = activeUserProfile ?? RA2HTUserProfile(
+                    uid: sessionUid,
+                    nickname: candidate,
+                    experience: 0,
+                    vipExpiresAt: nil,
+                    svipExpiresAt: nil,
+                    avatarId: 0,
+                    titleId: 0,
+                    isMuted: false,
+                    warningBanner: nil
+                )
+                profile.nickname = candidate
+                activeUserProfile = profile
+                config.keychainStore.writeSession(RA2HTStoredSession(
+                    uid: sessionUid,
+                    tokenBase64: sessionTokenBytes.base64EncodedString(),
+                    nickname: candidate,
+                    serverId: activeServerId
+                ))
+                completePostAuthHydrationOnQueue(profile: profile)
+                deliverMain {
+                    nickCB(.success(profile))
+                }
+            }
+            return
+        }
+
+        // 3. Create-room failure (flag == 0, returncode != 0) or generic RPC failure
+        if gen.returncode != 0 {
+            let cleanErr = Self.sanitizeServerNoticeToEnglish(
+                gen.returntext,
+                fallback: "Request rejected by HTPlatform (code \(gen.returncode))."
+            )
+            if pendingRoomEntryCompletion != nil {
+                if gen.returncode == 401 {
+                    failPendingRoomEntryOnQueue(.unauthorized)
+                } else {
+                    failPendingRoomEntryOnQueue(.invalidConfiguration(cleanErr))
+                }
+                return
+            }
+            deliverMain {
+                self.onRoomError?(cleanErr)
+            }
+        }
+    }
+
+    private func handleRoomListOnQueue(_ packet: RA2HTWireRoomList) {
+        guard roomDirectoryStore.ingest(packet) else {
+            return // Dropped stale out-of-order dtime packet
+        }
+
+        if roomDirectoryStore.isFrozen {
+            // Update buffered count metadata while keeping frozen rooms untouched.
+            let frozenMetaSnap = roomDirectoryStore.currentSnapshot
+            snapshotLock.lock()
+            _roomDirectorySnapshot = frozenMetaSnap
+            snapshotLock.unlock()
+            scheduleCoalescedRoomDirectoryFlushOnQueue(frozenMetadataOnly: true)
+            return
+        }
+
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let elapsed = nowUptime - lastRoomDirectoryEmitUptime
+        if elapsed >= config.roomListCoalesceInterval {
+            lastRoomDirectoryEmitUptime = nowUptime
+            let snap = roomDirectoryStore.emitLiveSnapshot()
+            publishRoomDirectorySnapshotOnQueue(snap)
+        } else {
+            scheduleCoalescedRoomDirectoryFlushOnQueue(frozenMetadataOnly: false)
+        }
+    }
+
+    private func scheduleCoalescedRoomDirectoryFlushOnQueue(frozenMetadataOnly: Bool) {
+        guard !roomDirectoryFlushScheduled else { return }
+        roomDirectoryFlushScheduled = true
+
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let remaining = max(0.01, config.roomListCoalesceInterval - (nowUptime - lastRoomDirectoryEmitUptime))
+        stateQueue.asyncAfter(deadline: .now() + remaining) { [weak self] in
+            guard let self = self else { return }
+            self.roomDirectoryFlushScheduled = false
+            self.lastRoomDirectoryEmitUptime = ProcessInfo.processInfo.systemUptime
+
+            if self.roomDirectoryStore.isFrozen {
+                let snap = self.roomDirectoryStore.currentSnapshot
+                self.snapshotLock.lock()
+                self._roomDirectorySnapshot = snap
+                self.snapshotLock.unlock()
+                self.deliverMain {
+                    self.onRoomDirectoryChanged?(snap)
+                }
+            } else if !frozenMetadataOnly {
+                let snap = self.roomDirectoryStore.emitLiveSnapshot()
+                self.publishRoomDirectorySnapshotOnQueue(snap)
+            }
+        }
+    }
+
+    private func publishRoomDirectorySnapshotOnQueue(_ snap: RA2HTRoomDirectorySnapshot) {
+        snapshotLock.lock()
+        _roomDirectorySnapshot = snap
+        snapshotLock.unlock()
+
+        let gwHost = activeGatewayHostOnQueue()
+        let discovered = Self.mapToDiscoveredRooms(snap.rooms, host: gwHost)
+        deliverMain {
+            self.onRoomDirectoryChanged?(snap)
+            self.onDiscoveredRoomsChanged?(discovered)
+        }
+    }
+
+    private func handleRoomInfoOnQueue(_ info: RA2HTWireRoomInfo) {
+        latestWireRoomInfo = info
+        roomSnapshotRev += 1
+
+        let snapshot = buildRoomStateSnapshotOnQueue(from: info, rev: roomSnapshotRev)
+        let hostFlag = (snapshot.hostClientId == "ht-\(sessionUid)" && sessionUid > 0)
+
+        snapshotLock.lock()
+        _currentRoomSnapshot = snapshot
+        _isHosting = hostFlag
+        snapshotLock.unlock()
+
+        if info.isInit, let conn = activeConnection, sessionUid > 0 {
+            let inRoomStatus = RA2HTWireStatusChanged(status: 1, inGaming: info.isStarted, roomid: info.roomid)
+            _ = sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gStatusChanged,
+                anyType: "c2g_StatusChanged",
+                payload: inRoomStatus.encode()
+            )
+        }
+
+        // Warm map cache in background whenever entering or switching maps in a room.
+        if !info.map.isEmpty {
+            resolveMapDataAsync(mapKey: info.map, allowRemoteDownload: true) { _ in }
+        }
+
+        if let entryCB = pendingRoomEntryCompletion {
+            pendingRoomEntryCompletion = nil
+            deliverMain {
+                self.onRoomStateChanged?(snapshot)
+                entryCB(.success(snapshot))
+            }
+            return
+        }
+
+        let updateWaiters = pendingRoomUpdateCompletions
+        pendingRoomUpdateCompletions.removeAll()
+        deliverMain {
+            self.onRoomStateChanged?(snapshot)
+            for cb in updateWaiters {
+                cb(.success(snapshot))
+            }
+        }
+    }
+
+    private func handleRoomEventOnQueue(_ evt: RA2HTWireRoomEvent) {
+        switch evt.eventid {
+        case RA2HTRoomEventCode.hostDisbanded:
+            clearActiveRoomOnQueue()
+            deliverMain {
+                self.onRoomError?("The host closed the room.")
+            }
+
+        case RA2HTRoomEventCode.kicked:
+            clearActiveRoomOnQueue()
+            deliverMain {
+                self.onRoomError?("You were removed from the room by the host.")
+            }
+
+        case RA2HTRoomEventCode.fullOrStarted:
+            if pendingRoomEntryCompletion != nil {
+                failPendingRoomEntryOnQueue(.roomFull)
+            } else {
+                deliverMain { self.onRoomError?("The room is full or the match has already started.") }
+            }
+
+        case RA2HTRoomEventCode.notFound:
+            if pendingRoomEntryCompletion != nil {
+                failPendingRoomEntryOnQueue(.invalidEndpoint("Room not found."))
+            } else {
+                deliverMain { self.onRoomError?("Room not found.") }
+            }
+
+        case RA2HTRoomEventCode.wrongPassword:
+            if pendingRoomEntryCompletion != nil {
+                failPendingRoomEntryOnQueue(.unauthorized)
+            } else {
+                deliverMain { self.onRoomError?("Incorrect room password.") }
+            }
+
+        case RA2HTRoomEventCode.blacklistedOrKicked:
+            if pendingRoomEntryCompletion != nil {
+                failPendingRoomEntryOnQueue(.invalidConfiguration("Unable to join: blocked or previously kicked by the host."))
+            } else {
+                deliverMain { self.onRoomError?("Unable to join: blocked by the room host.") }
+            }
+
+        case RA2HTRoomEventCode.expLimit:
+            if pendingRoomEntryCompletion != nil {
+                failPendingRoomEntryOnQueue(.invalidConfiguration("Your account EXP does not meet this room's requirement."))
+            } else {
+                deliverMain { self.onRoomError?("Your account EXP does not meet this room's requirement.") }
+            }
+
+        case RA2HTRoomEventCode.mapDisabled:
+            let err = RA2LobbyError.invalidConfiguration("The selected map is currently disabled on HTPlatform.")
+            if pendingRoomEntryCompletion != nil {
+                failPendingRoomEntryOnQueue(err)
+            } else if let startCB = pendingStartMatchCompletion {
+                pendingStartMatchCompletion = nil
+                deliverMain { startCB(.failure(err)) }
+            } else {
+                deliverMain { self.onRoomError?(err.localizedDescription) }
+            }
+
+        case RA2HTRoomEventCode.notReady,
+             RA2HTRoomEventCode.duplicateLocation,
+             RA2HTRoomEventCode.duplicateColor,
+             RA2HTRoomEventCode.duplicateSide,
+             RA2HTRoomEventCode.tooManyPlayers:
+            let reason = Self.englishRoomEventMessage(evt)
+            if let startCB = pendingStartMatchCompletion {
+                pendingStartMatchCompletion = nil
+                deliverMain { startCB(.failure(.notReady(reason))) }
+            } else {
+                deliverMain { self.onRoomError?(reason) }
+            }
+
+        case RA2HTRoomEventCode.starting:
+            if let startCB = pendingStartMatchCompletion {
+                pendingStartMatchCompletion = nil
+                deliverMain { startCB(.success(())) }
+            }
+
+        case RA2HTRoomEventCode.chat:
+            // Detect public hall broadcast invites (`eventint > 0 && eventint3 > 0`)
+            if !isInRoom && evt.eventint > 0 && evt.eventint3 > 0 {
+                let invite = RA2HTRoomInvite(
+                    id: "hall-\(evt.eventint)-\(nextMessageSeq)",
+                    senderUid: 0,
+                    senderNickname: evt.eventtext2.isEmpty ? "Hall Host" : evt.eventtext2,
+                    internalRoomId: evt.eventint,
+                    displayRoomNumber: evt.eventint3,
+                    mapName: evt.eventtext,
+                    modeSummary: "Hall Broadcast Invite",
+                    receivedAt: Date()
+                )
+                nextMessageSeq &+= 1
+                inviteMetaById[invite.id] = InviteMetadata(passwordHint: nil, isPublic: true)
+                appendPendingInviteOnQueue(invite)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func handleGameStartOnQueue(_ gameStart: RA2HTWireGameStart) {
+        // 1. Mod compatibility guard (Ares / GongHui unsupported on iPadOS AOT)
+        let spawnIniText: String
+        do {
+            spawnIniText = try RA2HTSpawnSynthesizer.synthesizeSpawnIni(
+                gameStart: gameStart,
+                localUid: sessionUid
+            )
+        } catch let lobbyErr as RA2LobbyError {
+            if let startCB = pendingStartMatchCompletion {
+                pendingStartMatchCompletion = nil
+                deliverMain { startCB(.failure(lobbyErr)) }
+            }
+            deliverMain { self.onRoomError?(lobbyErr.localizedDescription) }
+            return
+        } catch {
+            let err = RA2LobbyError.invalidConfiguration(error.localizedDescription)
+            if let startCB = pendingStartMatchCompletion {
+                pendingStartMatchCompletion = nil
+                deliverMain { startCB(.failure(err)) }
+            }
+            deliverMain { self.onRoomError?(err.localizedDescription) }
+            return
+        }
+
+        let startCB = pendingStartMatchCompletion
+        pendingStartMatchCompletion = nil
+        let isHostFlag = self.isHosting
+        let displayRoomId = self.currentRoomSnapshot?.roomId ?? String(latestWireRoomInfo?.roomid ?? 0)
+        let wireRoomId = latestWireRoomInfo?.roomid ?? 0
+
+        // 2. Resolve map (`mp.dat`) + rules (`spawner.xdp`), write launch files, and emit launch context.
+        resolveMapDataAsync(mapKey: gameStart.map, allowRemoteDownload: true) { [weak self] mapResult in
+            guard let self = self else { return }
+            let mpDatBytes: Data
+            switch mapResult {
+            case .success(let bytes):
+                mpDatBytes = bytes
+            case .failure(let err):
+                self.deliverMain {
+                    startCB?(.failure(err))
+                    self.onRoomError?(err.localizedDescription)
+                }
+                return
+            }
+
+            guard let xdpBytes = self.resolveSpawnerXDPData(mapMode: gameStart.mapMode) else {
+                let err = RA2LobbyError.assetsUnavailable(
+                    "Missing Yuri's Revenge rules archive (ra2md.mix / spawner.xdp) in the game assets directory."
+                )
+                self.deliverMain {
+                    startCB?(.failure(err))
+                    self.onRoomError?(err.localizedDescription)
+                }
+                return
+            }
+
+            let launchFiles: [String: Data] = [
+                "spawn.ini": Data(spawnIniText.utf8),
+                "mp.dat": mpDatBytes,
+                "spawner.xdp": xdpBytes
+            ]
+            let userDir = self.config.userDirectoryProvider().path
+            guard RA2BridgeWireContract.commitLaunchFiles(launchFiles, userDir: userDir) else {
+                let err = RA2LobbyError.assetsUnavailable("Failed to write HTPlatform match files into \(userDir).")
+                self.deliverMain {
+                    startCB?(.failure(err))
+                    self.onRoomError?(err.localizedDescription)
+                }
+                return
+            }
+
+            self.stateQueue.async { [weak self] in
+                guard let self = self else { return }
+                if let conn = self.activeConnection, self.sessionUid > 0 {
+                    let inGame = RA2HTWireStatusChanged(status: 1, inGaming: true, roomid: wireRoomId)
+                    _ = self.sendAuthenticatedBagOnQueue(
+                        conn: conn,
+                        mtype: RA2HTOpcode.c2gStatusChanged,
+                        anyType: "c2g_StatusChanged",
+                        payload: inGame.encode()
+                    )
+                }
+                let jobId = "ht-\(max(1, gameStart.gameID))"
+                let ctx = RA2LobbyLaunchContext(
+                    job: RA2BridgeSession.LaunchJob(
+                        jobId: jobId,
+                        commandLine: "-SPAWN",
+                        filesWritten: 3
+                    ),
+                    adapterId: self.descriptor.id,
+                    isHost: isHostFlag,
+                    roomId: displayRoomId
+                )
+                self.deliverMain {
+                    startCB?(.success(()))
+                    self.onMatchLaunch?(ctx)
+                }
+            }
+        }
+    }
+
+    private func handleFriendListsOnQueue(_ fl: RA2HTWireFriendLists) {
+        switch fl.msgType {
+        case RA2HTFriendMessageType.setList:
+            friendsByUid.removeAll()
+            var updatedThreads: [Int32: [RA2HTChatMessage]] = [:]
+            snapshotLock.lock()
+            updatedThreads = _chatThreads
+            snapshotLock.unlock()
+
+            for item in fl.friends where item.uid > 0 {
+                let presence = Self.parsePresence(item.status)
+                var thread = updatedThreads[item.uid] ?? []
+                var newUnread = 0
+                for ch in item.chats where !ch.chatdata.isEmpty {
+                    let msg = RA2HTChatMessage(
+                        id: "in-\(item.uid)-\(nextMessageSeq)",
+                        peerUid: item.uid,
+                        isOutgoing: false,
+                        text: ch.chatdata,
+                        sentAt: ch.senddate > 0 ? Date(timeIntervalSince1970: TimeInterval(ch.senddate)) : Date()
+                    )
+                    nextMessageSeq &+= 1
+                    thread.append(msg)
+                    newUnread += 1
+                }
+                if !thread.isEmpty {
+                    updatedThreads[item.uid] = thread
+                }
+
+                friendsByUid[item.uid] = RA2HTFriend(
+                    uid: item.uid,
+                    nickname: item.nick,
+                    remark: item.remark,
+                    avatarId: item.headimg,
+                    presence: presence,
+                    currentRoomId: (presence == .inRoom && item.roomid > 0) ? item.roomid : nil,
+                    lastLoginAt: item.lastlogin > 0 ? Date(timeIntervalSince1970: TimeInterval(item.lastlogin)) : nil,
+                    unreadMessageCount: newUnread
+                )
+            }
+
+            snapshotLock.lock()
+            _chatThreads = updatedThreads
+            snapshotLock.unlock()
+            publishFriendsOnQueue()
+
+        case RA2HTFriendMessageType.addFriend,
+             RA2HTFriendMessageType.updateFriend:
+            for item in fl.friends where item.uid > 0 {
+                let presence = Self.parsePresence(item.status)
+                var entry = friendsByUid[item.uid] ?? RA2HTFriend(
+                    uid: item.uid,
+                    nickname: item.nick,
+                    remark: item.remark,
+                    avatarId: item.headimg,
+                    presence: presence,
+                    currentRoomId: nil,
+                    lastLoginAt: nil,
+                    unreadMessageCount: 0
+                )
+                if !item.nick.isEmpty { entry.nickname = item.nick }
+                if !item.remark.isEmpty || fl.msgType == RA2HTFriendMessageType.updateFriend {
+                    entry.remark = item.remark
+                }
+                if item.headimg > 0 { entry.avatarId = item.headimg }
+                entry.presence = presence
+                entry.currentRoomId = (presence == .inRoom && item.roomid > 0) ? item.roomid : nil
+                if item.lastlogin > 0 {
+                    entry.lastLoginAt = Date(timeIntervalSince1970: TimeInterval(item.lastlogin))
+                }
+                friendsByUid[item.uid] = entry
+            }
+            publishFriendsOnQueue()
+
+        case RA2HTFriendMessageType.remarkUpdated:
+            for item in fl.friends where item.uid > 0 {
+                if var entry = friendsByUid[item.uid] {
+                    entry.remark = item.remark
+                    friendsByUid[item.uid] = entry
+                }
+            }
+            publishFriendsOnQueue()
+
+        case RA2HTFriendMessageType.removeFriend:
+            for item in fl.friends where item.uid > 0 {
+                friendsByUid.removeValue(forKey: item.uid)
+                snapshotLock.lock()
+                _chatThreads.removeValue(forKey: item.uid)
+                snapshotLock.unlock()
+            }
+            publishFriendsOnQueue()
+
+        case RA2HTFriendMessageType.newChat:
+            for item in fl.friends where item.uid > 0 {
+                var addedCount = 0
+                var updatedThread: [RA2HTChatMessage] = []
+                snapshotLock.lock()
+                updatedThread = _chatThreads[item.uid] ?? []
+                for ch in item.chats where !ch.chatdata.isEmpty {
+                    let msg = RA2HTChatMessage(
+                        id: "in-\(item.uid)-\(nextMessageSeq)",
+                        peerUid: item.uid,
+                        isOutgoing: false,
+                        text: ch.chatdata,
+                        sentAt: ch.senddate > 0 ? Date(timeIntervalSince1970: TimeInterval(ch.senddate)) : Date()
+                    )
+                    nextMessageSeq &+= 1
+                    updatedThread.append(msg)
+                    addedCount += 1
+                }
+                _chatThreads[item.uid] = updatedThread
+                snapshotLock.unlock()
+
+                guard addedCount > 0 else { continue }
+                let presence = Self.parsePresence(item.status)
+                var friend = friendsByUid[item.uid] ?? RA2HTFriend(
+                    uid: item.uid,
+                    nickname: item.nick.isEmpty ? "Player \(item.uid)" : item.nick,
+                    remark: item.remark,
+                    avatarId: item.headimg,
+                    presence: presence,
+                    currentRoomId: (presence == .inRoom && item.roomid > 0) ? item.roomid : nil,
+                    lastLoginAt: nil,
+                    unreadMessageCount: 0
+                )
+                friend.unreadMessageCount += addedCount
+                friendsByUid[item.uid] = friend
+
+                let peerUid = item.uid
+                let threadSnapshot = updatedThread
+                deliverMain {
+                    self.onChatThreadUpdated?(peerUid, threadSnapshot)
+                }
+            }
+            publishFriendsOnQueue()
+
+        case RA2HTFriendMessageType.invited:
+            for item in fl.friends where item.uid > 0 {
+                let rawMeta = item.chats.last?.chatdata ?? ""
+                var internalId = item.roomid
+                var displayNum = item.roomid
+                var mapTitle = "Multiplayer Map"
+                var modeSummary = "Yuri's Revenge"
+                var pwdHint: String?
+                var isPublic = true
+
+                if let data = rawMeta.data(using: .utf8),
+                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                {
+                    if let rid = (json["roomId"] as? NSNumber)?.int32Value, rid > 0 {
+                        internalId = rid
+                    }
+                    if let disp = (json["displayRoomNumber"] as? NSNumber)?.int32Value, disp > 0 {
+                        displayNum = disp
+                    } else {
+                        displayNum = internalId
+                    }
+                    if let m = json["mapName"] as? String, !m.isEmpty {
+                        mapTitle = m
+                    }
+                    if let rname = json["roomName"] as? String, !rname.isEmpty {
+                        modeSummary = rname
+                    }
+                    if let ph = json["passwordHint"] as? String, !ph.isEmpty {
+                        pwdHint = ph
+                    }
+                    if let pub = json["isPublic"] as? Bool {
+                        isPublic = pub
+                    }
+                } else if !rawMeta.isEmpty {
+                    mapTitle = rawMeta
+                }
+                if displayNum <= 0 {
+                    displayNum = internalId
+                }
+                guard internalId > 0 else { continue }
+
+                let invId = "inv-\(item.uid)-\(internalId)-\(nextMessageSeq)"
+                nextMessageSeq &+= 1
+                let invite = RA2HTRoomInvite(
+                    id: invId,
+                    senderUid: item.uid,
+                    senderNickname: item.nick.isEmpty ? "Friend \(item.uid)" : item.nick,
+                    internalRoomId: internalId,
+                    displayRoomNumber: displayNum,
+                    mapName: mapTitle,
+                    modeSummary: modeSummary,
+                    receivedAt: Date()
+                )
+                inviteMetaById[invId] = InviteMetadata(passwordHint: pwdHint, isPublic: isPublic)
+                appendPendingInviteOnQueue(invite)
+            }
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - 7. Connection Management & Automatic Fast Reconnect (mtype=106, key=21)
+
+    private func ensureConnectedOnQueue(
+        to node: RA2HTServerNode,
+        completion: @escaping (Result<RA2HTTCPConnection, RA2LobbyError>) -> Void
+    ) {
+        if let existing = activeConnection {
+            completion(.success(existing))
+            return
+        }
+
+        updateConnectionPhaseOnQueue(.connecting(serverId: node.id))
+        let timeoutMs = config.connectTimeoutMs
+        ioQueue.async { [weak self] in
+            let res = RA2HTTCPConnection.connect(host: node.host, port: node.port, timeoutMs: timeoutMs)
+            self?.stateQueue.async { [weak self] in
+                guard let self = self else { return }
+                switch res {
+                case .failure(let err):
+                    completion(.failure(err))
+                case .success(let conn):
+                    self.connectionGeneration &+= 1
+                    let gen = self.connectionGeneration
+                    self.activeConnection = conn
+                    self.updateServerLatencyOnQueue(serverId: node.id, latencyMs: conn.handshakeRTTMs)
+
+                    conn.onPacket = { [weak self] bagRet in
+                        self?.stateQueue.async { [weak self] in
+                            self?.handleIncomingPacketOnQueue(bagRet, generation: gen)
+                        }
+                    }
+                    conn.onDisconnected = { [weak self] wasIntentional, reason in
+                        self?.stateQueue.async { [weak self] in
+                            self?.handleSocketDisconnectedOnQueue(
+                                generation: gen,
+                                wasIntentional: wasIntentional,
+                                reason: reason
+                            )
+                        }
+                    }
+                    conn.startReading()
+                    completion(.success(conn))
+                }
+            }
+        }
+    }
+
+    private func teardownActiveConnectionOnQueue() {
+        connectionGeneration &+= 1
+        let old = activeConnection
+        activeConnection = nil
+        old?.closeGracefully()
+    }
+
+    private func handleSocketDisconnectedOnQueue(
+        generation: UInt64,
+        wasIntentional: Bool,
+        reason: String?
+    ) {
+        guard generation == connectionGeneration else { return }
+        activeConnection = nil
+
+        if let loginCB = pendingLoginCompletion {
+            pendingLoginCompletion = nil
+            deliverMain {
+                loginCB(.failure(.networkError(reason ?? "Disconnected during sign-in.")))
+            }
+        }
+        if pendingRoomEntryCompletion != nil {
+            failPendingRoomEntryOnQueue(.networkError(reason ?? "Connection closed while entering room."))
+        }
+
+        if wasIntentional {
+            return
+        }
+
+        // Attempt automatic fast session re-bind (`mtype = 106, key = 21`) when authenticated!
+        if config.autoReconnectEnabled,
+           config.maxReconnectAttempts > 0,
+           sessionUid > 0,
+           !sessionTokenBytes.isEmpty,
+           !reconnectInFlight
+        {
+            reconnectInFlight = true
+            attemptFastReconnectOnQueue(attempt: 1)
+            return
+        }
+
+        clearActiveRoomOnQueue()
+        updateConnectionPhaseOnQueue(.disconnected(reason: reason ?? "Disconnected from HTPlatform."))
+    }
+
+    private func attemptFastReconnectOnQueue(attempt: Int) {
+        guard reconnectInFlight,
+              attempt <= config.maxReconnectAttempts,
+              sessionUid > 0,
+              !sessionTokenBytes.isEmpty,
+              let node = currentActiveServerNodeOnQueue()
+        else {
+            reconnectInFlight = false
+            sessionTokenBytes = Data()
+            clearActiveRoomOnQueue()
+            updateConnectionPhaseOnQueue(.disconnected(reason: "Connection lost. Please sign in again."))
+            return
+        }
+
+        updateConnectionPhaseOnQueue(.reconnecting(attempt: attempt))
+        let delay = config.reconnectBaseDelaySec * Double(attempt)
+
+        stateQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, self.reconnectInFlight else { return }
+            self.ensureConnectedOnQueue(to: node) { [weak self] res in
+                guard let self = self, self.reconnectInFlight else { return }
+                switch res {
+                case .failure:
+                    self.attemptFastReconnectOnQueue(attempt: attempt + 1)
+                case .success(let conn):
+                    self.performSessionRebindOnQueue(conn: conn) { [weak self] ok in
+                        guard let self = self else { return }
+                        if ok {
+                            self.reconnectInFlight = false
+                            if let prof = self.activeUserProfile {
+                                self.updateConnectionPhaseOnQueue(.authenticated(prof))
+                            }
+                            let curRoomId = self.latestWireRoomInfo?.roomid ?? 0
+                            let st = RA2HTWireStatusChanged(
+                                status: curRoomId > 0 ? 1 : 0,
+                                inGaming: false,
+                                roomid: curRoomId
+                            )
+                            _ = self.sendAuthenticatedBagOnQueue(
+                                conn: conn,
+                                mtype: RA2HTOpcode.c2gStatusChanged,
+                                anyType: "c2g_StatusChanged",
+                                payload: st.encode()
+                            )
+                            if curRoomId == 0 {
+                                let pull = RA2HTWireNotifyMessage(datatype: 0, isPublic: false, isStarted: false)
+                                _ = self.sendAuthenticatedBagOnQueue(
+                                    conn: conn,
+                                    mtype: RA2HTOpcode.c2gNotifyMessage,
+                                    anyType: "c2g_NotifyMessage",
+                                    payload: pull.encode()
+                                )
+                            }
+                        } else {
+                            self.teardownActiveConnectionOnQueue()
+                            self.attemptFastReconnectOnQueue(attempt: attempt + 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func performSessionRebindOnQueue(
+        conn: RA2HTTCPConnection,
+        completion: @escaping (Bool) -> Void
+    ) {
+        pendingRebindCompletion = completion
+        let rebindParam = RA2HTWireChangeParam(
+            key: RA2HTGlobalOpKey.reconnectRebind,
+            valint1: sessionUid,
+            valstrBytes: sessionTokenBytes
+        )
+        if !sendAuthenticatedBagOnQueue(
+            conn: conn,
+            mtype: RA2HTOpcode.c2gGlobalOp,
+            anyType: "c2g_ChangeParam",
+            payload: rebindParam.encode()
+        ) {
+            pendingRebindCompletion = nil
+            completion(false)
+            return
+        }
+
+        stateQueue.asyncAfter(deadline: .now() + min(3.0, config.rpcTimeoutSec)) { [weak self] in
+            guard let self = self, let cb = self.pendingRebindCompletion else { return }
+            self.pendingRebindCompletion = nil
+            cb(false)
+        }
+    }
+
+    private func sendAuthenticatedBagOnQueue(
+        conn: RA2HTTCPConnection,
+        mtype: Int32,
+        anyType: String,
+        payload: Data
+    ) -> Bool {
+        let bag = RA2HTWireNetBag(
+            mtype: mtype,
+            uid: sessionUid,
+            token: sessionTokenBytes,
+            anyTypeName: anyType,
+            anyPayload: payload
+        )
+        return conn.sendBag(bag)
+    }
+
+    // MARK: - 8. Map Resolution (Local MIX SHA-1 / Cache / HTTP .map & .ra2mp Download)
+
+    private func ensureLocalMapsIndexedOnQueue() {
+        guard !localMapsIndexed else { return }
+        localMapsIndexed = true
+
+        let assetDirs = config.assetDirectoriesProvider()
+        let mixMaps = RA2MixCatalog.shared.officialMaps(in: assetDirs)
+        var items: [RA2LobbyMapItem] = []
+        var shaIndex: [String: Data] = [:]
+
+        for item in mixMaps {
+            if let raw = RA2MixCatalog.shared.extractMapData(named: item.id, in: assetDirs) {
+                let sha = RA2HTCrypto.sha1Hex(raw)
+                shaIndex[sha] = raw
+                shaIndex[item.id.lowercased()] = raw
+                var shaItem = item
+                shaItem.id = sha
+                items.append(shaItem)
+            }
+        }
+        localMapSHA1Index = shaIndex
+        localMapItemsCache = items
+    }
+
+    private func defaultCreateRoomMapKeyOnQueue() -> String {
+        if let first = localMapItemsCache.first {
+            return first.id
+        }
+        return ""
+    }
+
+    private func resolveMapDataAsync(
+        mapKey: String,
+        allowRemoteDownload: Bool,
+        completion: @escaping (Result<Data, RA2LobbyError>) -> Void
+    ) {
+        let trimmedKey = mapKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            completion(.failure(.assetsUnavailable("Room has no map key assigned.")))
+            return
+        }
+
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.ensureLocalMapsIndexedOnQueue()
+            let lowerKey = trimmedKey.lowercased()
+            if let memHit = self.localMapSHA1Index[lowerKey] {
+                completion(.success(memHit))
+                return
+            }
+
+            let assetDirs = self.config.assetDirectoriesProvider()
+            let cacheDir = self.config.mapCacheDirectoryProvider()
+            let dynBase = self.dynamicMapBaseURL
+            let mirrors = self.config.mapMirrorBaseURLs
+
+            self.ioQueue.async { [weak self] in
+                guard let self = self else { return }
+
+                // 1. Check disk cache (`Library/Caches/RA2/HTMaps/<key>.map`)
+                let safeStem = Self.sanitizeCacheFileStem(trimmedKey)
+                let cachedMapURL = cacheDir.appendingPathComponent("\(safeStem).map")
+                if let diskData = try? Data(contentsOf: cachedMapURL), !diskData.isEmpty {
+                    self.cacheResolvedMapInMemory(key: lowerKey, data: diskData)
+                    completion(.success(diskData))
+                    return
+                }
+
+                // 2. Check MIX archives or loose files in asset directories directly by name
+                if let mixData = RA2MixCatalog.shared.extractMapData(named: trimmedKey, in: assetDirs),
+                   !mixData.isEmpty
+                {
+                    self.cacheResolvedMapInMemory(key: lowerKey, data: mixData)
+                    completion(.success(mixData))
+                    return
+                }
+                for dir in assetDirs {
+                    for candidate in [trimmedKey, "\(trimmedKey).map", "\(trimmedKey).yrm"] {
+                        let fileURL = dir.appendingPathComponent(candidate)
+                        if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
+                            self.cacheResolvedMapInMemory(key: lowerKey, data: data)
+                            completion(.success(data))
+                            return
+                        }
+                    }
+                }
+
+                guard allowRemoteDownload else {
+                    completion(.failure(.assetsUnavailable("Map \(trimmedKey) is not cached locally.")))
+                    return
+                }
+
+                // 3. Download from dynamic MapURL / official HTPlatform CDN mirrors (.map or .ra2mp)
+                var baseList: [String] = []
+                if let dyn = dynBase, !dyn.isEmpty {
+                    baseList.append(dyn)
+                }
+                baseList.append(contentsOf: mirrors)
+
+                let candidateURLs = Self.buildMapDownloadURLs(mapKey: trimmedKey, bases: baseList)
+                for url in candidateURLs {
+                    guard case .success(let (code, body)) = self.fetchHTTPResourceSync(url: url),
+                          code == 200,
+                          !body.isEmpty
+                    else {
+                        continue
+                    }
+
+                    let isRA2MP = url.path.lowercased().hasSuffix(".ra2mp")
+                        || (body.count >= 8 && body.prefix(6) == Data("RA2MP1".utf8))
+                    let resolvedMapBytes: Data
+                    if isRA2MP {
+                        guard let unpacked = try? RA2HTRA2MPArchiveCodec.unpackArchive(
+                            mapId: trimmedKey,
+                            archiveData: body
+                        ),
+                        let mapEntry = unpacked.first(where: {
+                            let low = $0.key.lowercased()
+                            return low.hasSuffix(".map") || low.hasSuffix(".yrm")
+                        })?.value,
+                        !mapEntry.isEmpty
+                        else {
+                            continue
+                        }
+                        resolvedMapBytes = mapEntry
+                    } else {
+                        resolvedMapBytes = body
+                    }
+
+                    // Verify SHA-1 integrity when the map key is an official 40-char SHA-1 digest.
+                    if RA2HTCrypto.is40CharHexSHA1(trimmedKey) {
+                        let actualSHA1 = RA2HTCrypto.sha1Hex(resolvedMapBytes)
+                        if actualSHA1.caseInsensitiveCompare(trimmedKey) != .orderedSame {
+                            continue
+                        }
+                    }
+
+                    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                    try? resolvedMapBytes.write(to: cachedMapURL, options: .atomic)
+                    self.cacheResolvedMapInMemory(key: lowerKey, data: resolvedMapBytes)
+                    completion(.success(resolvedMapBytes))
+                    return
+                }
+
+                completion(.failure(.assetsUnavailable(
+                    "Could not download map \(trimmedKey) from HTPlatform map servers."
+                )))
+            }
+        }
+    }
+
+    private func cacheResolvedMapInMemory(key: String, data: Data) {
+        let sha = RA2HTCrypto.sha1Hex(data)
+        stateQueue.async { [weak self] in
+            self?.localMapSHA1Index[key] = data
+            self?.localMapSHA1Index[sha] = data
+        }
+    }
+
+    private func fetchHTTPResourceSync(url: URL) -> Result<(Int, Data), RA2LobbyError> {
+        if let customFetcher = config.httpFetcher {
+            return customFetcher(url)
+        }
+        let scheme = (url.scheme ?? "http").lowercased()
+        if scheme == "https" {
+            let sem = DispatchSemaphore(value: 0)
+            var outcome: Result<(Int, Data), RA2LobbyError> = .failure(.networkError("HTTPS request failed."))
+            var req = URLRequest(
+                url: url,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 15.0
+            )
+            req.httpMethod = "GET"
+            let task = urlSession.dataTask(with: req) { data, resp, err in
+                if let err = err {
+                    outcome = .failure(.networkError(err.localizedDescription))
+                } else if let http = resp as? HTTPURLResponse {
+                    outcome = .success((http.statusCode, data ?? Data()))
+                }
+                sem.signal()
+            }
+            task.resume()
+            _ = sem.wait(timeout: .now() + 16.0)
+            return outcome
+        } else {
+            guard let host = url.host, !host.isEmpty else {
+                return .failure(.invalidEndpoint("Invalid map URL host."))
+            }
+            let port = Int32(url.port ?? 80)
+            var pathAndQuery = url.path.isEmpty ? "/" : url.path
+            if let q = url.query, !q.isEmpty {
+                pathAndQuery += "?\(q)"
+            }
+            switch RA2POSIXHTTPClient.request(
+                host: host,
+                port: port,
+                method: "GET",
+                pathAndQuery: pathAndQuery,
+                timeoutSec: 12
+            ) {
+            case .success(let resp):
+                return .success((resp.statusCode, resp.body))
+            case .failure(let err):
+                return .failure(err)
+            }
+        }
+    }
+
+    private func resolveSpawnerXDPData(mapMode: Int32) -> Data? {
+        let assetDirs = config.assetDirectoriesProvider()
+        let preferredNames = (mapMode == 1)
+            ? ["spawner2.xdp", "spawner.xdp"]
+            : ["spawner.xdp"]
+
+        for dir in assetDirs {
+            for fname in preferredNames {
+                let fURL = dir.appendingPathComponent(fname)
+                if let raw = try? Data(contentsOf: fURL), !raw.isEmpty {
+                    return raw
+                }
+            }
+        }
+        if let assembled = RA2MixCatalog.shared.assembledSpawnerXDP(in: assetDirs), !assembled.isEmpty {
+            return assembled
+        }
+        if config.allowSyntheticSpawnerXDPFallback {
+            return Data("; Synthetic test spawner.xdp\r\n[General]\r\n".utf8)
+        }
+        return nil
+    }
+
+    // MARK: - 9. Snapshot & Mutation Builders (stateQueue)
+
+    private func buildRoomStateSnapshotOnQueue(
+        from info: RA2HTWireRoomInfo,
+        rev: Int
+    ) -> RA2RoomStateSnapshot {
+        ensureLocalMapsIndexedOnQueue()
+
+        let hostPlayer = info.players.first(where: { $0.occupied == 1 && $0.isai == 0 && $0.extraint != 0 })
+            ?? info.players.first(where: { $0.occupied == 1 && $0.isai == 0 })
+        let hostUid = hostPlayer?.uid ?? 0
+        let hostName = (hostPlayer?.nick.isEmpty == false) ? (hostPlayer?.nick ?? "Host") : "Host"
+        let hostClientId = hostUid > 0 ? "ht-\(hostUid)" : ""
+
+        var slots = (1...8).map { RA2RoomSlot.emptySlot(number: $0) }
+        for idx in 0..<min(8, info.players.count) {
+            let p = info.players[idx]
+            if p.occupied <= 0 {
+                var empty = RA2RoomSlot.emptySlot(number: idx + 1)
+                empty.side = Int(min(max(p.side, 0), 10))
+                empty.color = Int(min(max(p.color, 0), 7))
+                empty.pos = (p.location >= 0 && p.location <= 7) ? String(p.location) : ""
+                empty.team = Int(min(max(p.team, 0), 4))
+                slots[idx] = empty
+            } else if p.isai > 0 {
+                // Wire isai: 1=Hard(0), 2=Normal(1), 3=Easy(2)
+                let diff = max(0, min(2, Int(p.isai) - 1))
+                var ai = RA2RoomSlot.aiSlot(
+                    number: idx + 1,
+                    difficulty: diff,
+                    side: Int(min(max(p.side, 0), 10)),
+                    color: Int(min(max(p.color, 0), 7))
+                )
+                ai.pos = (p.location >= 0 && p.location <= 7) ? String(p.location) : ""
+                ai.team = Int(min(max(p.team, 0), 4))
+                slots[idx] = ai
+            } else {
+                let isSlotHost = (p.uid == hostUid && hostUid > 0)
+                let platformTag = (p.uid == sessionUid && sessionUid > 0) ? "ipad" : "pc"
+                slots[idx] = RA2RoomSlot(
+                    slot: idx + 1,
+                    kind: .human,
+                    clientId: "ht-\(p.uid)",
+                    playerId: String(p.uid),
+                    name: p.nick.isEmpty ? "Player\(idx + 1)" : p.nick,
+                    platform: platformTag,
+                    isHost: isSlotHost,
+                    ready: isSlotHost ? true : (p.isready == 1),
+                    autoReady: false,
+                    online: true,
+                    difficulty: nil,
+                    side: Int(min(max(p.side, 0), 10)),
+                    color: Int(min(max(p.color, 0), 7)),
+                    pos: (p.location >= 0 && p.location <= 7) ? String(p.location) : "",
+                    team: Int(min(max(p.team, 0), 4)),
+                    lanIP: nil,
+                    tunnelIPFormat: "dotted"
+                )
+            }
+        }
+
+        var params = info.params
+        while params.count < 29 {
+            params.append(RA2HTProtocolDefaults.defaultParams29[params.count])
+        }
+
+        var rules = RA2RoomRules()
+        rules.shortGame = params[0] != 0
+        rules.buildOffAlly = params[2] != 0
+        rules.mcvRedeploy = params[5] != 0
+        rules.multiEngineer = params[6] != 0
+        rules.bridgeDestroy = params[7] != 0
+        rules.alliesAllowed = params[8] != 0
+        rules.ra2Mode = (info.roomtype & 0x40) != 0
+
+        var settings = RA2RoomMatchSettings()
+        settings.mapName = info.map.isEmpty ? "mp.dat" : info.map
+        settings.crates = params[1] != 0
+        settings.superweapons = params[3] != 0
+        settings.unitCount = min(max(Int(params[26]), 0), 10)
+        settings.credits = max(0, Int(params[27]))
+        settings.gameSpeed = min(max(Int(params[28]), 0), 6)
+        settings.rules = rules
+
+        var roomMaps = localMapItemsCache
+        let activeMapId = settings.mapName
+        let activeMapLabel = info.mapname.isEmpty ? activeMapId : info.mapname
+        if !roomMaps.contains(where: { $0.id.caseInsensitiveCompare(activeMapId) == .orderedSame }) {
+            roomMaps.insert(
+                RA2LobbyMapItem(
+                    id: activeMapId,
+                    label: activeMapLabel,
+                    minPlayers: 2,
+                    maxPlayers: max(2, Int(info.mapmaxplayers)),
+                    gameMode: "HTPlatform",
+                    isClassicRA2: rules.ra2Mode
+                ),
+                at: 0
+            )
+        }
+
+        let displayId = info.fakeroomid > 0 ? info.fakeroomid : info.roomid
+        let gwNode = currentActiveServerNodeOnQueue()
+        return RA2RoomStateSnapshot(
+            rev: rev,
+            roomId: String(displayId),
+            roomName: info.roomname.isEmpty ? "Room #\(displayId)" : info.roomname,
+            hostName: hostName,
+            hostClientId: hostClientId,
+            status: info.isStarted ? .inGame : .waiting,
+            networkMode: .tunnel,
+            detectedLanIP: "",
+            availableLanIPs: [],
+            tunnelIP: gwNode?.host ?? "svr.htplat.com",
+            httpPort: Int32(gwNode?.port ?? 17411),
+            udpPort: 50000,
+            useHTTPS: false,
+            requiresToken: !info.password.isEmpty,
+            maps: roomMaps,
+            settings: settings,
+            slots: slots,
+            pendingLaunchForClient: false,
+            serverHostAddress: gwNode?.host ?? "svr.htplat.com",
+            isDirectBridgeMode: false
+        )
+    }
+
+    private func buildRoomMutationCommandsOnQueue(
+        mutation: RA2LobbyRoomUpdateMutation,
+        wireInfo: RA2HTWireRoomInfo,
+        snapshot: RA2RoomStateSnapshot
+    ) -> [RA2HTWireChangeParam] {
+        var cmds: [RA2HTWireChangeParam] = []
+        let isPub = wireInfo.isPublic
+        let isSt = wireInfo.isStarted
+
+        func makeCmd(
+            key: Int32,
+            v1: Int32 = 0,
+            v2: Int32 = 0,
+            s1: String = "",
+            s2: String = ""
+        ) -> RA2HTWireChangeParam {
+            RA2HTWireChangeParam(
+                key: key,
+                valint1: v1,
+                valint2: v2,
+                valstr: s1,
+                isPublic: isPub,
+                valstr2: s2,
+                isStarted: isSt
+            )
+        }
+
+        if let newSlots = mutation.slots {
+            for idx in 0..<min(8, min(newSlots.count, snapshot.slots.count)) {
+                let oldSlot = snapshot.slots[idx]
+                let newSlot = newSlots[idx]
+                let slotIdx32 = Int32(idx)
+
+                switch (oldSlot.kind, newSlot.kind) {
+                case (.human, .empty):
+                    if isHosting && oldSlot.clientId != "ht-\(sessionUid)" {
+                        cmds.append(makeCmd(
+                            key: RA2HTRoomMutationKey.slotAdmin,
+                            v1: slotIdx32,
+                            v2: RA2HTSlotAdminAction.kickPlayer
+                        ))
+                    }
+                    continue
+
+                case (.ai, .empty):
+                    if isHosting {
+                        cmds.append(makeCmd(
+                            key: RA2HTRoomMutationKey.slotAdmin,
+                            v1: slotIdx32,
+                            v2: RA2HTSlotAdminAction.removeAI
+                        ))
+                    }
+                    continue
+
+                case (.empty, .ai), (.ai, .ai):
+                    let newDiff = min(max(newSlot.difficulty ?? 1, 0), 2)
+                    let oldDiff = oldSlot.difficulty ?? -1
+                    if isHosting && (oldSlot.kind == .empty || newDiff != oldDiff) {
+                        // difficulty 0=Hard(1), 1=Normal(2), 2=Easy(3)
+                        let actionCode = Int32(newDiff + 1)
+                        cmds.append(makeCmd(
+                            key: RA2HTRoomMutationKey.slotAdmin,
+                            v1: slotIdx32,
+                            v2: actionCode
+                        ))
+                    }
+
+                default:
+                    break
+                }
+
+                guard newSlot.kind == .human || newSlot.kind == .ai else {
+                    continue
+                }
+                let canEditSlot = (newSlot.clientId == "ht-\(sessionUid)")
+                    || (isHosting && newSlot.kind == .ai)
+                guard canEditSlot else { continue }
+
+                if newSlot.side != oldSlot.side || (oldSlot.kind == .empty && newSlot.kind == .ai) {
+                    cmds.append(makeCmd(
+                        key: RA2HTRoomMutationKey.side,
+                        v1: slotIdx32,
+                        v2: Int32(newSlot.side)
+                    ))
+                }
+                if newSlot.color != oldSlot.color {
+                    cmds.append(makeCmd(
+                        key: RA2HTRoomMutationKey.color,
+                        v1: slotIdx32,
+                        v2: Int32(newSlot.color)
+                    ))
+                }
+                if newSlot.pos != oldSlot.pos {
+                    let locVal = Int32(newSlot.pos) ?? -1
+                    cmds.append(makeCmd(
+                        key: RA2HTRoomMutationKey.location,
+                        v1: slotIdx32,
+                        v2: locVal
+                    ))
+                }
+                if newSlot.team != oldSlot.team {
+                    cmds.append(makeCmd(
+                        key: RA2HTRoomMutationKey.team,
+                        v1: slotIdx32,
+                        v2: Int32(newSlot.team)
+                    ))
+                }
+            }
+        }
+
+        if isHosting, let newSettings = mutation.settings {
+            let oldSettings = snapshot.settings
+            if newSettings.mapName != oldSettings.mapName {
+                let matchedItem = snapshot.maps.first(where: {
+                    $0.id.caseInsensitiveCompare(newSettings.mapName) == .orderedSame
+                })
+                let maxP = Int32(matchedItem?.maxPlayers ?? 8)
+                let title = matchedItem?.label ?? newSettings.mapName
+                cmds.append(makeCmd(
+                    key: RA2HTRoomMutationKey.changeMap,
+                    v1: maxP,
+                    s1: newSettings.mapName,
+                    s2: title
+                ))
+            }
+            if newSettings.rules.ra2Mode != oldSettings.rules.ra2Mode {
+                cmds.append(makeCmd(
+                    key: RA2HTRoomMutationKey.mapMode,
+                    v1: newSettings.rules.ra2Mode ? 1 : 0,
+                    v2: 1
+                ))
+            }
+
+            let paramDiffs: [(Int32, Int32, Int32)] = [
+                (0, oldSettings.rules.shortGame ? 1 : 0, newSettings.rules.shortGame ? 1 : 0),
+                (1, oldSettings.crates ? 1 : 0, newSettings.crates ? 1 : 0),
+                (2, oldSettings.rules.buildOffAlly ? 1 : 0, newSettings.rules.buildOffAlly ? 1 : 0),
+                (3, oldSettings.superweapons ? 1 : 0, newSettings.superweapons ? 1 : 0),
+                (5, oldSettings.rules.mcvRedeploy ? 1 : 0, newSettings.rules.mcvRedeploy ? 1 : 0),
+                (6, oldSettings.rules.multiEngineer ? 1 : 0, newSettings.rules.multiEngineer ? 1 : 0),
+                (7, oldSettings.rules.bridgeDestroy ? 1 : 0, newSettings.rules.bridgeDestroy ? 1 : 0),
+                (8, oldSettings.rules.alliesAllowed ? 1 : 0, newSettings.rules.alliesAllowed ? 1 : 0),
+                (26, Int32(oldSettings.unitCount), Int32(newSettings.unitCount)),
+                (27, Int32(oldSettings.credits), Int32(newSettings.credits)),
+                (28, Int32(oldSettings.gameSpeed), Int32(newSettings.gameSpeed))
+            ]
+            for (pIdx, oldV, newV) in paramDiffs where oldV != newV {
+                cmds.append(makeCmd(key: RA2HTRoomMutationKey.paramRule, v1: pIdx, v2: newV))
+            }
+        }
+
+        return cmds
+    }
+
+    // MARK: - 10. Internal Helpers
+
+    private func updateConnectionPhaseOnQueue(_ phase: RA2HTConnectionPhase) {
+        snapshotLock.lock()
+        let changed = (_connectionPhase != phase)
+        _connectionPhase = phase
+        snapshotLock.unlock()
+        if changed {
+            deliverMain {
+                self.onConnectionPhaseChanged?(phase)
+            }
+        }
+    }
+
+    private func updateServerLatencyOnQueue(serverId: String, latencyMs: Int) {
+        snapshotLock.lock()
+        if let idx = _serverNodes.firstIndex(where: { $0.id == serverId }) {
+            _serverNodes[idx].latencyMs = latencyMs
+        }
+        let nodesCopy = _serverNodes
+        let activeId = _activeServerId
+        snapshotLock.unlock()
+        deliverMain {
+            self.onServerNodesChanged?(nodesCopy, activeId)
+        }
+    }
+
+    private func currentActiveServerNodeOnQueue() -> RA2HTServerNode? {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _serverNodes.first(where: { $0.id == _activeServerId }) ?? _serverNodes.first
+    }
+
+    private func activeGatewayHostOnQueue() -> String {
+        currentActiveServerNodeOnQueue()?.host ?? "svr.htplat.com"
+    }
+
+    private func registerPendingRoomEntryOnQueue(
+        _ completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        if let prev = pendingRoomEntryCompletion {
+            pendingRoomEntryCompletion = nil
+            deliverMain {
+                prev(.failure(.networkError("Superseded by a newer room entry request.")))
+            }
+        }
+        pendingRoomEntryCompletion = completion
+        stateQueue.asyncAfter(deadline: .now() + config.rpcTimeoutSec) { [weak self] in
+            guard let self = self, self.pendingRoomEntryCompletion != nil else { return }
+            self.failPendingRoomEntryOnQueue(.networkError("Timed out waiting for HTPlatform room response."))
+        }
+    }
+
+    private func failPendingRoomEntryOnQueue(_ error: RA2LobbyError) {
+        guard let cb = pendingRoomEntryCompletion else { return }
+        pendingRoomEntryCompletion = nil
+        deliverMain {
+            cb(.failure(error))
+        }
+    }
+
+    private func scheduleLoginTimeoutOnQueue() {
+        stateQueue.asyncAfter(deadline: .now() + config.rpcTimeoutSec) { [weak self] in
+            guard let self = self, let cb = self.pendingLoginCompletion else { return }
+            self.pendingLoginCompletion = nil
+            self.updateConnectionPhaseOnQueue(.disconnected(reason: "Sign-in request timed out."))
+            self.deliverMain {
+                cb(.failure(.networkError("Timed out waiting for HTPlatform login response.")))
+            }
+        }
+    }
+
+    private func clearActiveRoomOnQueue() {
+        latestWireRoomInfo = nil
+        let hadRoom: Bool
+        snapshotLock.lock()
+        hadRoom = (_currentRoomSnapshot != nil)
+        _currentRoomSnapshot = nil
+        _isHosting = false
+        snapshotLock.unlock()
+
+        let waiters = pendingRoomUpdateCompletions
+        pendingRoomUpdateCompletions.removeAll()
+        let startWaiter = pendingStartMatchCompletion
+        pendingStartMatchCompletion = nil
+
+        deliverMain {
+            if hadRoom {
+                self.onRoomStateChanged?(nil)
+            }
+            for cb in waiters {
+                cb(.failure(.notReady("Left the room.")))
+            }
+            startWaiter?(.failure(.notReady("Left the room.")))
+        }
+    }
+
+    private func resetLobbyAndSocialStateOnQueue() {
+        clearActiveRoomOnQueue()
+        let emptyDir = roomDirectoryStore.clear()
+        publishRoomDirectorySnapshotOnQueue(emptyDir)
+
+        friendsByUid.removeAll()
+        inviteMetaById.removeAll()
+        snapshotLock.lock()
+        _friends = []
+        _pendingInvites = []
+        _chatThreads = [:]
+        snapshotLock.unlock()
+
+        deliverMain {
+            self.onFriendsChanged?([])
+        }
+    }
+
+    private func publishFriendsOnQueue() {
+        let sorted = Self.sortFriends(Array(friendsByUid.values))
+        snapshotLock.lock()
+        _friends = sorted
+        snapshotLock.unlock()
+        deliverMain {
+            self.onFriendsChanged?(sorted)
+        }
+    }
+
+    private func appendPendingInviteOnQueue(_ invite: RA2HTRoomInvite) {
+        snapshotLock.lock()
+        _pendingInvites.removeAll(where: {
+            $0.senderUid == invite.senderUid && $0.internalRoomId == invite.internalRoomId
+        })
+        _pendingInvites.insert(invite, at: 0)
+        snapshotLock.unlock()
+        deliverMain {
+            self.onRoomInviteReceived?(invite)
+        }
+    }
+
+    private func removePendingInviteOnQueue(id: String) {
+        snapshotLock.lock()
+        _pendingInvites.removeAll(where: { $0.id == id })
+        snapshotLock.unlock()
+    }
+
+    private func ingestDynamicDataOnQueue(_ dyn: RA2HTWireDynamicData) {
+        guard !dyn.jsonBytes.isEmpty,
+              let obj = (try? JSONSerialization.jsonObject(with: dyn.jsonBytes)) as? [String: Any],
+              let mapURL = obj["mapBaseURL"] as? String,
+              !mapURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            return
+        }
+        dynamicMapBaseURL = mapURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func deliverMain(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+
+    // MARK: - Static Utilities
+
+    static func defaultServerNodes() -> [RA2HTServerNode] {
+        [
+            RA2HTServerNode(
+                id: "official-main",
+                displayName: "Official Main Gateway",
+                host: "svr.htplat.com",
+                port: 17411,
+                latencyMs: nil,
+                isCustom: false
+            ),
+            RA2HTServerNode(
+                id: "direct-cn-1",
+                displayName: "Direct Line 1",
+                host: "8.140.28.142",
+                port: 17411,
+                latencyMs: nil,
+                isCustom: false
+            ),
+            RA2HTServerNode(
+                id: "direct-cn-2",
+                displayName: "Direct Line 2",
+                host: "39.107.112.123",
+                port: 17411,
+                latencyMs: nil,
+                isCustom: false
+            )
+        ]
+    }
+
+    static func defaultAssetDirectories() -> [URL] {
+        let fm = FileManager.default
+        var urls: [URL] = []
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            urls.append(docs.appendingPathComponent("RA2", isDirectory: true))
+            urls.append(docs)
+        }
+        let bundleBase = Bundle.main.resourceURL ?? Bundle.main.bundleURL
+        urls.append(bundleBase.appendingPathComponent("RA2Assets", isDirectory: true))
+        urls.append(Bundle.main.bundleURL.appendingPathComponent("GameAssets", isDirectory: true))
+        return urls
+    }
+
+    static func defaultUserDirectory() -> URL {
+        let fm = FileManager.default
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            return appSupport.appendingPathComponent("RA2", isDirectory: true)
+        }
+        return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent("Library/Application Support/RA2", isDirectory: true)
+    }
+
+    private static func parsePresence(_ wireStatus: Int32) -> RA2HTPresenceState {
+        switch wireStatus {
+        case 0: return .inLobby
+        case 1: return .inRoom
+        case 2: return .inGame
+        case 3: return .away
+        default: return .offline
+        }
+    }
+
+    static func defaultMapCacheDirectory() -> URL {
+        let fm = FileManager.default
+        if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            return caches.appendingPathComponent("RA2/HTMaps", isDirectory: true)
+        }
+        return fm.temporaryDirectory.appendingPathComponent("RA2/HTMaps", isDirectory: true)
+    }
+
+    private static let customServersDefaultsKey = "ra2_htplatform_custom_servers_v1"
+
+    private static func persistCustomServers(_ customNodes: [RA2HTServerNode], to defaults: UserDefaults) {
+        let dicts: [[String: Any]] = customNodes.map {
+            [
+                "id": $0.id,
+                "displayName": $0.displayName,
+                "host": $0.host,
+                "port": Int($0.port)
+            ]
+        }
+        defaults.set(dicts, forKey: customServersDefaultsKey)
+    }
+
+    private static func loadPersistedCustomServers(from defaults: UserDefaults) -> [RA2HTServerNode] {
+        guard let arr = defaults.array(forKey: customServersDefaultsKey) as? [[String: Any]] else {
+            return []
+        }
+        return arr.compactMap { item in
+            guard let id = item["id"] as? String,
+                  let name = item["displayName"] as? String,
+                  let host = item["host"] as? String,
+                  let portInt = (item["port"] as? NSNumber)?.intValue,
+                  portInt > 0 && portInt <= 65535
+            else {
+                return nil
+            }
+            return RA2HTServerNode(
+                id: id,
+                displayName: name,
+                host: host,
+                port: UInt16(portInt),
+                latencyMs: nil,
+                isCustom: true
+            )
+        }
+    }
+
+    private static func sortFriends(_ list: [RA2HTFriend]) -> [RA2HTFriend] {
+        list.sorted { lhs, rhs in
+            let lhsOnline = lhs.presence != .offline
+            let rhsOnline = rhs.presence != .offline
+            if lhsOnline != rhsOnline {
+                return lhsOnline
+            }
+            if lhs.presence.rawValue != rhs.presence.rawValue {
+                return lhs.presence.rawValue < rhs.presence.rawValue
+            }
+            return lhs.uid < rhs.uid
+        }
+    }
+
+    private static func mapToDiscoveredRooms(
+        _ rooms: [RA2HTRoomSummary],
+        host: String
+    ) -> [RA2DiscoveredRoom] {
+        let now = Date()
+        return rooms.map { r in
+            RA2DiscoveredRoom(
+                uniqueKey: "htplatform:\(r.id)",
+                adapterId: "htplatform",
+                roomId: String(r.displayRoomNumber),
+                roomName: r.roomName,
+                hostName: "Shard \(r.shardId)",
+                hostAddress: host,
+                httpPort: r.displayRoomNumber,
+                useHTTPS: false,
+                requiresToken: r.isPasswordProtected,
+                mapName: r.mapName,
+                humanCount: r.currentPlayers,
+                aiCount: 0,
+                maxSlots: r.maxPlayers,
+                status: r.isStarted ? .inGame : .waiting,
+                rev: 1,
+                discoverySource: "htplatform",
+                lastSeen: now
+            )
+        }
+    }
+
+    private static func isValidHTNickname(_ nick: String) -> Bool {
+        let scalarCount = nick.unicodeScalars.count
+        guard scalarCount >= 2 && scalarCount <= 16 else { return false }
+        let allowedPunctuation: Set<UInt32> = [
+            0x5F, // _
+            0x3D, // =
+            0x21, // !
+            0x2B, // +
+            0x2D, // -
+            0x2A, // *
+            0x2F, // /
+            0xFF01, // fullwidth exclamation
+            0x2014  // em dash
+        ]
+        for s in nick.unicodeScalars {
+            let v = s.value
+            let isASCIIAlphaNum = (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+            let isUnifiedHan = (v >= 0x4E00 && v <= 0x9FA5)
+            if !(isASCIIAlphaNum || isUnifiedHan || allowedPunctuation.contains(v)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func sanitizeCacheFileStem(_ key: String) -> String {
+        var out = [UInt8]()
+        out.reserveCapacity(key.utf8.count)
+        for b in key.utf8 {
+            let ok = (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || b == 0x2D || b == 0x5F
+            out.append(ok ? b : 0x5F)
+        }
+        let str = String(decoding: out, as: UTF8.self)
+        return str.isEmpty ? "map" : str
+    }
+
+    private static func buildMapDownloadURLs(mapKey: String, bases: [String]) -> [URL] {
+        let cleanKey = mapKey.hasSuffix(".map") ? String(mapKey.dropLast(4)) : mapKey
+        let encKey = cleanKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanKey
+        var urls: [URL] = []
+        var seen: Set<String> = []
+
+        func add(_ raw: String) {
+            guard !seen.contains(raw), let u = URL(string: raw) else { return }
+            seen.insert(raw)
+            urls.append(u)
+        }
+
+        for base in bases {
+            var root = base.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !root.isEmpty else { continue }
+            if !root.hasSuffix("/") {
+                root += "/"
+            }
+            add("\(root)\(encKey).map")
+            add("\(root)\(encKey).ra2mp")
+            if !root.lowercased().hasSuffix("/maps/") {
+                add("\(root)maps/\(encKey).map")
+                add("\(root)maps/\(encKey).ra2mp")
+            }
+            if let comps = URLComponents(string: root),
+               let scheme = comps.scheme,
+               let host = comps.host
+            {
+                let portPart = comps.port.map { ":\($0)" } ?? ""
+                let encQ = cleanKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanKey
+                add("\(scheme)://\(host)\(portPart)/Map.aspx?fn=\(encQ)")
+            }
+        }
+        return urls
+    }
+
+    private static func sanitizeServerNoticeToEnglish(_ raw: String, fallback: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallback }
+        let isASCII = trimmed.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E }
+        if isASCII {
+            return trimmed
+        }
+        // Map common non-ASCII server phrases via escaped scalars to clean English diagnostics.
+        if trimmed.contains("\u{8d5e}\u{52a9}") || trimmed.contains("VIP") {
+            return "Custom maps require an active HTPlatform VIP membership to host."
+        }
+        if trimmed.contains("\u{95f2}\u{7f6e}") {
+            return "Disconnected due to inactivity. Please sign in again."
+        }
+        if trimmed.contains("\u{9891}\u{7e41}") {
+            return "Invite cooldown is active. Please wait before sending another hall invite."
+        }
+        if trimmed.contains("\u{5bc6}\u{7801}") {
+            return "Authentication failed: invalid username or password."
+        }
+        return fallback
+    }
+
+    private static func englishRoomEventMessage(_ evt: RA2HTWireRoomEvent) -> String {
+        switch evt.eventid {
+        case RA2HTRoomEventCode.duplicateLocation:
+            return "Cannot start match: two or more players share the same starting position."
+        case RA2HTRoomEventCode.duplicateColor:
+            return "Cannot start match: two or more players share the same color."
+        case RA2HTRoomEventCode.duplicateSide:
+            return "Cannot start match: duplicate faction selection is not permitted."
+        case RA2HTRoomEventCode.notReady:
+            return "Cannot start match: all players must be Ready."
+        case RA2HTRoomEventCode.tooManyPlayers:
+            return "Cannot start match: occupied slots exceed this map's maximum player limit."
+        default:
+            return sanitizeServerNoticeToEnglish(evt.eventtext, fallback: "Room event (\(evt.eventid)).")
+        }
+    }
+}
