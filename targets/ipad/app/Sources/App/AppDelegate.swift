@@ -19,6 +19,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         win.rootViewController = vc
         win.makeKeyAndVisible()
         window = win
+        #if targetEnvironment(simulator)
+        RA2SimulatorE2EDriver.shared.startIfConfigured(window: win, gameViewController: vc)
+        #endif
         return true
     }
 
@@ -43,6 +46,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationWillTerminate(_ application: UIApplication) {
         RA2HostLog.log("app will terminate")
+        #if targetEnvironment(simulator)
+        RA2SimulatorE2EDriver.shared.stop()
+        #endif
         gameViewController?.shutdownForTermination()
     }
 }

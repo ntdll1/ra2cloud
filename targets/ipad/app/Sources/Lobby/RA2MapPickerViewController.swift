@@ -293,4 +293,78 @@ private final class RA2MapPickerTableCell: UITableViewCell {
     func setThumbnail(_ image: UIImage) {
         thumbnailImageView.image = image
     }
+
+    #if targetEnvironment(simulator)
+    var e2eHasDecodedThumbnail: Bool {
+        guard let img = thumbnailImageView.image else { return false }
+        return img !== RA2MapPreviewImageRenderer.loadingPickerThumbnail()
+            && img !== RA2MapPreviewImageRenderer.unavailablePickerThumbnail()
+    }
+
+    var e2eThumbnailBoundsSize: CGSize { thumbnailImageView.bounds.size }
+    var e2eTitleText: String { titleLabel.text ?? "" }
+    var e2eSubtitleText: String { subtitleLabel.text ?? "" }
+    #endif
 }
+
+#if targetEnvironment(simulator)
+extension RA2MapPickerViewController {
+    func e2eStateSnapshot() -> [String: Any] {
+        if isViewLoaded {
+            tableView.layoutIfNeeded()
+        }
+        var visibleRows: [[String: Any]] = []
+        for indexPath in (tableView.indexPathsForVisibleRows ?? []) {
+            if let cell = tableView.cellForRow(at: indexPath) as? RA2MapPickerTableCell {
+                visibleRows.append([
+                    "section": indexPath.section,
+                    "row": indexPath.row,
+                    "cache_key": cell.representedCacheKey,
+                    "title": cell.e2eTitleText,
+                    "subtitle": cell.e2eSubtitleText,
+                    "cell_height": Double(cell.bounds.height),
+                    "thumb_width": Double(cell.e2eThumbnailBoundsSize.width),
+                    "thumb_height": Double(cell.e2eThumbnailBoundsSize.height),
+                    "thumbnail_ready": cell.e2eHasDecodedThumbnail
+                ])
+            }
+        }
+        return [
+            "row_height": Double(tableView.rowHeight),
+            "section_count": sections.count,
+            "total_maps": allMaps.count,
+            "selected_map_id": selectedMapId,
+            "visible_rows": visibleRows
+        ]
+    }
+
+    func e2eScrollToMap(mapId: String) -> Bool {
+        guard let indexPath = findMapIndexPath(mapId: mapId) else { return false }
+        tableView.scrollToRow(at: indexPath, at: .middle, animated: false)
+        tableView.layoutIfNeeded()
+        return true
+    }
+
+    func e2eSelectMapViaUI(mapId: String) -> Bool {
+        guard let indexPath = findMapIndexPath(mapId: mapId) else { return false }
+        tableView.scrollToRow(at: indexPath, at: .middle, animated: false)
+        tableView.layoutIfNeeded()
+        tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
+        self.tableView(self.tableView, didSelectRowAt: indexPath)
+        return true
+    }
+
+    private func findMapIndexPath(mapId: String) -> IndexPath? {
+        let trimmed = mapId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        for (sIdx, section) in sections.enumerated() {
+            if let rIdx = section.items.firstIndex(where: {
+                $0.id.caseInsensitiveCompare(trimmed) == .orderedSame
+            }) {
+                return IndexPath(row: rIdx, section: sIdx)
+            }
+        }
+        return nil
+    }
+}
+#endif

@@ -814,3 +814,116 @@ private final class RA2DiscoveredRoomTableCell: UITableViewCell {
         selectionStyle = enabled ? .default : .none
     }
 }
+
+#if targetEnvironment(simulator)
+extension RA2LANHallViewController {
+    func e2eStateSnapshot() -> [String: Any] {
+        if isViewLoaded {
+            tableView.layoutIfNeeded()
+        }
+        let roomsPayload: [[String: Any]] = discoveredRooms.enumerated().map { idx, room in
+            [
+                "index": idx,
+                "room_id": room.roomId,
+                "room_name": room.roomName,
+                "host_name": room.hostName,
+                "host_address": room.hostAddress,
+                "http_port": Int(room.httpPort),
+                "endpoint": room.endpointDisplay,
+                "map_name": room.mapName,
+                "human_count": room.humanCount,
+                "ai_count": room.aiCount,
+                "max_slots": room.maxSlots,
+                "status": room.status.rawValue,
+                "requires_token": room.requiresToken,
+                "discovery_source": room.discoverySource
+            ]
+        }
+        return [
+            "player_name": activeNicknameField?.text ?? RA2LobbyPreferences.nickname,
+            "saved_nickname": RA2LobbyPreferences.nickname,
+            "local_ip": localIPSummary,
+            "submitting": isSubmittingRoomAction,
+            "discovered_rooms": roomsPayload
+        ]
+    }
+
+    func e2eSetPlayerNameViaUI(_ rawName: String) -> String {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = trimmed.isEmpty ? "Commander" : String(trimmed.prefix(16))
+        RA2LobbyPreferences.nickname = effective
+        if isViewLoaded {
+            tableView.layoutIfNeeded()
+            if let field = activeNicknameField {
+                field.text = effective
+                nicknameEditingChanged(field)
+                field.resignFirstResponder()
+            }
+            tableView.reloadSections(IndexSet(integer: Section.playerAndNetwork.rawValue), with: .none)
+            tableView.layoutIfNeeded()
+        }
+        return RA2LobbyPreferences.nickname
+    }
+
+    func e2eRefreshDiscoveryViaUI() {
+        refreshTapped()
+    }
+
+    func e2eCreateRoomViaUI(roomName: String, httpPort: Int32, token: String) -> Bool {
+        guard !isSubmittingRoomAction else { return false }
+        createRoomTapped()
+
+        let effectiveName = roomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "\(RA2LobbyPreferences.nickname)'s Room"
+            : roomName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePort: Int32 = (httpPort >= 1 && httpPort <= 65535) ? httpPort : 16080
+
+        let submitBlock = { [weak self] in
+            guard let self = self else { return }
+            RA2LobbyPreferences.lastRoomName = effectiveName
+            RA2LobbyPreferences.lastHostPort = effectivePort
+            self.performCreateRoom(
+                roomName: effectiveName,
+                httpPort: effectivePort,
+                token: token
+            )
+        }
+
+        if let alert = presentedViewController as? UIAlertController {
+            if let fields = alert.textFields {
+                if fields.count > 0 { fields[0].text = effectiveName }
+                if fields.count > 1 { fields[1].text = String(effectivePort) }
+                if fields.count > 2 { fields[2].text = token }
+            }
+            alert.dismiss(animated: false, completion: submitBlock)
+        } else {
+            submitBlock()
+        }
+        return true
+    }
+
+    func e2eJoinDiscoveredRoomViaUI(roomName: String?, rowIndex: Int?) -> Bool {
+        guard !isSubmittingRoomAction, !discoveredRooms.isEmpty else { return false }
+        let targetIdx: Int
+        if let wantedName = roomName?.trimmingCharacters(in: .whitespacesAndNewlines), !wantedName.isEmpty {
+            guard let idx = discoveredRooms.firstIndex(where: {
+                $0.roomName.caseInsensitiveCompare(wantedName) == .orderedSame
+            }) else {
+                return false
+            }
+            targetIdx = idx
+        } else {
+            let idx = rowIndex ?? 0
+            guard idx >= 0 && idx < discoveredRooms.count else { return false }
+            targetIdx = idx
+        }
+
+        let indexPath = IndexPath(row: targetIdx, section: Section.localRooms.rawValue)
+        tableView.scrollToRow(at: indexPath, at: .middle, animated: false)
+        tableView.layoutIfNeeded()
+        tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
+        self.tableView(self.tableView, didSelectRowAt: indexPath)
+        return true
+    }
+}
+#endif
