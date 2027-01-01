@@ -581,14 +581,103 @@ private struct MockClusterManifest {
     let gateways: [RA2HTServerNode]
 }
 
+private final class MockPipeAccumulator {
+    private let lock = NSLock()
+    private var stdoutBuffer = Data()
+    private var completedLine: Data?
+    private var stderrBuffer = Data()
+
+    func appendStdout(_ chunk: Data) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        stdoutBuffer.append(chunk)
+        if completedLine == nil, let newlineIdx = stdoutBuffer.firstIndex(of: UInt8(0x0A)) {
+            var line = Data(stdoutBuffer[stdoutBuffer.startIndex..<newlineIdx])
+            if line.last == UInt8(0x0D) {
+                line.removeLast()
+            }
+            completedLine = line
+            return line
+        }
+        return nil
+    }
+
+    func snapshotCompletedLine() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return completedLine
+    }
+
+    func snapshotPartialStdout() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return stdoutBuffer
+    }
+
+    func finalizeEOF() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if completedLine == nil, !stdoutBuffer.isEmpty {
+            completedLine = stdoutBuffer
+            return true
+        }
+        return false
+    }
+
+    func appendStderr(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        if stderrBuffer.count < 65536 {
+            stderrBuffer.append(chunk)
+        }
+    }
+
+    func snapshotStderrString() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(data: stderrBuffer, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+}
+
+private func readAvailablePipeChunk(from handle: FileHandle) -> Data? {
+    let fd = handle.fileDescriptor
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let n = buf.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            #if canImport(Darwin)
+            return Darwin.read(fd, base, raw.count)
+            #else
+            return Glibc.read(fd, base, raw.count)
+            #endif
+        }
+        if n > 0 {
+            return Data(buf[0..<n])
+        }
+        if n == 0 {
+            return nil
+        }
+        if errno == EINTR {
+            continue
+        }
+        return nil
+    }
+}
+
 private final class RunningMockServerProcess {
     let process: Process
     let manifest: MockClusterManifest
+    private let stdoutPipe: Pipe
+    private let stderrPipe: Pipe
 
     init?(repoRootPath: String) {
         let scriptURL = URL(fileURLWithPath: repoRootPath, isDirectory: true)
             .appendingPathComponent("lobby/htplatform_mock_server.py")
         guard FileManager.default.fileExists(atPath: scriptURL.path) else {
+            FileHandle.standardError.write(
+                Data("htplatform_mock_server.py missing at \(scriptURL.path)\n".utf8)
+            )
             return nil
         }
 
@@ -596,35 +685,61 @@ private final class RunningMockServerProcess {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         proc.arguments = [
             "python3",
+            "-u",
             scriptURL.path,
             "--print-ready-json",
             "--seed-rooms", "36",
             "--secondary-rtts", "25,65"
         ]
-        let stdoutPipe = Pipe()
-        proc.standardOutput = stdoutPipe
-        proc.standardError = FileHandle.nullDevice
+        proc.environment = ProcessInfo.processInfo.environment.merging([
+            "PYTHONUNBUFFERED": "1"
+        ]) { _, new in new }
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
 
+        let startedAt = Date()
         do {
             try proc.run()
         } catch {
+            FileHandle.standardError.write(
+                Data("failed to spawn python3 -u htplatform_mock_server.py: \(error)\n".utf8)
+            )
             return nil
         }
 
-        let fh = stdoutPipe.fileHandleForReading
-        var lineData = Data()
-        let deadline = Date().addingTimeInterval(8.0)
-        while Date() < deadline {
-            if let chunk = try? fh.read(upToCount: 1), !chunk.isEmpty {
-                if chunk[0] == 0x0A {
-                    break
-                }
-                lineData.append(chunk)
-            } else {
-                Thread.sleep(forTimeInterval: 0.02)
+        let accumulator = MockPipeAccumulator()
+        let stderrFH = errPipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            while let chunk = readAvailablePipeChunk(from: stderrFH), !chunk.isEmpty {
+                accumulator.appendStderr(chunk)
             }
         }
 
+        let stdoutFH = outPipe.fileHandleForReading
+        let readySemaphore = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var signaled = false
+            while let chunk = readAvailablePipeChunk(from: stdoutFH), !chunk.isEmpty {
+                if accumulator.appendStdout(chunk) != nil && !signaled {
+                    signaled = true
+                    readySemaphore.signal()
+                }
+            }
+            if !signaled {
+                _ = accumulator.finalizeEOF()
+                readySemaphore.signal()
+            }
+        }
+
+        if readySemaphore.wait(timeout: .now() + 60.0) == .timedOut {
+            if !accumulator.snapshotPartialStdout().isEmpty {
+                _ = readySemaphore.wait(timeout: .now() + 5.0)
+            }
+        }
+
+        let lineData = accumulator.snapshotCompletedLine() ?? Data()
         guard !lineData.isEmpty,
               let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
               let host = obj["host"] as? String,
@@ -634,7 +749,17 @@ private final class RunningMockServerProcess {
               let udpPortInt = (obj["udp_tunnel_port"] as? NSNumber)?.intValue,
               let rawGateways = obj["gateways"] as? [[String: Any]]
         else {
-            proc.terminate()
+            let elapsed = String(format: "%.2f", Date().timeIntervalSince(startedAt))
+            let partialOut = String(data: accumulator.snapshotPartialStdout(), encoding: .utf8) ?? "<non-utf8>"
+            let errText = accumulator.snapshotStderrString()
+            let runningState = proc.isRunning ? "running" : "exited(\(proc.terminationStatus))"
+            FileHandle.standardError.write(Data(
+                "htplatform_mock_server.py ready JSON failed after \(elapsed)s [\(runningState)]: stdout='\(partialOut)' stderr='\(errText)'\n".utf8
+            ))
+            if proc.isRunning {
+                proc.terminate()
+                proc.waitUntilExit()
+            }
             return nil
         }
 
@@ -657,6 +782,8 @@ private final class RunningMockServerProcess {
         }
 
         self.process = proc
+        self.stdoutPipe = outPipe
+        self.stderrPipe = errPipe
         self.manifest = MockClusterManifest(
             host: host,
             tcpPort: UInt16(tcpPortInt),
