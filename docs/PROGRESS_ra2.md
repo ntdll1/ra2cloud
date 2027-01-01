@@ -39,6 +39,7 @@
 | 改动 | 分支提交 | 内容与验证 |
 | --- | --- | --- |
 | HTPlatform 原生大厅线级协议与 iPad 前端边界规范（`wip/lobby-htplatform-protocol`） | `e9c3533`、`0fcd2f0` | 只读静态逆向 `HTEsport.Client 1.1.1.0`（UPX + `.NET 9 NativeAOT` + `HPSocket4C`），产出 [htplatform-lobby-protocol.md](htplatform-lobby-protocol.md)：完整梳理 `4B LE` HP-Socket TCP 帧头 + Protobuf `NetBag`（上行 `mtype 100..110` / 下行 `mtype 301..315`、`GB18030 <-> UTF-8` 边界）、账号密码/微信扫码登录与 `key=21` 断线重绑、三层多服与延迟测速拓扑、高频海量房间列表（`mtype=304` `fakeroomid`/`dtime`、`params[0..28]`、8 槽位同步、SHA-1 `.ra2mp` 地图下载、`mtype=305` `MakeSpawn` 点分 IPv4 `[Tunnel] Ip`）、好友/在线状态/私聊/房间邀请（`mtype=308/108/106`），以及精简协议列表仅保留 `RA2Cloud Bridge` 与 `HTPlatform` 后的 `RA2HTPlatformLobbyService` Swift 模型与 `500 ms` 节流 + 滚动冻结防抖契约 |
+| 离线 HTPlatform 线级 Mock 服务与协议回归套件（`wip/lobby-htplatform-mock`） | `d55145d`、`d42c15b` | 新增零第三方依赖的确定性线级测试桩 `lobby/htplatform_mock_server.py`（支持 `--print-ready-json` 跨进程拉起）与 `lobby/test_htplatform_protocol.py`：完整覆盖 `4B LE` HP-Socket 粘包半包帧流、Protobuf v3 `NetBag`/`NetBagReturn` + `GB18030 <-> UTF-8`、登录/微信扫码桩/首次设名/`key=21` 断线重绑、3 网关 RTT 测速集群、多分片高频 `_304RoomList` 刷屏流与 `dtime`/`500 ms` 节流/滚动冻结/`fakeroomid` 房号直连校验、8 槽位与 `.ra2mp` 地图下载、`_305GameStart` 点分 IPv4 `[Tunnel] Ip` `spawn.ini` 合成与双向 UDP 中继，以及 `_308` 好友/私聊/房间邀请；`test_htplatform_protocol.py`（`9/9`）与 `sh aot/tools/test_bridge_all.sh` 全绿通过 |
 
 较新 HUD、触屏/鼠标双模式光标、设置页和渲染优化在 iPad 真机上的表现待按 [ipad-checklist.md](ipad-checklist.md) 验收。旧分支 `wip/aot` 已冻结，其 step2 不合入。
 
@@ -47,6 +48,7 @@
 | 工具 | 作用 |
 | --- | --- |
 | `lobby/lan_lobby.py` | 8 槽位局域网大厅：Web UI + Bridge Room & Discovery Protocol v1（`/api/room/*` + UDP `16081` 发现）+ HTTP 桥接 + `[Tunnel]` UDP 中继 |
+| `lobby/htplatform_mock_server.py` | 零外部依赖的离线 HTPlatform 线级测试桩（`4B LE` HP-Socket + Protobuf `NetBag` + `GB18030` + 3 网关测速 + 高频 `_304RoomList` + `.ra2mp`/UDP 中继 + `_308` 好友私聊邀请）；回归测试 `lobby/test_htplatform_protocol.py` |
 | `aot/tools/run_match.py` | 一键跑一局双人对局并输出 JSON 验收摘要 |
 | `aot/tools/regress_0oos.sh` | 0-OOS 回归：Wine 对 aot-x86_64，再 aot-x86_64 对 aot-aarch64 |
 | `aot/tools/test_lobby_reuse.py` | 同一个 局域网大厅连续跑多局 |
