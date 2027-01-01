@@ -19,6 +19,12 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         case networkAndStatus = 1
     }
 
+    private enum CompactSettingsSection: Int, CaseIterable {
+        case matchSettings = 0
+        case gameRules = 1
+        case networkAndStatus = 2
+    }
+
     private static let slotCellId = "RA2RoomPlayerSlotCell"
     private static let ruleCellId = "RA2RoomRuleSwitchCell"
     private static let mapPreviewCellId = "RA2RoomMapPreviewCell"
@@ -41,6 +47,19 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     private let leftTableView = UITableView(frame: .zero, style: .grouped)
     private let rightTableView = UITableView(frame: .zero, style: .grouped)
     private let verticalSeparator = UIView()
+
+    private var isCompactLayoutActive = false
+    private let compactHeaderContainer = UIView()
+    private let compactHeaderSeparator = UIView()
+    private lazy var compactTabControl: UISegmentedControl = {
+        let sc = UISegmentedControl(items: ["Players (1-8)", "Settings & Rules"])
+        sc.selectedSegmentIndex = 0
+        sc.translatesAutoresizingMaskIntoConstraints = false
+        sc.addTarget(self, action: #selector(compactTabChanged(_:)), for: .valueChanged)
+        return sc
+    }()
+    private var splitLayoutConstraints: [NSLayoutConstraint] = []
+    private var compactLayoutConstraints: [NSLayoutConstraint] = []
 
     init(
         adapter: RA2LobbyProtocolAdapter,
@@ -90,10 +109,21 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        applyResponsiveLayoutIfNeeded(force: false)
         if let latest = adapter.currentRoomSnapshot {
             snapshot = latest
         }
         refreshAllUI()
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        applyResponsiveLayoutIfNeeded(force: false)
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        applyResponsiveLayoutIfNeeded(force: false)
     }
 
     // MARK: - Layout & Adapter Binding
@@ -112,6 +142,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         rightTableView.delegate = self
         rightTableView.register(RA2RoomMapPreviewTableCell.self, forCellReuseIdentifier: Self.mapPreviewCellId)
         rightTableView.register(RA2RightMenuTableCell.self, forCellReuseIdentifier: Self.settingMenuCellId)
+        rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.ruleCellId)
         rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.basicCellId)
         rightTableView.rowHeight = UITableView.automaticDimension
         rightTableView.estimatedRowHeight = 44
@@ -119,13 +150,22 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         verticalSeparator.translatesAutoresizingMaskIntoConstraints = false
         verticalSeparator.backgroundColor = .separator
 
+        compactHeaderContainer.translatesAutoresizingMaskIntoConstraints = false
+        compactHeaderContainer.backgroundColor = .systemGroupedBackground
+        compactHeaderSeparator.translatesAutoresizingMaskIntoConstraints = false
+        compactHeaderSeparator.backgroundColor = .separator
+
+        compactHeaderContainer.addSubview(compactTabControl)
+        compactHeaderContainer.addSubview(compactHeaderSeparator)
+
+        view.addSubview(compactHeaderContainer)
         view.addSubview(leftTableView)
         view.addSubview(verticalSeparator)
         view.addSubview(rightTableView)
 
         let hairlineWidth = 1.0 / max(traitCollection.displayScale, 2.0)
 
-        NSLayoutConstraint.activate([
+        splitLayoutConstraints = [
             leftTableView.topAnchor.constraint(equalTo: view.topAnchor),
             leftTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             leftTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -140,7 +180,84 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             rightTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             rightTableView.leadingAnchor.constraint(equalTo: verticalSeparator.trailingAnchor),
             rightTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
+        ]
+
+        compactLayoutConstraints = [
+            compactHeaderContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            compactHeaderContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            compactHeaderContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            compactTabControl.topAnchor.constraint(equalTo: compactHeaderContainer.topAnchor, constant: 5),
+            compactTabControl.bottomAnchor.constraint(equalTo: compactHeaderContainer.bottomAnchor, constant: -6),
+            compactTabControl.leadingAnchor.constraint(equalTo: compactHeaderContainer.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            compactTabControl.trailingAnchor.constraint(equalTo: compactHeaderContainer.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            compactTabControl.heightAnchor.constraint(equalToConstant: 28),
+
+            compactHeaderSeparator.leadingAnchor.constraint(equalTo: compactHeaderContainer.leadingAnchor),
+            compactHeaderSeparator.trailingAnchor.constraint(equalTo: compactHeaderContainer.trailingAnchor),
+            compactHeaderSeparator.bottomAnchor.constraint(equalTo: compactHeaderContainer.bottomAnchor),
+            compactHeaderSeparator.heightAnchor.constraint(equalToConstant: hairlineWidth),
+
+            leftTableView.topAnchor.constraint(equalTo: compactHeaderContainer.bottomAnchor),
+            leftTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            leftTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            leftTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            rightTableView.topAnchor.constraint(equalTo: compactHeaderContainer.bottomAnchor),
+            rightTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            rightTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            rightTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        ]
+
+        applyResponsiveLayoutIfNeeded(force: true)
+    }
+
+    private func applyResponsiveLayoutIfNeeded(force: Bool) {
+        let wantedCompact = RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self)
+        guard force || (wantedCompact != isCompactLayoutActive) else { return }
+        isCompactLayoutActive = wantedCompact
+
+        if wantedCompact {
+            NSLayoutConstraint.deactivate(splitLayoutConstraints)
+            NSLayoutConstraint.activate(compactLayoutConstraints)
+            compactHeaderContainer.isHidden = false
+            verticalSeparator.isHidden = true
+            updateCompactTabVisibility()
+        } else {
+            NSLayoutConstraint.deactivate(compactLayoutConstraints)
+            NSLayoutConstraint.activate(splitLayoutConstraints)
+            compactHeaderContainer.isHidden = true
+            verticalSeparator.isHidden = false
+            leftTableView.isHidden = false
+            rightTableView.isHidden = false
+        }
+
+        if !force {
+            configureNavigationBarItems()
+            leftTableView.reloadData()
+            rightTableView.reloadData()
+        }
+    }
+
+    private func updateCompactTabVisibility() {
+        guard isCompactLayoutActive else {
+            leftTableView.isHidden = false
+            rightTableView.isHidden = false
+            return
+        }
+        let showPlayers = (compactTabControl.selectedSegmentIndex == 0)
+        leftTableView.isHidden = !showPlayers
+        rightTableView.isHidden = showPlayers
+    }
+
+    @objc private func compactTabChanged(_ sender: UISegmentedControl) {
+        _ = sender
+        updateCompactTabVisibility()
+        if compactTabControl.selectedSegmentIndex == 0 {
+            leftTableView.reloadData()
+        } else {
+            rightTableView.reloadData()
+        }
     }
 
     private func bindAdapterCallbacks() {
@@ -292,7 +409,12 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     }
 
     private func configureNavigationBarItems() {
-        let leaveTitle = isHost ? "Close Room" : "Leave"
+        let leaveTitle: String
+        if isHost {
+            leaveTitle = isCompactLayoutActive ? "Close" : "Close Room"
+        } else {
+            leaveTitle = "Leave"
+        }
         let leaveItem = UIBarButtonItem(
             title: leaveTitle,
             style: .plain,
@@ -343,8 +465,9 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             )
             inviteItem.isEnabled = !isSubmittingPrimaryAction
 
+            let copyTitle = isCompactLayoutActive ? "Copy #" : "Copy Room #"
             let copyRoomItem = UIBarButtonItem(
-                title: "Copy Room #",
+                title: copyTitle,
                 style: .plain,
                 target: self,
                 action: #selector(copyRoomNumberTapped)
@@ -402,10 +525,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             self.bindAdapterCallbacks()
             self.refreshAllUI()
         }
-        let nav = UINavigationController(rootViewController: friendsVC)
-        nav.overrideUserInterfaceStyle = .light
-        nav.modalPresentationStyle = .formSheet
-        present(nav, animated: true)
+        RA2LobbyResponsiveLayout.presentLightModalNavigation(root: friendsVC, from: self)
     }
 
     @objc private func primaryActionTapped() {
@@ -641,9 +761,11 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     func numberOfSections(in tableView: UITableView) -> Int {
         if tableView === leftTableView {
-            return LeftSection.allCases.count
+            return isCompactLayoutActive ? 1 : LeftSection.allCases.count
         }
-        return RightSection.allCases.count
+        return isCompactLayoutActive
+            ? CompactSettingsSection.allCases.count
+            : RightSection.allCases.count
     }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
@@ -655,26 +777,47 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             case .gameRules:
                 return "GAME RULES"
             }
-        } else {
-            guard let sec = RightSection(rawValue: section) else { return nil }
+        }
+        if isCompactLayoutActive {
+            guard let sec = CompactSettingsSection(rawValue: section) else { return nil }
             switch sec {
             case .matchSettings:
                 return "MATCH SETTINGS"
+            case .gameRules:
+                return "GAME RULES"
             case .networkAndStatus:
                 return "NETWORK & STATUS"
             }
+        }
+        guard let sec = RightSection(rawValue: section) else { return nil }
+        switch sec {
+        case .matchSettings:
+            return "MATCH SETTINGS"
+        case .networkAndStatus:
+            return "NETWORK & STATUS"
         }
     }
 
     func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
         if tableView === leftTableView {
-            if section == LeftSection.players.rawValue && snapshot.isDirectBridgeMode {
-                return "Connected to a launch-only remote bridge. Player slots and match rules are assigned by the remote server."
+            if section == LeftSection.players.rawValue {
+                if snapshot.isDirectBridgeMode {
+                    return "Connected to a launch-only remote bridge. Player slots and match rules are assigned by the remote server."
+                }
+                if isCompactLayoutActive {
+                    return "Map: \(snapshot.selectedMapDisplayTitle) · \(readinessStatusText())"
+                }
             }
             return nil
         }
 
-        guard let sec = RightSection(rawValue: section), sec == .networkAndStatus else {
+        let isNetworkFooterSection: Bool
+        if isCompactLayoutActive {
+            isNetworkFooterSection = (section == CompactSettingsSection.networkAndStatus.rawValue)
+        } else {
+            isNetworkFooterSection = (section == RightSection.networkAndStatus.rawValue)
+        }
+        guard isNetworkFooterSection else {
             return nil
         }
         if isHTPlatformRoom {
@@ -695,14 +838,24 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             case .gameRules:
                 return RA2LobbyCatalog.allRuleDescriptors.count
             }
-        } else {
-            guard let sec = RightSection(rawValue: section) else { return 0 }
+        }
+        if isCompactLayoutActive {
+            guard let sec = CompactSettingsSection(rawValue: section) else { return 0 }
             switch sec {
             case .matchSettings:
                 return 5
+            case .gameRules:
+                return RA2LobbyCatalog.allRuleDescriptors.count
             case .networkAndStatus:
                 return (snapshot.isDirectBridgeMode || isHTPlatformRoom) ? 3 : 4
             }
+        }
+        guard let sec = RightSection(rawValue: section) else { return 0 }
+        switch sec {
+        case .matchSettings:
+            return 5
+        case .networkAndStatus:
+            return (snapshot.isDirectBridgeMode || isHTPlatformRoom) ? 3 : 4
         }
     }
 
@@ -730,6 +883,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 : RA2RoomSlot.emptySlot(number: slotIndex + 1)
             cell.configure(
                 slot: slot,
+                compactMetrics: isCompactLayoutActive,
                 editableOccupant: canEditRoomSettings,
                 editableAttributes: canEditSlotAttributes(at: slotIndex),
                 isDirectBridgeMode: snapshot.isDirectBridgeMode,
@@ -770,30 +924,53 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             return cell
 
         case .gameRules:
-            let cell = leftTableView.dequeueReusableCell(withIdentifier: Self.ruleCellId, for: indexPath)
-            let descriptor = RA2LobbyCatalog.allRuleDescriptors[indexPath.row]
-            var content = UIListContentConfiguration.cell()
-            content.text = descriptor.title
-            content.textProperties.color = snapshot.isDirectBridgeMode ? .secondaryLabel : .label
-            cell.contentConfiguration = content
-            cell.selectionStyle = .none
-
-            let toggle = UISwitch()
-            toggle.tag = indexPath.row
-            toggle.isOn = snapshot.settings.ruleValue(forKey: descriptor.key)
-            toggle.isEnabled = canEditRoomSettings
-            toggle.addTarget(self, action: #selector(ruleSwitchChanged(_:)), for: .valueChanged)
-            cell.accessoryView = toggle
-            return cell
+            return configureGameRuleCell(in: leftTableView, at: indexPath)
         }
     }
 
+    private func configureGameRuleCell(
+        in tableView: UITableView,
+        at indexPath: IndexPath
+    ) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: Self.ruleCellId, for: indexPath)
+        let descriptor = RA2LobbyCatalog.allRuleDescriptors[indexPath.row]
+        var content = UIListContentConfiguration.cell()
+        content.text = descriptor.title
+        content.textProperties.color = snapshot.isDirectBridgeMode ? .secondaryLabel : .label
+        cell.contentConfiguration = content
+        cell.selectionStyle = .none
+
+        let toggle = UISwitch()
+        toggle.tag = indexPath.row
+        toggle.isOn = snapshot.settings.ruleValue(forKey: descriptor.key)
+        toggle.isEnabled = canEditRoomSettings
+        toggle.addTarget(self, action: #selector(ruleSwitchChanged(_:)), for: .valueChanged)
+        cell.accessoryView = toggle
+        return cell
+    }
+
     private func configureRightCell(at indexPath: IndexPath) -> UITableViewCell {
-        guard let sec = RightSection(rawValue: indexPath.section) else {
-            return UITableViewCell()
+        let effectiveRightSection: RightSection
+        if isCompactLayoutActive {
+            guard let compactSec = CompactSettingsSection(rawValue: indexPath.section) else {
+                return UITableViewCell()
+            }
+            switch compactSec {
+            case .matchSettings:
+                effectiveRightSection = .matchSettings
+            case .gameRules:
+                return configureGameRuleCell(in: rightTableView, at: indexPath)
+            case .networkAndStatus:
+                effectiveRightSection = .networkAndStatus
+            }
+        } else {
+            guard let sec = RightSection(rawValue: indexPath.section) else {
+                return UITableViewCell()
+            }
+            effectiveRightSection = sec
         }
 
-        switch sec {
+        switch effectiveRightSection {
         case .matchSettings:
             switch indexPath.row {
             case 0:
@@ -811,7 +988,8 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 cell.configure(
                     image: previewImage,
                     caption: currentMapPreviewCaption(),
-                    tappable: canEditRoomSettings
+                    tappable: canEditRoomSettings,
+                    compactHeight: isCompactLayoutActive
                 )
                 return cell
 
@@ -948,15 +1126,35 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard tableView === rightTableView, let sec = RightSection(rawValue: indexPath.section) else {
+        guard tableView === rightTableView else {
             return
         }
-        switch sec {
+        let effectiveRightSection: RightSection
+        if isCompactLayoutActive {
+            guard let compactSec = CompactSettingsSection(rawValue: indexPath.section) else { return }
+            switch compactSec {
+            case .matchSettings:
+                effectiveRightSection = .matchSettings
+            case .gameRules:
+                return
+            case .networkAndStatus:
+                effectiveRightSection = .networkAndStatus
+            }
+        } else {
+            guard let sec = RightSection(rawValue: indexPath.section) else { return }
+            effectiveRightSection = sec
+        }
+
+        switch effectiveRightSection {
         case .matchSettings:
             if (indexPath.row == 0 || indexPath.row == 1) && canEditRoomSettings {
                 pushMapPicker()
             }
         case .networkAndStatus:
+            if indexPath.row == 1 && isHTPlatformRoom {
+                copyRoomNumberTapped()
+                return
+            }
             if indexPath.row == 3 && !snapshot.isDirectBridgeMode && !isHTPlatformRoom {
                 let cmd = "powershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \"\(snapshot.joinURLString)\""
                 UIPasteboard.general.string = cmd
@@ -975,6 +1173,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 private final class RA2RoomMapPreviewTableCell: UITableViewCell {
     private let previewImageView = UIImageView()
     private let captionLabel = UILabel()
+    private var imageHeightConstraint: NSLayoutConstraint?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -996,6 +1195,7 @@ private final class RA2RoomMapPreviewTableCell: UITableViewCell {
         let guide = contentView.layoutMarginsGuide
         let imageHeight = previewImageView.heightAnchor.constraint(equalToConstant: 146)
         imageHeight.priority = .defaultHigh
+        imageHeightConstraint = imageHeight
 
         NSLayoutConstraint.activate([
             previewImageView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 10),
@@ -1014,7 +1214,13 @@ private final class RA2RoomMapPreviewTableCell: UITableViewCell {
         fatalError("init(coder:) not supported")
     }
 
-    func configure(image: UIImage, caption: String, tappable: Bool) {
+    func configure(
+        image: UIImage,
+        caption: String,
+        tappable: Bool,
+        compactHeight: Bool = false
+    ) {
+        imageHeightConstraint?.constant = compactHeight ? 104 : 146
         previewImageView.image = image
         captionLabel.text = caption
         selectionStyle = tappable ? .default : .none
@@ -1117,27 +1323,51 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
     private let teamButton = UIButton(type: .system)
     private let teamReadOnlyLabel = UILabel()
 
+    private let rowStack = UIStackView()
+    private var slotNumberWidthConstraint: NSLayoutConstraint?
+    private var statusWidthConstraint: NSLayoutConstraint?
+    private var countryWidthConstraint: NSLayoutConstraint?
+    private var colorWidthConstraint: NSLayoutConstraint?
+    private var posWidthConstraint: NSLayoutConstraint?
+    private var teamWidthConstraint: NSLayoutConstraint?
+    private var rowTopConstraint: NSLayoutConstraint?
+    private var rowBottomConstraint: NSLayoutConstraint?
+    private var minHeightConstraint: NSLayoutConstraint?
+    private var appliedCompactMetrics: Bool?
+
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         selectionStyle = .none
 
         slotNumberLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         slotNumberLabel.textColor = .secondaryLabel
-        slotNumberLabel.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        slotNumberLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let slotNumWidth = slotNumberLabel.widthAnchor.constraint(equalToConstant: 18)
+        slotNumWidth.isActive = true
+        slotNumberWidthConstraint = slotNumWidth
 
         Self.stylePullDownButton(occupantButton)
         Self.styleReadOnlyLabel(occupantReadOnlyLabel)
 
         let occupantContainer = Self.makeSwappableContainer(button: occupantButton, label: occupantReadOnlyLabel)
+        occupantContainer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        occupantContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
         statusLabel.textColor = .secondaryLabel
-        statusLabel.widthAnchor.constraint(equalToConstant: 68).isActive = true
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let statusWidth = statusLabel.widthAnchor.constraint(equalToConstant: 68)
+        statusWidth.isActive = true
+        statusWidthConstraint = statusWidth
 
         Self.stylePullDownButton(countryButton)
         Self.styleReadOnlyLabel(countryReadOnlyLabel)
         let countryContainer = Self.makeSwappableContainer(button: countryButton, label: countryReadOnlyLabel)
-        countryContainer.widthAnchor.constraint(equalToConstant: 96).isActive = true
+        countryContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let countryWidth = countryContainer.widthAnchor.constraint(equalToConstant: 96)
+        countryWidth.isActive = true
+        countryWidthConstraint = countryWidth
 
         Self.stylePullDownButton(colorButton)
         colorButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 4)
@@ -1157,19 +1387,28 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         colorReadOnlyStack.addArrangedSubview(colorReadOnlyLabel)
 
         let colorContainer = Self.makeSwappableContainer(button: colorButton, customReadOnly: colorReadOnlyStack)
-        colorContainer.widthAnchor.constraint(equalToConstant: 86).isActive = true
+        colorContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let colorWidth = colorContainer.widthAnchor.constraint(equalToConstant: 86)
+        colorWidth.isActive = true
+        colorWidthConstraint = colorWidth
 
         Self.stylePullDownButton(posButton)
         Self.styleReadOnlyLabel(posReadOnlyLabel)
         let posContainer = Self.makeSwappableContainer(button: posButton, label: posReadOnlyLabel)
-        posContainer.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        posContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let posWidth = posContainer.widthAnchor.constraint(equalToConstant: 56)
+        posWidth.isActive = true
+        posWidthConstraint = posWidth
 
         Self.stylePullDownButton(teamButton)
         Self.styleReadOnlyLabel(teamReadOnlyLabel)
         let teamContainer = Self.makeSwappableContainer(button: teamButton, label: teamReadOnlyLabel)
-        teamContainer.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        teamContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let teamWidth = teamContainer.widthAnchor.constraint(equalToConstant: 48)
+        teamWidth.isActive = true
+        teamWidthConstraint = teamWidth
 
-        let rowStack = UIStackView(arrangedSubviews: [
+        for sub in [
             slotNumberLabel,
             occupantContainer,
             statusLabel,
@@ -1177,7 +1416,9 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
             colorContainer,
             posContainer,
             teamContainer
-        ])
+        ] {
+            rowStack.addArrangedSubview(sub)
+        }
         rowStack.translatesAutoresizingMaskIntoConstraints = false
         rowStack.axis = .horizontal
         rowStack.spacing = 8
@@ -1185,13 +1426,47 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
 
         contentView.addSubview(rowStack)
         let guide = contentView.layoutMarginsGuide
+        let topCon = rowStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8)
+        let bottomCon = rowStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8)
+        let heightCon = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        rowTopConstraint = topCon
+        rowBottomConstraint = bottomCon
+        minHeightConstraint = heightCon
+
         NSLayoutConstraint.activate([
             rowStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
             rowStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
-            rowStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
-            rowStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8),
-            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            topCon,
+            bottomCon,
+            heightCon
         ])
+    }
+
+    private func applyResponsiveMetrics(compact: Bool) {
+        guard appliedCompactMetrics != compact else { return }
+        appliedCompactMetrics = compact
+
+        let fontSize: CGFloat = compact ? 12.5 : 13.0
+        slotNumberLabel.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        statusLabel.font = .systemFont(ofSize: fontSize, weight: .regular)
+
+        for btn in [occupantButton, countryButton, colorButton, posButton, teamButton] {
+            btn.titleLabel?.font = .systemFont(ofSize: fontSize, weight: .regular)
+        }
+        for lbl in [countryReadOnlyLabel, colorReadOnlyLabel, posReadOnlyLabel, teamReadOnlyLabel] {
+            lbl.font = .systemFont(ofSize: fontSize, weight: .regular)
+        }
+
+        slotNumberWidthConstraint?.constant = compact ? 16 : 18
+        statusWidthConstraint?.constant = compact ? 62 : 68
+        countryWidthConstraint?.constant = compact ? 86 : 96
+        colorWidthConstraint?.constant = compact ? 78 : 86
+        posWidthConstraint?.constant = compact ? 52 : 56
+        teamWidthConstraint?.constant = 48
+        rowStack.spacing = compact ? 6 : 8
+        rowTopConstraint?.constant = compact ? 5 : 8
+        rowBottomConstraint?.constant = compact ? -5 : -8
+        minHeightConstraint?.constant = compact ? 38 : 44
     }
 
     required init?(coder: NSCoder) {
@@ -1224,6 +1499,8 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         box.addSubview(button)
         box.addSubview(customReadOnly)
         NSLayoutConstraint.activate([
+            box.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
+
             button.leadingAnchor.constraint(equalTo: box.leadingAnchor),
             button.trailingAnchor.constraint(equalTo: box.trailingAnchor),
             button.topAnchor.constraint(equalTo: box.topAnchor),
@@ -1239,6 +1516,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
 
     func configure(
         slot: RA2RoomSlot,
+        compactMetrics: Bool = false,
         editableOccupant: Bool,
         editableAttributes: Bool,
         isDirectBridgeMode: Bool,
@@ -1248,6 +1526,8 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         onSelectPos: @escaping (String) -> Void,
         onSelectTeam: @escaping (Int) -> Void
     ) {
+        applyResponsiveMetrics(compact: compactMetrics)
+        let fontSize: CGFloat = compactMetrics ? 12.5 : 13.0
         slotNumberLabel.text = "\(slot.slot)"
 
         // 1. Occupant (Player / AI / Open)
@@ -1300,7 +1580,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
             occupantReadOnlyLabel.isHidden = false
             occupantReadOnlyLabel.text = occupantTitle
             occupantReadOnlyLabel.font = .systemFont(
-                ofSize: 13,
+                ofSize: fontSize,
                 weight: (slot.kind == .human && slot.isHost) ? .semibold : .regular
             )
             occupantReadOnlyLabel.textColor = (slot.kind == .empty) ? .tertiaryLabel : .label
@@ -1461,6 +1741,8 @@ extension RA2RoomViewController {
             "adapter_id": adapter.descriptor.id,
             "is_htplatform": isHTPlatformRoom,
             "is_host": isHost,
+            "compact_layout": isCompactLayoutActive,
+            "active_compact_tab": compactTabControl.selectedSegmentIndex,
             "can_edit": canEditRoomSettings,
             "submitting_primary": isSubmittingPrimaryAction,
             "guest_ready": currentGuestReadyState,
@@ -1479,6 +1761,11 @@ extension RA2RoomViewController {
 
     func e2eOpenMapPickerViaUI() -> Bool {
         guard canEditRoomSettings else { return false }
+        if isCompactLayoutActive && compactTabControl.selectedSegmentIndex != 1 {
+            compactTabControl.selectedSegmentIndex = 1
+            updateCompactTabVisibility()
+            rightTableView.reloadData()
+        }
         let indexPath = IndexPath(row: 1, section: RightSection.matchSettings.rawValue)
         rightTableView.scrollToRow(at: indexPath, at: .middle, animated: false)
         rightTableView.layoutIfNeeded()
