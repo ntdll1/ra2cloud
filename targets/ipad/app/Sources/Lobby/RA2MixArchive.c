@@ -538,3 +538,353 @@ void ra2_mix_encrypt_header(const uint8_t *key_source_80,
         mix_store_be32(out_enc_hdr + (size_t)(i * 8u + 4u), R);
     }
 }
+
+/* Safe LZO1X decompressor for RA2/YR [PreviewPack] 8 KiB chunks. */
+static int mix_lzo1x_decompress_safe(const uint8_t *in,
+                                     size_t in_len,
+                                     uint8_t *out,
+                                     size_t *inout_out_len) {
+    const uint8_t *ip = in;
+    const uint8_t *const ip_end = in + in_len;
+    uint8_t *op = out;
+    uint8_t *const op_end = out + *inout_out_len;
+    size_t t = 0;
+    const uint8_t *m_pos = NULL;
+
+    if (ip >= ip_end) {
+        *inout_out_len = 0;
+        return 0;
+    }
+
+    if (*ip > 17u) {
+        t = (size_t)(*ip++ - 17u);
+        if (t < 4u) {
+            goto match_next;
+        }
+        if ((size_t)(op_end - op) < t || (size_t)(ip_end - ip) < t + 1u) {
+            return -1;
+        }
+        do {
+            *op++ = *ip++;
+        } while (--t > 0u);
+        goto first_literal_run;
+    }
+
+    for (;;) {
+        if (ip >= ip_end) return -1;
+        t = *ip++;
+        if (t >= 16u) goto match;
+        if (t == 0u) {
+            while (ip < ip_end && *ip == 0u) {
+                if (t > (size_t)(op_end - op)) return -1;
+                t += 255u;
+                ip++;
+            }
+            if (ip >= ip_end) return -1;
+            t += 15u + (size_t)(*ip++);
+        }
+        t += 3u;
+        if ((size_t)(op_end - op) < t || (size_t)(ip_end - ip) < t + 1u) {
+            return -1;
+        }
+        do {
+            *op++ = *ip++;
+        } while (--t > 0u);
+
+first_literal_run:
+        if (ip >= ip_end) return -1;
+        t = *ip++;
+        if (t >= 16u) goto match;
+        if (ip >= ip_end) return -1;
+        {
+            size_t back = (size_t)1u + (size_t)0x0800u + (t >> 2u) + (((size_t)(*ip++)) << 2u);
+            if ((size_t)(op - out) < back || (size_t)(op_end - op) < 3u) return -1;
+            m_pos = op - back;
+            *op++ = *m_pos++;
+            *op++ = *m_pos++;
+            *op++ = *m_pos;
+            goto match_done;
+        }
+
+        for (;;) {
+match:
+            if (t >= 64u) {
+                if (ip >= ip_end) return -1;
+                size_t back = (size_t)1u + ((t >> 2u) & 7u) + (((size_t)(*ip++)) << 3u);
+                if ((size_t)(op - out) < back) return -1;
+                m_pos = op - back;
+                t = (t >> 5u) - 1u;
+                goto copy_match;
+            } else if (t >= 32u) {
+                t &= 31u;
+                if (t == 0u) {
+                    while (ip < ip_end && *ip == 0u) {
+                        if (t > (size_t)(op_end - op)) return -1;
+                        t += 255u;
+                        ip++;
+                    }
+                    if (ip >= ip_end) return -1;
+                    t += 31u + (size_t)(*ip++);
+                }
+                if ((size_t)(ip_end - ip) < 2u) return -1;
+                size_t back = (size_t)1u + ((size_t)ip[0] >> 2u) + ((size_t)ip[1] << 6u);
+                ip += 2u;
+                if ((size_t)(op - out) < back) return -1;
+                m_pos = op - back;
+            } else if (t >= 16u) {
+                size_t back = (t & 8u) << 11u;
+                t &= 7u;
+                if (t == 0u) {
+                    while (ip < ip_end && *ip == 0u) {
+                        if (t > (size_t)(op_end - op)) return -1;
+                        t += 255u;
+                        ip++;
+                    }
+                    if (ip >= ip_end) return -1;
+                    t += 7u + (size_t)(*ip++);
+                }
+                if ((size_t)(ip_end - ip) < 2u) return -1;
+                back += ((size_t)ip[0] >> 2u) + ((size_t)ip[1] << 6u);
+                ip += 2u;
+                if (back == 0u) {
+                    goto eof_found;
+                }
+                back += 0x4000u;
+                if ((size_t)(op - out) < back) return -1;
+                m_pos = op - back;
+            } else {
+                if (ip >= ip_end) return -1;
+                size_t back = (size_t)1u + (t >> 2u) + (((size_t)(*ip++)) << 2u);
+                if ((size_t)(op - out) < back || (size_t)(op_end - op) < 2u) return -1;
+                m_pos = op - back;
+                *op++ = *m_pos++;
+                *op++ = *m_pos;
+                goto match_done;
+            }
+
+copy_match:
+            t += 2u;
+            if ((size_t)(op_end - op) < t) return -1;
+            do {
+                *op++ = *m_pos++;
+            } while (--t > 0u);
+
+match_done:
+            t = (size_t)(ip[-2] & 3u);
+            if (t == 0u) break;
+
+match_next:
+            if ((size_t)(op_end - op) < t || (size_t)(ip_end - ip) < t + 1u) {
+                return -1;
+            }
+            do {
+                *op++ = *ip++;
+            } while (--t > 0u);
+            t = *ip++;
+        }
+    }
+
+eof_found:
+    *inout_out_len = (size_t)(op - out);
+    return (ip == ip_end) ? 0 : -1;
+}
+
+/* Safe Westwood Format80 (LCW) fallback decompressor for legacy NewINIFormat < 4 maps. */
+static int mix_lcw_decompress_safe(const uint8_t *in,
+                                   size_t in_len,
+                                   uint8_t *out,
+                                   size_t out_cap,
+                                   size_t *out_written) {
+    if (in_len == 0u) return -1;
+    const uint8_t *ip = in;
+    const uint8_t *const ip_end = in + in_len;
+    uint8_t *op = out;
+    uint8_t *const op_end = out + out_cap;
+    int relative_long = 0;
+
+    if (*ip == 0u) {
+        relative_long = 1;
+        ip++;
+    }
+
+    while (ip < ip_end) {
+        uint8_t cmd = *ip++;
+        if (cmd == 0x80u) {
+            *out_written = (size_t)(op - out);
+            return 0;
+        }
+        if ((cmd & 0x80u) == 0u) {
+            if (ip >= ip_end) return -1;
+            size_t count = (size_t)((cmd >> 4u) & 0x07u) + 3u;
+            size_t rel = (((size_t)(cmd & 0x0Fu)) << 8u) | (size_t)(*ip++);
+            if (rel == 0u || (size_t)(op - out) < rel || (size_t)(op_end - op) < count) return -1;
+            const uint8_t *src = op - rel;
+            while (count-- > 0u) *op++ = *src++;
+        } else if ((cmd & 0xC0u) == 0x80u) {
+            size_t count = (size_t)(cmd & 0x3Fu);
+            if ((size_t)(ip_end - ip) < count || (size_t)(op_end - op) < count) return -1;
+            memcpy(op, ip, count);
+            ip += count;
+            op += count;
+        } else if (cmd == 0xFEu) {
+            if ((size_t)(ip_end - ip) < 3u) return -1;
+            size_t count = (size_t)mix_load_le16(ip);
+            uint8_t val = ip[2];
+            ip += 3u;
+            if ((size_t)(op_end - op) < count) return -1;
+            memset(op, val, count);
+            op += count;
+        } else if (cmd == 0xFFu) {
+            if ((size_t)(ip_end - ip) < 4u) return -1;
+            size_t count = (size_t)mix_load_le16(ip);
+            size_t off = (size_t)mix_load_le16(ip + 2u);
+            ip += 4u;
+            if ((size_t)(op_end - op) < count) return -1;
+            const uint8_t *src = NULL;
+            if (relative_long) {
+                if (off == 0u || (size_t)(op - out) < off) return -1;
+                src = op - off;
+            } else {
+                if (off >= (size_t)(op - out)) return -1;
+                src = out + off;
+            }
+            while (count-- > 0u) *op++ = *src++;
+        } else {
+            if ((size_t)(ip_end - ip) < 2u) return -1;
+            size_t count = (size_t)(cmd & 0x3Fu) + 3u;
+            size_t off = (size_t)mix_load_le16(ip);
+            ip += 2u;
+            if ((size_t)(op_end - op) < count) return -1;
+            const uint8_t *src = NULL;
+            if (relative_long) {
+                if (off == 0u || (size_t)(op - out) < off) return -1;
+                src = op - off;
+            } else {
+                if (off >= (size_t)(op - out)) return -1;
+                src = out + off;
+            }
+            while (count-- > 0u) *op++ = *src++;
+        }
+    }
+    return -1;
+}
+
+int32_t ra2_mix_decompress_preview_pack(const uint8_t *packed,
+                                        uint64_t packed_len,
+                                        uint8_t *out_rgb,
+                                        uint64_t expected_rgb_len) {
+    if (!packed || !out_rgb || packed_len < 5u || expected_rgb_len == 0u) {
+        return -1;
+    }
+    if (expected_rgb_len > (16ULL * 1024ULL * 1024ULL) || packed_len > (16ULL * 1024ULL * 1024ULL)) {
+        return -1;
+    }
+
+    size_t p_len = (size_t)packed_len;
+    size_t exp_len = (size_t)expected_rgb_len;
+    size_t pos = 0u;
+    size_t written = 0u;
+
+    while (pos < p_len) {
+        if (p_len - pos < 4u) return -1;
+        uint16_t comp_len = mix_load_le16(packed + pos);
+        uint16_t uncomp_len = mix_load_le16(packed + pos + 2u);
+        pos += 4u;
+
+        if (comp_len == 0u || uncomp_len == 0u) return -1;
+        if ((size_t)comp_len > p_len - pos) return -1;
+        if ((size_t)uncomp_len > exp_len - written) return -1;
+
+        size_t chunk_out = (size_t)uncomp_len;
+        int rc = mix_lzo1x_decompress_safe(packed + pos, (size_t)comp_len, out_rgb + written, &chunk_out);
+        if (rc != 0 || chunk_out != (size_t)uncomp_len) {
+            chunk_out = 0u;
+            rc = mix_lcw_decompress_safe(
+                packed + pos,
+                (size_t)comp_len,
+                out_rgb + written,
+                (size_t)uncomp_len,
+                &chunk_out
+            );
+            if (rc != 0 || chunk_out != (size_t)uncomp_len) {
+                return -1;
+            }
+        }
+
+        pos += (size_t)comp_len;
+        written += (size_t)uncomp_len;
+    }
+
+    return (written == exp_len) ? 0 : -1;
+}
+
+uint64_t ra2_mix_encode_preview_pack_lzo(const uint8_t *src_rgb,
+                                         uint64_t src_rgb_len,
+                                         uint8_t *out_packed,
+                                         uint64_t out_packed_cap) {
+    if (!src_rgb || src_rgb_len == 0u || src_rgb_len > (16ULL * 1024ULL * 1024ULL)) {
+        return 0u;
+    }
+
+    size_t total_in = (size_t)src_rgb_len;
+    size_t in_pos = 0u;
+    size_t total_needed = 0u;
+
+    while (in_pos < total_in) {
+        size_t chunk_len = total_in - in_pos;
+        if (chunk_len > 8192u) chunk_len = 8192u;
+        size_t hdr_bytes = (chunk_len <= 18u) ? 1u : (2u + (chunk_len - 18u) / 255u);
+        size_t comp_len = hdr_bytes + chunk_len + 3u;
+        total_needed += 4u + comp_len;
+        in_pos += chunk_len;
+    }
+
+    if (!out_packed) {
+        return (uint64_t)total_needed;
+    }
+    if (out_packed_cap < (uint64_t)total_needed) {
+        return 0u;
+    }
+
+    in_pos = 0u;
+    size_t out_pos = 0u;
+    while (in_pos < total_in) {
+        size_t chunk_len = total_in - in_pos;
+        if (chunk_len > 8192u) chunk_len = 8192u;
+
+        size_t hdr_bytes = (chunk_len <= 18u) ? 1u : (2u + (chunk_len - 18u) / 255u);
+        size_t comp_len = hdr_bytes + chunk_len + 3u;
+
+        out_packed[out_pos + 0u] = (uint8_t)(comp_len & 0xFFu);
+        out_packed[out_pos + 1u] = (uint8_t)((comp_len >> 8u) & 0xFFu);
+        out_packed[out_pos + 2u] = (uint8_t)(chunk_len & 0xFFu);
+        out_packed[out_pos + 3u] = (uint8_t)((chunk_len >> 8u) & 0xFFu);
+        out_pos += 4u;
+
+        if (chunk_len <= 3u) {
+            out_packed[out_pos++] = (uint8_t)(17u + chunk_len);
+        } else if (chunk_len <= 18u) {
+            out_packed[out_pos++] = (uint8_t)(chunk_len - 3u);
+        } else {
+            out_packed[out_pos++] = 0u;
+            size_t rem = chunk_len - 18u;
+            while (rem >= 255u) {
+                out_packed[out_pos++] = 0u;
+                rem -= 255u;
+            }
+            out_packed[out_pos++] = (uint8_t)rem;
+        }
+
+        memcpy(out_packed + out_pos, src_rgb + in_pos, chunk_len);
+        out_pos += chunk_len;
+
+        /* LZO1X EOF marker */
+        out_packed[out_pos++] = 0x11u;
+        out_packed[out_pos++] = 0x00u;
+        out_packed[out_pos++] = 0x00u;
+
+        in_pos += chunk_len;
+    }
+
+    return (uint64_t)out_pos;
+}

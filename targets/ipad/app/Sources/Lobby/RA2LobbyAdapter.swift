@@ -117,6 +117,12 @@ protocol RA2LobbyProtocolAdapter: AnyObject {
         completion: @escaping (Bool) -> Void
     )
 
+    func loadMapPreview(
+        mapName: String,
+        allowRemoteFallback: Bool,
+        completion: @escaping (RA2DecodedMapPreview?) -> Void
+    )
+
     func leaveOrCloseRoom(completion: (() -> Void)?)
 }
 
@@ -201,6 +207,18 @@ final class RA2ReservedLobbyAdapter: RA2LobbyProtocolAdapter {
 
     func reportMatchDone(jobId: String, exitCode: Int32, completion: @escaping (Bool) -> Void) {
         completion(false)
+    }
+
+    func loadMapPreview(
+        mapName: String,
+        allowRemoteFallback: Bool,
+        completion: @escaping (RA2DecodedMapPreview?) -> Void
+    ) {
+        _ = mapName
+        _ = allowRemoteFallback
+        DispatchQueue.main.async {
+            completion(nil)
+        }
     }
 
     func leaveOrCloseRoom(completion: (() -> Void)?) {

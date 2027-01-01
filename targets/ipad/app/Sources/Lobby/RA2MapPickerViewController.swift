@@ -1,29 +1,34 @@
 import UIKit
 
-/// Native iPadOS Light Grouped Table map picker with integrated `UISearchController`.
-/// Displays official multiplayer maps extracted from game `.mix` archives as well as custom
-/// `.map` / `.yrm` files placed in `Documents/RA2/`.
+/// Native iPadOS Light Grouped Table map picker with integrated `UISearchController`
+/// and asynchronous per-row embedded map thumbnail previews.
 final class RA2MapPickerViewController: UITableViewController, UISearchResultsUpdating {
     private struct MapSection {
         let title: String
         let items: [RA2LobbyMapItem]
     }
 
-    private static let cellReuseId = "RA2MapPickerCell"
+    private static let mapCellReuseId = "RA2MapPickerPreviewCell"
+    private static let emptyCellReuseId = "RA2MapPickerEmptyCell"
 
     private let allMaps: [RA2LobbyMapItem]
     private var selectedMapId: String
+    private let adapter: RA2LobbyProtocolAdapter
     private let onSelectMap: (RA2LobbyMapItem) -> Void
     private let searchController = UISearchController(searchResultsController: nil)
     private var sections: [MapSection] = []
+    private var failedPreviewKeys: Set<String> = []
+    private var requestedPreviewKeys: Set<String> = []
 
     init(
         maps: [RA2LobbyMapItem],
         selectedMapId: String,
+        adapter: RA2LobbyProtocolAdapter,
         onSelectMap: @escaping (RA2LobbyMapItem) -> Void
     ) {
         self.allMaps = maps
         self.selectedMapId = selectedMapId
+        self.adapter = adapter
         self.onSelectMap = onSelectMap
         super.init(style: .grouped)
     }
@@ -38,9 +43,10 @@ final class RA2MapPickerViewController: UITableViewController, UISearchResultsUp
         title = "Select Map"
         view.backgroundColor = .systemGroupedBackground
 
-        tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.cellReuseId)
-        tableView.rowHeight = UITableView.automaticDimension
-        tableView.estimatedRowHeight = 52
+        tableView.register(RA2MapPickerTableCell.self, forCellReuseIdentifier: Self.mapCellReuseId)
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.emptyCellReuseId)
+        tableView.rowHeight = 68
+        tableView.estimatedRowHeight = 68
 
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
@@ -100,6 +106,54 @@ final class RA2MapPickerViewController: UITableViewController, UISearchResultsUp
         sections = built
     }
 
+    private func previewCacheKey(for item: RA2LobbyMapItem) -> String {
+        if let path = item.filePath, !path.isEmpty {
+            return "file|\(path)"
+        }
+        return "map|\(item.id.lowercased())"
+    }
+
+    private func requestThumbnailIfNeeded(for item: RA2LobbyMapItem, cacheKey: String) {
+        guard !requestedPreviewKeys.contains(cacheKey) else { return }
+        requestedPreviewKeys.insert(cacheKey)
+
+        let targetMapId = item.id
+        adapter.loadMapPreview(mapName: targetMapId, allowRemoteFallback: false) { [weak self] decoded in
+            guard let self = self else { return }
+            guard let preview = decoded else {
+                self.requestedPreviewKeys.remove(cacheKey)
+                self.failedPreviewKeys.insert(cacheKey)
+                self.applyThumbnailToVisibleCells(
+                    forMapKey: cacheKey,
+                    image: RA2MapPreviewImageRenderer.unavailablePickerThumbnail()
+                )
+                return
+            }
+
+            RA2MapPreviewImageRenderer.renderPickerThumbnailAsync(
+                forMapKey: cacheKey,
+                preview: preview
+            ) { [weak self] rendered in
+                guard let self = self else { return }
+                self.requestedPreviewKeys.remove(cacheKey)
+                self.applyThumbnailToVisibleCells(forMapKey: cacheKey, image: rendered)
+            }
+        }
+    }
+
+    private func applyThumbnailToVisibleCells(forMapKey cacheKey: String, image: UIImage) {
+        guard isViewLoaded else { return }
+        for visible in tableView.visibleCells {
+            if let pickerCell = visible as? RA2MapPickerTableCell,
+               pickerCell.representedCacheKey == cacheKey
+            {
+                pickerCell.setThumbnail(image)
+            }
+        }
+    }
+
+    // MARK: - UITableViewDataSource & UITableViewDelegate
+
     override func numberOfSections(in tableView: UITableView) -> Int {
         sections.count
     }
@@ -113,28 +167,42 @@ final class RA2MapPickerViewController: UITableViewController, UISearchResultsUp
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: Self.cellReuseId, for: indexPath)
         let items = sections[indexPath.section].items
-
-        var content = UIListContentConfiguration.subtitleCell()
         if items.isEmpty {
+            let emptyCell = tableView.dequeueReusableCell(withIdentifier: Self.emptyCellReuseId, for: indexPath)
+            var content = UIListContentConfiguration.cell()
             content.text = "No matching maps found"
             content.textProperties.color = .secondaryLabel
-            content.secondaryText = nil
-            cell.contentConfiguration = content
-            cell.accessoryType = .none
-            cell.selectionStyle = .none
-            return cell
+            emptyCell.contentConfiguration = content
+            emptyCell.accessoryType = .none
+            emptyCell.selectionStyle = .none
+            return emptyCell
         }
 
+        let cell = tableView.dequeueReusableCell(
+            withIdentifier: Self.mapCellReuseId,
+            for: indexPath
+        ) as! RA2MapPickerTableCell
         let item = items[indexPath.row]
-        content.text = item.label
-        content.textProperties.color = .label
-        content.secondaryText = item.subtitleText
-        content.secondaryTextProperties.color = .secondaryLabel
-        cell.contentConfiguration = content
-        cell.selectionStyle = .default
-        cell.accessoryType = (item.id.caseInsensitiveCompare(selectedMapId) == .orderedSame) ? .checkmark : .none
+        let cacheKey = previewCacheKey(for: item)
+        let isSelected = (item.id.caseInsensitiveCompare(selectedMapId) == .orderedSame)
+
+        let initialThumb: UIImage
+        if let hit = RA2MapPreviewImageRenderer.cachedPickerThumbnail(forMapKey: cacheKey) {
+            initialThumb = hit
+        } else if failedPreviewKeys.contains(cacheKey) {
+            initialThumb = RA2MapPreviewImageRenderer.unavailablePickerThumbnail()
+        } else {
+            initialThumb = RA2MapPreviewImageRenderer.loadingPickerThumbnail()
+            requestThumbnailIfNeeded(for: item, cacheKey: cacheKey)
+        }
+
+        cell.configure(
+            item: item,
+            cacheKey: cacheKey,
+            thumbnail: initialThumb,
+            isSelected: isSelected
+        )
         return cell
     }
 
@@ -152,5 +220,77 @@ final class RA2MapPickerViewController: UITableViewController, UISearchResultsUp
         } else {
             navigationController?.popViewController(animated: true)
         }
+    }
+}
+
+private final class RA2MapPickerTableCell: UITableViewCell {
+    private let thumbnailImageView = UIImageView()
+    private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
+    private(set) var representedCacheKey: String = ""
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+
+        thumbnailImageView.translatesAutoresizingMaskIntoConstraints = false
+        thumbnailImageView.contentMode = .scaleAspectFit
+        thumbnailImageView.clipsToBounds = true
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 16, weight: .medium)
+        titleLabel.textColor = .label
+        titleLabel.numberOfLines = 1
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabel
+        subtitleLabel.numberOfLines = 1
+        subtitleLabel.lineBreakMode = .byTruncatingMiddle
+
+        let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.axis = .vertical
+        textStack.spacing = 3
+        textStack.alignment = .fill
+
+        contentView.addSubview(thumbnailImageView)
+        contentView.addSubview(textStack)
+
+        let guide = contentView.layoutMarginsGuide
+        let thumbSize = RA2MapPreviewImageRenderer.pickerThumbnailSize
+
+        NSLayoutConstraint.activate([
+            thumbnailImageView.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            thumbnailImageView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            thumbnailImageView.widthAnchor.constraint(equalToConstant: thumbSize.width),
+            thumbnailImageView.heightAnchor.constraint(equalToConstant: thumbSize.height),
+
+            textStack.leadingAnchor.constraint(equalTo: thumbnailImageView.trailingAnchor, constant: 14),
+            textStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(
+        item: RA2LobbyMapItem,
+        cacheKey: String,
+        thumbnail: UIImage,
+        isSelected: Bool
+    ) {
+        representedCacheKey = cacheKey
+        thumbnailImageView.image = thumbnail
+        titleLabel.text = item.label
+        subtitleLabel.text = item.subtitleText
+        accessoryType = isSelected ? .checkmark : .none
+        selectionStyle = .default
+    }
+
+    func setThumbnail(_ image: UIImage) {
+        thumbnailImageView.image = image
     }
 }

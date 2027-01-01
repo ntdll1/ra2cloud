@@ -22,6 +22,7 @@ func bootstrapAndRunLobbyTests() -> Never {
         "app/Sources/Lobby/RA2LobbyAdapter.swift",
         "app/Sources/Lobby/RA2SpawnIniBuilder.swift",
         "app/Sources/Lobby/RA2UDPTunnelRelay.swift",
+        "app/Sources/Lobby/RA2MapPreview.swift",
         "app/Sources/Lobby/RA2MixCatalog.swift",
         "app/Sources/Lobby/RA2EmbeddedBridgeServer.swift",
         "app/Sources/Lobby/RA2BridgeLobbyAdapter.swift"
@@ -1674,6 +1675,318 @@ private func testDirectLegacyBridgeFallbackHTTPAndHTTPS() {
     )
 }
 
+// MARK: - 9. Map Preview LZO1X Decoding, `/api/room/map-preview`, and Guest Remote Fallback
+
+private func makeSyntheticPreviewMapINI(
+    title: String,
+    width: Int,
+    height: Int,
+    seedByte: UInt8,
+    includeHeaderWaypoints: Bool
+) -> (mapData: Data, expectedRGB: Data) {
+    let pixelCount = width * height
+    var rgb = [UInt8](repeating: 0, count: pixelCount * 3)
+    for y in 0..<height {
+        for x in 0..<width {
+            let idx = (y * width + x) * 3
+            rgb[idx] = UInt8((Int(seedByte) + x * 3) & 0xFF)
+            rgb[idx + 1] = UInt8((Int(seedByte) + y * 5 + 40) & 0xFF)
+            rgb[idx + 2] = UInt8((Int(seedByte) ^ (x + y)) & 0xFF)
+        }
+    }
+    let rgbData = Data(rgb)
+    let packLines = RA2MapPreviewExtractor.encodePreviewPackLines(rgbBytes: rgbData)
+
+    var sections: [String] = []
+    if includeHeaderWaypoints {
+        sections.append([
+            "[Header]",
+            "StartX=200",
+            "StartY=40",
+            "Width=60",
+            "Height=50",
+            "NumberStartingPoints=2",
+            "Waypoint1=212,50",
+            "Waypoint2=248,80",
+            "Waypoint3=0,0"
+        ].joined(separator: "\r\n"))
+    }
+    sections.append([
+        "[Basic]",
+        "Name=\(title)",
+        "NewINIFormat=4",
+        "MaxPlayer=4"
+    ].joined(separator: "\r\n"))
+    sections.append([
+        "[Map]",
+        "Theater=TEMPERATE",
+        "Size=0,0,100,100",
+        "LocalSize=5,5,90,89"
+    ].joined(separator: "\r\n"))
+    sections.append([
+        "[Waypoints]",
+        "0=80135",
+        "1=118071",
+        "2=76069",
+        "3=133125"
+    ].joined(separator: "\r\n"))
+    sections.append([
+        "[IsoMapPack5]",
+        "1=HEAVY_TERRAIN_PAYLOAD_SHOULD_NOT_LEAK_INTO_PREVIEW_INI"
+    ].joined(separator: "\r\n"))
+    sections.append([
+        "[Preview]",
+        "Size=0,0,\(width),\(height)"
+    ].joined(separator: "\r\n"))
+    sections.append("[\("PreviewPack")]\r\n" + packLines.joined(separator: "\r\n"))
+
+    let fullINI = sections.joined(separator: "\r\n\r\n") + "\r\n"
+    return (Data(fullINI.utf8), rgbData)
+}
+
+private func testMapPreviewDecodingAndEndpointFallback() {
+    // 1. Multi-chunk (> 8192 B) LZO1X PreviewPack + [Header] spawn point coordinates
+    let (yrMapBytes, yrExpectedRGB) = makeSyntheticPreviewMapINI(
+        title: "Synthetic Desert Duel",
+        width: 90,
+        height: 44, // 90 * 44 * 3 = 11,880 B -> 2 LZO1X chunks (8192 + 3688)
+        seedByte: 37,
+        includeHeaderWaypoints: true
+    )
+    let decodedYR = RA2MapPreviewExtractor.decodePreview(fromMapData: yrMapBytes)
+    check(
+        decodedYR?.width == 90 &&
+        decodedYR?.height == 44 &&
+        decodedYR?.rgbBytes == yrExpectedRGB &&
+        decodedYR?.spawnPoints.count == 2 &&
+        abs((decodedYR?.spawnPoints.first?.normalizedX ?? 0) - 0.20) < 0.01 &&
+        abs((decodedYR?.spawnPoints.last?.normalizedX ?? 0) - 0.80) < 0.01,
+        "multi-chunk LZO1X [PreviewPack] decodes exact 90x44 RGB888 bytes and [Header] Waypoint1..2 coordinates"
+    )
+
+    // 2. Classic RA2 [Map] + [Waypoints] isometric projection when [Header] is absent
+    let (ra2MapBytes, ra2ExpectedRGB) = makeSyntheticPreviewMapINI(
+        title: "Classic Four Corners",
+        width: 64,
+        height: 32,
+        seedByte: 91,
+        includeHeaderWaypoints: false
+    )
+    let decodedRA2 = RA2MapPreviewExtractor.decodePreview(fromMapData: ra2MapBytes)
+    check(
+        decodedRA2?.width == 64 &&
+        decodedRA2?.height == 32 &&
+        decodedRA2?.rgbBytes == ra2ExpectedRGB &&
+        decodedRA2?.spawnPoints.map({ $0.index }) == [1, 2, 3, 4],
+        "Classic RA2 map without [Header] projects 4 isometric [Waypoints] onto normalized preview coordinates"
+    )
+
+    // 3. FinalAlert2 dummy `yAsAIA==` placeholder and previewless map rejection
+    let dummyINI = "[Basic]\r\nName=Dummy\r\n[Preview]\r\nSize=0,0,106,52\r\n[PreviewPack]\r\n1=yAsAIA==\r\n"
+    check(
+        RA2MapPreviewExtractor.decodePreview(fromINI: dummyINI) == nil &&
+        RA2MapPreviewExtractor.extractPreviewINI(fromMapData: Data(dummyINI.utf8)) == nil,
+        "FinalAlert2 dummy yAsAIA== placeholder is rejected cleanly as preview_unavailable"
+    )
+
+    // 4. `/api/room/map-preview` endpoint + Host <-> Guest custom map remote fallback
+    let hostDir = makeTempDir("ra2-prev-host")
+    let hostUser = makeTempDir("ra2-prev-host-user")
+    let guestDir = makeTempDir("ra2-prev-guest")
+    let guestUser = makeTempDir("ra2-prev-guest-user")
+    defer {
+        for d in [hostDir, hostUser, guestDir, guestUser] {
+            try? FileManager.default.removeItem(at: d)
+        }
+    }
+
+    // Both Host and Guest have `XMP99T2.map` in an encrypted `multimd.mix`
+    let pktData = Data("[MultiMaps]\r\n1=XMP99T2\r\n\r\n;Desert Duel [XMP99T2]\r\n[XMP99T2]\r\nDescription=Name:XMP99T2\r\nMinPlayers=2\r\nMaxPlayers=2\r\nGameMode=standard\r\n".utf8)
+    let langMix = RA2MixArchiveBuilder.buildArchive(
+        files: [("missionsmd.pkt", pktData)],
+        encrypted: false
+    )
+    let multiMDMix = RA2MixArchiveBuilder.buildArchive(
+        files: [("XMP99T2.map", yrMapBytes)],
+        encrypted: true
+    )
+    for d in [hostDir, guestDir] {
+        try! langMix.write(to: d.appendingPathComponent("langmd.mix"))
+        try! multiMDMix.write(to: d.appendingPathComponent("multimd.mix"))
+    }
+
+    // Host ALSO has a custom loose `.yrm` (`custom_2p.yrm`) and a previewless `.yrm` (`nopreview.yrm`)
+    let (customMapBytes, customExpectedRGB) = makeSyntheticPreviewMapINI(
+        title: "Host Only Custom Oasis",
+        width: 76,
+        height: 38,
+        seedByte: 145,
+        includeHeaderWaypoints: true
+    )
+    try! customMapBytes.write(to: hostDir.appendingPathComponent("custom_2p.yrm"))
+    try! Data(dummyINI.utf8).write(to: hostDir.appendingPathComponent("nopreview.yrm"))
+    RA2MixCatalog.shared.clearCache()
+
+    let hostAdapter = RA2BridgeLobbyAdapter(configuration: .init(
+        clientId: "ipad-prev-host",
+        assetDirectoriesProvider: { [hostDir] },
+        userDirectoryProvider: { hostUser },
+        discoveryPort: 0,
+        enableSubnetUnicastSweep: false,
+        enableBonjourDiscovery: false,
+        enableBonjourAdvertising: false
+    ))
+    let guestAdapter = RA2BridgeLobbyAdapter(configuration: .init(
+        clientId: "ipad-prev-guest",
+        assetDirectoriesProvider: { [guestDir] },
+        userDirectoryProvider: { guestUser },
+        discoveryPort: 0,
+        enableSubnetUnicastSweep: false,
+        enableBonjourDiscovery: false,
+        enableBonjourAdvertising: false
+    ))
+    defer {
+        guestAdapter.leaveOrCloseRoom(completion: nil)
+        hostAdapter.leaveOrCloseRoom(completion: nil)
+        pumpMainRunLoop(for: 0.05)
+    }
+
+    var createdSnap: RA2RoomStateSnapshot?
+    hostAdapter.createRoom(.init(
+        roomName: "Preview Room",
+        hostNickname: "HostPad",
+        httpPort: 0,
+        udpRelayPort: 0,
+        discoveryPort: 0,
+        token: "prev-token-77",
+        preferredLanIP: "127.0.0.1"
+    )) { res in
+        if case .success(let s) = res { createdSnap = s }
+    }
+    guard waitUntil(timeout: 3.0, { createdSnap != nil }), let roomPort = createdSnap?.httpPort else {
+        check(false, "Preview Room started on ephemeral HTTP port")
+        return
+    }
+
+    // Endpoint auth & contract verification
+    let unauthResp = RA2POSIXHTTPClient.request(
+        host: "127.0.0.1",
+        port: roomPort,
+        method: "GET",
+        pathAndQuery: "/api/room/map-preview",
+        token: ""
+    )
+    var got401 = false
+    if case .success(let r) = unauthResp { got401 = (r.statusCode == 401) }
+    check(got401, "GET /api/room/map-preview enforces Bearer token auth (401 without token)")
+
+    let missingResp = RA2POSIXHTTPClient.request(
+        host: "127.0.0.1",
+        port: roomPort,
+        method: "GET",
+        pathAndQuery: "/api/room/map-preview?map=nopreview.yrm",
+        token: "prev-token-77"
+    )
+    let traversalResp = RA2POSIXHTTPClient.request(
+        host: "127.0.0.1",
+        port: roomPort,
+        method: "GET",
+        pathAndQuery: "/api/room/map-preview?map=../secret.ini",
+        token: "prev-token-77"
+    )
+    var got404NoPreview = false
+    var got404Traversal = false
+    if case .success(let r) = missingResp,
+       let obj = (try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any]
+    {
+        got404NoPreview = (r.statusCode == 404) && ((obj["error"] as? String) == "preview_unavailable")
+    }
+    if case .success(let r) = traversalResp {
+        got404Traversal = (r.statusCode == 404)
+    }
+    check(
+        got404NoPreview && got404Traversal,
+        "GET /api/room/map-preview returns 404 preview_unavailable for previewless maps and rejects path traversal"
+    )
+
+    let customEndpointResp = RA2POSIXHTTPClient.request(
+        host: "127.0.0.1",
+        port: roomPort,
+        method: "GET",
+        pathAndQuery: "/api/room/map-preview?map=custom_2p.yrm",
+        token: "prev-token-77"
+    )
+    var strippedTerrain = false
+    if case .success(let r) = customEndpointResp,
+       r.statusCode == 200,
+       let obj = (try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any],
+       (obj["ok"] as? Bool) == true,
+       (obj["map_name"] as? String) == "custom_2p.yrm",
+       let ini = obj["preview_ini"] as? String
+    {
+        strippedTerrain = ini.contains("[PreviewPack]") && !ini.contains("IsoMapPack5")
+    }
+    check(
+        strippedTerrain,
+        "GET /api/room/map-preview returns lightweight preview_ini without [IsoMapPack5] terrain payload"
+    )
+
+    // Guest joins room: local MIX hit for XMP99T2.map + remote fallback for custom_2p.yrm!
+    var guestJoined = false
+    guestAdapter.joinRoom(.init(
+        host: "127.0.0.1",
+        port: roomPort,
+        useHTTPS: false,
+        token: "prev-token-77",
+        nickname: "GuestPad"
+    )) { res in
+        if case .success = res { guestJoined = true }
+    }
+    check(waitUntil(timeout: 3.0, { guestJoined }), "Guest joined Preview Room")
+
+    var localMixPreview: RA2DecodedMapPreview?
+    guestAdapter.loadMapPreview(mapName: "XMP99T2.map", allowRemoteFallback: true) { p in
+        localMixPreview = p
+    }
+    check(
+        waitUntil(timeout: 3.0, { localMixPreview != nil }) &&
+        localMixPreview?.rgbBytes == yrExpectedRGB,
+        "Guest resolves official MIX map preview locally from encrypted multimd.mix"
+    )
+
+    var remoteCustomPreview: RA2DecodedMapPreview?
+    guestAdapter.loadMapPreview(mapName: "custom_2p.yrm", allowRemoteFallback: true) { p in
+        remoteCustomPreview = p
+    }
+    check(
+        waitUntil(timeout: 3.0, { remoteCustomPreview != nil }) &&
+        remoteCustomPreview?.width == 76 &&
+        remoteCustomPreview?.height == 38 &&
+        remoteCustomPreview?.rgbBytes == customExpectedRGB,
+        "Guest falls back to GET /api/room/map-preview and decodes Host's non-local custom_2p.yrm preview"
+    )
+
+    // Optional real-archive sweep across all official maps when `/workspace/HTRA2Game` is mounted locally
+    let realGameDir = URL(fileURLWithPath: "/workspace/HTRA2Game", isDirectory: true)
+    if FileManager.default.fileExists(atPath: realGameDir.appendingPathComponent("multimd.mix").path) {
+        let catalog = RA2MixCatalog()
+        let maps = catalog.officialMaps(in: [realGameDir])
+        var decodedCount = 0
+        for item in maps {
+            if let raw = catalog.extractMapData(named: item.id, in: [realGameDir]),
+               let prev = RA2MapPreviewExtractor.decodePreview(fromMapData: raw),
+               prev.rgbBytes.count == prev.width * prev.height * 3
+            {
+                decodedCount += 1
+            }
+        }
+        check(
+            maps.count >= 280 && decodedCount == maps.count,
+            "all \(maps.count)/\(maps.count) official RA2 + YR MIX maps in /workspace/HTRA2Game decode valid RGB888 previews"
+        )
+    }
+}
+
 func runAllIPadLobbyTests() -> Int32 {
     testSourceTreeEnglishOnlyAndNativeGroupedTableRules()
     testMultiAdapterRegistryAndJoinParser()
@@ -1683,6 +1996,7 @@ func runAllIPadLobbyTests() -> Int32 {
     testTokenAuthAndEightHumanCapacity()
     testMixArchiveExtractionAndSpawnerXDPAssembly()
     testDirectLegacyBridgeFallbackHTTPAndHTTPS()
+    testMapPreviewDecodingAndEndpointFallback()
 
     if failureLabels.isEmpty {
         print("ALL \(passCount) IPAD NATIVE LOBBY TESTS PASSED")
