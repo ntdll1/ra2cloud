@@ -1,0 +1,3599 @@
+#!/usr/bin/env python3
+"""Deterministic zero-dependency offline HTPlatform wire-level mock server.
+
+Implements the native HTPlatform protocol documented in
+``docs/htplatform-lobby-protocol.md`` strictly for offline unit, integration,
+and CI regression testing (zero external dependencies, zero live network calls,
+zero real credentials or copyrighted assets):
+
+1. HP-Socket ``CTcpPackClient`` 4-byte Little-Endian TCP framing
+   (``PackHeaderFlag = 0x0000``, ``MaxPackSize = 262144``).
+2. Pure-Python Protobuf v3 wire encoder/decoder covering ``NetBag``
+   (``mtype 100..110``), ``NetBagReturn`` (``mtype 301..315``),
+   ``google.protobuf.Any``, and ``UpdateData``.
+3. ``GB18030`` / ``GB2312`` <-> ``UTF-8`` transcoding for all ``bytes`` text
+   fields while keeping ``g2c_DynamicData`` strings in ``UTF-8``.
+4. Multi-gateway TCP cluster with configurable per-gateway simulated RTT,
+   shared session token store, login/QR/first-nickname setup, presence sync
+   (``mtype=105``), fast reconnect re-bind (``mtype=106, key=21``), and
+   graceful logout (``mtype=106, key=22``).
+5. Multi-partition (``roomsvrid``) massive ``_304RoomList`` snapshots, high-rate
+   churn burst generator, unlisted room-number lookup (``fakeroomid -> roomid``),
+   and a reference Section 5.4 anti-jitter room directory coalescer.
+6. Full 8-slot room lifecycle (``101`` create, ``103`` join, ``302`` roominfo,
+   ``303`` roomevent ``1..29``, ``102`` mutations ``0x1F..0x34``, ``104``
+   refresh/quit, ``305`` gameStart, perspective-rotated ``spawn.ini`` synthesis,
+   and local UDP tunnel packet relay).
+7. Companion local HTTP server for ``.map`` / ``.ra2mp`` downloads, WeChat QR
+   mock login tickets, and deterministic test state inspection / injection.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+import zipfile
+
+# ---------------------------------------------------------------------------
+# 0. Constants & Protocol Enumerations
+# ---------------------------------------------------------------------------
+
+HP_PACK_HEADER_FLAG_MASK = 0xFFC00000
+HP_PACK_LENGTH_MASK = 0x003FFFFF
+HP_MAX_PACK_SIZE = 0x00040000  # 262,144 bytes (256 KiB)
+
+TYPE_URL_PREFIX = "type.googleapis.com/"
+
+# Client -> Server mtypes
+MTYPE_C2G_LOGIN = 100
+MTYPE_C2G_CREATE_ROOM = 101
+MTYPE_C2G_CHANGE_PARAM_ROOM = 102
+MTYPE_C2G_JOIN_ROOM = 103
+MTYPE_C2G_NOTIFY_MESSAGE = 104
+MTYPE_C2G_STATUS_CHANGED = 105
+MTYPE_C2G_GLOBAL_OP = 106
+MTYPE_C2G_MAP_RECORD_OP = 107
+MTYPE_C2G_FRIEND_OP = 108
+MTYPE_C2G_PROFILE_OP = 109
+MTYPE_C2G_PRELOGIN_OP = 110
+
+# Server -> Client mtypes
+MTYPE_G2C_LOGIN_RETURN = 301
+MTYPE_R2G_ROOM_INFO = 302
+MTYPE_R2G_ROOM_EVENT = 303
+MTYPE_R2G_ROOM_LIST = 304
+MTYPE_R2G_GAME_START = 305
+MTYPE_G2C_UPDATE_DATA = 306
+MTYPE_G2C_GENERIC_RETURN = 307
+MTYPE_G2C_FRIEND_LISTS = 308
+MTYPE_G2C_MAIL_LISTS = 309
+MTYPE_G2C_BLACK_LISTS = 310
+MTYPE_G2C_MAP_DATA = 311
+MTYPE_G2C_GAME_RECORD = 312
+MTYPE_G2C_MY_INFO = 313
+MTYPE_G2C_BAGS_RETURN = 314
+MTYPE_G2C_DYNAMIC_DATA = 315
+
+# g2c_LoginReturn.r_loginres
+LOGIN_RES_PASSWORD_ERROR = 0
+LOGIN_RES_SUCCESS = 1
+LOGIN_RES_BANNED = 2
+LOGIN_RES_NEED_VERIFY = 3
+
+# Presence status (c2g_StatusChanged / FriendsInfo.status)
+PRESENCE_IN_LOBBY = 0
+PRESENCE_IN_ROOM = 1
+PRESENCE_IN_GAME = 2
+PRESENCE_AWAY = 3
+PRESENCE_OFFLINE = 4
+
+# g2c_FriendLists.MSGType (1..7 verified from native jump table @ 0x0230aca0)
+FRIEND_MSG_SET_LIST = 1
+FRIEND_MSG_ADD_FRIEND = 2
+FRIEND_MSG_REMOVE_FRIEND = 3
+FRIEND_MSG_UPDATE_FRIEND = 4
+FRIEND_MSG_NEW_CHAT = 5
+FRIEND_MSG_INVITED = 6
+FRIEND_MSG_REMARK_UPDATED = 7
+
+# r2g_roomevent.eventid (1..29 verified from native jump table @ 0x0230abe8)
+ROOM_EVENT_HOST_DISBANDED = 1
+ROOM_EVENT_KICKED = 2
+ROOM_EVENT_DISBAND_EXTENDED = 3
+ROOM_EVENT_DUP_LOCATION = 7
+ROOM_EVENT_DUP_COLOR = 8
+ROOM_EVENT_DUP_SIDE = 9
+ROOM_EVENT_NOT_READY = 10
+ROOM_EVENT_STARTING = 12
+ROOM_EVENT_FULL_OR_STARTED = 13
+ROOM_EVENT_NOT_FOUND = 14
+ROOM_EVENT_TOO_MANY_PLAYERS = 15
+ROOM_EVENT_CHAT = 16
+ROOM_EVENT_DISBAND_EXTEND_FAILED = 18
+ROOM_EVENT_BLACKLISTED_OR_KICKED = 19
+ROOM_EVENT_WRONG_PASSWORD = 21
+ROOM_EVENT_ANNOUNCEMENT = 23
+ROOM_EVENT_EXP_LIMIT = 26
+ROOM_EVENT_DISBAND_WARNING = 28
+ROOM_EVENT_MAP_DISABLED = 29
+
+# In-room c2g_ChangeParam keys (mtype = 102)
+ROOM_KEY_SIDE = 31         # 0x1F
+ROOM_KEY_COLOR = 32        # 0x20
+ROOM_KEY_LOCATION = 33     # 0x21
+ROOM_KEY_TEAM = 34         # 0x22
+ROOM_KEY_MAP_MODE = 35     # 0x23
+ROOM_KEY_CHANGE_MAP = 36   # 0x24
+ROOM_KEY_SLOT_ADMIN = 38   # 0x26
+ROOM_KEY_PARAM_RULE = 39   # 0x27
+ROOM_KEY_READY_START = 40  # 0x28
+ROOM_KEY_EXTEND_CODE = 42  # 0x2A
+ROOM_KEY_GAME_MODE = 43    # 0x2B
+ROOM_KEY_STAR_MAP = 44     # 0x2C
+ROOM_KEY_GAME_END = 45     # 0x2D
+ROOM_KEY_CHAT = 46         # 0x2E
+ROOM_KEY_HOST_OP = 47      # 0x2F
+ROOM_KEY_ANNOUNCE = 49     # 0x31
+ROOM_KEY_CLOSE_EMPTY = 50  # 0x32
+ROOM_KEY_TO_PUBLIC = 52    # 0x34
+
+# Slot admin action codes for key = 38 (valint1 = slotIndex, valint2 = actionCode)
+SLOT_ACTION_OPEN = 0
+SLOT_ACTION_ADD_AI_HARD = 1
+SLOT_ACTION_ADD_AI_NORMAL = 2
+SLOT_ACTION_ADD_AI_EASY = 3
+SLOT_ACTION_REMOVE_AI = 4
+SLOT_ACTION_CLOSE = 5
+SLOT_ACTION_KICK = 6
+
+# Global lobby / session keys (mtype = 106)
+GLOBAL_KEY_SET_NICK = 1
+GLOBAL_KEY_HALL_CHAT = 15
+GLOBAL_KEY_HALL_INVITE = 16
+GLOBAL_KEY_CHECK_ROOM_NAME = 17
+GLOBAL_KEY_RECONNECT_REBIND = 21
+GLOBAL_KEY_LOGOUT = 22
+
+# Friend / social keys (mtype = 108)
+FRIEND_KEY_ADD = 2
+FRIEND_KEY_SEND_CHAT = 3
+FRIEND_KEY_DELETE = 4
+FRIEND_KEY_SET_REMARK = 5
+FRIEND_KEY_ACCEPT = 6
+FRIEND_KEY_ROOM_INVITE = 7
+FRIEND_KEY_QUERY_BLACKLIST = 8
+FRIEND_KEY_SET_BLACKLIST = 9
+
+RA2MP_KEY_PREFIX = "159-*3PL"
+
+DEFAULT_PARAMS_29 = [
+    1,  # [0] ShortGame = Yes
+    0,  # [1] Crates = No
+    1,  # [2] BuildOffAlly = Yes
+    1,  # [3] Superweapons = Yes
+    0,  # [4] Brutal AI = Off
+    1,  # [5] MCVRedeploy = Yes
+    0,  # [6] MultiEngineer = No
+    1,  # [7] BridgeDestroy = Yes
+    1,  # [8] AlliesAllowed = Yes
+    0,  # [9] No Spawn Previews = Off
+    0,  # [10] No Dog Engi Eat = Off
+    0, 0, 0, 0, 0,
+    0,  # [16] Faction/unit ban = None
+    1,  # [17] RepairGameBUG = On
+    0, 0, 0, 0, 0, 0, 0,
+    0,  # [25] ally_repair = false
+    0,  # [26] UnitCount = 0
+    10000,  # [27] Credits = 10000
+    1,  # [28] GameSpeed = 1
+]
+
+GAME_MODE_INI_NAMES = {
+    0: "Standard.ini",
+    1: "Standard.ini",
+    2: "Meat Grinder.ini",
+    3: "Naval War.ini",
+    4: "Land Rush.ini",
+    5: "Megawealth.ini",
+    6: "Unholy Alliance.ini",
+    7: "Team Alliance.ini",
+    8: "Cooperative.ini",
+    10: "PickBox.ini",
+    11: "Weeder.ini",
+}
+
+
+# ---------------------------------------------------------------------------
+# 1. GB18030 / GB2312 <-> UTF-8 Transcoding & HP-Socket Framing
+# ---------------------------------------------------------------------------
+
+def encode_gb(text: str | bytes | None) -> bytes:
+    """Encode a Python str into GB18030 (superset of GB2312/CP936) wire bytes."""
+    if text is None:
+        return b""
+    if isinstance(text, bytes):
+        return text
+    return text.encode("gb18030", errors="replace")
+
+
+def decode_gb(raw: bytes | str | None) -> str:
+    """Decode wire bytes using GB18030 primary encoding with UTF-8 fallback."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if not raw:
+        return ""
+    try:
+        return raw.decode("gb18030")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def pack_hpsocket_frame(payload: bytes) -> bytes:
+    """Frame a serialized Protobuf payload with a 4-byte LE HP-Socket header."""
+    length = len(payload)
+    if length <= 0 or length > HP_MAX_PACK_SIZE:
+        raise ValueError(f"Invalid HP-Socket pack size: {length}")
+    return struct.pack("<I", length) + payload
+
+
+class HPSocketFrameStreamDecoder:
+    """Stateful stream decoder for HP-Socket CTcpPackClient (flag=0, max=256KiB)."""
+
+    def __init__(self, max_pack_size: int = HP_MAX_PACK_SIZE):
+        self.max_pack_size = max_pack_size
+        self._buf = bytearray()
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        if not chunk:
+            return []
+        self._buf.extend(chunk)
+        frames: list[bytes] = []
+        while len(self._buf) >= 4:
+            header = struct.unpack_from("<I", self._buf, 0)[0]
+            flags = header & HP_PACK_HEADER_FLAG_MASK
+            if flags != 0:
+                raise ValueError(f"Unexpected HP-Socket PackHeaderFlag bits: {hex(flags)}")
+            length = header & HP_PACK_LENGTH_MASK
+            if length == 0 or length > self.max_pack_size:
+                raise ValueError(f"Invalid HP-Socket frame length: {length}")
+            if len(self._buf) < 4 + length:
+                break
+            payload = bytes(self._buf[4 : 4 + length])
+            del self._buf[: 4 + length]
+            frames.append(payload)
+        return frames
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("Socket closed while reading frame")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def recv_hpsocket_frame(sock: socket.socket) -> bytes:
+    hdr = recv_exact(sock, 4)
+    header = struct.unpack("<I", hdr)[0]
+    if (header & HP_PACK_HEADER_FLAG_MASK) != 0:
+        raise ValueError(f"Non-zero HP-Socket header flag: {hex(header)}")
+    length = header & HP_PACK_LENGTH_MASK
+    if length == 0 or length > HP_MAX_PACK_SIZE:
+        raise ValueError(f"Out-of-range HP-Socket length: {length}")
+    return recv_exact(sock, length)
+
+
+# ---------------------------------------------------------------------------
+# 2. Zero-Dependency Protobuf v3 Wire Codec for NetBag.proto & Update.proto
+# ---------------------------------------------------------------------------
+
+def _encode_varint(value: int) -> bytes:
+    if value < 0:
+        # Protobuf int32/int64 negative values use 64-bit two's-complement (10 bytes).
+        value &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        b = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _decode_varint(buf: bytes, offset: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    pos = offset
+    while True:
+        if pos >= len(buf):
+            raise ValueError("Truncated varint in Protobuf payload")
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift >= 70:
+            raise ValueError("Malformed varint (>10 bytes)")
+
+
+def _as_int32(val: int) -> int:
+    val &= 0xFFFFFFFF
+    return val - 0x100000000 if (val & 0x80000000) else val
+
+
+def _as_int64(val: int) -> int:
+    val &= 0xFFFFFFFFFFFFFFFF
+    return val - 0x10000000000000000 if (val & 0x8000000000000000) else val
+
+
+def _as_uint32(val: int) -> int:
+    return val & 0xFFFFFFFF
+
+
+def pb_field_varint(field_no: int, value: int, emit_default: bool = False) -> bytes:
+    if value == 0 and not emit_default:
+        return b""
+    return _encode_varint((field_no << 3) | 0) + _encode_varint(value)
+
+
+def pb_field_bool(field_no: int, value: bool) -> bytes:
+    if not value:
+        return b""
+    return _encode_varint((field_no << 3) | 0) + b"\x01"
+
+
+def pb_field_bytes(field_no: int, raw: bytes, emit_default: bool = False) -> bytes:
+    if not raw and not emit_default:
+        return b""
+    return _encode_varint((field_no << 3) | 2) + _encode_varint(len(raw)) + raw
+
+
+def pb_field_string(field_no: int, text: str) -> bytes:
+    if not text:
+        return b""
+    return pb_field_bytes(field_no, text.encode("utf-8"))
+
+
+def pb_field_packed_int32(field_no: int, values: list[int]) -> bytes:
+    if not values:
+        return b""
+    packed = b"".join(_encode_varint(int(v)) for v in values)
+    return pb_field_bytes(field_no, packed, emit_default=True)
+
+
+def pb_parse_fields(buf: bytes) -> dict[int, list[tuple[int, int | bytes]]]:
+    """Parse raw Protobuf message bytes into {field_number: [(wire_type, val), ...]}."""
+    fields: dict[int, list[tuple[int, int | bytes]]] = {}
+    pos = 0
+    end = len(buf)
+    while pos < end:
+        tag, pos = _decode_varint(buf, pos)
+        field_no = tag >> 3
+        wire_type = tag & 0x07
+        if field_no <= 0:
+            raise ValueError(f"Invalid Protobuf field number: {field_no}")
+        if wire_type == 0:
+            val, pos = _decode_varint(buf, pos)
+            fields.setdefault(field_no, []).append((0, val))
+        elif wire_type == 2:
+            length, pos = _decode_varint(buf, pos)
+            if pos + length > end:
+                raise ValueError("Truncated length-delimited Protobuf field")
+            raw = buf[pos : pos + length]
+            pos += length
+            fields.setdefault(field_no, []).append((2, raw))
+        elif wire_type == 5:
+            if pos + 4 > end:
+                raise ValueError("Truncated 32-bit Protobuf field")
+            val = struct.unpack_from("<I", buf, pos)[0]
+            pos += 4
+            fields.setdefault(field_no, []).append((5, val))
+        elif wire_type == 1:
+            if pos + 8 > end:
+                raise ValueError("Truncated 64-bit Protobuf field")
+            val = struct.unpack_from("<Q", buf, pos)[0]
+            pos += 8
+            fields.setdefault(field_no, []).append((1, val))
+        else:
+            raise ValueError(f"Unsupported Protobuf wire_type: {wire_type}")
+    return fields
+
+
+def _get_int32(fields: dict, fn: int, default: int = 0) -> int:
+    entries = fields.get(fn)
+    if not entries:
+        return default
+    return _as_int32(int(entries[-1][1]))
+
+
+def _get_uint32(fields: dict, fn: int, default: int = 0) -> int:
+    entries = fields.get(fn)
+    if not entries:
+        return default
+    return _as_uint32(int(entries[-1][1]))
+
+
+def _get_int64(fields: dict, fn: int, default: int = 0) -> int:
+    entries = fields.get(fn)
+    if not entries:
+        return default
+    return _as_int64(int(entries[-1][1]))
+
+
+def _get_bool(fields: dict, fn: int, default: bool = False) -> bool:
+    entries = fields.get(fn)
+    if not entries:
+        return default
+    return bool(entries[-1][1])
+
+
+def _get_bytes(fields: dict, fn: int) -> bytes:
+    entries = fields.get(fn)
+    if not entries:
+        return b""
+    val = entries[-1][1]
+    return val if isinstance(val, bytes) else b""
+
+
+def _get_utf8(fields: dict, fn: int) -> str:
+    return _get_bytes(fields, fn).decode("utf-8", errors="replace")
+
+
+def _get_gb_str(fields: dict, fn: int) -> str:
+    return decode_gb(_get_bytes(fields, fn))
+
+
+def _get_repeated_int32(fields: dict, fn: int) -> list[int]:
+    """Support both proto3 packed (wire_type=2) and unpacked (wire_type=0) repeated int32."""
+    out: list[int] = []
+    for wt, val in fields.get(fn, []):
+        if wt == 0:
+            out.append(_as_int32(int(val)))
+        elif wt == 2 and isinstance(val, bytes):
+            pos = 0
+            while pos < len(val):
+                item, pos = _decode_varint(val, pos)
+                out.append(_as_int32(item))
+    return out
+
+
+def _get_repeated_bytes(fields: dict, fn: int) -> list[bytes]:
+    return [val for wt, val in fields.get(fn, []) if wt == 2 and isinstance(val, bytes)]
+
+
+def pack_any(type_name: str, payload: bytes) -> bytes:
+    type_url = type_name if "/" in type_name else (TYPE_URL_PREFIX + type_name)
+    return pb_field_string(1, type_url) + pb_field_bytes(2, payload)
+
+
+def unpack_any(raw_any: bytes) -> tuple[str, bytes]:
+    if not raw_any:
+        return "", b""
+    f = pb_parse_fields(raw_any)
+    type_url = _get_utf8(f, 1)
+    short_name = type_url.rsplit("/", 1)[-1] if "/" in type_url else type_url
+    return short_name, _get_bytes(f, 2)
+
+
+# --- Outer Envelopes ---
+
+def encode_netbag(
+    mtype: int,
+    any_type: str = "",
+    any_payload: bytes = b"",
+    *,
+    uid: int = 0,
+    token: bytes | str = b"",
+    timestamp: int | None = None,
+    crc: int = 0,
+    clientver: str = "1.1.1.0",
+) -> bytes:
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    tok_bytes = encode_gb(token) if isinstance(token, str) else token
+    parts = [
+        pb_field_varint(1, mtype),
+        pb_field_varint(2, uid),
+        pb_field_bytes(3, tok_bytes),
+        pb_field_varint(4, ts),
+    ]
+    if any_type:
+        parts.append(pb_field_bytes(5, pack_any(any_type, any_payload), emit_default=True))
+    parts.append(pb_field_varint(6, crc))
+    parts.append(pb_field_bytes(7, encode_gb(clientver)))
+    return b"".join(parts)
+
+
+def decode_netbag(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    any_name, any_bytes = unpack_any(_get_bytes(f, 5))
+    return {
+        "mtype": _get_int32(f, 1),
+        "uid": _get_int32(f, 2),
+        "token": _get_bytes(f, 3),
+        "token_str": decode_gb(_get_bytes(f, 3)),
+        "timestamp": _get_int64(f, 4),
+        "any_type": any_name,
+        "any_bytes": any_bytes,
+        "crc": _get_int32(f, 6),
+        "clientver": _get_gb_str(f, 7),
+    }
+
+
+def encode_netbag_return(
+    mtype: int,
+    any_type: str = "",
+    any_payload: bytes = b"",
+    *,
+    databytes: bytes = b"",
+    extra: int = 0,
+) -> bytes:
+    parts = [pb_field_varint(1, mtype)]
+    if any_type:
+        parts.append(pb_field_bytes(2, pack_any(any_type, any_payload), emit_default=True))
+    parts.append(pb_field_bytes(3, databytes))
+    parts.append(pb_field_varint(4, extra))
+    return b"".join(parts)
+
+
+def decode_netbag_return(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    any_name, any_bytes = unpack_any(_get_bytes(f, 2))
+    return {
+        "mtype": _get_int32(f, 1),
+        "any_type": any_name,
+        "any_bytes": any_bytes,
+        "databytes": _get_bytes(f, 3),
+        "extra": _get_int32(f, 4),
+    }
+
+
+# --- Client -> Server Inner Messages ---
+
+def encode_c2g_login(
+    username: str,
+    password: str,
+    *,
+    verifycode: str = "",
+    machinecode: str = "0123456789abcdef0123456789abcdef",
+    sku: str = "iPadOS-AOT",
+    system: int = 10,
+    systemver: str = "iPadOS 18.5",
+    systemmaxmemory: int = 8192,
+    systemvideo: str = "Apple Metal GPU",
+) -> bytes:
+    return b"".join([
+        pb_field_bytes(1, encode_gb(username)),
+        pb_field_bytes(2, encode_gb(password)),
+        pb_field_bytes(3, encode_gb(verifycode)),
+        pb_field_bytes(4, encode_gb(machinecode)),
+        pb_field_bytes(5, encode_gb(sku)),
+        pb_field_varint(6, system),
+        pb_field_bytes(7, encode_gb(systemver)),
+        pb_field_varint(8, systemmaxmemory),
+        pb_field_bytes(9, encode_gb(systemvideo)),
+    ])
+
+
+def decode_c2g_login(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "username": _get_gb_str(f, 1),
+        "password": _get_gb_str(f, 2),
+        "verifycode": _get_gb_str(f, 3),
+        "machinecode": _get_gb_str(f, 4),
+        "sku": _get_gb_str(f, 5),
+        "system": _get_int32(f, 6),
+        "systemver": _get_gb_str(f, 7),
+        "systemmaxmemory": _get_int32(f, 8),
+        "systemvideo": _get_gb_str(f, 9),
+    }
+
+
+def encode_c2g_create_room(
+    roomname: str,
+    map_key: str,
+    *,
+    password: str = "",
+    params: list[int] | None = None,
+    gamemode: int = 0,
+    mapmode: int = 0,
+    roomtype: int = 0,
+    ispublic: bool = True,
+    ares: int = 0,
+    sideonly: int = 0,
+    host_ver: int = 1110,
+    exp_limit: int = 0,
+    player_open: int = 8,
+    delay: int = 12,
+    oldstyle: int = 0,
+) -> bytes:
+    p = list(DEFAULT_PARAMS_29 if params is None else params)
+    return b"".join([
+        pb_field_bytes(1, encode_gb(roomname)),
+        pb_field_bytes(2, encode_gb(password)),
+        pb_field_bytes(3, encode_gb(map_key)),
+        pb_field_packed_int32(4, p),
+        pb_field_varint(5, gamemode),
+        pb_field_varint(6, mapmode),
+        pb_field_varint(7, roomtype),
+        pb_field_bool(8, ispublic),
+        pb_field_varint(9, ares),
+        pb_field_varint(10, sideonly),
+        pb_field_varint(11, host_ver),
+        pb_field_varint(12, exp_limit),
+        pb_field_varint(13, player_open),
+        pb_field_varint(14, delay),
+        pb_field_varint(15, oldstyle),
+    ])
+
+
+def decode_c2g_create_room(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "roomname": _get_gb_str(f, 1),
+        "password": _get_gb_str(f, 2),
+        "map": _get_gb_str(f, 3),
+        "params": _get_repeated_int32(f, 4),
+        "gamemode": _get_int32(f, 5),
+        "mapmode": _get_int32(f, 6),
+        "roomtype": _get_int32(f, 7),
+        "ispublic": _get_bool(f, 8),
+        "ares": _get_int32(f, 9),
+        "sideonly": _get_int32(f, 10),
+        "HostVer": _get_int32(f, 11),
+        "expLimit": _get_int32(f, 12),
+        "playerOpen": _get_int32(f, 13),
+        "delay": _get_int32(f, 14),
+        "oldstyle": _get_int32(f, 15),
+    }
+
+
+def encode_c2g_change_param(
+    key: int,
+    *,
+    valint1: int = 0,
+    valint2: int = 0,
+    valstr: str | bytes = b"",
+    is_public: bool = False,
+    valint3: int = 0,
+    valint4: int = 0,
+    valstr2: str | bytes = b"",
+    is_started: bool = False,
+) -> bytes:
+    return b"".join([
+        pb_field_varint(1, key),
+        pb_field_varint(2, valint1),
+        pb_field_varint(3, valint2),
+        pb_field_bytes(4, encode_gb(valstr)),
+        pb_field_bool(5, is_public),
+        pb_field_varint(6, valint3),
+        pb_field_varint(7, valint4),
+        pb_field_bytes(8, encode_gb(valstr2)),
+        pb_field_bool(9, is_started),
+    ])
+
+
+def decode_c2g_change_param(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "key": _get_int32(f, 1),
+        "valint1": _get_int32(f, 2),
+        "valint2": _get_int32(f, 3),
+        "valstr_bytes": _get_bytes(f, 4),
+        "valstr": _get_gb_str(f, 4),
+        "isPublic": _get_bool(f, 5),
+        "valint3": _get_int32(f, 6),
+        "valint4": _get_int32(f, 7),
+        "valstr2_bytes": _get_bytes(f, 8),
+        "valstr2": _get_gb_str(f, 8),
+        "isStarted": _get_bool(f, 9),
+    }
+
+
+def encode_c2g_join_room(
+    room_id: int,
+    *,
+    password: str = "",
+    is_started: bool = False,
+    is_public: bool = True,
+    my_ver: int = 1110,
+    delay: int = 15,
+    mystyle: int = 0,
+) -> bytes:
+    return b"".join([
+        pb_field_varint(1, room_id),
+        pb_field_bytes(2, encode_gb(password)),
+        pb_field_bool(3, is_started),
+        pb_field_bool(4, is_public),
+        pb_field_varint(5, my_ver),
+        pb_field_varint(6, delay),
+        pb_field_varint(7, mystyle),
+    ])
+
+
+def decode_c2g_join_room(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "roomID": _get_int32(f, 1),
+        "password": _get_gb_str(f, 2),
+        "isStarted": _get_bool(f, 3),
+        "isPublic": _get_bool(f, 4),
+        "myVer": _get_int32(f, 5),
+        "delay": _get_int32(f, 6),
+        "mystyle": _get_int32(f, 7),
+    }
+
+
+def encode_c2g_notify_message(
+    datatype: int,
+    *,
+    is_public: bool = False,
+    is_started: bool = False,
+) -> bytes:
+    return b"".join([
+        pb_field_varint(1, datatype),
+        pb_field_bool(2, is_public),
+        pb_field_bool(3, is_started),
+    ])
+
+
+def decode_c2g_notify_message(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "datatype": _get_int32(f, 1),
+        "isPublic": _get_bool(f, 2),
+        "isStarted": _get_bool(f, 3),
+    }
+
+
+def encode_c2g_status_changed(status: int, *, in_gaming: bool = False, roomid: int = 0) -> bytes:
+    return b"".join([
+        pb_field_varint(1, status),
+        pb_field_bool(2, in_gaming),
+        pb_field_varint(3, roomid),
+    ])
+
+
+def decode_c2g_status_changed(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "status": _get_int32(f, 1),
+        "inGaming": _get_bool(f, 2),
+        "roomid": _get_int32(f, 3),
+    }
+
+
+# --- Server -> Client Inner Messages ---
+
+def encode_g2c_dynamic_data(d: dict) -> bytes:
+    # Note: g2c_DynamicData string fields (1, 4, 5, 9) use UTF-8 in NetBag.proto!
+    json_raw = d.get("JSON", b"")
+    if isinstance(json_raw, str):
+        json_raw = json_raw.encode("utf-8")
+    return b"".join([
+        pb_field_string(1, d.get("VoiceIP", "")),
+        pb_field_varint(2, int(d.get("VoicePort", 0))),
+        pb_field_varint(3, int(d.get("VoiceVer", 0))),
+        pb_field_string(4, d.get("VoiceDownFile", "")),
+        pb_field_string(5, d.get("DownHead", "")),
+        pb_field_varint(6, int(d.get("DisableAutoSS", 0))),
+        pb_field_varint(7, int(d.get("EnableFreeVIP", 0))),
+        pb_field_varint(8, int(d.get("EnableADVIP", 0))),
+        pb_field_string(9, d.get("GHDownFile", "")),
+        pb_field_bytes(10, json_raw),
+    ])
+
+
+def decode_g2c_dynamic_data(raw: bytes) -> dict:
+    if not raw:
+        return {}
+    f = pb_parse_fields(raw)
+    return {
+        "VoiceIP": _get_utf8(f, 1),
+        "VoicePort": _get_int32(f, 2),
+        "VoiceVer": _get_int32(f, 3),
+        "VoiceDownFile": _get_utf8(f, 4),
+        "DownHead": _get_utf8(f, 5),
+        "DisableAutoSS": _get_int32(f, 6),
+        "EnableFreeVIP": _get_int32(f, 7),
+        "EnableADVIP": _get_int32(f, 8),
+        "GHDownFile": _get_utf8(f, 9),
+        "JSON": _get_bytes(f, 10),
+    }
+
+
+def encode_g2c_login_return(d: dict) -> bytes:
+    dyn = encode_g2c_dynamic_data(d["DynamicData"]) if d.get("DynamicData") else b""
+    return b"".join([
+        pb_field_varint(1, int(d.get("loginres", 0))),
+        pb_field_bytes(2, encode_gb(d.get("restext", ""))),
+        pb_field_bytes(3, encode_gb(d.get("token", ""))),
+        pb_field_varint(4, int(d.get("uid", 0))),
+        pb_field_varint(5, int(d.get("vipexpire", 0))),
+        pb_field_varint(6, int(d.get("svipexpire", 0))),
+        pb_field_varint(7, int(d.get("experience", 0))),
+        pb_field_bytes(8, encode_gb(d.get("nick", ""))),
+        pb_field_varint(9, int(d.get("olduid", 0))),
+        pb_field_varint(10, int(d.get("headimg", 0))),
+        pb_field_varint(11, int(d.get("extratitle", 0))),
+        pb_field_bytes(12, dyn),
+        pb_field_varint(13, int(d.get("muteRemainMatch", 0))),
+        pb_field_varint(14, int(d.get("muteRemainTime", 0))),
+        pb_field_bytes(15, encode_gb(d.get("inRoomWarningReason", ""))),
+    ])
+
+
+def decode_g2c_login_return(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "loginres": _get_int32(f, 1),
+        "restext": _get_gb_str(f, 2),
+        "token_bytes": _get_bytes(f, 3),
+        "token": _get_gb_str(f, 3),
+        "uid": _get_int32(f, 4),
+        "vipexpire": _get_int64(f, 5),
+        "svipexpire": _get_int64(f, 6),
+        "experience": _get_int32(f, 7),
+        "nick": _get_gb_str(f, 8),
+        "olduid": _get_int32(f, 9),
+        "headimg": _get_int32(f, 10),
+        "extratitle": _get_int32(f, 11),
+        "DynamicData": decode_g2c_dynamic_data(_get_bytes(f, 12)),
+        "muteRemainMatch": _get_int32(f, 13),
+        "muteRemainTime": _get_int64(f, 14),
+        "inRoomWarningReason": _get_gb_str(f, 15),
+    }
+
+
+def encode_g2c_generic_return(
+    returncode: int,
+    returntext: str = "",
+    *,
+    flag: int = 0,
+    flagtext: str = "",
+) -> bytes:
+    return b"".join([
+        pb_field_varint(1, returncode),
+        pb_field_bytes(2, encode_gb(returntext)),
+        pb_field_varint(3, flag),
+        pb_field_bytes(4, encode_gb(flagtext)),
+    ])
+
+
+def decode_g2c_generic_return(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "returncode": _get_int32(f, 1),
+        "returntext": _get_gb_str(f, 2),
+        "flag": _get_int32(f, 3),
+        "flagtext": _get_gb_str(f, 4),
+    }
+
+
+def encode_update_data(d: dict) -> bytes:
+    files_bytes = []
+    for fi in d.get("Files", []):
+        fb = b"".join([
+            pb_field_bytes(1, encode_gb(fi.get("Path", ""))),
+            pb_field_varint(2, int(fi.get("CRC", 0)) & 0xFFFFFFFF),
+            pb_field_bytes(3, encode_gb(fi.get("Down", ""))),
+            pb_field_bool(4, bool(fi.get("IfExistThenUpdate", False))),
+        ])
+        files_bytes.append(pb_field_bytes(5, fb, emit_default=True))
+    return b"".join([
+        pb_field_varint(1, int(d.get("Version", 1110))),
+        pb_field_bytes(2, encode_gb(d.get("VerText", "1.1.1.0"))),
+        pb_field_bytes(3, encode_gb(d.get("DownloadURL", ""))),
+        pb_field_bytes(4, encode_gb(d.get("MapURL", ""))),
+        *files_bytes,
+        pb_field_bytes(6, encode_gb(d.get("MainexeDown", ""))),
+    ])
+
+
+def decode_update_data(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    files = []
+    for fb in _get_repeated_bytes(f, 5):
+        ff = pb_parse_fields(fb)
+        files.append({
+            "Path": _get_gb_str(ff, 1),
+            "CRC": _get_uint32(ff, 2),
+            "Down": _get_gb_str(ff, 3),
+            "IfExistThenUpdate": _get_bool(ff, 4),
+        })
+    return {
+        "Version": _get_int32(f, 1),
+        "VerText": _get_gb_str(f, 2),
+        "DownloadURL": _get_gb_str(f, 3),
+        "MapURL": _get_gb_str(f, 4),
+        "Files": files,
+        "MainexeDown": _get_gb_str(f, 6),
+    }
+
+
+def encode_r2g_roomlist(rooms: list[dict], roomsvrid: int = 1, dtime: int = 0) -> bytes:
+    parts = []
+    for r in rooms:
+        ri = b"".join([
+            pb_field_varint(1, int(r.get("roomid", 0))),
+            pb_field_bytes(2, encode_gb(r.get("roomname", ""))),
+            pb_field_bytes(3, encode_gb(r.get("mapname", ""))),
+            pb_field_varint(4, int(r.get("maptype", 0))),
+            pb_field_varint(5, int(r.get("gamemode", 0))),
+            pb_field_varint(6, int(r.get("roomtype", 0))),
+            pb_field_varint(7, int(r.get("playersNum", 1))),
+            pb_field_varint(8, int(r.get("maxPlayersNum", 8))),
+            pb_field_varint(9, int(r.get("oldstyle", 0))),
+            pb_field_varint(10, int(r.get("fakeroomid", 0))),
+        ])
+        parts.append(pb_field_bytes(1, ri, emit_default=True))
+    parts.append(pb_field_varint(2, roomsvrid))
+    parts.append(pb_field_varint(3, dtime))
+    return b"".join(parts)
+
+
+def decode_r2g_roomlist(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    rooms = []
+    for rb in _get_repeated_bytes(f, 1):
+        rf = pb_parse_fields(rb)
+        rooms.append({
+            "roomid": _get_int32(rf, 1),
+            "roomname": _get_gb_str(rf, 2),
+            "mapname": _get_gb_str(rf, 3),
+            "maptype": _get_int32(rf, 4),
+            "gamemode": _get_int32(rf, 5),
+            "roomtype": _get_int32(rf, 6),
+            "playersNum": _get_int32(rf, 7),
+            "maxPlayersNum": _get_int32(rf, 8),
+            "oldstyle": _get_int32(rf, 9),
+            "fakeroomid": _get_int32(rf, 10),
+        })
+    return {
+        "rooms": rooms,
+        "roomsvrid": _get_int32(f, 2),
+        "dtime": _get_int64(f, 3),
+    }
+
+
+def encode_r2g_roominfo(d: dict) -> bytes:
+    player_chunks = []
+    for p in d.get("players", []):
+        pb = b"".join([
+            pb_field_varint(1, int(p.get("uid", 0))),
+            pb_field_bytes(2, encode_gb(p.get("nick", ""))),
+            pb_field_varint(3, int(p.get("delay", 0))),
+            pb_field_bytes(4, encode_gb(p.get("card", ""))),
+            pb_field_varint(5, int(p.get("side", 0))),
+            pb_field_varint(6, int(p.get("color", 0))),
+            pb_field_varint(7, int(p.get("location", 0))),
+            pb_field_varint(8, int(p.get("team", 0))),
+            pb_field_varint(9, int(p.get("isready", 0))),
+            pb_field_varint(10, int(p.get("isai", 0))),
+            pb_field_varint(11, int(p.get("occupied", 0))),
+            pb_field_varint(12, int(p.get("head", 0))),
+            pb_field_varint(13, int(p.get("extratitle", 0))),
+            pb_field_varint(14, int(p.get("extraint", 0))),
+            pb_field_varint(15, int(p.get("headbadge", 0))),
+            pb_field_bytes(16, encode_gb(p.get("warning", ""))),
+            pb_field_packed_int32(17, [int(x) for x in p.get("recentGameID", [])]),
+            pb_field_varint(18, int(p.get("ip", 0))),
+            pb_field_varint(19, int(p.get("ouid", 0))),
+            pb_field_bytes(20, encode_gb(p.get("acco", ""))),
+        ])
+        player_chunks.append(pb_field_bytes(10, pb, emit_default=True))
+    return b"".join([
+        pb_field_varint(1, int(d.get("roomid", 0))),
+        pb_field_bytes(2, encode_gb(d.get("password", ""))),
+        pb_field_bytes(3, encode_gb(d.get("roomname", ""))),
+        pb_field_varint(4, int(d.get("gamemode", 0))),
+        pb_field_varint(5, int(d.get("roomtype", 0))),
+        pb_field_bytes(6, encode_gb(d.get("map", ""))),
+        pb_field_bytes(7, encode_gb(d.get("mapname", ""))),
+        pb_field_varint(8, int(d.get("maptype", 0))),
+        pb_field_packed_int32(9, [int(x) for x in d.get("params", [])]),
+        *player_chunks,
+        pb_field_varint(11, int(d.get("datatype", 0))),
+        pb_field_bool(12, bool(d.get("isInit", False))),
+        pb_field_varint(13, int(d.get("mapmaxplayers", 8))),
+        pb_field_bool(14, bool(d.get("isPublic", True))),
+        pb_field_bool(15, bool(d.get("isStarted", False))),
+        pb_field_bytes(16, encode_gb(d.get("announce", ""))),
+        pb_field_varint(17, int(d.get("oldstyle", 0))),
+        pb_field_varint(18, int(d.get("fakeroomid", 0))),
+    ])
+
+
+def decode_r2g_roominfo(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    players = []
+    for pb in _get_repeated_bytes(f, 10):
+        pf = pb_parse_fields(pb)
+        players.append({
+            "uid": _get_int32(pf, 1),
+            "nick": _get_gb_str(pf, 2),
+            "delay": _get_int32(pf, 3),
+            "card": _get_gb_str(pf, 4),
+            "side": _get_int32(pf, 5),
+            "color": _get_int32(pf, 6),
+            "location": _get_int32(pf, 7),
+            "team": _get_int32(pf, 8),
+            "isready": _get_int32(pf, 9),
+            "isai": _get_int32(pf, 10),
+            "occupied": _get_int32(pf, 11),
+            "head": _get_int32(pf, 12),
+            "extratitle": _get_int32(pf, 13),
+            "extraint": _get_int32(pf, 14),
+            "headbadge": _get_int32(pf, 15),
+            "warning": _get_gb_str(pf, 16),
+            "recentGameID": _get_repeated_int32(pf, 17),
+            "ip": _get_int32(pf, 18),
+            "ouid": _get_int32(pf, 19),
+            "acco": _get_gb_str(pf, 20),
+        })
+    return {
+        "roomid": _get_int32(f, 1),
+        "password": _get_gb_str(f, 2),
+        "roomname": _get_gb_str(f, 3),
+        "gamemode": _get_int32(f, 4),
+        "roomtype": _get_int32(f, 5),
+        "map": _get_gb_str(f, 6),
+        "mapname": _get_gb_str(f, 7),
+        "maptype": _get_int32(f, 8),
+        "params": _get_repeated_int32(f, 9),
+        "players": players,
+        "datatype": _get_int32(f, 11),
+        "isInit": _get_bool(f, 12),
+        "mapmaxplayers": _get_int32(f, 13),
+        "isPublic": _get_bool(f, 14),
+        "isStarted": _get_bool(f, 15),
+        "announce": _get_gb_str(f, 16),
+        "oldstyle": _get_int32(f, 17),
+        "fakeroomid": _get_int32(f, 18),
+    }
+
+
+def encode_r2g_roomevent(
+    eventid: int,
+    *,
+    eventtext: str = "",
+    eventint: int = 0,
+    eventtext2: str = "",
+    eventint2: bytes | str = b"",
+    eventint3: int = 0,
+    eventint4: int = 0,
+    eventlong1: int = 0,
+    eventlong2: int = 0,
+    eventtext3: str = "",
+) -> bytes:
+    return b"".join([
+        pb_field_varint(1, eventid),
+        pb_field_bytes(2, encode_gb(eventtext)),
+        pb_field_varint(3, eventint),
+        pb_field_bytes(4, encode_gb(eventtext2)),
+        pb_field_bytes(5, encode_gb(eventint2)),
+        pb_field_varint(6, eventint3),
+        pb_field_varint(7, eventint4),
+        pb_field_varint(8, eventlong1),
+        pb_field_varint(9, eventlong2),
+        pb_field_bytes(10, encode_gb(eventtext3)),
+    ])
+
+
+def decode_r2g_roomevent(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    return {
+        "eventid": _get_int32(f, 1),
+        "eventtext": _get_gb_str(f, 2),
+        "eventint": _get_int32(f, 3),
+        "eventtext2": _get_gb_str(f, 4),
+        "eventint2": _get_gb_str(f, 5),
+        "eventint3": _get_int32(f, 6),
+        "eventint4": _get_int32(f, 7),
+        "eventlong1": _get_int64(f, 8),
+        "eventlong2": _get_int64(f, 9),
+        "eventtext3": _get_gb_str(f, 10),
+    }
+
+
+def encode_r2g_gamestart(d: dict) -> bytes:
+    p_chunks = []
+    for p in d.get("Players", []):
+        pb = b"".join([
+            pb_field_bytes(1, encode_gb(p.get("Nick", ""))),
+            pb_field_varint(2, int(p.get("Side", 0))),
+            pb_field_varint(3, int(p.get("Color", 0))),
+            pb_field_varint(4, int(p.get("Location", 0))),
+            pb_field_varint(5, int(p.get("Team", 0))),
+            pb_field_varint(6, int(p.get("isai", 0))),
+            pb_field_varint(7, int(p.get("Port", 0))),
+            pb_field_varint(8, int(p.get("UID", 0))),
+            pb_field_varint(9, int(p.get("ouid", 0))),
+            pb_field_bytes(10, encode_gb(p.get("acco", ""))),
+        ])
+        p_chunks.append(pb_field_bytes(7, pb, emit_default=True))
+    return b"".join([
+        pb_field_bytes(1, encode_gb(d.get("map", ""))),
+        pb_field_varint(2, int(d.get("Seed", 0))),
+        pb_field_varint(3, int(d.get("GameMode", 0))),
+        pb_field_varint(4, int(d.get("MapMode", 0))),
+        pb_field_bytes(5, encode_gb(d.get("Tunnel", ""))),
+        pb_field_packed_int32(6, [int(x) for x in d.get("params", [])]),
+        *p_chunks,
+        pb_field_varint(8, int(d.get("PlayerCount", 0))),
+        pb_field_varint(9, int(d.get("AIPlayers", 0))),
+        pb_field_varint(10, int(d.get("TunnelPort", 0))),
+        pb_field_varint(11, int(d.get("Ares", 0))),
+        pb_field_bool(12, bool(d.get("isSinglePlayer", False))),
+        pb_field_varint(13, int(d.get("gameID", 0))),
+        pb_field_varint(14, int(d.get("oldstyle", 0))),
+    ])
+
+
+def decode_r2g_gamestart(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    players = []
+    for pb in _get_repeated_bytes(f, 7):
+        pf = pb_parse_fields(pb)
+        players.append({
+            "Nick": _get_gb_str(pf, 1),
+            "Side": _get_int32(pf, 2),
+            "Color": _get_int32(pf, 3),
+            "Location": _get_int32(pf, 4),
+            "Team": _get_int32(pf, 5),
+            "isai": _get_int32(pf, 6),
+            "Port": _get_int32(pf, 7),
+            "UID": _get_int32(pf, 8),
+            "ouid": _get_int32(pf, 9),
+            "acco": _get_gb_str(pf, 10),
+        })
+    return {
+        "map": _get_gb_str(f, 1),
+        "Seed": _get_int32(f, 2),
+        "GameMode": _get_int32(f, 3),
+        "MapMode": _get_int32(f, 4),
+        "Tunnel": _get_gb_str(f, 5),
+        "params": _get_repeated_int32(f, 6),
+        "Players": players,
+        "PlayerCount": _get_int32(f, 8),
+        "AIPlayers": _get_int32(f, 9),
+        "TunnelPort": _get_int32(f, 10),
+        "Ares": _get_int32(f, 11),
+        "isSinglePlayer": _get_bool(f, 12),
+        "gameID": _get_int32(f, 13),
+        "oldstyle": _get_int32(f, 14),
+    }
+
+
+def encode_g2c_friend_lists(friends: list[dict], msg_type: int) -> bytes:
+    f_chunks = []
+    for fr in friends:
+        c_chunks = []
+        for ch in fr.get("chats", []):
+            cb = b"".join([
+                pb_field_varint(1, int(ch.get("senddate", 0))),
+                pb_field_bytes(2, encode_gb(ch.get("chatdata", ""))),
+            ])
+            c_chunks.append(pb_field_bytes(7, cb, emit_default=True))
+        fb = b"".join([
+            pb_field_varint(1, int(fr.get("uid", 0))),
+            pb_field_bytes(2, encode_gb(fr.get("nick", ""))),
+            pb_field_bytes(3, encode_gb(fr.get("remark", ""))),
+            pb_field_varint(4, int(fr.get("headimg", 0))),
+            pb_field_varint(5, int(fr.get("status", PRESENCE_OFFLINE))),
+            pb_field_varint(6, int(fr.get("lastlogin", 0))),
+            *c_chunks,
+            pb_field_varint(8, int(fr.get("roomid", 0))),
+            pb_field_varint(9, int(fr.get("ExtraTitle", 0))),
+            pb_field_bytes(10, encode_gb(fr.get("gatesid", ""))),
+        ])
+        f_chunks.append(pb_field_bytes(1, fb, emit_default=True))
+    f_chunks.append(pb_field_varint(2, msg_type))
+    return b"".join(f_chunks)
+
+
+def decode_g2c_friend_lists(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    friends = []
+    for fb in _get_repeated_bytes(f, 1):
+        ff = pb_parse_fields(fb)
+        chats = []
+        for cb in _get_repeated_bytes(ff, 7):
+            cf = pb_parse_fields(cb)
+            chats.append({
+                "senddate": _get_int64(cf, 1),
+                "chatdata": _get_gb_str(cf, 2),
+            })
+        friends.append({
+            "uid": _get_int32(ff, 1),
+            "nick": _get_gb_str(ff, 2),
+            "remark": _get_gb_str(ff, 3),
+            "headimg": _get_int32(ff, 4),
+            "status": _get_int32(ff, 5),
+            "lastlogin": _get_int64(ff, 6),
+            "chats": chats,
+            "roomid": _get_int32(ff, 8),
+            "ExtraTitle": _get_int32(ff, 9),
+            "gatesid": _get_gb_str(ff, 10),
+        })
+    return {
+        "Friends": friends,
+        "MSGType": _get_int32(f, 2),
+    }
+
+
+def encode_g2c_black_lists(black_users: list[dict], msg_type: int = 1) -> bytes:
+    chunks = []
+    for bu in black_users:
+        bb = b"".join([
+            pb_field_varint(1, int(bu.get("uid", 0))),
+            pb_field_bytes(2, encode_gb(bu.get("nick", ""))),
+        ])
+        chunks.append(pb_field_bytes(1, bb, emit_default=True))
+    chunks.append(pb_field_varint(2, msg_type))
+    return b"".join(chunks)
+
+
+def decode_g2c_black_lists(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    users = []
+    for bb in _get_repeated_bytes(f, 1):
+        bf = pb_parse_fields(bb)
+        users.append({
+            "uid": _get_int32(bf, 1),
+            "nick": _get_gb_str(bf, 2),
+        })
+    return {"BlackUsers": users, "MSGType": _get_int32(f, 2)}
+
+
+def encode_g2c_map_data(map_lists: list[dict], msg_type: int = 1) -> bytes:
+    chunks = [pb_field_varint(1, msg_type)]
+    for mi in map_lists:
+        mb = b"".join([
+            pb_field_bytes(1, encode_gb(mi.get("mapName", ""))),
+            pb_field_bytes(2, encode_gb(mi.get("mapFile", ""))),
+            pb_field_varint(3, int(mi.get("rid", 0))),
+        ])
+        chunks.append(pb_field_bytes(2, mb, emit_default=True))
+    return b"".join(chunks)
+
+
+def decode_g2c_map_data(raw: bytes) -> dict:
+    f = pb_parse_fields(raw)
+    maps = []
+    for mb in _get_repeated_bytes(f, 2):
+        mf = pb_parse_fields(mb)
+        maps.append({
+            "mapName": _get_gb_str(mf, 1),
+            "mapFile": _get_gb_str(mf, 2),
+            "rid": _get_int32(mf, 3),
+        })
+    return {"MSGType": _get_int32(f, 1), "MapLists": maps}
+
+
+# ---------------------------------------------------------------------------
+# 3. Perspective-Rotated spawn.ini Synthesis & .ra2mp Package Builder
+# ---------------------------------------------------------------------------
+
+def convert_ipv4_to_binkw64_int32(dotted_ip: str) -> int:
+    """Replicate Windows HTEsport.Client ConvertIpToInt (@ 0x5298c4): big-endian signed int32."""
+    octets = [int(p) for p in dotted_ip.strip().split(".")]
+    if len(octets) != 4 or any(o < 0 or o > 255 for o in octets):
+        raise ValueError(f"Invalid IPv4 address: {dotted_ip}")
+    raw_reversed = bytes(reversed(octets))
+    return struct.unpack("<i", raw_reversed)[0]
+
+
+def synthesize_ht_spawn_ini(
+    game_start: dict,
+    local_uid: int,
+    *,
+    platform: str = "ipad",
+) -> str:
+    """Synthesize deterministic spawn.ini from r2g_gameStart per Section 3.6."""
+    ares = int(game_start.get("Ares", 0))
+    map_mode = int(game_start.get("MapMode", 0))
+    if ares != 0 or map_mode == 2:
+        raise ValueError("Unsupported DLL mod (Ares or GongHui) for native iPadOS YR 1.001 engine")
+
+    players = list(game_start.get("Players", []))
+    local_idx = -1
+    for idx, p in enumerate(players):
+        if int(p.get("isai", 0)) == 0 and int(p.get("UID", 0)) == local_uid:
+            local_idx = idx
+            break
+    if local_idx < 0:
+        raise ValueError(f"Local UID {local_uid} not found in r2g_gameStart.Players")
+
+    local_p = players[local_idx]
+    params = list(game_start.get("params", []))
+    while len(params) < 29:
+        params.append(DEFAULT_PARAMS_29[len(params)])
+
+    def yn(flag: int) -> str:
+        return "Yes" if int(flag) != 0 else "No"
+
+    humans = [p for p in players if int(p.get("isai", 0)) == 0]
+    ais = [p for p in players if int(p.get("isai", 0)) > 0]
+    is_single = bool(game_start.get("isSinglePlayer", False)) or len(humans) <= 1
+
+    lines = [
+        "[Settings]",
+        f"Name={local_p.get('Nick', 'Player')}",
+        "Scenario=mp.dat",
+        f"Side={int(local_p.get('Side', 0))}",
+        f"IsSpectator={'True' if int(local_p.get('Side', 0)) == 10 else 'False'}",
+        f"Color={int(local_p.get('Color', 0))}",
+        "CustomLoadScreen=",
+        f"AIPlayers={len(ais)}",
+        f"PlayerCount={len(humans)}",
+        f"Seed={int(game_start.get('Seed', 12345))}",
+        f"Ra2Mode={'Yes' if map_mode == 1 else 'No'}",
+        "GameMode=1",
+        "Bases=Yes",
+        "FogOfWar=No",
+        "SidebarHack=Yes",
+        f"ShortGame={yn(params[0])}",
+        f"Crates={yn(params[1])}",
+        f"BuildOffAlly={yn(params[2])}",
+        f"Superweapons={yn(params[3])}",
+        f"MCVRedeploy={yn(params[5])}",
+        f"MultiEngineer={yn(params[6])}",
+        f"BridgeDestroy={yn(params[7])}",
+        f"AlliesAllowed={yn(params[8])}",
+        f"ally_repair={'true' if int(params[25]) != 0 else 'false'}",
+        f"UnitCount={int(params[26])}",
+        f"Credits={int(params[27])}",
+        f"GameSpeed={int(params[28])}",
+        f"Port={int(local_p.get('Port', 28581))}",
+        f"GameID={int(game_start.get('gameID', 1))}",
+        "game_version=0",
+        "",
+    ]
+
+    tunnel_ip = str(game_start.get("Tunnel", "")).strip()
+    tunnel_port = int(game_start.get("TunnelPort", 0))
+    if not is_single and tunnel_ip and tunnel_port > 0:
+        formatted_ip = (
+            str(convert_ipv4_to_binkw64_int32(tunnel_ip))
+            if platform.lower().startswith("win")
+            else tunnel_ip
+        )
+        lines.extend([
+            "[Tunnel]",
+            f"Ip={formatted_ip}",
+            f"Port={tunnel_port}",
+            "",
+        ])
+
+    other_num = 1
+    for idx, peer in enumerate(players):
+        if idx == local_idx or int(peer.get("isai", 0)) != 0:
+            continue
+        lines.extend([
+            f"[Other{other_num}]",
+            f"Name={peer.get('Nick', f'Peer{other_num}')}",
+            f"Side={int(peer.get('Side', 0))}",
+            f"IsSpectator={'True' if int(peer.get('Side', 0)) == 10 else 'False'}",
+            f"Color={int(peer.get('Color', 0))}",
+            "Ip=0.0.0.0",
+            f"Port={int(peer.get('Port', 28581 + other_num))}",
+            "",
+        ])
+        other_num += 1
+
+    # Deterministic house ordering across all peers: exact Players array slot order -> Multi1..MultiN
+    spawn_locs: list[str] = []
+    handicaps: list[str] = []
+    countries: list[str] = []
+    colors: list[str] = []
+    team_by_multi: dict[int, int] = {}
+
+    for slot_order, p in enumerate(players):
+        multi_idx = slot_order + 1
+        loc = int(p.get("Location", -1))
+        if loc >= 0:
+            spawn_locs.append(f"Multi{multi_idx}={loc}")
+        is_ai = int(p.get("isai", 0))
+        if is_ai > 0:
+            # HTPlatform AI: 1=Hard(0), 2=Normal(1), 3=Easy(2)
+            handicap = max(0, min(2, is_ai - 1))
+            handicaps.append(f"Multi{multi_idx}={handicap}")
+            countries.append(f"Multi{multi_idx}={int(p.get('Side', 1))}")
+            colors.append(f"Multi{multi_idx}={int(p.get('Color', slot_order))}")
+        team = int(p.get("Team", 0))
+        if team > 0:
+            team_by_multi[multi_idx] = team
+
+    if spawn_locs:
+        lines.extend(["[SpawnLocations]", *spawn_locs, ""])
+    if handicaps:
+        lines.extend(["[HouseHandicaps]", *handicaps, ""])
+    if countries:
+        lines.extend(["[HouseCountries]", *countries, ""])
+    if colors:
+        lines.extend(["[HouseColors]", *colors, ""])
+
+    ally_names = [
+        "HouseAllyOne", "HouseAllyTwo", "HouseAllyThree", "HouseAllyFour",
+        "HouseAllyFive", "HouseAllySix", "HouseAllySeven",
+    ]
+    for m_idx, team in sorted(team_by_multi.items()):
+        allies = [other - 1 for other, oteam in sorted(team_by_multi.items()) if other != m_idx and oteam == team]
+        if allies:
+            lines.append(f"[Multi{m_idx}_Alliances]")
+            for k, house_zero_based in enumerate(allies[:7]):
+                lines.append(f"{ally_names[k]}={house_zero_based}")
+            lines.append("")
+
+    return "\r\n".join(lines).rstrip() + "\r\n"
+
+
+def build_synthetic_map_bytes(title: str, max_players: int = 8) -> tuple[str, bytes]:
+    """Create a deterministic valid RA2/YR INI map payload and its 40-char SHA-1."""
+    content = (
+        "[Basic]\r\n"
+        f"Name={title}\r\n"
+        "MultiplayerOnly=1\r\n"
+        f"MaxPlayer={max_players}\r\n"
+        "Official=yes\r\n"
+        "\r\n"
+        "[Header]\r\n"
+        "Width=100\r\n"
+        "Height=100\r\n"
+        "StartX=10\r\n"
+        "StartY=10\r\n"
+        f"NumberStartingPoints={max_players}\r\n"
+        "\r\n"
+        "[Waypoints]\r\n"
+        + "".join(f"{i}={1000 + i * 101}\r\n" for i in range(max_players))
+    ).encode("utf-8")
+    sha1_hex = hashlib.sha1(content).hexdigest()
+    return sha1_hex, content
+
+
+def derive_ra2mp_key(map_id: str) -> bytes:
+    """Derive deterministic XOR/package key using static prefix 159-*3PL."""
+    return hashlib.sha256((RA2MP_KEY_PREFIX + map_id).encode("gb18030")).digest()
+
+
+def pack_ra2mp_archive(map_id: str, map_bytes: bytes, map_title: str) -> bytes:
+    """Build an offline .ra2mp custom map package (RA2MP1 header + XOR-keyed ZIP)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{map_id}.map", map_bytes)
+        zf.writestr(
+            "info.ini",
+            f"[Map]\r\nName={map_title}\r\nMaxPlayers=8\r\nSHA1={hashlib.sha1(map_bytes).hexdigest()}\r\n",
+        )
+    raw_zip = buf.getvalue()
+    key = derive_ra2mp_key(map_id)
+    encrypted = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw_zip))
+    return b"RA2MP1\x00\x00" + encrypted
+
+
+def unpack_ra2mp_archive(map_id: str, package_bytes: bytes) -> dict[str, bytes]:
+    """Unpack an offline .ra2mp archive (supports RA2MP1 XOR-ZIP or plain ZIP)."""
+    if package_bytes.startswith(b"RA2MP1\x00\x00"):
+        enc = package_bytes[8:]
+        key = derive_ra2mp_key(map_id)
+        zip_bytes = bytes(b ^ key[i % len(key)] for i, b in enumerate(enc))
+    else:
+        zip_bytes = package_bytes
+    out: dict[str, bytes] = {}
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        for name in zf.namelist():
+            out[name] = zf.read(name)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 4. Reference Section 5.4 Anti-Jitter Room Directory Coalescer
+# ---------------------------------------------------------------------------
+
+class HTRoomDirectoryCoalescer:
+    """Reference implementation of Section 5.4 massive room list anti-jitter store."""
+
+    def __init__(self, coalesce_interval_sec: float = 0.5, clock=time.monotonic):
+        self.coalesce_interval_sec = coalesce_interval_sec
+        self._clock = clock
+        self._shards: dict[int, dict[int, dict]] = {}
+        self._shard_dtime: dict[int, int] = {}
+        self._first_seen_seq: dict[tuple[int, int], int] = {}
+        self._next_seq = 1
+        self.fake_to_real_room_id: dict[int, int] = {}
+
+        self.only_waiting: bool = True
+        self.partition_id: int | None = None
+        self.search_text: str = ""
+        self.is_frozen: bool = False
+        self.pending_buffered_updates_count: int = 0
+        self.revision: int = 0
+
+        self._last_emit_at: float = -1e9
+        self._dirty_since_emit: bool = False
+        self._frozen_base_entries: list[dict] = []
+        self.visible_snapshot: dict = self._build_snapshot([])
+
+    def ingest_roomlist_packet(self, packet: dict) -> bool:
+        """Ingest decoded r2g_roomlist; returns False if dropped due to stale dtime."""
+        shard_id = int(packet.get("roomsvrid", 0))
+        dtime = int(packet.get("dtime", 0))
+        prev_dtime = self._shard_dtime.get(shard_id, 0)
+        if dtime > 0 and prev_dtime > 0 and dtime < prev_dtime:
+            return False
+        if dtime > 0:
+            self._shard_dtime[shard_id] = dtime
+
+        shard_map: dict[int, dict] = {}
+        for r in packet.get("rooms", []):
+            rid = int(r["roomid"])
+            fake = int(r.get("fakeroomid", 0))
+            disp_num = fake if fake > 0 else rid
+            key = (shard_id, rid)
+            if key not in self._first_seen_seq:
+                self._first_seen_seq[key] = self._next_seq
+                self._next_seq += 1
+            self.fake_to_real_room_id[disp_num] = rid
+            self.fake_to_real_room_id[rid] = rid
+            roomtype = int(r.get("roomtype", 0))
+            is_started = bool(roomtype & 0x100)
+            is_locked = bool(roomtype & 0x200)
+            shard_map[rid] = {
+                "id": f"{shard_id}:{rid}",
+                "internalRoomId": rid,
+                "displayRoomNumber": disp_num,
+                "shardId": shard_id,
+                "roomName": r.get("roomname", ""),
+                "mapName": r.get("mapname", ""),
+                "gameMode": int(r.get("gamemode", 0)),
+                "categoryCode": roomtype & 0x0F,
+                "currentPlayers": int(r.get("playersNum", 1)),
+                "maxPlayers": int(r.get("maxPlayersNum", 8)),
+                "isPasswordProtected": is_locked,
+                "isStarted": is_started,
+                "isClassic1006Style": int(r.get("oldstyle", 0)) == 1,
+                "firstSeenSeq": self._first_seen_seq[key],
+            }
+        self._shards[shard_id] = shard_map
+
+        if self.is_frozen:
+            self.pending_buffered_updates_count += 1
+            self.visible_snapshot = dict(
+                self.visible_snapshot,
+                isFrozen=True,
+                pendingBufferedUpdatesCount=self.pending_buffered_updates_count,
+                totalOnlineRoomsCount=self._total_count(),
+            )
+            return True
+
+        now = self._clock()
+        if (now - self._last_emit_at) >= self.coalesce_interval_sec:
+            self._emit_from_live(now)
+        else:
+            self._dirty_since_emit = True
+        return True
+
+    def flush_due(self) -> bool:
+        if self.is_frozen or not self._dirty_since_emit:
+            return False
+        now = self._clock()
+        if (now - self._last_emit_at) >= self.coalesce_interval_sec:
+            self._emit_from_live(now)
+            return True
+        return False
+
+    def set_frozen(self, frozen: bool) -> dict:
+        if frozen and not self.is_frozen:
+            self.is_frozen = True
+            self._frozen_base_entries = self._collect_all_live()
+            self.visible_snapshot = dict(
+                self.visible_snapshot,
+                isFrozen=True,
+                pendingBufferedUpdatesCount=self.pending_buffered_updates_count,
+            )
+        elif not frozen and self.is_frozen:
+            self.is_frozen = False
+            self.pending_buffered_updates_count = 0
+            self._frozen_base_entries = []
+            self._emit_from_live(self._clock())
+        return self.visible_snapshot
+
+    def update_query(
+        self,
+        *,
+        only_waiting: bool | None = None,
+        partition_id: int | None = -1,
+        search_text: str | None = None,
+    ) -> dict:
+        if only_waiting is not None:
+            self.only_waiting = only_waiting
+        if partition_id != -1:
+            self.partition_id = partition_id
+        if search_text is not None:
+            self.search_text = search_text
+        # Local query filtering is 0ms immediate even when frozen!
+        base = self._frozen_base_entries if self.is_frozen else self._collect_all_live()
+        self.revision += 1
+        self.visible_snapshot = self._build_snapshot(base)
+        return self.visible_snapshot
+
+    def resolve_room_number(self, number: int) -> int:
+        return self.fake_to_real_room_id.get(int(number), int(number))
+
+    def _collect_all_live(self) -> list[dict]:
+        all_items: list[dict] = []
+        for shard_id in sorted(self._shards):
+            all_items.extend(self._shards[shard_id].values())
+        return all_items
+
+    def _total_count(self) -> int:
+        return sum(len(m) for m in self._shards.values())
+
+    def _emit_from_live(self, now: float) -> None:
+        self._last_emit_at = now
+        self._dirty_since_emit = False
+        self.revision += 1
+        self.visible_snapshot = self._build_snapshot(self._collect_all_live())
+
+    def _build_snapshot(self, source_entries: list[dict]) -> dict:
+        q = self.search_text.strip().lower()
+        filtered = []
+        for item in source_entries:
+            if self.only_waiting and item["isStarted"]:
+                continue
+            if self.partition_id is not None and item["shardId"] != self.partition_id:
+                continue
+            if q:
+                hay = f"{item['displayRoomNumber']} {item['roomName']} {item['mapName']}".lower()
+                if q not in hay:
+                    continue
+            filtered.append(item)
+        # Anti-jumping sort: (!isStarted desc -> isStarted asc, firstSeenSeq asc, displayRoomNumber asc)
+        filtered.sort(key=lambda r: (r["isStarted"], r["firstSeenSeq"], r["displayRoomNumber"]))
+        return {
+            "revision": self.revision,
+            "rooms": filtered,
+            "totalOnlineRoomsCount": self._total_count(),
+            "availablePartitions": sorted(self._shards.keys()),
+            "isFrozen": self.is_frozen,
+            "pendingBufferedUpdatesCount": self.pending_buffered_updates_count,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 5. Local CnCNet / RA2OL UDP Tunnel Packet Relay
+# ---------------------------------------------------------------------------
+
+class MockUDPTunnelRelay:
+    """Lightweight deterministic UDP relay forwarding between virtual player ports."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 0):
+        self.host = host
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind((host, port))
+        self.port = self._sock.getsockname()[1]
+        self._lock = threading.Lock()
+        self._bindings: dict[int, tuple[str, int]] = {}
+        self.forwarded_packets = 0
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="MockUDPTunnel", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._running = False
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _loop(self) -> None:
+        """Forward 4-byte header [sender_vport_u16_le, dest_vport_u16_le, payload...]."""
+        while self._running:
+            try:
+                data, addr = self._sock.recvfrom(4096)
+            except OSError:
+                break
+            if len(data) < 4:
+                continue
+            src_vport, dst_vport = struct.unpack_from("<HH", data, 0)
+            target = None
+            with self._lock:
+                if src_vport > 0:
+                    self._bindings[src_vport] = addr
+                target = self._bindings.get(dst_vport)
+            if target is not None and len(data) > 4:
+                try:
+                    self._sock.sendto(data, target)
+                    with self._lock:
+                        self.forwarded_packets += 1
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# 6. Shared Offline HTPlatform Domain Store & Multi-Gateway TCP Cluster
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MockAccount:
+    uid: int
+    username: str
+    password: str
+    nick: str
+    experience: int = 1200
+    vip_expire: int = 1924905600
+    svip_expire: int = 0
+    headimg: int = 3
+    extratitle: int = 1
+    banned: bool = False
+    ban_reason: str = ""
+    require_verify: bool = False
+    expected_verify_code: str = "8888"
+    token: str = ""
+    status: int = PRESENCE_OFFLINE
+    in_gaming: bool = False
+    current_room_id: int = 0
+    gateway_id: str = ""
+    last_login: int = 1798761600
+    friends: set[int] = field(default_factory=set)
+    remarks: dict[int, str] = field(default_factory=dict)
+    pending_requests_from: set[int] = field(default_factory=set)
+    blacklist: set[int] = field(default_factory=set)
+    offline_chats: dict[int, list[dict]] = field(default_factory=dict)
+    starred_maps: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class MockRoom:
+    roomid: int
+    fakeroomid: int
+    shard_id: int
+    host_uid: int
+    roomname: str
+    password: str
+    map_key: str
+    mapname: str
+    maptype: int
+    gamemode: int
+    mapmode: int
+    roomtype_category: int
+    is_public: bool
+    is_started: bool
+    ares: int
+    sideonly: int
+    host_ver: int
+    exp_limit: int
+    oldstyle: int
+    mapmaxplayers: int
+    params: list[int]
+    slots: list[dict]
+    announce: str = ""
+    kicked_uids: set[int] = field(default_factory=set)
+    last_hall_invite_at: float = -1e9
+
+    def roomtype_wire(self) -> int:
+        bits = self.roomtype_category & 0x0F
+        if self.is_started:
+            bits |= 0x100
+        if self.password:
+            bits |= 0x200
+        return bits
+
+    def occupied_count(self) -> int:
+        return sum(1 for s in self.slots if int(s.get("occupied", 0)) == 1)
+
+    def open_cap(self) -> int:
+        closed = sum(1 for s in self.slots if int(s.get("occupied", 0)) < 0)
+        return max(1, min(self.mapmaxplayers, 8 - closed))
+
+    def to_summary_dict(self) -> dict:
+        return {
+            "roomid": self.roomid,
+            "roomname": self.roomname,
+            "mapname": self.mapname,
+            "maptype": self.maptype,
+            "gamemode": self.gamemode,
+            "roomtype": self.roomtype_wire(),
+            "playersNum": self.occupied_count(),
+            "maxPlayersNum": self.open_cap(),
+            "oldstyle": self.oldstyle,
+            "fakeroomid": self.fakeroomid,
+        }
+
+    def to_roominfo_dict(self, *, is_init: bool = False, datatype: int = 0) -> dict:
+        return {
+            "roomid": self.roomid,
+            "password": self.password,
+            "roomname": self.roomname,
+            "gamemode": self.gamemode,
+            "roomtype": self.roomtype_wire(),
+            "map": self.map_key,
+            "mapname": self.mapname,
+            "maptype": self.maptype,
+            "params": list(self.params),
+            "players": [dict(s) for s in self.slots],
+            "datatype": datatype,
+            "isInit": is_init,
+            "mapmaxplayers": self.mapmaxplayers,
+            "isPublic": self.is_public,
+            "isStarted": self.is_started,
+            "announce": self.announce,
+            "oldstyle": self.oldstyle,
+            "fakeroomid": self.fakeroomid,
+        }
+
+
+class _GatewayClientConn:
+    def __init__(self, gateway: "MockTCPGateway", sock: socket.socket, addr: tuple[str, int]):
+        self.gateway = gateway
+        self.sock = sock
+        self.addr = addr
+        self.uid: int = 0
+        self.token: str = ""
+        self._send_lock = threading.Lock()
+        self.closed = False
+
+    def send_return(
+        self,
+        mtype: int,
+        any_type: str = "",
+        any_payload: bytes = b"",
+        *,
+        databytes: bytes = b"",
+        extra: int = 0,
+    ) -> None:
+        if self.closed:
+            return
+        raw = encode_netbag_return(
+            mtype, any_type, any_payload, databytes=databytes, extra=extra
+        )
+        frame = pack_hpsocket_frame(raw)
+        with self._send_lock:
+            if self.closed:
+                return
+            try:
+                self.sock.sendall(frame)
+            except OSError:
+                self.closed = True
+
+    def close(self) -> None:
+        self.closed = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class MockTCPGateway:
+    """Single TCP gateway listener accepting HP-Socket framed NetBag streams."""
+
+    def __init__(
+        self,
+        cluster: "HTPlatformMockCluster",
+        gateway_id: str,
+        display_name: str,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        simulated_rtt_ms: int = 0,
+        default_shard_id: int = 1,
+    ):
+        self.cluster = cluster
+        self.gateway_id = gateway_id
+        self.display_name = display_name
+        self.host = host
+        self.simulated_rtt_ms = simulated_rtt_ms
+        self.default_shard_id = default_shard_id
+
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind((host, port))
+        self._srv.listen(64)
+        self.port = self._srv.getsockname()[1]
+        self._running = True
+        self._conns: set[_GatewayClientConn] = set()
+        self._lock = threading.Lock()
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop, name=f"HTMockGW-{gateway_id}", daemon=True
+        )
+        self._accept_thread.start()
+
+    def close(self) -> None:
+        self._running = False
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        with self._lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for c in conns:
+            c.close()
+
+    def _accept_loop(self) -> None:
+        while self._running:
+            try:
+                client_sock, addr = self._srv.accept()
+            except OSError:
+                break
+            client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn = _GatewayClientConn(self, client_sock, addr)
+            with self._lock:
+                self._conns.add(conn)
+            t = threading.Thread(
+                target=self._client_loop, args=(conn,), name=f"HTConn-{addr[1]}", daemon=True
+            )
+            t.start()
+
+    def _client_loop(self, conn: _GatewayClientConn) -> None:
+        decoder = HPSocketFrameStreamDecoder()
+        if self.simulated_rtt_ms > 0:
+            time.sleep(self.simulated_rtt_ms / 1000.0)
+        try:
+            while self._running and not conn.closed:
+                chunk = conn.sock.recv(16384)
+                if not chunk:
+                    break
+                frames = decoder.feed(chunk)
+                for payload in frames:
+                    if self.simulated_rtt_ms > 0:
+                        time.sleep(self.simulated_rtt_ms / 2000.0)
+                    bag = decode_netbag(payload)
+                    self.cluster.handle_netbag(conn, bag)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.cluster.on_connection_closed(conn)
+            with self._lock:
+                self._conns.discard(conn)
+            conn.close()
+
+
+class HTPlatformMockCluster:
+    """Complete deterministic offline HTPlatform mock cluster (TCP gateways + HTTP + UDP)."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        primary_tcp_port: int = 0,
+        secondary_rtts_ms: tuple[int, ...] = (28, 75),
+        http_port: int = 0,
+        udp_port: int = 0,
+        seed_massive_rooms: int = 48,
+        auto_register_unknown_users: bool = True,
+    ):
+        self.host = host
+        self.auto_register_unknown_users = auto_register_unknown_users
+        self.lock = threading.RLock()
+
+        self._dtime_seq = 1000
+        self._next_room_id = 20001
+        self._next_fake_room_id = 85001
+        self._next_uid = 50001
+        self._next_token_seq = 1
+        self._next_game_id = 7001
+
+        self.accounts_by_uid: dict[int, MockAccount] = {}
+        self.accounts_by_username: dict[str, MockAccount] = {}
+        self.active_conns_by_uid: dict[int, _GatewayClientConn] = {}
+        self.rooms_by_id: dict[int, MockRoom] = {}
+        self.fake_to_room_id: dict[int, int] = {}
+        self.maps_catalog: dict[str, dict] = {}
+        self.qr_tickets: dict[str, dict] = {}
+
+        # Start UDP tunnel relay & HTTP map/control server first so URLs/ports are ready
+        self.udp_relay = MockUDPTunnelRelay(host=host, port=udp_port)
+        self.http_server, self.http_port = self._start_http_server(host, http_port)
+        self.http_base_url = f"http://{host}:{self.http_port}"
+
+        self._seed_maps()
+        self._seed_accounts()
+        if seed_massive_rooms > 0:
+            self._seed_rooms(seed_massive_rooms)
+
+        self.gateways: list[MockTCPGateway] = []
+        primary = MockTCPGateway(
+            self,
+            gateway_id="official-main",
+            display_name="Mock Official Main Gateway",
+            host=host,
+            port=primary_tcp_port,
+            simulated_rtt_ms=0,
+            default_shard_id=1,
+        )
+        self.gateways.append(primary)
+        for idx, rtt in enumerate(secondary_rtts_ms, start=1):
+            gw = MockTCPGateway(
+                self,
+                gateway_id=f"direct-line-{idx}",
+                display_name=f"Mock Direct Line {idx}",
+                host=host,
+                port=0,
+                simulated_rtt_ms=rtt,
+                default_shard_id=1 if idx % 2 == 1 else 2,
+            )
+            self.gateways.append(gw)
+
+    @property
+    def primary_tcp_port(self) -> int:
+        return self.gateways[0].port
+
+    def endpoints_info(self) -> dict:
+        return {
+            "ok": True,
+            "host": self.host,
+            "tcp_port": self.primary_tcp_port,
+            "http_port": self.http_port,
+            "http_base_url": self.http_base_url,
+            "udp_tunnel_port": self.udp_relay.port,
+            "gateways": [
+                {
+                    "id": g.gateway_id,
+                    "displayName": g.display_name,
+                    "host": g.host,
+                    "port": g.port,
+                    "simulatedRttMs": g.simulated_rtt_ms,
+                    "defaultShardId": g.default_shard_id,
+                }
+                for g in self.gateways
+            ],
+            "maps": [
+                {
+                    "key": k,
+                    "sha1": m["sha1"],
+                    "title": m["title"],
+                    "isOfficial": m["is_official"],
+                    "mapUrl": f"{self.http_base_url}/maps/{k}.map",
+                    "ra2mpUrl": f"{self.http_base_url}/maps/{k}.ra2mp",
+                }
+                for k, m in self.maps_catalog.items()
+            ],
+        }
+
+    def close(self) -> None:
+        for gw in self.gateways:
+            gw.close()
+        try:
+            self.http_server.shutdown()
+            self.http_server.server_close()
+        except OSError:
+            pass
+        self.udp_relay.close()
+
+    # --- Seeding ---
+
+    def _seed_maps(self) -> None:
+        # Official SHA-1 maps + custom .ra2mp map (CJK titles via \uXXXX escapes only)
+        specs = [
+            ("Arctic Circle [8]", 8, True, None),
+            ("\u51b0\u5929\u96ea\u5730 [8]", 8, True, None),
+            ("Tour of Egypt [6]", 6, True, None),
+            ("Custom Urban Duel [4]", 4, False, "custom_urban_duel"),
+        ]
+        for title, max_p, is_off, custom_id in specs:
+            sha1_hex, raw_map = build_synthetic_map_bytes(title, max_players=max_p)
+            key = sha1_hex if is_off else (custom_id or sha1_hex)
+            ra2mp = pack_ra2mp_archive(key, raw_map, title)
+            self.maps_catalog[key] = {
+                "key": key,
+                "sha1": sha1_hex,
+                "title": title,
+                "max_players": max_p,
+                "is_official": is_off,
+                "map_bytes": raw_map,
+                "ra2mp_bytes": ra2mp,
+            }
+            if key != sha1_hex:
+                self.maps_catalog[sha1_hex] = self.maps_catalog[key]
+
+    def _seed_accounts(self) -> None:
+        # Pure synthetic test accounts; zero real credentials.
+        seeded = [
+            MockAccount(
+                uid=10001,
+                username="commander_alpha",
+                password="mock-alpha-password",
+                nick="\u6307\u6325\u5b98Alpha",
+                experience=2500,
+                friends={10002, 10003},
+                remarks={10002: "\u961f\u53cbB"},
+            ),
+            MockAccount(
+                uid=10002,
+                username="commander_bravo",
+                password="mock-bravo-password",
+                nick="\u6307\u6325\u5b98Bravo",
+                experience=1800,
+                friends={10001},
+                offline_chats={
+                    10001: [{"senddate": 1798760000, "chatdata": "Offline ping from Alpha"}]
+                },
+            ),
+            MockAccount(
+                uid=10003,
+                username="commander_charlie",
+                password="mock-charlie-password",
+                nick="CharlieYR",
+                experience=400,
+                friends={10001},
+            ),
+            MockAccount(
+                uid=10004,
+                username="newbie_nonick",
+                password="mock-newbie-password",
+                nick="",
+                experience=0,
+            ),
+            MockAccount(
+                uid=10005,
+                username="banned_tester",
+                password="mock-banned-password",
+                nick="BannedTester",
+                banned=True,
+                ban_reason="Account suspended in mock test fixture",
+            ),
+            MockAccount(
+                uid=10006,
+                username="verify_tester",
+                password="mock-verify-password",
+                nick="VerifyTester",
+                require_verify=True,
+                expected_verify_code="8888",
+            ),
+        ]
+        for acc in seeded:
+            self.accounts_by_uid[acc.uid] = acc
+            self.accounts_by_username[acc.username] = acc
+
+    def _seed_rooms(self, count: int) -> None:
+        official_keys = [k for k, m in self.maps_catalog.items() if m["is_official"]]
+        for i in range(count):
+            rid = self._next_room_id
+            self._next_room_id += 1
+            fake_id = self._next_fake_room_id
+            self._next_fake_room_id += 1
+            shard_id = 1 if (i % 3 != 2) else 2
+            m_info = self.maps_catalog[official_keys[i % len(official_keys)]]
+            is_started = (i % 4 == 1)
+            is_public = (i != count - 1)  # Last seeded room is unlisted private room!
+            pwd = "secret" if (i % 7 == 6 or not is_public) else ""
+            title = (
+                f"\u9e3f\u56fe\u5bf9\u6218 #{fake_id}"
+                if (i % 2 == 0)
+                else f"YR Skirmish Hall {fake_id}"
+            )
+            max_occ = m_info["max_players"] if is_started else max(1, m_info["max_players"] - 1)
+            occupied_n = min(max_occ, 1 + (i % 6))
+            slots = self._make_empty_slots(player_open=m_info["max_players"])
+            for s_idx in range(occupied_n):
+                slots[s_idx]["uid"] = 90000 + i * 10 + s_idx
+                slots[s_idx]["nick"] = f"BotHost{s_idx + 1}"
+                slots[s_idx]["occupied"] = 1
+                slots[s_idx]["isready"] = 1
+                slots[s_idx]["side"] = (s_idx % 9) + 1
+                slots[s_idx]["color"] = s_idx % 8
+                slots[s_idx]["extraint"] = 1 if s_idx == 0 else 0
+            room = MockRoom(
+                roomid=rid,
+                fakeroomid=fake_id,
+                shard_id=shard_id,
+                host_uid=slots[0]["uid"],
+                roomname=title,
+                password=pwd,
+                map_key=m_info["key"],
+                mapname=m_info["title"],
+                maptype=0,
+                gamemode=i % 4,
+                mapmode=1 if (i % 9 == 4) else 0,
+                roomtype_category=i % 4,
+                is_public=is_public,
+                is_started=is_started,
+                ares=0,
+                sideonly=0,
+                host_ver=1110,
+                exp_limit=1000 if (i % 11 == 10) else 0,
+                oldstyle=1 if (i % 5 == 0) else 0,
+                mapmaxplayers=m_info["max_players"],
+                params=list(DEFAULT_PARAMS_29),
+                slots=slots,
+            )
+            self.rooms_by_id[rid] = room
+            self.fake_to_room_id[fake_id] = rid
+
+    @staticmethod
+    def _make_empty_slots(player_open: int = 8) -> list[dict]:
+        open_n = max(1, min(8, int(player_open)))
+        slots = []
+        for idx in range(8):
+            slots.append({
+                "uid": 0,
+                "nick": "",
+                "delay": 0,
+                "card": "",
+                "side": 0,
+                "color": idx,
+                "location": -1,
+                "team": 0,
+                "isready": 0,
+                "isai": 0,
+                "occupied": 0 if idx < open_n else -1,
+                "head": 0,
+                "extratitle": 0,
+                "extraint": 0,
+                "headbadge": 0,
+                "warning": "",
+                "recentGameID": [],
+                "ip": 0,
+                "ouid": 0,
+                "acco": "",
+            })
+        return slots
+
+    # --- High-Frequency Burst & Test Control Helpers ---
+
+    def next_dtime(self) -> int:
+        with self.lock:
+            self._dtime_seq += 1
+            return self._dtime_seq
+
+    def trigger_roomlist_burst(self, ticks: int = 5, interval_ms: int = 10, shard_id: int = 1) -> int:
+        """Emit rapid _304RoomList updates mutating volatile player counts for stress tests."""
+        emitted = 0
+        for step in range(ticks):
+            with self.lock:
+                shard_rooms = [
+                    r for r in self.rooms_by_id.values()
+                    if r.shard_id == shard_id and r.is_public
+                ]
+                for idx, room in enumerate(shard_rooms[:12]):
+                    # Toggle slot 1 occupied/open on non-human bot rooms to simulate player churn
+                    if room.host_uid >= 90000 and len(room.slots) > 1:
+                        toggle = ((step + idx) % 2 == 0)
+                        room.slots[1]["occupied"] = 1 if toggle else 0
+                        room.slots[1]["uid"] = (99000 + idx) if toggle else 0
+                        room.slots[1]["nick"] = f"Churn{idx}" if toggle else ""
+                dtime = self.next_dtime()
+                payload = encode_r2g_roomlist(
+                    [r.to_summary_dict() for r in shard_rooms],
+                    roomsvrid=shard_id,
+                    dtime=dtime,
+                )
+                conns = list(self.active_conns_by_uid.values())
+            for c in conns:
+                c.send_return(MTYPE_R2G_ROOM_LIST, "r2g_roomlist", payload)
+            emitted += 1
+            if interval_ms > 0 and step + 1 < ticks:
+                time.sleep(interval_ms / 1000.0)
+        return emitted
+
+    def push_custom_roomlist(self, uid: int, rooms: list[dict], shard_id: int, dtime: int) -> bool:
+        with self.lock:
+            conn = self.active_conns_by_uid.get(uid)
+        if not conn:
+            return False
+        payload = encode_r2g_roomlist(rooms, roomsvrid=shard_id, dtime=dtime)
+        conn.send_return(MTYPE_R2G_ROOM_LIST, "r2g_roomlist", payload)
+        return True
+
+    # --- Connection Lifecycle & NetBag Dispatch ---
+
+    def on_connection_closed(self, conn: _GatewayClientConn) -> None:
+        with self.lock:
+            if conn.uid and self.active_conns_by_uid.get(conn.uid) is conn:
+                del self.active_conns_by_uid[conn.uid]
+                # Note: Do NOT wipe acc.token on transient TCP drop so key=21 fast re-bind works!
+
+    def handle_netbag(self, conn: _GatewayClientConn, bag: dict) -> None:
+        mtype = bag["mtype"]
+        any_bytes = bag["any_bytes"]
+
+        if mtype == MTYPE_C2G_PRELOGIN_OP:
+            self._handle_prelogin_op(conn, decode_c2g_change_param(any_bytes))
+            return
+        if mtype == MTYPE_C2G_LOGIN:
+            self._handle_login(conn, decode_c2g_login(any_bytes))
+            return
+        if mtype == MTYPE_C2G_GLOBAL_OP:
+            cp = decode_c2g_change_param(any_bytes)
+            if cp["key"] == GLOBAL_KEY_RECONNECT_REBIND:
+                self._handle_reconnect_rebind(conn, cp)
+                return
+
+        # All remaining opcodes require an authenticated session
+        acc = self._authenticate_bag(conn, bag)
+        if acc is None:
+            err = encode_g2c_generic_return(401, "Unauthorized or expired token")
+            conn.send_return(MTYPE_G2C_GENERIC_RETURN, "g2c_genericreturn_class", err)
+            return
+
+        if mtype == MTYPE_C2G_STATUS_CHANGED:
+            self._handle_status_changed(acc, decode_c2g_status_changed(any_bytes))
+        elif mtype == MTYPE_C2G_NOTIFY_MESSAGE:
+            self._handle_notify_message(conn, acc, decode_c2g_notify_message(any_bytes))
+        elif mtype == MTYPE_C2G_CREATE_ROOM:
+            self._handle_create_room(conn, acc, decode_c2g_create_room(any_bytes))
+        elif mtype == MTYPE_C2G_JOIN_ROOM:
+            self._handle_join_room(conn, acc, decode_c2g_join_room(any_bytes))
+        elif mtype == MTYPE_C2G_CHANGE_PARAM_ROOM:
+            self._handle_room_mutation(conn, acc, decode_c2g_change_param(any_bytes))
+        elif mtype == MTYPE_C2G_GLOBAL_OP:
+            self._handle_global_op(conn, acc, decode_c2g_change_param(any_bytes))
+        elif mtype == MTYPE_C2G_FRIEND_OP:
+            self._handle_friend_op(conn, acc, decode_c2g_change_param(any_bytes))
+        elif mtype == MTYPE_C2G_MAP_RECORD_OP:
+            self._handle_map_op(conn, acc)
+        elif mtype == MTYPE_C2G_PROFILE_OP:
+            self._handle_profile_op(conn, acc)
+
+    def _authenticate_bag(self, conn: _GatewayClientConn, bag: dict) -> MockAccount | None:
+        with self.lock:
+            uid = conn.uid or int(bag.get("uid", 0))
+            acc = self.accounts_by_uid.get(uid)
+            if acc is None or not acc.token:
+                return None
+            bag_tok = bag.get("token_str", "")
+            if conn.uid == uid and (not bag_tok or bag_tok == acc.token):
+                return acc
+            if bag_tok and bag_tok == acc.token:
+                conn.uid = uid
+                conn.token = acc.token
+                self.active_conns_by_uid[uid] = conn
+                return acc
+            return None
+
+    def _handle_prelogin_op(self, conn: _GatewayClientConn, cp: dict) -> None:
+        # If valstr is non-empty, client is checking nickname availability (mtype=110, key=1)
+        if cp["key"] == 1 and cp["valstr"]:
+            candidate = cp["valstr"].strip()
+            with self.lock:
+                taken = any(
+                    a.nick.lower() == candidate.lower()
+                    for a in self.accounts_by_uid.values()
+                    if a.nick
+                )
+            rc = 1 if taken else 0
+            msg = "Nickname already taken" if taken else "Nickname available"
+            conn.send_return(
+                MTYPE_G2C_GENERIC_RETURN,
+                "g2c_genericreturn_class",
+                encode_g2c_generic_return(rc, msg, flag=1),
+            )
+            return
+
+        upd = encode_update_data({
+            "Version": 1110,
+            "VerText": "1.1.1.0",
+            "DownloadURL": f"{self.http_base_url}/update/",
+            "MapURL": f"{self.http_base_url}/maps/",
+            "Files": [],
+        })
+        conn.send_return(MTYPE_G2C_UPDATE_DATA, "UpdateData", upd)
+
+    def _handle_login(self, conn: _GatewayClientConn, req: dict) -> None:
+        username = req["username"].strip()
+        password = req["password"]
+        verify = req["verifycode"].strip()
+
+        with self.lock:
+            acc = self.accounts_by_username.get(username)
+            if acc is None and self.auto_register_unknown_users and username and password:
+                uid = self._next_uid
+                self._next_uid += 1
+                acc = MockAccount(
+                    uid=uid,
+                    username=username,
+                    password=password,
+                    nick=username,
+                    experience=1500,
+                )
+                self.accounts_by_uid[uid] = acc
+                self.accounts_by_username[username] = acc
+
+            if acc is None or acc.password != password:
+                payload = encode_g2c_login_return({
+                    "loginres": LOGIN_RES_PASSWORD_ERROR,
+                    "restext": "Invalid username or password",
+                })
+                conn.send_return(MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", payload)
+                return
+
+            if acc.banned:
+                payload = encode_g2c_login_return({
+                    "loginres": LOGIN_RES_BANNED,
+                    "restext": acc.ban_reason or "Account banned",
+                })
+                conn.send_return(MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", payload)
+                return
+
+            if acc.require_verify and verify != acc.expected_verify_code:
+                payload = encode_g2c_login_return({
+                    "loginres": LOGIN_RES_NEED_VERIFY,
+                    "restext": "Verification code required",
+                })
+                conn.send_return(MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", payload)
+                return
+
+            tok = f"mock-tok-{acc.uid}-{self._next_token_seq}"
+            self._next_token_seq += 1
+            acc.token = tok
+            acc.gateway_id = conn.gateway.gateway_id
+            acc.last_login = int(time.time())
+            acc.status = PRESENCE_IN_LOBBY
+            acc.in_gaming = False
+
+            prev_conn = self.active_conns_by_uid.get(acc.uid)
+            if prev_conn is not None and prev_conn is not conn:
+                prev_conn.close()
+            conn.uid = acc.uid
+            conn.token = tok
+            self.active_conns_by_uid[acc.uid] = conn
+
+            dyn_dict = {
+                "VoiceIP": self.host,
+                "VoicePort": 0,
+                "VoiceVer": 1,
+                "DownHead": f"{self.http_base_url}/avatars/",
+                "JSON": json.dumps({
+                    "mapBaseURL": f"{self.http_base_url}/maps/",
+                    "gatewayId": conn.gateway.gateway_id,
+                }).encode("utf-8"),
+            }
+            need_nick_extra = 2 if not acc.nick else 0
+            login_payload = encode_g2c_login_return({
+                "loginres": LOGIN_RES_SUCCESS,
+                "restext": "OK",
+                "token": tok,
+                "uid": acc.uid,
+                "vipexpire": acc.vip_expire,
+                "svipexpire": acc.svip_expire,
+                "experience": acc.experience,
+                "nick": acc.nick,
+                "headimg": acc.headimg,
+                "extratitle": acc.extratitle,
+                "DynamicData": dyn_dict,
+            })
+
+        conn.send_return(
+            MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", login_payload, extra=need_nick_extra
+        )
+        if acc.nick:
+            self._hydrate_post_login(conn, acc)
+
+    def _hydrate_post_login(self, conn: _GatewayClientConn, acc: MockAccount) -> None:
+        self._push_friend_roster(conn, acc)
+        self._push_all_shards_roomlist(conn)
+        self._broadcast_presence_to_friends(acc)
+
+    def _handle_reconnect_rebind(self, conn: _GatewayClientConn, cp: dict) -> None:
+        uid = int(cp["valint1"])
+        tok = cp["valstr"]
+        with self.lock:
+            acc = self.accounts_by_uid.get(uid)
+            if acc is None or not acc.token or acc.token != tok:
+                conn.send_return(
+                    MTYPE_G2C_GENERIC_RETURN,
+                    "g2c_genericreturn_class",
+                    encode_g2c_generic_return(401, "Reconnect token invalid", flag=21),
+                )
+                return
+            prev_conn = self.active_conns_by_uid.get(uid)
+            if prev_conn is not None and prev_conn is not conn:
+                prev_conn.close()
+            conn.uid = uid
+            conn.token = tok
+            acc.gateway_id = conn.gateway.gateway_id
+            if acc.status == PRESENCE_OFFLINE:
+                acc.status = PRESENCE_IN_ROOM if acc.current_room_id else PRESENCE_IN_LOBBY
+            self.active_conns_by_uid[uid] = conn
+            active_room = self.rooms_by_id.get(acc.current_room_id) if acc.current_room_id else None
+
+        conn.send_return(
+            MTYPE_G2C_GENERIC_RETURN,
+            "g2c_genericreturn_class",
+            encode_g2c_generic_return(0, "Reconnect succeeded", flag=21),
+        )
+        self._push_friend_roster(conn, acc)
+        self._push_all_shards_roomlist(conn)
+        if active_room is not None:
+            conn.send_return(
+                MTYPE_R2G_ROOM_INFO,
+                "r2g_roominfo",
+                encode_r2g_roominfo(active_room.to_roominfo_dict(is_init=True)),
+            )
+        self._broadcast_presence_to_friends(acc)
+
+    def _handle_status_changed(self, acc: MockAccount, st: dict) -> None:
+        with self.lock:
+            acc.status = int(st["status"])
+            acc.in_gaming = bool(st["inGaming"])
+            if int(st["roomid"]) >= 0:
+                acc.current_room_id = int(st["roomid"])
+            if acc.in_gaming and acc.status == PRESENCE_IN_ROOM:
+                effective_status = PRESENCE_IN_GAME
+            else:
+                effective_status = acc.status
+        self._broadcast_presence_to_friends(acc, status_override=effective_status)
+
+    def _handle_global_op(self, conn: _GatewayClientConn, acc: MockAccount, cp: dict) -> None:
+        key = cp["key"]
+        if key == GLOBAL_KEY_SET_NICK:
+            new_nick = cp["valstr"].strip()
+            if not new_nick or " " in new_nick:
+                conn.send_return(
+                    MTYPE_G2C_GENERIC_RETURN,
+                    "g2c_genericreturn_class",
+                    encode_g2c_generic_return(1, "Invalid nickname", flag=1),
+                )
+                return
+            with self.lock:
+                taken = any(
+                    a.uid != acc.uid and a.nick.lower() == new_nick.lower()
+                    for a in self.accounts_by_uid.values()
+                    if a.nick
+                )
+                if taken:
+                    conn.send_return(
+                        MTYPE_G2C_GENERIC_RETURN,
+                        "g2c_genericreturn_class",
+                        encode_g2c_generic_return(2, "Nickname already exists", flag=1),
+                    )
+                    return
+                was_empty = not acc.nick
+                acc.nick = new_nick
+            conn.send_return(
+                MTYPE_G2C_GENERIC_RETURN,
+                "g2c_genericreturn_class",
+                encode_g2c_generic_return(0, new_nick, flag=1),
+            )
+            if was_empty:
+                self._hydrate_post_login(conn, acc)
+
+        elif key == GLOBAL_KEY_CHECK_ROOM_NAME:
+            rname = cp["valstr"].strip()
+            bad = (not rname) or ("forbidden" in rname.lower())
+            conn.send_return(
+                MTYPE_G2C_GENERIC_RETURN,
+                "g2c_genericreturn_class",
+                encode_g2c_generic_return(1 if bad else 0, "Invalid" if bad else "OK", flag=17),
+            )
+
+        elif key == GLOBAL_KEY_HALL_INVITE:
+            self._handle_hall_broadcast_invite(conn, acc)
+
+        elif key == GLOBAL_KEY_LOGOUT:
+            if acc.current_room_id:
+                self._leave_room(acc)
+            with self.lock:
+                acc.status = PRESENCE_OFFLINE
+                acc.in_gaming = False
+                if self.active_conns_by_uid.get(acc.uid) is conn:
+                    del self.active_conns_by_uid[acc.uid]
+                conn.uid = 0
+            self._broadcast_presence_to_friends(acc, status_override=PRESENCE_OFFLINE)
+
+    # --- Room Directory & 8-Slot Room Lifecycle ---
+
+    def _push_all_shards_roomlist(self, conn: _GatewayClientConn) -> None:
+        with self.lock:
+            shards: dict[int, list[dict]] = {}
+            for r in self.rooms_by_id.values():
+                if r.is_public:
+                    shards.setdefault(r.shard_id, []).append(r.to_summary_dict())
+            if not shards:
+                shards[conn.gateway.default_shard_id] = []
+            packets = [
+                encode_r2g_roomlist(rlist, roomsvrid=sid, dtime=self.next_dtime())
+                for sid, rlist in sorted(shards.items())
+            ]
+        for pkt in packets:
+            conn.send_return(MTYPE_R2G_ROOM_LIST, "r2g_roomlist", pkt)
+
+    def _broadcast_shard_roomlist(self, shard_id: int) -> None:
+        with self.lock:
+            rlist = [
+                r.to_summary_dict()
+                for r in self.rooms_by_id.values()
+                if r.shard_id == shard_id and r.is_public
+            ]
+            pkt = encode_r2g_roomlist(rlist, roomsvrid=shard_id, dtime=self.next_dtime())
+            conns = [
+                c for uid, c in self.active_conns_by_uid.items()
+                if self.accounts_by_uid[uid].current_room_id == 0
+            ]
+        for c in conns:
+            c.send_return(MTYPE_R2G_ROOM_LIST, "r2g_roomlist", pkt)
+
+    def _handle_notify_message(
+        self, conn: _GatewayClientConn, acc: MockAccount, msg: dict
+    ) -> None:
+        if msg["datatype"] == 0:
+            self._push_all_shards_roomlist(conn)
+        elif msg["datatype"] == 1:
+            self._leave_room(acc)
+
+    def _handle_create_room(
+        self, conn: _GatewayClientConn, acc: MockAccount, req: dict
+    ) -> None:
+        roomname = req["roomname"].strip() or f"{acc.nick}'s Room"
+        map_key = req["map"].strip()
+        with self.lock:
+            if acc.current_room_id and acc.current_room_id in self.rooms_by_id:
+                self._leave_room(acc)
+            map_meta = self.maps_catalog.get(map_key)
+            if map_meta is None:
+                # Register ad-hoc map metadata for tests creating rooms with custom SHA-1s
+                sha1_hex, raw_map = build_synthetic_map_bytes(map_key or "Test Map [8]", 8)
+                if not map_key:
+                    map_key = sha1_hex
+                map_meta = {
+                    "key": map_key,
+                    "sha1": sha1_hex,
+                    "title": map_key,
+                    "max_players": 8,
+                    "is_official": True,
+                    "map_bytes": raw_map,
+                    "ra2mp_bytes": pack_ra2mp_archive(map_key, raw_map, map_key),
+                }
+                self.maps_catalog[map_key] = map_meta
+
+            if not map_meta["is_official"] and acc.vip_expire <= 0:
+                conn.send_return(
+                    MTYPE_G2C_GENERIC_RETURN,
+                    "g2c_genericreturn_class",
+                    encode_g2c_generic_return(
+                        1, "Custom maps require VIP membership", flag=0
+                    ),
+                )
+                return
+
+            rid = self._next_room_id
+            self._next_room_id += 1
+            fake_id = self._next_fake_room_id
+            self._next_fake_room_id += 1
+            max_p = map_meta["max_players"]
+            open_n = max(2, min(max_p, req["playerOpen"] or max_p))
+            slots = self._make_empty_slots(player_open=open_n)
+            slots[0].update({
+                "uid": acc.uid,
+                "nick": acc.nick,
+                "delay": req["delay"] or 10,
+                "side": 0,
+                "color": 0,
+                "location": -1,
+                "team": 0,
+                "isready": 1,
+                "isai": 0,
+                "occupied": 1,
+                "head": acc.headimg,
+                "extratitle": acc.extratitle,
+                "extraint": 1,
+            })
+            params = list(req["params"]) if req["params"] else list(DEFAULT_PARAMS_29)
+            while len(params) < 29:
+                params.append(DEFAULT_PARAMS_29[len(params)])
+
+            room = MockRoom(
+                roomid=rid,
+                fakeroomid=fake_id,
+                shard_id=conn.gateway.default_shard_id,
+                host_uid=acc.uid,
+                roomname=roomname,
+                password=req["password"],
+                map_key=map_key,
+                mapname=map_meta["title"],
+                maptype=0 if map_meta["is_official"] else 1,
+                gamemode=req["gamemode"],
+                mapmode=req["mapmode"],
+                roomtype_category=req["roomtype"] & 0x0F,
+                is_public=bool(req["ispublic"]),
+                is_started=False,
+                ares=req["ares"],
+                sideonly=req["sideonly"],
+                host_ver=req["HostVer"] or 1110,
+                exp_limit=req["expLimit"],
+                oldstyle=req["oldstyle"],
+                mapmaxplayers=max_p,
+                params=params,
+                slots=slots,
+            )
+            self.rooms_by_id[rid] = room
+            self.fake_to_room_id[fake_id] = rid
+            acc.current_room_id = rid
+            acc.status = PRESENCE_IN_ROOM
+            info_payload = encode_r2g_roominfo(room.to_roominfo_dict(is_init=True))
+
+        conn.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", info_payload)
+        self._broadcast_presence_to_friends(acc)
+        if room.is_public:
+            self._broadcast_shard_roomlist(room.shard_id)
+
+    def _handle_join_room(
+        self, conn: _GatewayClientConn, acc: MockAccount, req: dict
+    ) -> None:
+        requested_id = int(req["roomID"])
+        with self.lock:
+            real_id = self.fake_to_room_id.get(requested_id, requested_id)
+            room = self.rooms_by_id.get(real_id)
+            if room is None:
+                conn.send_return(
+                    MTYPE_R2G_ROOM_EVENT,
+                    "r2g_roomevent",
+                    encode_r2g_roomevent(ROOM_EVENT_NOT_FOUND, eventtext="Room does not exist"),
+                )
+                return
+            if acc.uid in room.kicked_uids or (
+                room.host_uid in self.accounts_by_uid
+                and acc.uid in self.accounts_by_uid[room.host_uid].blacklist
+            ):
+                conn.send_return(
+                    MTYPE_R2G_ROOM_EVENT,
+                    "r2g_roomevent",
+                    encode_r2g_roomevent(
+                        ROOM_EVENT_BLACKLISTED_OR_KICKED,
+                        eventtext="Kicked or blacklisted by room host",
+                    ),
+                )
+                return
+            if room.exp_limit > 0 and acc.experience < room.exp_limit:
+                conn.send_return(
+                    MTYPE_R2G_ROOM_EVENT,
+                    "r2g_roomevent",
+                    encode_r2g_roomevent(ROOM_EVENT_EXP_LIMIT, eventtext="EXP below room limit"),
+                )
+                return
+            if room.password and req["password"] != room.password:
+                conn.send_return(
+                    MTYPE_R2G_ROOM_EVENT,
+                    "r2g_roomevent",
+                    encode_r2g_roomevent(ROOM_EVENT_WRONG_PASSWORD, eventtext="Wrong password"),
+                )
+                return
+            if room.is_started:
+                conn.send_return(
+                    MTYPE_R2G_ROOM_EVENT,
+                    "r2g_roomevent",
+                    encode_r2g_roomevent(
+                        ROOM_EVENT_FULL_OR_STARTED, eventtext="Room already started"
+                    ),
+                )
+                return
+            open_slot = None
+            for idx, s in enumerate(room.slots):
+                if int(s["occupied"]) == 0:
+                    open_slot = idx
+                    break
+            if open_slot is None:
+                conn.send_return(
+                    MTYPE_R2G_ROOM_EVENT,
+                    "r2g_roomevent",
+                    encode_r2g_roomevent(ROOM_EVENT_FULL_OR_STARTED, eventtext="Room is full"),
+                )
+                return
+
+            if acc.current_room_id and acc.current_room_id != room.roomid:
+                self._leave_room(acc)
+
+            used_colors = {
+                int(s["color"]) for s in room.slots if int(s["occupied"]) == 1
+            }
+            free_color = next((c for c in range(8) if c not in used_colors), open_slot)
+            room.slots[open_slot].update({
+                "uid": acc.uid,
+                "nick": acc.nick,
+                "delay": req["delay"] or 18,
+                "side": 0,
+                "color": free_color,
+                "location": -1,
+                "team": 0,
+                "isready": 0,
+                "isai": 0,
+                "occupied": 1,
+                "head": acc.headimg,
+                "extratitle": acc.extratitle,
+                "extraint": 0,
+            })
+            acc.current_room_id = room.roomid
+            acc.status = PRESENCE_IN_ROOM
+            joiner_info = encode_r2g_roominfo(room.to_roominfo_dict(is_init=True))
+            peer_info = encode_r2g_roominfo(room.to_roominfo_dict(is_init=False))
+            peer_conns = self._room_peer_conns(room, exclude_uid=acc.uid)
+
+        conn.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", joiner_info)
+        for pc in peer_conns:
+            pc.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", peer_info)
+        self._broadcast_presence_to_friends(acc)
+        if room.is_public:
+            self._broadcast_shard_roomlist(room.shard_id)
+
+    def _leave_room(self, acc: MockAccount) -> None:
+        with self.lock:
+            rid = acc.current_room_id
+            acc.current_room_id = 0
+            if acc.status != PRESENCE_OFFLINE:
+                acc.status = PRESENCE_IN_LOBBY
+            acc.in_gaming = False
+            room = self.rooms_by_id.get(rid)
+            if room is None:
+                return
+            shard_id = room.shard_id
+            was_public = room.is_public
+            if room.host_uid == acc.uid:
+                peers = self._room_peer_conns(room, exclude_uid=acc.uid)
+                for s in room.slots:
+                    puid = int(s["uid"])
+                    if puid and puid in self.accounts_by_uid and puid != acc.uid:
+                        pacc = self.accounts_by_uid[puid]
+                        pacc.current_room_id = 0
+                        pacc.in_gaming = False
+                        if pacc.status != PRESENCE_OFFLINE:
+                            pacc.status = PRESENCE_IN_LOBBY
+                del self.rooms_by_id[rid]
+                self.fake_to_room_id.pop(room.fakeroomid, None)
+                disband_evt = encode_r2g_roomevent(
+                    ROOM_EVENT_HOST_DISBANDED, eventtext="Host disbanded the room"
+                )
+            else:
+                disband_evt = b""
+                for idx, s in enumerate(room.slots):
+                    if int(s["uid"]) == acc.uid:
+                        room.slots[idx] = self._make_empty_slots(8)[idx]
+                peers = self._room_peer_conns(room)
+                upd_info = encode_r2g_roominfo(room.to_roominfo_dict(is_init=False))
+
+        if disband_evt:
+            for pc in peers:
+                pc.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", disband_evt)
+        else:
+            for pc in peers:
+                pc.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", upd_info)
+        self._broadcast_presence_to_friends(acc)
+        if was_public:
+            self._broadcast_shard_roomlist(shard_id)
+
+    def _room_peer_conns(self, room: MockRoom, exclude_uid: int = 0) -> list[_GatewayClientConn]:
+        out = []
+        for s in room.slots:
+            uid = int(s.get("uid", 0))
+            if uid > 0 and uid != exclude_uid and int(s.get("isai", 0)) == 0:
+                c = self.active_conns_by_uid.get(uid)
+                if c is not None:
+                    out.append(c)
+        return out
+
+    def _handle_room_mutation(
+        self, conn: _GatewayClientConn, acc: MockAccount, cp: dict
+    ) -> None:
+        key = cp["key"]
+        v1 = cp["valint1"]
+        v2 = cp["valint2"]
+
+        with self.lock:
+            room = self.rooms_by_id.get(acc.current_room_id)
+            if room is None:
+                return
+            is_host = (room.host_uid == acc.uid)
+            my_slot_idx = next(
+                (i for i, s in enumerate(room.slots) if int(s["uid"]) == acc.uid), -1
+            )
+            if my_slot_idx < 0:
+                return
+
+            def can_edit_slot(slot_idx: int) -> bool:
+                if not (0 <= slot_idx < 8):
+                    return False
+                if slot_idx == my_slot_idx:
+                    return True
+                return is_host and int(room.slots[slot_idx]["isai"]) > 0
+
+            broadcast_info = False
+            broadcast_list = False
+
+            if key == ROOM_KEY_SIDE and can_edit_slot(v1):
+                room.slots[v1]["side"] = v2
+                broadcast_info = True
+            elif key == ROOM_KEY_COLOR and can_edit_slot(v1):
+                room.slots[v1]["color"] = v2
+                broadcast_info = True
+            elif key == ROOM_KEY_LOCATION and can_edit_slot(v1):
+                room.slots[v1]["location"] = v2
+                broadcast_info = True
+            elif key == ROOM_KEY_TEAM and can_edit_slot(v1):
+                room.slots[v1]["team"] = v2
+                broadcast_info = True
+            elif key == ROOM_KEY_MAP_MODE and is_host:
+                room.mapmode = v1
+                broadcast_info = True
+                broadcast_list = room.is_public
+            elif key == ROOM_KEY_GAME_MODE and is_host:
+                room.gamemode = v1
+                broadcast_info = True
+                broadcast_list = room.is_public
+            elif key == ROOM_KEY_CHANGE_MAP and is_host:
+                new_key = cp["valstr"] or room.map_key
+                meta = self.maps_catalog.get(new_key)
+                room.map_key = new_key
+                room.mapname = cp["valstr2"] or (meta["title"] if meta else new_key)
+                room.mapmaxplayers = v1 if v1 > 0 else (meta["max_players"] if meta else 8)
+                room.maptype = 0 if (meta and meta["is_official"]) else 1
+                # Changing map resets guest ready flags
+                for s in room.slots:
+                    if int(s["occupied"]) == 1 and int(s["isai"]) == 0 and int(s["uid"]) != room.host_uid:
+                        s["isready"] = 0
+                broadcast_info = True
+                broadcast_list = room.is_public
+            elif key == ROOM_KEY_PARAM_RULE and is_host:
+                if 0 <= v1 < len(room.params):
+                    room.params[v1] = v2
+                    broadcast_info = True
+            elif key == ROOM_KEY_SLOT_ADMIN and is_host and 0 <= v1 < 8 and v1 != my_slot_idx:
+                slot = room.slots[v1]
+                if v2 in (SLOT_ACTION_ADD_AI_HARD, SLOT_ACTION_ADD_AI_NORMAL, SLOT_ACTION_ADD_AI_EASY):
+                    if int(slot["occupied"]) <= 0 or int(slot["isai"]) > 0:
+                        ai_labels = {1: "Hard AI", 2: "Normal AI", 3: "Easy AI"}
+                        slot.update({
+                            "uid": 0,
+                            "nick": ai_labels[v2],
+                            "isai": v2,
+                            "occupied": 1,
+                            "isready": 1,
+                            "side": slot["side"] or 1,
+                            "color": v1,
+                        })
+                        broadcast_info = True
+                        broadcast_list = room.is_public
+                elif v2 == SLOT_ACTION_REMOVE_AI and int(slot["isai"]) > 0:
+                    room.slots[v1] = self._make_empty_slots(8)[v1]
+                    broadcast_info = True
+                    broadcast_list = room.is_public
+                elif v2 == SLOT_ACTION_CLOSE and int(slot["occupied"]) == 0:
+                    slot["occupied"] = -1
+                    broadcast_info = True
+                    broadcast_list = room.is_public
+                elif v2 == SLOT_ACTION_OPEN and int(slot["occupied"]) < 0:
+                    slot["occupied"] = 0
+                    broadcast_info = True
+                    broadcast_list = room.is_public
+                elif v2 == SLOT_ACTION_KICK and int(slot["occupied"]) == 1 and int(slot["isai"]) == 0:
+                    kicked_uid = int(slot["uid"])
+                    room.kicked_uids.add(kicked_uid)
+                    kicked_conn = self.active_conns_by_uid.get(kicked_uid)
+                    kicked_acc = self.accounts_by_uid.get(kicked_uid)
+                    if kicked_acc is not None:
+                        kicked_acc.current_room_id = 0
+                        kicked_acc.status = PRESENCE_IN_LOBBY
+                    room.slots[v1] = self._make_empty_slots(8)[v1]
+                    if kicked_conn is not None:
+                        kicked_conn.send_return(
+                            MTYPE_R2G_ROOM_EVENT,
+                            "r2g_roomevent",
+                            encode_r2g_roomevent(ROOM_EVENT_KICKED, eventtext="Kicked by room host"),
+                        )
+                    broadcast_info = True
+                    broadcast_list = room.is_public
+            elif key == ROOM_KEY_CLOSE_EMPTY and is_host:
+                for idx, s in enumerate(room.slots):
+                    if int(s["occupied"]) == 0:
+                        s["occupied"] = -1
+                broadcast_info = True
+                broadcast_list = room.is_public
+            elif key == ROOM_KEY_TO_PUBLIC and is_host:
+                room.is_public = True
+                room.password = ""
+                broadcast_info = True
+                broadcast_list = True
+            elif key == ROOM_KEY_ANNOUNCE and is_host:
+                room.announce = cp["valstr"]
+                evt = encode_r2g_roomevent(ROOM_EVENT_ANNOUNCEMENT, eventtext=room.announce)
+                for pc in self._room_peer_conns(room):
+                    pc.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", evt)
+                broadcast_info = True
+            elif key == ROOM_KEY_CHAT:
+                chat_evt = encode_r2g_roomevent(
+                    ROOM_EVENT_CHAT,
+                    eventtext=f"{acc.nick}:{cp['valstr']}",
+                    eventint=acc.uid,
+                    eventtext2=acc.nick,
+                )
+                for pc in self._room_peer_conns(room):
+                    pc.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", chat_evt)
+                return
+            elif key == ROOM_KEY_STAR_MAP:
+                acc.starred_maps.append({
+                    "mapName": cp["valstr2"] or room.mapname,
+                    "mapFile": cp["valstr"] or room.map_key,
+                    "rid": len(acc.starred_maps) + 1,
+                })
+                conn.send_return(
+                    MTYPE_G2C_MAP_DATA,
+                    "g2c_MapData",
+                    encode_g2c_map_data(acc.starred_maps, msg_type=1),
+                )
+                return
+            elif key == ROOM_KEY_READY_START:
+                if not is_host:
+                    cur = int(room.slots[my_slot_idx]["isready"])
+                    target = int(v1) if v1 in (0, 1) else (0 if cur == 1 else 1)
+                    if target == cur and v1 == 0:
+                        target = 0 if cur == 1 else 1
+                    room.slots[my_slot_idx]["isready"] = 1 if target else 0
+                    broadcast_info = True
+                else:
+                    self._try_start_match(conn, room)
+                    return
+            elif key == ROOM_KEY_GAME_END:
+                acc.in_gaming = False
+                acc.status = PRESENCE_IN_ROOM
+                if room.is_started:
+                    room.is_started = False
+                    for s in room.slots:
+                        if int(s["occupied"]) == 1 and int(s["isai"]) == 0:
+                            s["isready"] = 1 if int(s["uid"]) == room.host_uid else 0
+                    broadcast_list = room.is_public
+                broadcast_info = True
+
+            if broadcast_info:
+                info_pkt = encode_r2g_roominfo(room.to_roominfo_dict(is_init=False))
+                peers = self._room_peer_conns(room)
+            else:
+                info_pkt = b""
+                peers = []
+            shard_id = room.shard_id
+
+        if info_pkt:
+            for pc in peers:
+                pc.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", info_pkt)
+        if broadcast_list:
+            self._broadcast_shard_roomlist(shard_id)
+
+    def _try_start_match(self, host_conn: _GatewayClientConn, room: MockRoom) -> None:
+        active_slots = [s for s in room.slots if int(s["occupied"]) == 1]
+        for s in active_slots:
+            if int(s["isai"]) == 0 and int(s["uid"]) != room.host_uid and int(s["isready"]) != 1:
+                host_conn.send_return(
+                    MTYPE_R2G_ROOM_EVENT,
+                    "r2g_roomevent",
+                    encode_r2g_roomevent(ROOM_EVENT_NOT_READY, eventtext="Guest not ready"),
+                )
+                return
+
+        seen_locs: set[int] = set()
+        for s in active_slots:
+            loc = int(s["location"])
+            if loc >= 0:
+                if loc in seen_locs:
+                    host_conn.send_return(
+                        MTYPE_R2G_ROOM_EVENT,
+                        "r2g_roomevent",
+                        encode_r2g_roomevent(ROOM_EVENT_DUP_LOCATION, eventtext="Duplicate spawn"),
+                    )
+                    return
+                seen_locs.add(loc)
+
+        room.is_started = True
+        game_id = self._next_game_id
+        self._next_game_id += 1
+        seed = 100000 + game_id
+
+        start_players = []
+        human_count = 0
+        ai_count = 0
+        for idx, s in enumerate(active_slots):
+            is_ai = int(s["isai"])
+            if is_ai > 0:
+                ai_count += 1
+            else:
+                human_count += 1
+                s["isready"] = 2  # In-Game
+                pacc = self.accounts_by_uid.get(int(s["uid"]))
+                if pacc is not None:
+                    pacc.in_gaming = True
+            resolved_side = int(s["side"]) if int(s["side"]) > 0 else ((idx % 9) + 1)
+            resolved_loc = int(s["location"]) if int(s["location"]) >= 0 else idx
+            start_players.append({
+                "Nick": s["nick"],
+                "Side": resolved_side,
+                "Color": int(s["color"]),
+                "Location": resolved_loc,
+                "Team": int(s["team"]),
+                "isai": is_ai,
+                "Port": 28581 + idx,
+                "UID": int(s["uid"]),
+                "ouid": 0,
+                "acco": "",
+            })
+
+        gs_payload = encode_r2g_gamestart({
+            "map": room.map_key,
+            "Seed": seed,
+            "GameMode": room.gamemode,
+            "MapMode": room.mapmode,
+            "Tunnel": self.host,
+            "params": list(room.params),
+            "Players": start_players,
+            "PlayerCount": human_count,
+            "AIPlayers": ai_count,
+            "TunnelPort": self.udp_relay.port,
+            "Ares": room.ares,
+            "isSinglePlayer": human_count <= 1,
+            "gameID": game_id,
+            "oldstyle": room.oldstyle,
+        })
+        peers = self._room_peer_conns(room)
+        for pc in peers:
+            pc.send_return(MTYPE_R2G_GAME_START, "r2g_gameStart", gs_payload)
+        if room.is_public:
+            self._broadcast_shard_roomlist(room.shard_id)
+
+    # --- Friends, Presence, Private Chat & Invitations ---
+
+    def _friend_entry_for_viewer(self, viewer: MockAccount, friend: MockAccount, chats=None) -> dict:
+        eff_status = (
+            PRESENCE_IN_GAME
+            if (friend.in_gaming and friend.status in (PRESENCE_IN_ROOM, PRESENCE_IN_GAME))
+            else friend.status
+        )
+        return {
+            "uid": friend.uid,
+            "nick": friend.nick,
+            "remark": viewer.remarks.get(friend.uid, ""),
+            "headimg": friend.headimg,
+            "status": eff_status,
+            "lastlogin": friend.last_login,
+            "chats": list(chats or []),
+            "roomid": friend.current_room_id if eff_status == PRESENCE_IN_ROOM else 0,
+            "ExtraTitle": friend.extratitle,
+            "gatesid": friend.gateway_id or "official-main",
+        }
+
+    def _push_friend_roster(self, conn: _GatewayClientConn, acc: MockAccount) -> None:
+        with self.lock:
+            entries = []
+            for fuid in sorted(acc.friends):
+                fr = self.accounts_by_uid.get(fuid)
+                if fr is None:
+                    continue
+                queued = acc.offline_chats.pop(fuid, [])
+                entries.append(self._friend_entry_for_viewer(acc, fr, chats=queued))
+            payload = encode_g2c_friend_lists(entries, msg_type=FRIEND_MSG_SET_LIST)
+        conn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", payload)
+
+    def _broadcast_presence_to_friends(
+        self, acc: MockAccount, status_override: int | None = None
+    ) -> None:
+        with self.lock:
+            targets: list[tuple[_GatewayClientConn, bytes]] = []
+            for fuid in acc.friends:
+                fconn = self.active_conns_by_uid.get(fuid)
+                facc = self.accounts_by_uid.get(fuid)
+                if fconn is None or facc is None:
+                    continue
+                entry = self._friend_entry_for_viewer(facc, acc)
+                if status_override is not None:
+                    entry["status"] = status_override
+                targets.append((
+                    fconn,
+                    encode_g2c_friend_lists([entry], msg_type=FRIEND_MSG_UPDATE_FRIEND),
+                ))
+        for fconn, pkt in targets:
+            fconn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt)
+
+    def _handle_friend_op(
+        self, conn: _GatewayClientConn, acc: MockAccount, cp: dict
+    ) -> None:
+        key = cp["key"]
+
+        if key == FRIEND_KEY_ADD:
+            target_nick = cp["valstr"].strip()
+            with self.lock:
+                target = next(
+                    (a for a in self.accounts_by_uid.values() if a.nick == target_nick),
+                    None,
+                )
+                if target is None or target.uid == acc.uid or acc.uid in target.blacklist:
+                    return
+                target.pending_requests_from.add(acc.uid)
+                tconn = self.active_conns_by_uid.get(target.uid)
+                pkt = encode_g2c_friend_lists(
+                    [self._friend_entry_for_viewer(target, acc)],
+                    msg_type=FRIEND_MSG_ADD_FRIEND,
+                )
+            if tconn is not None:
+                tconn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt)
+
+        elif key == FRIEND_KEY_ACCEPT:
+            req_uid = int(cp["valint1"])
+            with self.lock:
+                requester = self.accounts_by_uid.get(req_uid)
+                if requester is None:
+                    return
+                acc.pending_requests_from.discard(req_uid)
+                acc.friends.add(req_uid)
+                requester.friends.add(acc.uid)
+                rconn = self.active_conns_by_uid.get(req_uid)
+                pkt_to_acc = encode_g2c_friend_lists(
+                    [self._friend_entry_for_viewer(acc, requester)],
+                    msg_type=FRIEND_MSG_ADD_FRIEND,
+                )
+                pkt_to_req = encode_g2c_friend_lists(
+                    [self._friend_entry_for_viewer(requester, acc)],
+                    msg_type=FRIEND_MSG_ADD_FRIEND,
+                )
+            conn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt_to_acc)
+            if rconn is not None:
+                rconn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt_to_req)
+
+        elif key == FRIEND_KEY_DELETE:
+            fuid = int(cp["valint1"])
+            with self.lock:
+                friend = self.accounts_by_uid.get(fuid)
+                acc.friends.discard(fuid)
+                acc.remarks.pop(fuid, None)
+                fconn = None
+                pkt = b""
+                if friend is not None:
+                    friend.friends.discard(acc.uid)
+                    friend.remarks.pop(acc.uid, None)
+                    fconn = self.active_conns_by_uid.get(fuid)
+                    pkt = encode_g2c_friend_lists(
+                        [{"uid": acc.uid, "nick": acc.nick}],
+                        msg_type=FRIEND_MSG_REMOVE_FRIEND,
+                    )
+            if fconn is not None and pkt:
+                fconn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt)
+
+        elif key == FRIEND_KEY_SET_REMARK:
+            fuid = int(cp["valint1"])
+            remark = cp["valstr"][:6]
+            with self.lock:
+                acc.remarks[fuid] = remark
+                pkt = encode_g2c_friend_lists(
+                    [{"uid": fuid, "remark": remark}],
+                    msg_type=FRIEND_MSG_REMARK_UPDATED,
+                )
+            conn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt)
+
+        elif key == FRIEND_KEY_SEND_CHAT:
+            fuid = int(cp["valint1"])
+            msg_text = cp["valstr"]
+            now_ts = int(time.time())
+            with self.lock:
+                target = self.accounts_by_uid.get(fuid)
+                if target is None or acc.uid in target.blacklist:
+                    return
+                chat_item = {"senddate": now_ts, "chatdata": msg_text}
+                tconn = self.active_conns_by_uid.get(fuid)
+                if tconn is None:
+                    target.offline_chats.setdefault(acc.uid, []).append(chat_item)
+                    return
+                entry = self._friend_entry_for_viewer(target, acc, chats=[chat_item])
+                pkt = encode_g2c_friend_lists([entry], msg_type=FRIEND_MSG_NEW_CHAT)
+            tconn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt)
+
+        elif key in (FRIEND_KEY_ROOM_INVITE, 0):
+            # Verified @ 0x50cfe5: key=7, valint1=friend_uid, valint2=roomid, valstr=mapname, valstr2=password
+            fuid = int(cp["valint1"])
+            with self.lock:
+                room = self.rooms_by_id.get(acc.current_room_id)
+                target = self.accounts_by_uid.get(fuid)
+                tconn = self.active_conns_by_uid.get(fuid)
+                if room is None or room.is_started or target is None or tconn is None:
+                    return
+                if acc.uid in target.blacklist:
+                    return
+                map_desc = cp["valstr"] or room.mapname
+                pwd_hint = cp["valstr2"] or room.password
+                invite_meta = json.dumps({
+                    "roomId": room.roomid,
+                    "displayRoomNumber": room.fakeroomid,
+                    "roomName": room.roomname,
+                    "mapName": map_desc,
+                    "hasPassword": bool(pwd_hint),
+                    "passwordHint": pwd_hint,
+                    "isPublic": room.is_public,
+                }, ensure_ascii=False)
+                entry = self._friend_entry_for_viewer(
+                    target,
+                    acc,
+                    chats=[{"senddate": int(time.time()), "chatdata": invite_meta}],
+                )
+                entry["roomid"] = room.roomid
+                pkt = encode_g2c_friend_lists([entry], msg_type=FRIEND_MSG_INVITED)
+            tconn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt)
+
+        elif key == FRIEND_KEY_QUERY_BLACKLIST:
+            with self.lock:
+                bl = [
+                    {"uid": u, "nick": self.accounts_by_uid[u].nick}
+                    for u in sorted(acc.blacklist)
+                    if u in self.accounts_by_uid
+                ]
+            conn.send_return(
+                MTYPE_G2C_BLACK_LISTS, "g2c_BlackLists", encode_g2c_black_lists(bl, 1)
+            )
+
+        elif key == FRIEND_KEY_SET_BLACKLIST:
+            tuid = int(cp["valint1"])
+            enable = int(cp["valint2"]) != 0
+            with self.lock:
+                if enable:
+                    acc.blacklist.add(tuid)
+                else:
+                    acc.blacklist.discard(tuid)
+                bl = [
+                    {"uid": u, "nick": self.accounts_by_uid[u].nick}
+                    for u in sorted(acc.blacklist)
+                    if u in self.accounts_by_uid
+                ]
+            conn.send_return(
+                MTYPE_G2C_BLACK_LISTS, "g2c_BlackLists", encode_g2c_black_lists(bl, 1)
+            )
+
+    def _handle_hall_broadcast_invite(
+        self, conn: _GatewayClientConn, acc: MockAccount
+    ) -> None:
+        now = time.monotonic()
+        with self.lock:
+            room = self.rooms_by_id.get(acc.current_room_id)
+            if room is None or room.is_started or not room.is_public or room.password:
+                conn.send_return(
+                    MTYPE_G2C_GENERIC_RETURN,
+                    "g2c_genericreturn_class",
+                    encode_g2c_generic_return(
+                        1, "Cannot broadcast hall invite for private/locked room", flag=16
+                    ),
+                )
+                return
+            if (now - room.last_hall_invite_at) < 60.0:
+                conn.send_return(
+                    MTYPE_G2C_GENERIC_RETURN,
+                    "g2c_genericreturn_class",
+                    encode_g2c_generic_return(2, "Hall invite cooldown active", flag=16),
+                )
+                return
+            room.last_hall_invite_at = now
+            evt = encode_r2g_roomevent(
+                ROOM_EVENT_CHAT,
+                eventtext=f"[Invite] Join Room #{room.fakeroomid} ({room.mapname})",
+                eventint=room.roomid,
+                eventtext2=acc.nick,
+                eventint3=room.fakeroomid,
+            )
+            hall_conns = [
+                c for uid, c in self.active_conns_by_uid.items()
+                if self.accounts_by_uid[uid].current_room_id == 0
+            ]
+        for hc in hall_conns:
+            hc.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", evt)
+
+    def _handle_map_op(self, conn: _GatewayClientConn, acc: MockAccount) -> None:
+        conn.send_return(
+            MTYPE_G2C_MAP_DATA,
+            "g2c_MapData",
+            encode_g2c_map_data(acc.starred_maps, msg_type=1),
+        )
+
+    def _handle_profile_op(self, conn: _GatewayClientConn, acc: MockAccount) -> None:
+        my_info = b"".join([
+            pb_field_bytes(1, encode_gb(acc.nick)),
+            pb_field_varint(2, acc.vip_expire),
+            pb_field_varint(3, acc.svip_expire),
+            pb_field_varint(4, acc.experience),
+            pb_field_varint(5, acc.headimg),
+            pb_field_varint(6, acc.extratitle),
+        ])
+        conn.send_return(MTYPE_G2C_MY_INFO, "g2c_MyInfo", my_info)
+
+    # --- Companion HTTP Server (Maps / .ra2mp / Mock QR / CI Control) ---
+
+    def _start_http_server(self, host: str, port: int) -> tuple[ThreadingHTTPServer, int]:
+        cluster = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send_json(self, status: int, obj: dict) -> None:
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _send_bytes(self, status: int, raw: bytes, ctype: str = "application/octet-stream") -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+
+                if path == "/health":
+                    self._send_json(200, cluster.endpoints_info())
+                    return
+                if path == "/mock/state":
+                    with cluster.lock:
+                        st = {
+                            "onlineUids": sorted(cluster.active_conns_by_uid.keys()),
+                            "roomCount": len(cluster.rooms_by_id),
+                            "udpForwardedPackets": cluster.udp_relay.forwarded_packets,
+                        }
+                    self._send_json(200, st)
+                    return
+                if path == "/Map.aspx":
+                    fn = (qs.get("fn") or [""])[0].strip()
+                    key = fn[:-4] if fn.endswith(".map") else fn
+                    meta = cluster.maps_catalog.get(key)
+                    if meta is None:
+                        self._send_json(404, {"error": "map_not_found"})
+                        return
+                    self._send_bytes(200, meta["map_bytes"])
+                    return
+                if path.startswith("/maps/"):
+                    fname = path[len("/maps/") :]
+                    if fname.endswith(".ra2mp"):
+                        key = fname[: -len(".ra2mp")]
+                        meta = cluster.maps_catalog.get(key)
+                        if meta is not None:
+                            self._send_bytes(200, meta["ra2mp_bytes"])
+                            return
+                    elif fname.endswith(".map"):
+                        key = fname[: -len(".map")]
+                        meta = cluster.maps_catalog.get(key)
+                        if meta is not None:
+                            self._send_bytes(200, meta["map_bytes"])
+                            return
+                    self._send_json(404, {"error": "asset_not_found"})
+                    return
+                if path == "/checklogin":
+                    ticket = (qs.get("ticket") or [""])[0]
+                    with cluster.lock:
+                        qr = cluster.qr_tickets.get(ticket)
+                    if qr is None:
+                        self._send_json(404, {"status": "expired"})
+                    elif not qr["confirmed"]:
+                        self._send_json(200, {"status": "pending"})
+                    else:
+                        self._send_json(200, {
+                            "status": "confirmed",
+                            "username": qr["username"],
+                            "password": qr["password"],
+                        })
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                except json.JSONDecodeError:
+                    body = {}
+
+                if self.path == "/api/QR":
+                    with cluster.lock:
+                        tid = f"MOCK_QR_TICKET_{len(cluster.qr_tickets) + 1}"
+                        cluster.qr_tickets[tid] = {
+                            "confirmed": False,
+                            "username": "commander_alpha",
+                            "password": "mock-alpha-password",
+                        }
+                    self._send_json(200, {
+                        "ticket": tid,
+                        "qr_url": f"{cluster.http_base_url}/qrcode?ticket={tid}",
+                    })
+                    return
+                if self.path == "/api/QR/confirm":
+                    tid = str(body.get("ticket", ""))
+                    with cluster.lock:
+                        if tid not in cluster.qr_tickets:
+                            self._send_json(404, {"error": "unknown_ticket"})
+                            return
+                        cluster.qr_tickets[tid]["confirmed"] = True
+                        if body.get("username"):
+                            cluster.qr_tickets[tid]["username"] = str(body["username"])
+                        if body.get("password"):
+                            cluster.qr_tickets[tid]["password"] = str(body["password"])
+                    self._send_json(200, {"ok": True})
+                    return
+                if self.path == "/mock/burst":
+                    ticks = int(body.get("ticks", 5))
+                    interval_ms = int(body.get("interval_ms", 10))
+                    shard_id = int(body.get("shard_id", 1))
+                    n = cluster.trigger_roomlist_burst(
+                        ticks=ticks, interval_ms=interval_ms, shard_id=shard_id
+                    )
+                    self._send_json(200, {"ok": True, "emitted": n})
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+        httpd = ThreadingHTTPServer((host, port), Handler)
+        actual_port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, name="HTMockHTTP", daemon=True)
+        t.start()
+        return httpd, actual_port
+
+
+# ---------------------------------------------------------------------------
+# 7. CLI Entrypoint for Subprocess / Swift Cross-Language Integration Tests
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Deterministic offline HTPlatform wire-level mock server."
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--tcp-port", type=int, default=0, help="Primary TCP port (0 = ephemeral)")
+    parser.add_argument("--http-port", type=int, default=0, help="Companion HTTP port (0 = ephemeral)")
+    parser.add_argument("--udp-port", type=int, default=0, help="UDP tunnel relay port (0 = ephemeral)")
+    parser.add_argument(
+        "--secondary-rtts",
+        default="25,70",
+        help="Comma-separated simulated RTTs (ms) for secondary TCP gateways",
+    )
+    parser.add_argument("--seed-rooms", type=int, default=48, help="Initial seeded rooms count")
+    parser.add_argument(
+        "--print-ready-json",
+        action="store_true",
+        help="Print single-line JSON endpoint manifest on startup",
+    )
+    args = parser.parse_args(argv)
+
+    rtts = tuple(int(x) for x in args.secondary_rtts.split(",") if x.strip())
+    cluster = HTPlatformMockCluster(
+        host=args.host,
+        primary_tcp_port=args.tcp_port,
+        secondary_rtts_ms=rtts,
+        http_port=args.http_port,
+        udp_port=args.udp_port,
+        seed_massive_rooms=args.seed_rooms,
+    )
+    if args.print_ready_json:
+        print(json.dumps(cluster.endpoints_info()), flush=True)
+    else:
+        info = cluster.endpoints_info()
+        print(
+            f"HTPlatform Mock listening on TCP {info['host']}:{info['tcp_port']} "
+            f"(HTTP :{info['http_port']}, UDP :{info['udp_tunnel_port']})",
+            flush=True,
+        )
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cluster.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
