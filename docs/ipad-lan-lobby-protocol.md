@@ -213,15 +213,23 @@ Returns `200 OK` JSON (respecting Bearer token auth when configured):
 
 ## 4. `spawn.ini` Parity Requirements (Swift `RA2SpawnIniBuilder` == Python `build_room_spawn_inis`)
 
-1. **Per-human perspective**:
-   - `ordered_houses = [me] + others + norm_ais`
-   - `[Settings]`: `Name=<sanitized ASCII [A-Za-z0-9_-]{1,16}>`, `Scenario=mp.dat`, `PlayerCount=<n_humans>`, `Side=<me.side>`, `Color=<me.color>`, `AIPlayers=<n_ais>`, `Seed=<shared_seed>`, `GameID=<shared_game_id>`, `Credits=<credits>`, `UnitCount=<unit_count>`, `GameSpeed=<game_speed>`, `Port=<28581 + human_idx>`, `Protocol=1`, `sss=True`, `ss=True`, plus boolean settings:
+1. **Unique Human `Color` (`0..7`) & Global Deterministic `Multi1..Multi{total}` Ordering**:
+   - In `gamemd-spawn.exe`, `Assign_Houses` (`0x00687f10`) does **not** create human `Houses[]` in `[Settings], [Other1..]` order; instead it iterates `Session.Players` and picks human players strictly by **ascending `Color` (`0 < 1 < ... < 7`)**, keeping `[Settings]` first on ties (which would invert `Multi1/Multi2` across peers and cause immediate frame-0 OOS), and then appends AI `Houses[]` from `[HouseCountries] Multi1..Multi8`.
+   - **Unique Human Colors**: All human players MUST have distinct `Color` values in `0..7`. If a room contains unset or duplicate human colors, deduplicate deterministically in room slot order (`0..7` lowest unused color, preferring colors not used by AIs, falling back to any color unused by earlier humans) and emit the resolved `Color=` identically in `[Settings]` and `[Other1..{n_humans-1}]`.
+   - **Global `ordered_houses` (`Multi1..Multi{n_humans + n_ais}`, `0`-based house index `0..total-1`)**:
+     - `ordered_humans` = all human players sorted strictly by resolved **`Color` ascending (`0 < 1 < ... < 7`)**;
+     - `ordered_ais` = all AI players in exact room slot order;
+     - `ordered_houses = ordered_humans + ordered_ais` (perspective-independent: every human client in the match MUST produce 100% byte-identical `[HouseHandicaps]`, `[HouseCountries]`, `[HouseColors]`, `[MultiX_Alliances]`, and `[SpawnLocations]` sections).
+2. **Per-human perspective (`[Settings]`, `[Other1..N]`, `[Tunnel]`) & shared house sections**:
+   - `[Settings]`: `Name=<sanitized ASCII [A-Za-z0-9_-]{1,16}>`, `Scenario=mp.dat`, `PlayerCount=<n_humans>`, `Side=<me.side>`, `IsSpectator=<True|False>`, `Color=<me.resolved_color>`, `AIPlayers=<n_ais>`, `Seed=<shared_seed>`, `GameID=<shared_game_id>`, `Credits=<credits>`, `UnitCount=<unit_count>`, `GameSpeed=<game_speed>`, `Port=<28581 + human_slot_order>`, `Protocol=1`, `sss=True`, `ss=True`, plus boolean settings:
      - `True`/`False` keys: `Ra2Mode`, `ShortGame`, `Crates`, `BuildOffAlly`, `Superweapons`, `MCVRedeploy`, `MultiEngineer`, `BridgeDestroy`, `AlliesAllowed`, `DisableChat`
      - `Yes`/`No` keys: `Bases`, `FogOfWar`, `AttackNeutralUnits` (and fixed `SidebarHack=Yes`).
-   - `[Other1]..[Other{n_humans-1}]`: `Ip=<peer_lan_ip>` when `network_mode == "direct"`, or `Ip=0.0.0.0` when `network_mode == "tunnel"`; `Port=<peer_port>`.
-   - `[HouseHandicaps]`, `[HouseCountries]`, `[HouseColors]`: keys `Multi{n_humans + 1 + aidx}` for AI slots.
-   - `[Multi{hidx + 1}_Alliances]`: for each house in `ordered_houses` with `team > 0`, `HouseAllyOne..HouseAllySeven` set to `0`-based indices in `ordered_houses` sharing that `team`.
-   - `[SpawnLocations]`: `Multi1..Multi{total}` set to `""` (Random) or `"0".."7"` (`0`-based start position!).
+   - `[Other1]..[Other{n_humans-1}]`: all other human players (`Name`, `Side`, `IsSpectator`, `Color=<peer.resolved_color>`, `Ip=<peer_lan_ip>` when `network_mode == "direct"` or `Ip=0.0.0.0` when `network_mode == "tunnel"`, `Port=<peer_port>`).
+   - `[HouseHandicaps]`, `[HouseCountries]`, `[HouseColors]`: keys `Multi{n_humans + 1 + aidx}` for AI slots in `ordered_ais`.
+   - `[Multi{hidx + 1}_Alliances]`: for each non-spectator house in `ordered_houses` with `team > 0`, `HouseAllyOne..HouseAllySeven` set to `0`-based indices (`0..total-1`) in `ordered_houses` sharing that `team`.
+   - `[SpawnLocations]`:
+     - Explicit fixed spawn position (`0`-based waypoint `"0".."7"` for UI Position `1..8`, validated so no two active non-spectator slots share the same explicit start position): emit `Multi{hidx + 1}=<0..7>` using `ordered_houses` index `hidx`.
+     - Random / unassigned spawn position (`""`, `None`, `-1`, `-2`, `"random"`) or spectator: **omit** the `Multi{hidx + 1}` key completely (and omit the entire `[SpawnLocations]` section if all houses are random) so `CCINIClass::GetInt("SpawnLocations", "Multi%d", default=-2)` (`0x00b7eb70 -> 0x005276d0`) returns `-2` (`0xfffffffe`) and assigns waypoints deterministically from `Seed`. **NEVER** emit an empty value `MultiX=` (`atoi("") -> 0`, forcing waypoint `0` / Position 1 overlap!) and **NEVER** emit `MultiX=-1` (out-of-bounds `waypoints[-1]` in `0x005d6c12`).
    - `[Tunnel]` (emitted when `n_humans >= 2 && network_mode == "tunnel"`):
      - `Ip=<big-endian decimal uint32>` when target client `platform == "win"` / `"windows"` (for `Binkw64.dll`), otherwise dotted IPv4 `a.b.c.d`.
      - `Port=<udp_relay_port>`.
