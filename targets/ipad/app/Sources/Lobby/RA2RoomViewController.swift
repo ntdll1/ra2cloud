@@ -1320,3 +1320,50 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         }
     }
 }
+
+#if targetEnvironment(simulator)
+extension RA2RoomViewController {
+    func e2eStateSnapshot() -> [String: Any] {
+        if isViewLoaded {
+            leftTableView.layoutIfNeeded()
+            rightTableView.layoutIfNeeded()
+        }
+        return [
+            "is_host": isHost,
+            "can_edit": canEditRoomSettings,
+            "submitting_primary": isSubmittingPrimaryAction,
+            "guest_ready": currentGuestReadyState,
+            "readiness_text": readinessStatusText(),
+            "selected_map_id": snapshot.settings.mapName,
+            "selected_map_title": snapshot.selectedMapDisplayTitle,
+            "map_preview_loaded": loadedMapPreview != nil,
+            "map_preview_loading": isLoadingMapPreview,
+            "map_preview_width": loadedMapPreview?.width ?? 0,
+            "map_preview_height": loadedMapPreview?.height ?? 0,
+            "map_preview_spawns": loadedMapPreview?.spawnPoints.count ?? 0,
+            "map_preview_caption": currentMapPreviewCaption(),
+            "room": snapshot.toJSON()
+        ]
+    }
+
+    func e2eOpenMapPickerViaUI() -> Bool {
+        guard canEditRoomSettings else { return false }
+        let indexPath = IndexPath(row: 1, section: RightSection.matchSettings.rawValue)
+        rightTableView.scrollToRow(at: indexPath, at: .middle, animated: false)
+        rightTableView.layoutIfNeeded()
+        rightTableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)
+        self.tableView(self.rightTableView, didSelectRowAt: indexPath)
+        return true
+    }
+
+    func e2eTapPrimaryActionViaUI() -> Bool {
+        guard let item = navigationItem.rightBarButtonItems?.first,
+              item.isEnabled,
+              let action = item.action
+        else {
+            return false
+        }
+        return UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+    }
+}
+#endif

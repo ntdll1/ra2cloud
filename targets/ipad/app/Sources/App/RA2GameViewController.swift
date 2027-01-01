@@ -605,3 +605,33 @@ final class RA2GameViewController: UIViewController {
         restoreGameKeyFocus()
     }
 }
+
+#if targetEnvironment(simulator)
+extension RA2GameViewController {
+    var e2eLobbyNavigationController: UINavigationController? { lobbyNavController }
+    var e2eIsLobbyVisible: Bool { isLobbyVisible }
+    var e2eIsMatchRunning: Bool { engineController.isMatchRunning }
+    var e2eAssetProblems: [String] { engineController.latestAssetProblems }
+    var e2eStatusText: String { statusLabel.text ?? "" }
+    var e2ePerfText: String { perfLabel.text ?? "" }
+    var e2eHUDButtonTitles: [String] { hudActionButtons.compactMap { $0.title(for: .normal) } }
+    var e2eBridgeAdapter: RA2BridgeLobbyAdapter { lobbyBridgeAdapter }
+
+    func e2eRecheckAssetsSync() -> [String] {
+        let problems = RA2Assets.validate()
+        engineController.setAssetProblems(problems)
+        lobbyHallVC?.notifyAssetsUpdated()
+        return problems
+    }
+
+    func e2eRefreshPerfHUDNow() {
+        refreshPerfHUD()
+    }
+
+    func e2eRequestStopMatch() -> Bool {
+        guard engineController.isMatchRunning else { return false }
+        ra2_shell_aot_request_stop(0)
+        return true
+    }
+}
+#endif
