@@ -1,29 +1,336 @@
+import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+#if canImport(UIKit)
 import UIKit
+#endif
 
-// MARK: - Responsive Layout, Safe Modal/Alert Presentation & Keyboard-Safe Scrolling
+// MARK: - Responsive Layout, Safe Modal/Alert Presentation & Account Input State Policy
 
 enum RA2LobbyResponsiveLayout {
-    static let compactWidthThreshold: CGFloat = 900.0
+    static let compactWidthThreshold: Double = 900.0
+    static let compactVerticalHeightThreshold: Double = 460.0
 
-    static func usesCompactPhoneLayout(for vc: UIViewController) -> Bool {
-        if vc.traitCollection.userInterfaceIdiom == .phone {
+    /// Pure geometry and idiom decision solver shared by UIKit controllers and unit tests.
+    /// Ensures iPad `.formSheet` / `.pageSheet` modals (~540 pt sheet width hosted inside a >= 1024 pt
+    /// iPad window) are never misclassified as compact iPhone screens, while still activating compact
+    /// layout on all iPhones and narrow iPad Split View / Slide Over windows (< 900 pt window width).
+    static func resolveUsesCompactPhoneLayout(
+        isPhoneIdiom: Bool,
+        isPadModalSheet: Bool,
+        hostWindowHasCompactHorizontalClass: Bool,
+        viewWidth: Double,
+        hostWindowWidth: Double,
+        hostWindowMaxDimension: Double,
+        screenMaxDimension: Double
+    ) -> Bool {
+        if isPhoneIdiom {
             return true
         }
-        let viewWidth = vc.viewIfLoaded?.bounds.width ?? 0
-        let windowWidth = vc.viewIfLoaded?.window?.bounds.width ?? UIScreen.main.bounds.width
-        let effectiveWidth = viewWidth > 0 ? viewWidth : windowWidth
-        return effectiveWidth > 0 && effectiveWidth < compactWidthThreshold
+        if hostWindowHasCompactHorizontalClass && hostWindowWidth > 0 {
+            return hostWindowWidth < compactWidthThreshold
+        }
+        if hostWindowWidth > 0 {
+            let effectiveWindowLandscapeWidth = max(hostWindowWidth, hostWindowMaxDimension)
+            return effectiveWindowLandscapeWidth < compactWidthThreshold
+        }
+        if isPadModalSheet {
+            return screenMaxDimension > 0 && screenMaxDimension < compactWidthThreshold
+        }
+        if screenMaxDimension > 0 {
+            return screenMaxDimension < compactWidthThreshold
+        }
+        return viewWidth > 0 && viewWidth < compactWidthThreshold
+    }
+
+    static func resolveUsesCompactVerticalBar(
+        isPhoneIdiom: Bool,
+        hasCompactVerticalSizeClass: Bool,
+        isPadModalSheet: Bool,
+        viewHeight: Double,
+        hostWindowHeight: Double
+    ) -> Bool {
+        if isPhoneIdiom || hasCompactVerticalSizeClass {
+            return true
+        }
+        if isPadModalSheet {
+            let effectiveHostHeight = hostWindowHeight > 0 ? hostWindowHeight : viewHeight
+            return effectiveHostHeight > 0 && effectiveHostHeight < compactVerticalHeightThreshold
+        }
+        let effectiveHeight = viewHeight > 0 ? viewHeight : hostWindowHeight
+        return effectiveHeight > 0 && effectiveHeight < compactVerticalHeightThreshold
+    }
+}
+
+// MARK: - Non-Secret UI Convenience Defaults (Never Stores Passwords or Tokens)
+
+enum RA2HTUIPreferences {
+    private static let lastUsernameKey = "ra2_ht_last_username"
+    private static let rememberKeychainKey = "ra2_ht_remember_keychain"
+
+    static var lastUsername: String {
+        get {
+            UserDefaults.standard.string(forKey: lastUsernameKey)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                forKey: lastUsernameKey
+            )
+        }
+    }
+
+    static var rememberInKeychain: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: rememberKeychainKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: rememberKeychainKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: rememberKeychainKey)
+        }
+    }
+}
+
+// MARK: - Deterministic Account Form Reload Policy & Visible-Field Draft Harvester
+
+enum RA2HTAccountViewMode: Equatable {
+    case signIn
+    case nicknameSetup(uid: Int32)
+    case profile(RA2HTUserProfile)
+
+    var isTextEntryMode: Bool {
+        switch self {
+        case .signIn, .nicknameSetup:
+            return true
+        case .profile:
+            return false
+        }
+    }
+
+    static func resolve(from phase: RA2HTConnectionPhase) -> RA2HTAccountViewMode {
+        switch phase {
+        case .nicknameSetupRequired(let uid):
+            return .nicknameSetup(uid: uid)
+        case .authenticated(let profile):
+            if profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .nicknameSetup(uid: profile.uid)
+            }
+            return .profile(profile)
+        default:
+            return .signIn
+        }
+    }
+
+    static func actionForExternalEvent(
+        renderedMode: RA2HTAccountViewMode,
+        latestPhase: RA2HTConnectionPhase
+    ) -> RA2HTAccountExternalEventAction {
+        let nextMode = resolve(from: latestPhase)
+        switch (renderedMode, nextMode) {
+        case (.signIn, .signIn):
+            return .updateChromeAndFooterOnly
+        case (.nicknameSetup(let oldUid), .nicknameSetup(let newUid)):
+            if oldUid == newUid {
+                return .updateChromeAndFooterOnly
+            }
+            return .updateReadOnlyUIDAndFooterOnly(uid: newUid)
+        case (.profile, .profile(let nextProfile)):
+            return .reloadTableForModeTransition(.profile(nextProfile))
+        default:
+            return .reloadTableForModeTransition(nextMode)
+        }
+    }
+}
+
+enum RA2HTAccountExternalEventAction: Equatable {
+    /// Background gateway RTT probes or unauthenticated phase updates arrived while the user is in
+    /// `.signIn` or `.nicknameSetup`: update title/footer only and NEVER call `tableView.reloadData()`.
+    case updateChromeAndFooterOnly
+    /// Only the read-only UID summary row changed while in `.nicknameSetup`; keep the nickname text cell untouched.
+    case updateReadOnlyUIDAndFooterOnly(uid: Int32)
+    /// Structural transition across modes (or read-only `.profile` refresh with zero active input fields).
+    case reloadTableForModeTransition(RA2HTAccountViewMode)
+}
+
+struct RA2HTAccountFormDrafts: Equatable {
+    static let usernameFieldTag = 10
+    static let passwordFieldTag = 11
+    static let verificationCodeFieldTag = 12
+    static let nicknameFieldTag = 20
+
+    var username: String
+    var password: String = ""
+    var verificationCode: String = ""
+    var rememberInKeychain: Bool
+    var nickname: String = ""
+    var isPasswordVisible: Bool = false
+
+    init(
+        username: String = RA2HTUIPreferences.lastUsername,
+        password: String = "",
+        verificationCode: String = "",
+        rememberInKeychain: Bool = RA2HTUIPreferences.rememberInKeychain,
+        nickname: String = "",
+        isPasswordVisible: Bool = false
+    ) {
+        self.username = username
+        self.password = password
+        self.verificationCode = verificationCode
+        self.rememberInKeychain = rememberInKeychain
+        self.nickname = nickname
+        self.isPasswordVisible = isPasswordVisible
+    }
+
+    var passwordFieldIsSecure: Bool {
+        !isPasswordVisible
+    }
+
+    var passwordToggleButtonTitle: String {
+        isPasswordVisible ? "Hide" : "Show"
+    }
+
+    var passwordToggleAccessibilityLabel: String {
+        isPasswordVisible ? "Hide Password" : "Show Password"
+    }
+
+    mutating func applyFieldText(tag: Int, text: String) {
+        switch tag {
+        case Self.usernameFieldTag:
+            username = text
+        case Self.passwordFieldTag:
+            password = text
+        case Self.verificationCodeFieldTag:
+            verificationCode = text
+        case Self.nicknameFieldTag:
+            nickname = text
+        default:
+            break
+        }
+    }
+
+    func acceptsFieldTag(_ tag: Int, in mode: RA2HTAccountViewMode) -> Bool {
+        switch mode {
+        case .signIn:
+            return tag == Self.usernameFieldTag
+                || tag == Self.passwordFieldTag
+                || tag == Self.verificationCodeFieldTag
+        case .nicknameSetup:
+            return tag == Self.nicknameFieldTag
+        case .profile:
+            return false
+        }
+    }
+
+    mutating func harvestVisibleFields(
+        _ pairs: [(tag: Int, text: String)],
+        in mode: RA2HTAccountViewMode
+    ) {
+        for pair in pairs where acceptsFieldTag(pair.tag, in: mode) {
+            applyFieldText(tag: pair.tag, text: pair.text)
+        }
+    }
+
+    mutating func togglePasswordVisibility(
+        livePasswordFieldText: String?
+    ) -> (isSecure: Bool, buttonTitle: String, accessibilityLabel: String, preservedText: String) {
+        if let live = livePasswordFieldText {
+            password = live
+        }
+        isPasswordVisible.toggle()
+        return (
+            isSecure: passwordFieldIsSecure,
+            buttonTitle: passwordToggleButtonTitle,
+            accessibilityLabel: passwordToggleAccessibilityLabel,
+            preservedText: password
+        )
+    }
+
+    mutating func clearSensitiveFieldsAfterAuthOrLogout() {
+        password = ""
+        verificationCode = ""
+        isPasswordVisible = false
+    }
+}
+
+#if canImport(UIKit)
+
+extension RA2LobbyResponsiveLayout {
+    private static func resolveHostWindow(for vc: UIViewController) -> UIWindow? {
+        if let win = vc.viewIfLoaded?.window {
+            return win
+        }
+        if let navWin = vc.navigationController?.viewIfLoaded?.window {
+            return navWin
+        }
+        if let presWin = vc.presentingViewController?.viewIfLoaded?.window {
+            return presWin
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            if let keyWin = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first {
+                return keyWin
+            }
+        }
+        return nil
+    }
+
+    static func isPresentedInPadModalSheet(_ vc: UIViewController) -> Bool {
+        guard vc.traitCollection.userInterfaceIdiom == .pad else { return false }
+        var cursor: UIViewController? = vc
+        while let current = cursor {
+            let style = current.modalPresentationStyle
+            if style == .formSheet || style == .pageSheet || style == .popover {
+                return true
+            }
+            if current.presentingViewController != nil && style != .fullScreen && style != .overFullScreen {
+                return true
+            }
+            if let nav = current.navigationController, nav !== current {
+                cursor = nav
+            } else {
+                cursor = current.parent
+            }
+        }
+        return false
+    }
+
+    static func usesCompactPhoneLayout(for vc: UIViewController) -> Bool {
+        let isPhone = (vc.traitCollection.userInterfaceIdiom == .phone)
+        let padModalSheet = isPresentedInPadModalSheet(vc)
+        let hostWindow = resolveHostWindow(for: vc)
+        let winBounds = hostWindow?.bounds ?? .zero
+        let hostWinCompactH = (hostWindow?.traitCollection.horizontalSizeClass == .compact)
+        let viewWidth = Double(vc.viewIfLoaded?.bounds.width ?? 0)
+        let screenBounds = UIScreen.main.bounds
+        let screenMax = Double(max(screenBounds.width, screenBounds.height))
+        return resolveUsesCompactPhoneLayout(
+            isPhoneIdiom: isPhone,
+            isPadModalSheet: padModalSheet,
+            hostWindowHasCompactHorizontalClass: hostWinCompactH,
+            viewWidth: viewWidth,
+            hostWindowWidth: Double(winBounds.width),
+            hostWindowMaxDimension: Double(max(winBounds.width, winBounds.height)),
+            screenMaxDimension: screenMax
+        )
     }
 
     static func usesCompactVerticalBar(for vc: UIViewController) -> Bool {
-        if vc.traitCollection.userInterfaceIdiom == .phone {
-            return true
-        }
-        if vc.traitCollection.verticalSizeClass == .compact {
-            return true
-        }
-        let viewHeight = vc.viewIfLoaded?.bounds.height ?? 0
-        return viewHeight > 0 && viewHeight < 460.0
+        let isPhone = (vc.traitCollection.userInterfaceIdiom == .phone)
+        let padModalSheet = isPresentedInPadModalSheet(vc)
+        let compactVClass = (!padModalSheet && vc.traitCollection.verticalSizeClass == .compact)
+        let viewHeight = Double(vc.viewIfLoaded?.bounds.height ?? 0)
+        let hostWindowHeight = Double(resolveHostWindow(for: vc)?.bounds.height ?? 0)
+        return resolveUsesCompactVerticalBar(
+            isPhoneIdiom: isPhone,
+            hasCompactVerticalSizeClass: compactVClass,
+            isPadModalSheet: padModalSheet,
+            viewHeight: viewHeight,
+            hostWindowHeight: hostWindowHeight
+        )
     }
 
     static func topmostPresenter(from base: UIViewController) -> UIViewController {
@@ -72,6 +379,33 @@ enum RA2LobbyResponsiveLayout {
         alert.overrideUserInterfaceStyle = .light
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         presenter.present(alert, animated: true)
+    }
+
+    static func configureAlertSecureTextField(
+        _ tf: UITextField,
+        placeholder: String,
+        initialText: String = ""
+    ) {
+        tf.isSecureTextEntry = true
+        tf.clearsOnBeginEditing = false
+        tf.clearsOnInsertion = false
+        tf.clearButtonMode = .whileEditing
+        tf.autocapitalizationType = .none
+        tf.autocorrectionType = .no
+        tf.spellCheckingType = .no
+        tf.smartQuotesType = .no
+        tf.smartDashesType = .no
+        tf.smartInsertDeleteType = .no
+        tf.keyboardType = .asciiCapable
+        tf.attributedPlaceholder = NSAttributedString(
+            string: placeholder,
+            attributes: [.foregroundColor: UIColor.placeholderText]
+        )
+        if !initialText.isEmpty {
+            tf.text = initialText
+        }
+        tf.clearsOnBeginEditing = false
+        tf.clearsOnInsertion = false
     }
 }
 
@@ -201,6 +535,7 @@ final class RA2CompactFormSheetViewController: UITableViewController, UITextFiel
     }
 
     private static let fieldCellId = "RA2CompactFormFieldCell"
+    private static let secureFieldCellId = "RA2CompactFormSecureFieldCell"
     private static let actionCellId = "RA2CompactFormActionCell"
 
     private let sectionHeaderText: String
@@ -208,6 +543,7 @@ final class RA2CompactFormSheetViewController: UITableViewController, UITextFiel
     private let submitButtonTitle: String
     private let fieldSpecs: [FieldSpec]
     private var draftValues: [String]
+    private var revealedSecureFieldRows: Set<Int> = []
     private let onSubmitHandler: ([String], RA2CompactFormSheetViewController) -> Void
     private var keyboardInsetObserver: RA2KeyboardTableInsetObserver?
     private var didAutoFocusFirstField = false
@@ -240,6 +576,7 @@ final class RA2CompactFormSheetViewController: UITableViewController, UITextFiel
         view.backgroundColor = .systemGroupedBackground
 
         tableView.register(RA2HTTextFieldTableCell.self, forCellReuseIdentifier: Self.fieldCellId)
+        tableView.register(RA2HTTextFieldTableCell.self, forCellReuseIdentifier: Self.secureFieldCellId)
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.actionCellId)
         tableView.keyboardDismissMode = .interactive
         tableView.rowHeight = UITableView.automaticDimension
@@ -274,7 +611,25 @@ final class RA2CompactFormSheetViewController: UITableViewController, UITextFiel
         dismiss(animated: true)
     }
 
+    private func syncDraftsFromVisibleTextFields() {
+        guard isViewLoaded else { return }
+        for cell in tableView.visibleCells {
+            if let fieldCell = cell as? RA2HTTextFieldTableCell {
+                let idx = fieldCell.textField.tag
+                if idx >= 0, idx < draftValues.count {
+                    draftValues[idx] = fieldCell.textField.text ?? ""
+                }
+            }
+        }
+        for idx in 0..<fieldSpecs.count {
+            if let fieldCell = tableView.cellForRow(at: IndexPath(row: idx, section: 0)) as? RA2HTTextFieldTableCell {
+                draftValues[idx] = fieldCell.textField.text ?? ""
+            }
+        }
+    }
+
     @objc private func submitTapped() {
+        syncDraftsFromVisibleTextFields()
         view.endEditing(true)
         onSubmitHandler(draftValues, self)
     }
@@ -286,7 +641,15 @@ final class RA2CompactFormSheetViewController: UITableViewController, UITextFiel
     }
 
     func textFieldDidBeginEditing(_ textField: UITextField) {
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
         keyboardInsetObserver?.scrollRowVisible(for: textField, animated: true)
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        let idx = textField.tag
+        guard idx >= 0, idx < draftValues.count else { return }
+        draftValues[idx] = textField.text ?? ""
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -339,18 +702,68 @@ final class RA2CompactFormSheetViewController: UITableViewController, UITextFiel
         section == 0 ? fieldSpecs.count : 1
     }
 
+    override func tableView(
+        _ tableView: UITableView,
+        didEndDisplaying cell: UITableViewCell,
+        forRowAt indexPath: IndexPath
+    ) {
+        guard indexPath.section == 0,
+              let fieldCell = cell as? RA2HTTextFieldTableCell
+        else {
+            return
+        }
+        let idx = fieldCell.textField.tag
+        if idx >= 0, idx < draftValues.count {
+            draftValues[idx] = fieldCell.textField.text ?? ""
+        }
+    }
+
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         if indexPath.section == 0 {
-            let cell = tableView.dequeueReusableCell(withIdentifier: Self.fieldCellId, for: indexPath) as! RA2HTTextFieldTableCell
-            let spec = fieldSpecs[indexPath.row]
+            let row = indexPath.row
+            let spec = fieldSpecs[row]
+            let reuseId = spec.isSecureTextEntry ? Self.secureFieldCellId : Self.fieldCellId
+            let cell = tableView.dequeueReusableCell(withIdentifier: reuseId, for: indexPath) as! RA2HTTextFieldTableCell
             cell.titleLabel.text = spec.label
-            cell.textField.tag = indexPath.row
-            cell.textField.placeholder = spec.placeholder
-            cell.textField.text = draftValues[indexPath.row]
-            cell.textField.isSecureTextEntry = spec.isSecureTextEntry
-            cell.textField.keyboardType = spec.keyboardType
-            cell.textField.autocapitalizationType = spec.autocapitalizationType
-            cell.textField.returnKeyType = (indexPath.row + 1 < fieldSpecs.count) ? .next : .go
+            cell.textField.tag = row
+            let returnKey: UIReturnKeyType = (row + 1 < fieldSpecs.count) ? .next : .go
+            if spec.isSecureTextEntry {
+                let isVisible = revealedSecureFieldRows.contains(row)
+                cell.configureAsPasswordField(
+                    text: draftValues[row],
+                    placeholder: spec.placeholder,
+                    isPasswordVisible: isVisible,
+                    isEnabled: true,
+                    returnKeyType: returnKey
+                ) { [weak self, weak cell] in
+                    guard let self = self, let cell = cell else { return }
+                    let liveText = cell.textField.text ?? self.draftValues[row]
+                    self.draftValues[row] = liveText
+                    if self.revealedSecureFieldRows.contains(row) {
+                        self.revealedSecureFieldRows.remove(row)
+                    } else {
+                        self.revealedSecureFieldRows.insert(row)
+                    }
+                    let nowVisible = self.revealedSecureFieldRows.contains(row)
+                    cell.applyPasswordVisibilityChange(
+                        isPasswordVisible: nowVisible,
+                        preservedText: liveText,
+                        placeholder: spec.placeholder,
+                        isEnabled: true
+                    )
+                    self.draftValues[row] = liveText
+                }
+            } else {
+                cell.configureAsStandardField(
+                    text: draftValues[row],
+                    placeholder: spec.placeholder,
+                    keyboardType: spec.keyboardType,
+                    autocapitalizationType: spec.autocapitalizationType,
+                    textContentType: nil,
+                    returnKeyType: returnKey,
+                    isEnabled: true
+                )
+            }
             cell.textField.delegate = self
             cell.textField.removeTarget(self, action: #selector(fieldEditingChanged(_:)), for: .editingChanged)
             cell.textField.addTarget(self, action: #selector(fieldEditingChanged(_:)), for: .editingChanged)
@@ -380,46 +793,18 @@ final class RA2CompactFormSheetViewController: UITableViewController, UITextFiel
     }
 }
 
-// MARK: - Non-Secret UI Convenience Defaults (Never Stores Passwords or Tokens)
-
-enum RA2HTUIPreferences {
-    private static let lastUsernameKey = "ra2_ht_last_username"
-    private static let rememberKeychainKey = "ra2_ht_remember_keychain"
-
-    static var lastUsername: String {
-        get {
-            UserDefaults.standard.string(forKey: lastUsernameKey)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        }
-        set {
-            UserDefaults.standard.set(
-                newValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                forKey: lastUsernameKey
-            )
-        }
-    }
-
-    static var rememberInKeychain: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: rememberKeychainKey) == nil {
-                return true
-            }
-            return UserDefaults.standard.bool(forKey: rememberKeychainKey)
-        }
-        set {
-            UserDefaults.standard.set(newValue, forKey: rememberKeychainKey)
-        }
-    }
-}
-
 // MARK: - Shared Pure-Light Grouped Form Field Cell
 
 final class RA2HTTextFieldTableCell: UITableViewCell {
     let titleLabel = UILabel()
     let textField = UITextField()
+    let trailingActionButton = UIButton(type: .system)
+    private let trailingStack = UIStackView()
+    private var onTrailingAction: (() -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
+        overrideUserInterfaceStyle = .light
         selectionStyle = .none
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -428,46 +813,217 @@ final class RA2HTTextFieldTableCell: UITableViewCell {
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        textField.translatesAutoresizingMaskIntoConstraints = false
         textField.borderStyle = .none
         textField.font = .systemFont(ofSize: 17, weight: .regular)
         textField.textColor = .label
         textField.textAlignment = .right
         textField.clearButtonMode = .whileEditing
         textField.autocorrectionType = .no
+        textField.spellCheckingType = .no
+        textField.smartQuotesType = .no
+        textField.smartDashesType = .no
+        textField.smartInsertDeleteType = .no
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
+        textField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        trailingActionButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+        trailingActionButton.setTitleColor(.systemBlue, for: .normal)
+        trailingActionButton.setTitleColor(.tertiaryLabel, for: .disabled)
+        trailingActionButton.setContentHuggingPriority(.required, for: .horizontal)
+        trailingActionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        trailingActionButton.isHidden = true
+        trailingActionButton.addTarget(self, action: #selector(trailingActionTapped), for: .touchUpInside)
+
+        trailingStack.translatesAutoresizingMaskIntoConstraints = false
+        trailingStack.axis = .horizontal
+        trailingStack.alignment = .center
+        trailingStack.distribution = .fill
+        trailingStack.spacing = 10
+        trailingStack.addArrangedSubview(textField)
+        trailingStack.addArrangedSubview(trailingActionButton)
 
         contentView.addSubview(titleLabel)
-        contentView.addSubview(textField)
+        contentView.addSubview(trailingStack)
 
         let guide = contentView.layoutMarginsGuide
+        let minHeight = contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        minHeight.priority = .defaultHigh
+
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
             titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             titleLabel.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 12),
             titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -12),
 
-            textField.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 16),
-            textField.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
-            textField.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            trailingStack.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 16),
+            trailingStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            trailingStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            trailingStack.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 6),
+            trailingStack.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -6),
+
+            textField.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
+            trailingActionButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
+            minHeight
         ])
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) not supported")
     }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        clearTrailingAction()
+    }
+
+    @objc private func trailingActionTapped() {
+        onTrailingAction?()
+    }
+
+    func setTrailingAction(
+        title: String,
+        accessibilityLabel: String,
+        isEnabled: Bool,
+        handler: @escaping () -> Void
+    ) {
+        onTrailingAction = handler
+        trailingActionButton.setTitle(title, for: .normal)
+        trailingActionButton.accessibilityLabel = accessibilityLabel
+        trailingActionButton.isEnabled = isEnabled
+        trailingActionButton.isHidden = false
+    }
+
+    func clearTrailingAction() {
+        onTrailingAction = nil
+        trailingActionButton.isHidden = true
+        trailingActionButton.setTitle(nil, for: .normal)
+        trailingActionButton.accessibilityLabel = nil
+    }
+
+    private func applyStyledPlaceholder(_ placeholder: String) {
+        textField.attributedPlaceholder = NSAttributedString(
+            string: placeholder,
+            attributes: [
+                .foregroundColor: UIColor.placeholderText,
+                .font: UIFont.systemFont(ofSize: 17, weight: .regular)
+            ]
+        )
+    }
+
+    func configureAsStandardField(
+        text: String,
+        placeholder: String,
+        keyboardType: UIKeyboardType,
+        autocapitalizationType: UITextAutocapitalizationType,
+        textContentType: UITextContentType?,
+        returnKeyType: UIReturnKeyType,
+        isEnabled: Bool
+    ) {
+        if textField.isSecureTextEntry {
+            textField.isSecureTextEntry = false
+        }
+        clearTrailingAction()
+        textField.clearButtonMode = .whileEditing
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
+        textField.autocapitalizationType = autocapitalizationType
+        textField.autocorrectionType = .no
+        textField.spellCheckingType = .no
+        textField.smartQuotesType = .no
+        textField.smartDashesType = .no
+        textField.smartInsertDeleteType = .no
+        textField.keyboardType = keyboardType
+        textField.textContentType = textContentType
+        textField.returnKeyType = returnKeyType
+        textField.isEnabled = isEnabled
+        applyStyledPlaceholder(placeholder)
+        if textField.text != text {
+            textField.text = text
+        }
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
+    }
+
+    /// Configures a dedicated password cell by setting `isSecureTextEntry` and input traits
+    /// BEFORE assigning `attributedPlaceholder` and `text`, preventing blank password rendering
+    /// and subsequent-keystroke text clearing on iOS/iPadOS.
+    func configureAsPasswordField(
+        text: String,
+        placeholder: String,
+        isPasswordVisible: Bool,
+        isEnabled: Bool,
+        returnKeyType: UIReturnKeyType,
+        onToggleVisibility: @escaping () -> Void
+    ) {
+        let wantSecure = !isPasswordVisible
+        if textField.isSecureTextEntry != wantSecure {
+            textField.isSecureTextEntry = wantSecure
+        }
+        textField.clearButtonMode = .never
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
+        textField.autocapitalizationType = .none
+        textField.autocorrectionType = .no
+        textField.spellCheckingType = .no
+        textField.smartQuotesType = .no
+        textField.smartDashesType = .no
+        textField.smartInsertDeleteType = .no
+        textField.keyboardType = .asciiCapable
+        textField.textContentType = .password
+        textField.returnKeyType = returnKeyType
+        textField.isEnabled = isEnabled
+        applyStyledPlaceholder(placeholder)
+        if textField.text != text {
+            textField.text = text
+        }
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
+        textField.setNeedsLayout()
+
+        setTrailingAction(
+            title: isPasswordVisible ? "Hide" : "Show",
+            accessibilityLabel: isPasswordVisible ? "Hide Password" : "Show Password",
+            isEnabled: isEnabled,
+            handler: onToggleVisibility
+        )
+    }
+
+    func applyPasswordVisibilityChange(
+        isPasswordVisible: Bool,
+        preservedText: String,
+        placeholder: String,
+        isEnabled: Bool
+    ) {
+        let wasFirstResponder = textField.isFirstResponder
+        textField.isSecureTextEntry = !isPasswordVisible
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
+        applyStyledPlaceholder(placeholder)
+        if wasFirstResponder {
+            textField.text = ""
+            if !preservedText.isEmpty {
+                textField.insertText(preservedText)
+            }
+        } else {
+            textField.text = preservedText
+        }
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
+        textField.setNeedsLayout()
+
+        trailingActionButton.setTitle(isPasswordVisible ? "Hide" : "Show", for: .normal)
+        trailingActionButton.accessibilityLabel = isPasswordVisible ? "Hide Password" : "Show Password"
+        trailingActionButton.isEnabled = isEnabled
+    }
 }
 
 // MARK: - 1. Account Authentication, Initial Nickname Setup & Profile Sheet
 
 final class RA2HTAccountViewController: UITableViewController, UITextFieldDelegate {
-    private enum Mode: Equatable {
-        case signIn
-        case nicknameSetup(uid: Int32)
-        case profile(RA2HTUserProfile)
-    }
-
     private static let fieldCellId = "RA2HTAccountFieldCell"
+    private static let secureFieldCellId = "RA2HTAccountSecureFieldCell"
     private static let switchCellId = "RA2HTAccountSwitchCell"
     private static let valueCellId = "RA2HTAccountValueCell"
     private static let actionCellId = "RA2HTAccountActionCell"
@@ -476,12 +1032,11 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     private let eventHub: RA2HTPlatformEventHub
     private var listenerToken: UUID?
 
-    private var usernameDraft: String = RA2HTUIPreferences.lastUsername
-    private var passwordDraft: String = ""
-    private var verifyCodeDraft: String = ""
-    private var rememberInKeychainDraft: Bool = RA2HTUIPreferences.rememberInKeychain
-    private var nicknameDraft: String = ""
+    private var drafts = RA2HTAccountFormDrafts()
+    private var renderedMode: RA2HTAccountViewMode = .signIn
     private var isSubmitting = false
+    private var isPerformingTableReload = false
+    private(set) var tableReloadCount = 0
     private var keyboardInsetObserver: RA2KeyboardTableInsetObserver?
 
     var onAuthenticated: ((RA2HTUserProfile) -> Void)?
@@ -492,6 +1047,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     ) {
         self.service = service
         self.eventHub = eventHub
+        self.renderedMode = RA2HTAccountViewMode.resolve(from: service.connectionPhase)
         super.init(style: .grouped)
     }
 
@@ -503,26 +1059,14 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
         eventHub.removeListener(listenerToken)
     }
 
-    private var currentMode: Mode {
-        switch service.connectionPhase {
-        case .nicknameSetupRequired(let uid):
-            return .nicknameSetup(uid: uid)
-        case .authenticated(let profile):
-            if profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return .nicknameSetup(uid: profile.uid)
-            }
-            return .profile(profile)
-        default:
-            return .signIn
-        }
-    }
-
     override func viewDidLoad() {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .light
         view.backgroundColor = .systemGroupedBackground
+        renderedMode = RA2HTAccountViewMode.resolve(from: service.connectionPhase)
 
         tableView.register(RA2HTTextFieldTableCell.self, forCellReuseIdentifier: Self.fieldCellId)
+        tableView.register(RA2HTTextFieldTableCell.self, forCellReuseIdentifier: Self.secureFieldCellId)
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.switchCellId)
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.valueCellId)
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.actionCellId)
@@ -540,18 +1084,22 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
 
         eventHub.attach(to: service)
         listenerToken = eventHub.addListener(.init(
-            onConnectionPhaseChanged: { [weak self] _ in
-                guard let self = self, self.isViewLoaded else { return }
-                self.updateNavigationTitle()
-                self.tableView.reloadData()
+            onConnectionPhaseChanged: { [weak self] phase in
+                self?.handleExternalPhaseOrServerEvent(latestPhase: phase)
             },
             onServerNodesChanged: { [weak self] _, _ in
-                guard let self = self, self.isViewLoaded else { return }
-                self.tableView.reloadData()
+                guard let self = self else { return }
+                self.handleExternalPhaseOrServerEvent(latestPhase: self.service.connectionPhase)
             }
         ))
 
         updateNavigationTitle()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        updateNavigationTitle()
+        updateSectionZeroFooterInPlace()
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -559,8 +1107,138 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
         updateNavigationTitle()
     }
 
+    private func reloadAccountTable() {
+        tableReloadCount += 1
+        isPerformingTableReload = true
+        tableView.reloadData()
+        isPerformingTableReload = false
+    }
+
+    private func handleExternalPhaseOrServerEvent(latestPhase: RA2HTConnectionPhase) {
+        guard isViewLoaded else {
+            renderedMode = RA2HTAccountViewMode.resolve(from: latestPhase)
+            return
+        }
+        let action = RA2HTAccountViewMode.actionForExternalEvent(
+            renderedMode: renderedMode,
+            latestPhase: latestPhase
+        )
+        switch action {
+        case .updateChromeAndFooterOnly:
+            updateNavigationTitle()
+            updateSectionZeroFooterInPlace()
+        case .updateReadOnlyUIDAndFooterOnly(let newUid):
+            renderedMode = .nicknameSetup(uid: newUid)
+            updateNavigationTitle()
+            updateSectionZeroFooterInPlace()
+            if let uidCell = tableView.cellForRow(at: IndexPath(row: 0, section: 0)) {
+                var content = UIListContentConfiguration.valueCell()
+                content.text = "Platform UID"
+                content.secondaryText = "\(newUid)"
+                content.secondaryTextProperties.color = .secondaryLabel
+                uidCell.contentConfiguration = content
+            }
+        case .reloadTableForModeTransition(let nextMode):
+            renderedMode = nextMode
+            updateNavigationTitle()
+            reloadAccountTable()
+        }
+    }
+
+    private func updateSectionZeroFooterInPlace() {
+        guard isViewLoaded,
+              let footerText = self.tableView(tableView, titleForFooterInSection: 0),
+              let footerView = tableView.footerView(forSection: 0)
+        else {
+            return
+        }
+        if var listConfig = footerView.contentConfiguration as? UIListContentConfiguration {
+            if listConfig.text != footerText {
+                listConfig.text = footerText
+                footerView.contentConfiguration = listConfig
+            }
+        } else if let label = footerView.textLabel, label.text != footerText {
+            label.text = footerText
+            footerView.setNeedsLayout()
+        }
+    }
+
+    private func applySubmissionStateInPlace() {
+        updateNavigationTitle()
+        guard isViewLoaded else { return }
+        switch renderedMode {
+        case .signIn:
+            for row in 0...2 {
+                if let fieldCell = tableView.cellForRow(at: IndexPath(row: row, section: 0)) as? RA2HTTextFieldTableCell {
+                    fieldCell.textField.isEnabled = !isSubmitting
+                    fieldCell.trailingActionButton.isEnabled = !isSubmitting
+                }
+            }
+            if let switchCell = tableView.cellForRow(at: IndexPath(row: 3, section: 0)),
+               let sw = switchCell.accessoryView as? UISwitch
+            {
+                sw.isEnabled = !isSubmitting
+            }
+            if let actionCell = tableView.cellForRow(at: IndexPath(row: 0, section: 1)) {
+                var content = UIListContentConfiguration.cell()
+                content.text = isSubmitting ? "Signing In..." : "Sign In"
+                content.textProperties.color = isSubmitting ? .secondaryLabel : .systemBlue
+                content.textProperties.alignment = .center
+                actionCell.contentConfiguration = content
+                actionCell.selectionStyle = isSubmitting ? .none : .default
+            }
+        case .nicknameSetup:
+            if let fieldCell = tableView.cellForRow(at: IndexPath(row: 1, section: 0)) as? RA2HTTextFieldTableCell {
+                fieldCell.textField.isEnabled = !isSubmitting
+            }
+            if let saveCell = tableView.cellForRow(at: IndexPath(row: 0, section: 1)) {
+                var content = UIListContentConfiguration.cell()
+                content.text = isSubmitting ? "Saving Nickname..." : "Save Nickname & Enter Lobby"
+                content.textProperties.color = isSubmitting ? .secondaryLabel : .systemBlue
+                content.textProperties.alignment = .center
+                saveCell.contentConfiguration = content
+                saveCell.selectionStyle = isSubmitting ? .none : .default
+            }
+            if let signOutCell = tableView.cellForRow(at: IndexPath(row: 1, section: 1)) {
+                var content = UIListContentConfiguration.cell()
+                content.text = "Sign Out"
+                content.textProperties.color = isSubmitting ? .secondaryLabel : .systemRed
+                content.textProperties.alignment = .center
+                signOutCell.contentConfiguration = content
+                signOutCell.selectionStyle = isSubmitting ? .none : .default
+            }
+        case .profile:
+            reloadAccountTable()
+        }
+    }
+
+    private func syncDraftsFromVisibleTextFields() {
+        guard isViewLoaded else { return }
+        var harvested: [(tag: Int, text: String)] = []
+        for cell in tableView.visibleCells {
+            if let fieldCell = cell as? RA2HTTextFieldTableCell {
+                harvested.append((tag: fieldCell.textField.tag, text: fieldCell.textField.text ?? ""))
+            }
+        }
+        switch renderedMode {
+        case .signIn:
+            for row in 0...2 {
+                if let fieldCell = tableView.cellForRow(at: IndexPath(row: row, section: 0)) as? RA2HTTextFieldTableCell {
+                    harvested.append((tag: fieldCell.textField.tag, text: fieldCell.textField.text ?? ""))
+                }
+            }
+        case .nicknameSetup:
+            if let fieldCell = tableView.cellForRow(at: IndexPath(row: 1, section: 0)) as? RA2HTTextFieldTableCell {
+                harvested.append((tag: fieldCell.textField.tag, text: fieldCell.textField.text ?? ""))
+            }
+        case .profile:
+            break
+        }
+        drafts.harvestVisibleFields(harvested, in: renderedMode)
+    }
+
     private func updateNavigationTitle() {
-        switch currentMode {
+        switch renderedMode {
         case .signIn:
             title = "HTPlatform Sign In"
         case .nicknameSetup:
@@ -570,7 +1248,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
         }
 
         if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
-            switch currentMode {
+            switch renderedMode {
             case .signIn:
                 let item = UIBarButtonItem(
                     title: isSubmitting ? "Signing In..." : "Sign In",
@@ -598,7 +1276,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     }
 
     @objc private func compactPrimaryBarTapped() {
-        switch currentMode {
+        switch renderedMode {
         case .signIn:
             performSignIn()
         case .nicknameSetup:
@@ -614,31 +1292,26 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     }
 
     @objc private func textFieldEditingChanged(_ sender: UITextField) {
-        switch sender.tag {
-        case 10:
-            usernameDraft = sender.text ?? ""
-        case 11:
-            passwordDraft = sender.text ?? ""
-        case 12:
-            verifyCodeDraft = sender.text ?? ""
-        case 20:
-            nicknameDraft = sender.text ?? ""
-        default:
-            break
-        }
+        drafts.applyFieldText(tag: sender.tag, text: sender.text ?? "")
     }
 
     @objc private func rememberSwitchChanged(_ sender: UISwitch) {
-        rememberInKeychainDraft = sender.isOn
+        drafts.rememberInKeychain = sender.isOn
         RA2HTUIPreferences.rememberInKeychain = sender.isOn
     }
 
     func textFieldDidBeginEditing(_ textField: UITextField) {
+        textField.clearsOnBeginEditing = false
+        textField.clearsOnInsertion = false
         keyboardInsetObserver?.scrollRowVisible(for: textField, animated: true)
     }
 
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        drafts.applyFieldText(tag: textField.tag, text: textField.text ?? "")
+    }
+
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-        if textField.tag == 10 {
+        if textField.tag == RA2HTAccountFormDrafts.usernameFieldTag {
             let passwordPath = IndexPath(row: 1, section: 0)
             if tableView.numberOfSections > 0, tableView.numberOfRows(inSection: 0) > 1 {
                 tableView.scrollToRow(at: passwordPath, at: .middle, animated: true)
@@ -650,10 +1323,13 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
             }
             return false
         }
+        syncDraftsFromVisibleTextFields()
         textField.resignFirstResponder()
-        if textField.tag == 11 || textField.tag == 12 {
+        if textField.tag == RA2HTAccountFormDrafts.passwordFieldTag
+            || textField.tag == RA2HTAccountFormDrafts.verificationCodeFieldTag
+        {
             performSignIn()
-        } else if textField.tag == 20 {
+        } else if textField.tag == RA2HTAccountFormDrafts.nicknameFieldTag {
             performSubmitNickname()
         }
         return true
@@ -661,37 +1337,43 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
 
     private func performSignIn() {
         guard !isSubmitting else { return }
+        syncDraftsFromVisibleTextFields()
         view.endEditing(true)
 
-        let cleanUser = usernameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanVerify = verifyCodeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanUser.isEmpty, !passwordDraft.isEmpty else {
+        let cleanUser = drafts.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVerify = drafts.verificationCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, !drafts.password.isEmpty else {
             presentAlert(title: "Missing Credentials", message: "Enter both your HTPlatform username and password.")
             return
         }
 
+        drafts.username = cleanUser
         RA2HTUIPreferences.lastUsername = cleanUser
-        RA2HTUIPreferences.rememberInKeychain = rememberInKeychainDraft
+        RA2HTUIPreferences.rememberInKeychain = drafts.rememberInKeychain
 
         isSubmitting = true
-        updateNavigationTitle()
-        tableView.reloadData()
+        applySubmissionStateInPlace()
 
         let creds = RA2HTCredentials(
             username: cleanUser,
-            password: passwordDraft,
+            password: drafts.password,
             verificationCode: cleanVerify.isEmpty ? nil : cleanVerify,
-            rememberInKeychain: rememberInKeychainDraft
+            rememberInKeychain: drafts.rememberInKeychain
         )
         service.login(with: creds) { [weak self] result in
             guard let self = self else { return }
             self.isSubmitting = false
             switch result {
             case .success(let profile):
-                self.passwordDraft = ""
-                self.verifyCodeDraft = ""
+                self.drafts.clearSensitiveFieldsAfterAuthOrLogout()
+                let nextMode = RA2HTAccountViewMode.resolve(from: self.service.connectionPhase)
+                if nextMode != self.renderedMode {
+                    self.renderedMode = nextMode
+                    self.reloadAccountTable()
+                } else {
+                    self.applySubmissionStateInPlace()
+                }
                 self.updateNavigationTitle()
-                self.tableView.reloadData()
                 if !profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    case .authenticated = self.service.connectionPhase
                 {
@@ -699,8 +1381,15 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
                     self.dismiss(animated: true)
                 }
             case .failure(let err):
+                let nextMode = RA2HTAccountViewMode.resolve(from: self.service.connectionPhase)
+                if nextMode != self.renderedMode {
+                    self.renderedMode = nextMode
+                    self.reloadAccountTable()
+                } else {
+                    self.applySubmissionStateInPlace()
+                }
                 self.updateNavigationTitle()
-                self.tableView.reloadData()
+                self.updateSectionZeroFooterInPlace()
                 self.presentAlert(title: "Unable to Sign In", message: err.localizedDescription)
             }
         }
@@ -708,28 +1397,42 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
 
     private func performSubmitNickname() {
         guard !isSubmitting else { return }
+        syncDraftsFromVisibleTextFields()
         view.endEditing(true)
 
-        switch RA2HTPlatformPresentation.validateInitialNickname(nicknameDraft) {
+        switch RA2HTPlatformPresentation.validateInitialNickname(drafts.nickname) {
         case .failure(let err):
             presentAlert(title: "Invalid Nickname", message: err.localizedDescription)
         case .success(let validNickname):
+            drafts.nickname = validNickname
             isSubmitting = true
-            updateNavigationTitle()
-            tableView.reloadData()
+            applySubmissionStateInPlace()
 
             service.submitInitialNickname(validNickname) { [weak self] result in
                 guard let self = self else { return }
                 self.isSubmitting = false
                 switch result {
                 case .success(let profile):
+                    let nextMode = RA2HTAccountViewMode.resolve(from: self.service.connectionPhase)
+                    if nextMode != self.renderedMode {
+                        self.renderedMode = nextMode
+                        self.reloadAccountTable()
+                    } else {
+                        self.applySubmissionStateInPlace()
+                    }
                     self.updateNavigationTitle()
-                    self.tableView.reloadData()
                     self.onAuthenticated?(profile)
                     self.dismiss(animated: true)
                 case .failure(let err):
+                    let nextMode = RA2HTAccountViewMode.resolve(from: self.service.connectionPhase)
+                    if nextMode != self.renderedMode {
+                        self.renderedMode = nextMode
+                        self.reloadAccountTable()
+                    } else {
+                        self.applySubmissionStateInPlace()
+                    }
                     self.updateNavigationTitle()
-                    self.tableView.reloadData()
+                    self.updateSectionZeroFooterInPlace()
                     self.presentAlert(title: "Unable to Set Nickname", message: err.localizedDescription)
                 }
             }
@@ -747,14 +1450,14 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
         }
         isSubmitting = true
         updateNavigationTitle()
-        tableView.reloadData()
+        reloadAccountTable()
         service.logout { [weak self] in
             guard let self = self else { return }
             self.isSubmitting = false
-            self.passwordDraft = ""
-            self.verifyCodeDraft = ""
+            self.drafts.clearSensitiveFieldsAfterAuthOrLogout()
+            self.renderedMode = RA2HTAccountViewMode.resolve(from: self.service.connectionPhase)
             self.updateNavigationTitle()
-            self.tableView.reloadData()
+            self.reloadAccountTable()
         }
     }
 
@@ -769,7 +1472,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     }
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        switch currentMode {
+        switch renderedMode {
         case .signIn:
             return section == 0 ? "ACCOUNT CREDENTIALS" : "SESSION"
         case .nicknameSetup:
@@ -780,7 +1483,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     }
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        switch currentMode {
+        switch renderedMode {
         case .signIn:
             if section == 0 {
                 let server = RA2HTPlatformPresentation.activeServerSummary(
@@ -805,7 +1508,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        switch currentMode {
+        switch renderedMode {
         case .signIn:
             return section == 0 ? 4 : 1
         case .nicknameSetup:
@@ -815,38 +1518,70 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
         }
     }
 
+    override func tableView(
+        _ tableView: UITableView,
+        didEndDisplaying cell: UITableViewCell,
+        forRowAt indexPath: IndexPath
+    ) {
+        guard !isSubmitting,
+              !isPerformingTableReload,
+              renderedMode.isTextEntryMode,
+              let fieldCell = cell as? RA2HTTextFieldTableCell
+        else {
+            return
+        }
+        let tag = fieldCell.textField.tag
+        if drafts.acceptsFieldTag(tag, in: renderedMode) {
+            drafts.applyFieldText(tag: tag, text: fieldCell.textField.text ?? "")
+        }
+    }
+
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        switch currentMode {
+        switch renderedMode {
         case .signIn:
             if indexPath.section == 0 {
                 switch indexPath.row {
                 case 0:
                     let cell = tableView.dequeueReusableCell(withIdentifier: Self.fieldCellId, for: indexPath) as! RA2HTTextFieldTableCell
                     cell.titleLabel.text = "Username"
-                    cell.textField.tag = 10
-                    cell.textField.placeholder = "Account Name"
-                    cell.textField.text = usernameDraft
-                    cell.textField.isSecureTextEntry = false
-                    cell.textField.autocapitalizationType = .none
-                    cell.textField.keyboardType = .asciiCapable
-                    cell.textField.returnKeyType = .next
-                    cell.textField.isEnabled = !isSubmitting
+                    cell.textField.tag = RA2HTAccountFormDrafts.usernameFieldTag
+                    cell.configureAsStandardField(
+                        text: drafts.username,
+                        placeholder: "Account Name",
+                        keyboardType: .asciiCapable,
+                        autocapitalizationType: .none,
+                        textContentType: .username,
+                        returnKeyType: .next,
+                        isEnabled: !isSubmitting
+                    )
                     cell.textField.delegate = self
                     cell.textField.removeTarget(self, action: #selector(textFieldEditingChanged(_:)), for: .editingChanged)
                     cell.textField.addTarget(self, action: #selector(textFieldEditingChanged(_:)), for: .editingChanged)
                     return cell
 
                 case 1:
-                    let cell = tableView.dequeueReusableCell(withIdentifier: Self.fieldCellId, for: indexPath) as! RA2HTTextFieldTableCell
+                    let cell = tableView.dequeueReusableCell(withIdentifier: Self.secureFieldCellId, for: indexPath) as! RA2HTTextFieldTableCell
                     cell.titleLabel.text = "Password"
-                    cell.textField.tag = 11
-                    cell.textField.placeholder = "Required"
-                    cell.textField.text = passwordDraft
-                    cell.textField.isSecureTextEntry = true
-                    cell.textField.autocapitalizationType = .none
-                    cell.textField.keyboardType = .default
-                    cell.textField.returnKeyType = .go
-                    cell.textField.isEnabled = !isSubmitting
+                    cell.textField.tag = RA2HTAccountFormDrafts.passwordFieldTag
+                    cell.configureAsPasswordField(
+                        text: drafts.password,
+                        placeholder: "Required",
+                        isPasswordVisible: drafts.isPasswordVisible,
+                        isEnabled: !isSubmitting,
+                        returnKeyType: .go
+                    ) { [weak self, weak cell] in
+                        guard let self = self, let cell = cell else { return }
+                        let toggled = self.drafts.togglePasswordVisibility(
+                            livePasswordFieldText: cell.textField.text
+                        )
+                        cell.applyPasswordVisibilityChange(
+                            isPasswordVisible: !toggled.isSecure,
+                            preservedText: toggled.preservedText,
+                            placeholder: "Required",
+                            isEnabled: !self.isSubmitting
+                        )
+                        self.drafts.password = toggled.preservedText
+                    }
                     cell.textField.delegate = self
                     cell.textField.removeTarget(self, action: #selector(textFieldEditingChanged(_:)), for: .editingChanged)
                     cell.textField.addTarget(self, action: #selector(textFieldEditingChanged(_:)), for: .editingChanged)
@@ -855,14 +1590,16 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
                 case 2:
                     let cell = tableView.dequeueReusableCell(withIdentifier: Self.fieldCellId, for: indexPath) as! RA2HTTextFieldTableCell
                     cell.titleLabel.text = "Verification Code"
-                    cell.textField.tag = 12
-                    cell.textField.placeholder = "Optional"
-                    cell.textField.text = verifyCodeDraft
-                    cell.textField.isSecureTextEntry = false
-                    cell.textField.autocapitalizationType = .none
-                    cell.textField.keyboardType = .asciiCapable
-                    cell.textField.returnKeyType = .go
-                    cell.textField.isEnabled = !isSubmitting
+                    cell.textField.tag = RA2HTAccountFormDrafts.verificationCodeFieldTag
+                    cell.configureAsStandardField(
+                        text: drafts.verificationCode,
+                        placeholder: "Optional",
+                        keyboardType: .asciiCapable,
+                        autocapitalizationType: .none,
+                        textContentType: .oneTimeCode,
+                        returnKeyType: .go,
+                        isEnabled: !isSubmitting
+                    )
                     cell.textField.delegate = self
                     cell.textField.removeTarget(self, action: #selector(textFieldEditingChanged(_:)), for: .editingChanged)
                     cell.textField.addTarget(self, action: #selector(textFieldEditingChanged(_:)), for: .editingChanged)
@@ -875,7 +1612,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
                     cell.contentConfiguration = content
                     cell.selectionStyle = .none
                     let sw = UISwitch()
-                    sw.isOn = rememberInKeychainDraft
+                    sw.isOn = drafts.rememberInKeychain
                     sw.isEnabled = !isSubmitting
                     sw.addTarget(self, action: #selector(rememberSwitchChanged(_:)), for: .valueChanged)
                     cell.accessoryView = sw
@@ -901,14 +1638,16 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
                 }
                 let cell = tableView.dequeueReusableCell(withIdentifier: Self.fieldCellId, for: indexPath) as! RA2HTTextFieldTableCell
                 cell.titleLabel.text = "Display Nickname"
-                cell.textField.tag = 20
-                cell.textField.placeholder = "2-16 chars, no spaces"
-                cell.textField.text = nicknameDraft
-                cell.textField.isSecureTextEntry = false
-                cell.textField.autocapitalizationType = .words
-                cell.textField.keyboardType = .default
-                cell.textField.returnKeyType = .done
-                cell.textField.isEnabled = !isSubmitting
+                cell.textField.tag = RA2HTAccountFormDrafts.nicknameFieldTag
+                cell.configureAsStandardField(
+                    text: drafts.nickname,
+                    placeholder: "2-16 chars, no spaces",
+                    keyboardType: .asciiCapable,
+                    autocapitalizationType: .none,
+                    textContentType: nil,
+                    returnKeyType: .done,
+                    isEnabled: !isSubmitting
+                )
                 cell.textField.delegate = self
                 cell.textField.removeTarget(self, action: #selector(textFieldEditingChanged(_:)), for: .editingChanged)
                 cell.textField.addTarget(self, action: #selector(textFieldEditingChanged(_:)), for: .editingChanged)
@@ -996,7 +1735,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
         tableView.deselectRow(at: indexPath, animated: true)
         guard !isSubmitting else { return }
 
-        switch currentMode {
+        switch renderedMode {
         case .signIn:
             if indexPath.section == 0,
                let fieldCell = tableView.cellForRow(at: indexPath) as? RA2HTTextFieldTableCell
@@ -1537,9 +2276,10 @@ final class RA2HTFriendsViewController: UITableViewController {
             preferredStyle: .alert
         )
         alert.addTextField { tf in
-            tf.placeholder = "Password"
-            tf.isSecureTextEntry = true
-            tf.clearButtonMode = .whileEditing
+            RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                tf,
+                placeholder: "Password"
+            )
         }
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
@@ -2315,11 +3055,14 @@ extension RA2HTAccountViewController {
         if isViewLoaded {
             tableView.layoutIfNeeded()
         }
+        let activeMode = isViewLoaded
+            ? renderedMode
+            : RA2HTAccountViewMode.resolve(from: service.connectionPhase)
         let modeName: String
         var uidVal = 0
         var nickVal = ""
         var expVal = 0
-        switch currentMode {
+        switch activeMode {
         case .signIn:
             modeName = "sign_in"
         case .nicknameSetup(let uid):
@@ -2334,11 +3077,15 @@ extension RA2HTAccountViewController {
         return [
             "mode": modeName,
             "title": title ?? "",
-            "username_draft": usernameDraft,
-            "has_password_draft": !passwordDraft.isEmpty,
-            "remember_in_keychain": rememberInKeychainDraft,
-            "nickname_draft": nicknameDraft,
+            "username_draft": drafts.username,
+            "has_password_draft": !drafts.password.isEmpty,
+            "password_is_secure": drafts.passwordFieldIsSecure,
+            "password_toggle_title": drafts.passwordToggleButtonTitle,
+            "remember_in_keychain": drafts.rememberInKeychain,
+            "nickname_draft": drafts.nickname,
             "is_submitting": isSubmitting,
+            "table_reload_count": tableReloadCount,
+            "uses_compact_phone_layout": RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self),
             "uid": uidVal,
             "nickname": nickVal,
             "experience": expVal
@@ -2351,28 +3098,34 @@ extension RA2HTAccountViewController {
         verificationCode: String,
         rememberInKeychain: Bool
     ) {
-        usernameDraft = username
-        passwordDraft = password
-        verifyCodeDraft = verificationCode
-        rememberInKeychainDraft = rememberInKeychain
+        drafts.username = username
+        drafts.password = password
+        drafts.verificationCode = verificationCode
+        drafts.rememberInKeychain = rememberInKeychain
         RA2HTUIPreferences.rememberInKeychain = rememberInKeychain
         if isViewLoaded {
-            tableView.reloadData()
+            renderedMode = RA2HTAccountViewMode.resolve(from: service.connectionPhase)
+            reloadAccountTable()
             tableView.layoutIfNeeded()
         }
     }
 
     func e2eSubmitSignInViaUI() -> Bool {
-        guard case .signIn = currentMode, !isSubmitting else { return false }
+        let activeMode = isViewLoaded
+            ? renderedMode
+            : RA2HTAccountViewMode.resolve(from: service.connectionPhase)
+        guard case .signIn = activeMode, !isSubmitting else { return false }
         performSignIn()
         return true
     }
 
     func e2eSubmitNicknameViaUI(_ nickname: String) -> Bool {
-        guard case .nicknameSetup = currentMode, !isSubmitting else { return false }
-        nicknameDraft = nickname
+        let latestMode = RA2HTAccountViewMode.resolve(from: service.connectionPhase)
+        guard case .nicknameSetup = latestMode, !isSubmitting else { return false }
+        drafts.nickname = nickname
         if isViewLoaded {
-            tableView.reloadData()
+            renderedMode = latestMode
+            reloadAccountTable()
             tableView.layoutIfNeeded()
         }
         performSubmitNickname()
@@ -2576,4 +3329,6 @@ extension RA2HTChatViewController {
         return true
     }
 }
+#endif
+
 #endif

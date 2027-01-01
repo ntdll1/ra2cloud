@@ -25,6 +25,7 @@ func bootstrapAndRunLobbyTests() -> Never {
         "app/Sources/Lobby/HTPlatform/RA2HTPlatformWireCodec.swift",
         "app/Sources/Lobby/HTPlatform/RA2HTPlatformLobbyAdapter.swift",
         "app/Sources/Lobby/RA2HTPlatformViewModel.swift",
+        "app/Sources/Lobby/RA2HTPlatformViewControllers.swift",
         "app/Sources/Lobby/RA2SpawnIniBuilder.swift",
         "app/Sources/Lobby/RA2UDPTunnelRelay.swift",
         "app/Sources/Lobby/RA2MapPreview.swift",
@@ -2691,6 +2692,574 @@ private func testUniversalDeviceFamilyAndIPhone13ViewportLayout() {
     )
 }
 
+private func testHTPlatformSignInFormStabilityAndResponsiveSheetRules() {
+    // 1. Background latency probes & unauthenticated connection phases must NEVER trigger reloadData() in .signIn or .nicknameSetup
+    let backgroundSignInPhases: [RA2HTConnectionPhase] = [
+        .disconnected(reason: nil),
+        .disconnected(reason: "Gateway timeout"),
+        .connecting(serverId: "official-main"),
+        .connectedUnauthenticated(serverId: "official-main", pingMs: 22),
+        .authenticating(serverId: "official-main"),
+        .reconnecting(attempt: 1)
+    ]
+    let zeroReloadDuringSignIn = backgroundSignInPhases.allSatisfy { phase in
+        RA2HTAccountViewMode.actionForExternalEvent(
+            renderedMode: .signIn,
+            latestPhase: phase
+        ) == .updateChromeAndFooterOnly
+    }
+    check(
+        zeroReloadDuringSignIn,
+        "RA2HTAccountViewController suppresses full-table reloadData() across all background probes/phases while in .signIn"
+    )
+
+    let sameUIDNickEvent = RA2HTAccountViewMode.actionForExternalEvent(
+        renderedMode: .nicknameSetup(uid: 90001),
+        latestPhase: .nicknameSetupRequired(uid: 90001)
+    )
+    let updatedUIDNickEvent = RA2HTAccountViewMode.actionForExternalEvent(
+        renderedMode: .nicknameSetup(uid: 90001),
+        latestPhase: .nicknameSetupRequired(uid: 90002)
+    )
+    let sampleProfile = RA2HTUserProfile(
+        uid: 90001,
+        nickname: "Cmdr_Eagle",
+        experience: 1200,
+        vipExpiresAt: nil,
+        svipExpiresAt: nil,
+        avatarId: 1,
+        titleId: 0,
+        isMuted: false,
+        warningBanner: nil
+    )
+    let signInToNickTransition = RA2HTAccountViewMode.actionForExternalEvent(
+        renderedMode: .signIn,
+        latestPhase: .nicknameSetupRequired(uid: 90001)
+    )
+    let signInToProfileTransition = RA2HTAccountViewMode.actionForExternalEvent(
+        renderedMode: .signIn,
+        latestPhase: .authenticated(sampleProfile)
+    )
+    check(
+        sameUIDNickEvent == .updateChromeAndFooterOnly &&
+        updatedUIDNickEvent == .updateReadOnlyUIDAndFooterOnly(uid: 90002) &&
+        signInToNickTransition == .reloadTableForModeTransition(.nicknameSetup(uid: 90001)) &&
+        signInToProfileTransition == .reloadTableForModeTransition(.profile(sampleProfile)),
+        "RA2HTAccountViewController reloads table exclusively on genuine mode transitions while preserving .nicknameSetup input cell"
+    )
+
+    // 2. Visible field harvesting (AutoFill / paste / hardware keyboard without .editingChanged) + Show/Hide password toggle
+    var drafts = RA2HTAccountFormDrafts(
+        username: "",
+        password: "",
+        verificationCode: "",
+        rememberInKeychain: true,
+        nickname: "",
+        isPasswordVisible: false
+    )
+    check(
+        drafts.passwordFieldIsSecure &&
+        drafts.passwordToggleButtonTitle == "Show",
+        "RA2HTAccountFormDrafts starts masked (isSecureTextEntry = true) with native Show toggle title"
+    )
+
+    drafts.harvestVisibleFields(
+        [
+            (tag: RA2HTAccountFormDrafts.usernameFieldTag, text: "boss_account"),
+            (tag: RA2HTAccountFormDrafts.passwordFieldTag, text: "S3cure!Pass#2027"),
+            (tag: RA2HTAccountFormDrafts.verificationCodeFieldTag, text: "6194"),
+            (tag: RA2HTAccountFormDrafts.nicknameFieldTag, text: "IgnoredInSignIn")
+        ],
+        in: .signIn
+    )
+    check(
+        drafts.username == "boss_account" &&
+        drafts.password == "S3cure!Pass#2027" &&
+        drafts.verificationCode == "6194" &&
+        drafts.nickname.isEmpty,
+        "harvestVisibleFields captures live visible Username, Password, and Verification Code values prior to performSignIn"
+    )
+
+    let shown = drafts.togglePasswordVisibility(livePasswordFieldText: "S3cure!Pass#2027_fixed")
+    let hiddenAgain = drafts.togglePasswordVisibility(livePasswordFieldText: nil)
+    check(
+        !shown.isSecure &&
+        shown.buttonTitle == "Hide" &&
+        shown.preservedText == "S3cure!Pass#2027_fixed" &&
+        hiddenAgain.isSecure &&
+        hiddenAgain.buttonTitle == "Show" &&
+        hiddenAgain.preservedText == "S3cure!Pass#2027_fixed" &&
+        drafts.password == "S3cure!Pass#2027_fixed",
+        "Show/Hide password visibility toggle preserves live typed password text without dropping characters"
+    )
+
+    drafts.clearSensitiveFieldsAfterAuthOrLogout()
+    drafts.harvestVisibleFields(
+        [
+            (tag: RA2HTAccountFormDrafts.passwordFieldTag, text: "StaleOffscreenPassword"),
+            (tag: RA2HTAccountFormDrafts.nicknameFieldTag, text: "Cmdr_Eagle")
+        ],
+        in: .nicknameSetup(uid: 90001)
+    )
+    check(
+        drafts.password.isEmpty &&
+        drafts.verificationCode.isEmpty &&
+        drafts.passwordFieldIsSecure &&
+        drafts.passwordToggleButtonTitle == "Show" &&
+        drafts.nickname == "Cmdr_Eagle",
+        "clearSensitiveFieldsAfterAuthOrLogout wipes password/code and .nicknameSetup ignores stale sign-in cell tags"
+    )
+
+    // 3. Responsive layout: iPad .formSheet (~540 pt) must NEVER be misclassified as a compact iPhone
+    let ipadAirFormSheet = RA2LobbyResponsiveLayout.resolveUsesCompactPhoneLayout(
+        isPhoneIdiom: false,
+        isPadModalSheet: true,
+        hostWindowHasCompactHorizontalClass: false,
+        viewWidth: 540.0,
+        hostWindowWidth: 1180.0,
+        hostWindowMaxDimension: 1180.0,
+        screenMaxDimension: 1180.0
+    )
+    let ipadMiniFormSheetPreWindow = RA2LobbyResponsiveLayout.resolveUsesCompactPhoneLayout(
+        isPhoneIdiom: false,
+        isPadModalSheet: true,
+        hostWindowHasCompactHorizontalClass: false,
+        viewWidth: 540.0,
+        hostWindowWidth: 0.0,
+        hostWindowMaxDimension: 0.0,
+        screenMaxDimension: 1024.0
+    )
+    let ipadColdLaunchFrame0 = RA2LobbyResponsiveLayout.resolveUsesCompactPhoneLayout(
+        isPhoneIdiom: false,
+        isPadModalSheet: false,
+        hostWindowHasCompactHorizontalClass: false,
+        viewWidth: 320.0,
+        hostWindowWidth: 820.0,
+        hostWindowMaxDimension: 1180.0,
+        screenMaxDimension: 1180.0
+    )
+    let iphone13Landscape = RA2LobbyResponsiveLayout.resolveUsesCompactPhoneLayout(
+        isPhoneIdiom: true,
+        isPadModalSheet: false,
+        hostWindowHasCompactHorizontalClass: true,
+        viewWidth: 844.0,
+        hostWindowWidth: 844.0,
+        hostWindowMaxDimension: 844.0,
+        screenMaxDimension: 844.0
+    )
+    let iphoneProMaxLandscape = RA2LobbyResponsiveLayout.resolveUsesCompactPhoneLayout(
+        isPhoneIdiom: true,
+        isPadModalSheet: false,
+        hostWindowHasCompactHorizontalClass: false,
+        viewWidth: 956.0,
+        hostWindowWidth: 956.0,
+        hostWindowMaxDimension: 956.0,
+        screenMaxDimension: 956.0
+    )
+    let ipadNarrowSplitView = RA2LobbyResponsiveLayout.resolveUsesCompactPhoneLayout(
+        isPhoneIdiom: false,
+        isPadModalSheet: false,
+        hostWindowHasCompactHorizontalClass: true,
+        viewWidth: 507.0,
+        hostWindowWidth: 507.0,
+        hostWindowMaxDimension: 820.0,
+        screenMaxDimension: 1180.0
+    )
+    let ipadSheetVerticalBar = RA2LobbyResponsiveLayout.resolveUsesCompactVerticalBar(
+        isPhoneIdiom: false,
+        hasCompactVerticalSizeClass: false,
+        isPadModalSheet: true,
+        viewHeight: 420.0,
+        hostWindowHeight: 820.0
+    )
+    let iphone13VerticalBar = RA2LobbyResponsiveLayout.resolveUsesCompactVerticalBar(
+        isPhoneIdiom: true,
+        hasCompactVerticalSizeClass: true,
+        isPadModalSheet: false,
+        viewHeight: 390.0,
+        hostWindowHeight: 390.0
+    )
+    check(
+        !ipadAirFormSheet &&
+        !ipadMiniFormSheetPreWindow &&
+        !ipadColdLaunchFrame0 &&
+        !ipadSheetVerticalBar &&
+        iphone13Landscape &&
+        iphoneProMaxLandscape &&
+        ipadNarrowSplitView &&
+        iphone13VerticalBar,
+        "usesCompactPhoneLayout rejects 540pt iPad .formSheet false-positives while activating on iPhone and narrow iPad Split View"
+    )
+
+    // 4. Static UIKit wiring verification on RA2HTPlatformViewControllers.swift
+    guard let ipadDirPath = ProcessInfo.processInfo.environment["RA2_IPAD_DIR_PATH"] else {
+        check(false, "RA2_IPAD_DIR_PATH set for RA2HTPlatformViewControllers.swift structural check")
+        return
+    }
+    let vcURL = URL(fileURLWithPath: ipadDirPath, isDirectory: true)
+        .appendingPathComponent("app/Sources/Lobby/RA2HTPlatformViewControllers.swift")
+    guard let vcSource = try? String(contentsOf: vcURL, encoding: .utf8) else {
+        check(false, "read RA2HTPlatformViewControllers.swift")
+        return
+    }
+
+    let hasSeparateSecureReuseIds =
+        vcSource.contains("secureFieldCellId = \"RA2HTAccountSecureFieldCell\"") &&
+        vcSource.contains("secureFieldCellId = \"RA2CompactFormSecureFieldCell\"") &&
+        vcSource.contains("dequeueReusableCell(withIdentifier: Self.secureFieldCellId")
+
+    var secureSetBeforeText = false
+    if let fnRange = vcSource.range(of: "func configureAsPasswordField("),
+       let endRange = vcSource.range(of: "func applyPasswordVisibilityChange(", range: fnRange.upperBound..<vcSource.endIndex)
+    {
+        let body = String(vcSource[fnRange.lowerBound..<endRange.lowerBound])
+        if let securePos = body.range(of: "textField.isSecureTextEntry = wantSecure"),
+           let placeholderPos = body.range(of: "applyStyledPlaceholder(placeholder)"),
+           let textPos = body.range(of: "textField.text = text")
+        {
+            secureSetBeforeText =
+                (securePos.lowerBound < placeholderPos.lowerBound) &&
+                (placeholderPos.lowerBound < textPos.lowerBound) &&
+                body.contains("textField.clearsOnBeginEditing = false") &&
+                body.contains("textField.clearsOnInsertion = false") &&
+                body.contains("textField.keyboardType = .asciiCapable") &&
+                body.contains("textField.smartQuotesType = .no") &&
+                body.contains("textField.smartDashesType = .no") &&
+                body.contains("isPasswordVisible ? \"Hide\" : \"Show\"")
+        }
+    }
+
+    var harvestsBeforeEndEditing = false
+    if let signInRange = vcSource.range(of: "private func performSignIn()"),
+       let nickRange = vcSource.range(of: "private func performSubmitNickname()"),
+       let signOutRange = vcSource.range(of: "private func performSignOut()")
+    {
+        let signInBody = String(vcSource[signInRange.lowerBound..<nickRange.lowerBound])
+        let nickBody = String(vcSource[nickRange.lowerBound..<signOutRange.lowerBound])
+        if let sHarvest = signInBody.range(of: "syncDraftsFromVisibleTextFields()"),
+           let sEnd = signInBody.range(of: "view.endEditing(true)"),
+           let nHarvest = nickBody.range(of: "syncDraftsFromVisibleTextFields()"),
+           let nEnd = nickBody.range(of: "view.endEditing(true)")
+        {
+            harvestsBeforeEndEditing =
+                (sHarvest.lowerBound < sEnd.lowerBound) &&
+                (nHarvest.lowerBound < nEnd.lowerBound) &&
+                vcSource.contains("func textFieldDidEndEditing(_ textField: UITextField)")
+        }
+    }
+
+    check(
+        hasSeparateSecureReuseIds && secureSetBeforeText && harvestsBeforeEndEditing,
+        "RA2HTAccountViewController wires dedicated secure reuseIdentifier, sets isSecureTextEntry before text, shows Show/Hide, and harvests visible fields before endEditing"
+    )
+}
+
+private func testClosedSlotsDynamicHostAuthorityAndPrivateRoomContracts() {
+    // 1. RA2RoomSlot.Kind.closed factory & JSON round-trip
+    var closed4 = RA2RoomSlot.closedSlot(number: 4)
+    closed4.pos = "0"
+    let closedJSON = closed4.toJSON()
+    let parsedClosed = RA2RoomSlot.fromJSON(closedJSON, fallbackSlot: 4)
+    check(
+        closed4.kind == .closed &&
+        closed4.kind.rawValue == "closed" &&
+        closed4.statusDisplayText == "-" &&
+        (closedJSON["kind"] as? String) == "closed" &&
+        parsedClosed.kind == .closed &&
+        parsedClosed.slot == 4 &&
+        RA2LobbyCatalog.colorItem(for: RA2LobbyCatalog.randomColorId).name == "Random" &&
+        RA2LobbyCatalog.colorItem(for: RA2LobbyCatalog.htWireRandomColorId).name == "Random" &&
+        RA2LobbyCatalog.colorMenuOptions(includeRandom: false).count == 8 &&
+        RA2LobbyCatalog.colorMenuOptions(includeRandom: true).count == 9 &&
+        RA2LobbyCatalog.countryName(for: 20) == "Random" &&
+        RA2LobbyCatalog.countryName(for: RA2LobbyCatalog.randomAlliesSideId) == "Random Allies" &&
+        RA2LobbyCatalog.countryName(for: RA2LobbyCatalog.randomSovietSideId) == "Random Soviet" &&
+        RA2LobbyCatalog.countryName(for: RA2LobbyCatalog.spectatorSideId) == "Spectator",
+        "RA2RoomSlot.closedSlot(number:) serializes kind='closed' and RA2LobbyCatalog formats Random color/side options"
+    )
+
+    // 2. RA2SpawnIniBuilder ignores .closed slots completely (1P vs 1AI on 2P map with slots 3..8 closed)
+    var twoPlayerSlots: [RA2RoomSlot] = (1...8).map { idx in
+        idx <= 2 ? RA2RoomSlot.emptySlot(number: idx) : RA2RoomSlot.closedSlot(number: idx)
+    }
+    twoPlayerSlots[0] = RA2RoomSlot(
+        slot: 1,
+        kind: .human,
+        clientId: "ipad-host-1p",
+        playerId: "10001",
+        name: "HostCmdr",
+        platform: "ipad",
+        isHost: true,
+        ready: true,
+        autoReady: false,
+        online: true,
+        difficulty: nil,
+        side: 1,
+        color: 1,
+        pos: "0",
+        team: 0,
+        lanIP: "127.0.0.1",
+        tunnelIPFormat: "dotted"
+    )
+    var ai2 = RA2RoomSlot.aiSlot(number: 2, difficulty: 1, side: 8, color: 2)
+    ai2.pos = "1"
+    twoPlayerSlots[1] = ai2
+    // Put conflicting pos/color on closed slots 3..8 to prove RA2SpawnIniBuilder ignores .closed slots completely
+    for idx in 2..<8 {
+        twoPlayerSlots[idx].pos = "0"
+        twoPlayerSlots[idx].color = 1
+    }
+
+    let spawn1P1AI = try? RA2SpawnIniBuilder.buildRoomSpawnInis(.init(
+        slots: twoPlayerSlots,
+        settings: RA2RoomMatchSettings(mapName: "XMP08T2.map"),
+        networkMode: .tunnel,
+        tunnelIP: "127.0.0.1",
+        tunnelPort: 50000,
+        seed: 424242,
+        gameId: 77777777
+    ))
+    let ini1P1AI = spawn1P1AI?.entries.first?.spawnIni ?? ""
+    check(
+        spawn1P1AI?.humanCount == 1 &&
+        spawn1P1AI?.aiCount == 1 &&
+        spawn1P1AI?.entries.count == 1 &&
+        ini1P1AI.contains("PlayerCount=1\r\n") &&
+        ini1P1AI.contains("AIPlayers=1\r\n") &&
+        !ini1P1AI.contains("[Other1]") &&
+        ini1P1AI.contains("[HouseCountries]\r\nMulti2=8\r\n") &&
+        !ini1P1AI.contains("Multi3=") &&
+        ini1P1AI.contains("[SpawnLocations]\r\nMulti1=0\r\nMulti2=1\r\n"),
+        "RA2SpawnIniBuilder ignores .closed slots (3..8) and builds clean 1P vs 1AI spawn.ini"
+    )
+
+    // 3. Map maxPlayers resolution + Dynamic host authority refresh across incremental updates & room handoff
+    var snap = RA2RoomStateSnapshot(
+        rev: 1,
+        roomId: "8201",
+        roomName: "Alamo Private",
+        hostName: "HostCmdr",
+        hostClientId: "ht-10001",
+        status: .waiting,
+        networkMode: .tunnel,
+        detectedLanIP: "",
+        availableLanIPs: [],
+        tunnelIP: "",
+        httpPort: 17411,
+        udpPort: 50000,
+        useHTTPS: false,
+        requiresToken: true,
+        maps: [
+            RA2LobbyMapItem(id: "XMP08T2.map", label: "The Alamo", minPlayers: 2, maxPlayers: 2),
+            RA2LobbyMapItem(id: "XMP03T4.map", label: "Tour of Egypt", minPlayers: 2, maxPlayers: 4)
+        ],
+        settings: RA2RoomMatchSettings(mapName: "XMP08T2.map"),
+        slots: twoPlayerSlots,
+        pendingLaunchForClient: false,
+        serverHostAddress: "127.0.0.1"
+    )
+    let cap2P = snap.selectedMapMaxPlayers
+    snap.settings.mapName = "XMP03T4.map"
+    let cap4P = snap.selectedMapMaxPlayers
+    snap.settings.mapName = "YMP99T6.yrm"
+    let capInferred6P = snap.selectedMapMaxPlayers
+    check(
+        cap2P == 2 &&
+        cap4P == 4 &&
+        capInferred6P == 6 &&
+        snap.humanCount == 1 &&
+        snap.aiCount == 1 &&
+        snap.participantCount == 2,
+        "RA2RoomStateSnapshot resolves selectedMapMaxPlayers (2P/4P/inferred T6) and excludes .closed slots from participantCount"
+    )
+
+    // Host authority check:
+    // (a) Incremental 302 update where host slot carries playerId="10001" / clientId="ht-10001" and local clientId="ipad-local"
+    snap.slots[0].clientId = "ht-10001"
+    let hostPreserved = snap.resolvesHostAuthority(
+        localClientId: "ipad-local",
+        authenticatedHTUid: 10001,
+        adapterIsHosting: true,
+        fallbackIsHost: true
+    )
+    // (b) Guest initially joined as non-host (fallbackIsHost=false), then server promotes guest (uid 20002) to host
+    var promotedSnap = snap
+    promotedSnap.hostClientId = "ipad-guest"
+    promotedSnap.slots[0] = RA2RoomSlot.emptySlot(number: 1)
+    promotedSnap.slots[1] = RA2RoomSlot(
+        slot: 2,
+        kind: .human,
+        clientId: "ipad-guest",
+        playerId: "20002",
+        name: "PromotedGuest",
+        platform: "ipad",
+        isHost: true,
+        ready: true,
+        autoReady: false,
+        online: true,
+        difficulty: nil,
+        side: 2,
+        color: 2,
+        pos: "",
+        team: 0,
+        lanIP: nil,
+        tunnelIPFormat: "dotted"
+    )
+    let guestPromotedToHost = promotedSnap.resolvesHostAuthority(
+        localClientId: "ipad-guest",
+        authenticatedHTUid: 20002,
+        adapterIsHosting: false,
+        fallbackIsHost: false
+    )
+    // (c) Former host switches into friend's room where friend (uid 30003) is host and adapterIsHosting=false
+    var friendRoomSnap = snap
+    friendRoomSnap.hostClientId = "ht-30003"
+    friendRoomSnap.slots[0].clientId = "ht-30003"
+    friendRoomSnap.slots[0].playerId = "30003"
+    friendRoomSnap.slots[0].isHost = true
+    let demotedOnRoomSwitch = !friendRoomSnap.resolvesHostAuthority(
+        localClientId: "ipad-local",
+        authenticatedHTUid: 10001,
+        adapterIsHosting: false,
+        fallbackIsHost: true
+    )
+    check(
+        hostPreserved && guestPromotedToHost && demotedOnRoomSwitch,
+        "resolvesHostAuthority dynamically preserves host across 302 updates, promotes guest on host handoff, and demotes on joining friend room"
+    )
+
+    // 4. RA2EmbeddedBridgeServer enforces .closed slots (blocks extra joins with roomFull until reopened)
+    let hostDir = makeTempDir("ra2-closed-host")
+    defer { try? FileManager.default.removeItem(at: hostDir) }
+    let hostAdapter = RA2BridgeLobbyAdapter(configuration: .init(
+        clientId: "ipad-closed-host",
+        assetDirectoriesProvider: { [hostDir] },
+        userDirectoryProvider: { hostDir },
+        discoveryPort: 0,
+        enableSubnetUnicastSweep: false,
+        enableBonjourDiscovery: false,
+        enableBonjourAdvertising: false
+    ))
+    let guest1 = RA2BridgeLobbyAdapter(configuration: .init(
+        clientId: "ipad-closed-g1",
+        assetDirectoriesProvider: { [hostDir] },
+        userDirectoryProvider: { hostDir },
+        discoveryPort: 0,
+        enableSubnetUnicastSweep: false,
+        enableBonjourDiscovery: false,
+        enableBonjourAdvertising: false
+    ))
+    let guest2 = RA2BridgeLobbyAdapter(configuration: .init(
+        clientId: "ipad-closed-g2",
+        assetDirectoriesProvider: { [hostDir] },
+        userDirectoryProvider: { hostDir },
+        discoveryPort: 0,
+        enableSubnetUnicastSweep: false,
+        enableBonjourDiscovery: false,
+        enableBonjourAdvertising: false
+    ))
+    defer {
+        guest2.leaveOrCloseRoom(completion: nil)
+        guest1.leaveOrCloseRoom(completion: nil)
+        hostAdapter.leaveOrCloseRoom(completion: nil)
+        pumpMainRunLoop(for: 0.04)
+    }
+
+    var created: RA2RoomStateSnapshot?
+    hostAdapter.createRoom(.init(
+        roomName: "Closed Slot Test",
+        hostNickname: "Host",
+        httpPort: 0,
+        udpRelayPort: 0,
+        discoveryPort: 0,
+        token: "priv-pass-88",
+        preferredLanIP: "127.0.0.1"
+    )) { res in
+        if case .success(let s) = res { created = s }
+    }
+    guard waitUntil(timeout: 3.0, { created != nil }), let initial = created else {
+        check(false, "created room for .closed slot test")
+        return
+    }
+
+    // Close slots 3..8, leaving only Slot 1 (Host) and Slot 2 (Open)
+    var closedMutationSlots = initial.slots
+    closedMutationSlots[1] = RA2RoomSlot.emptySlot(number: 2)
+    for idx in 2..<8 {
+        closedMutationSlots[idx] = RA2RoomSlot.closedSlot(number: idx + 1)
+    }
+    var updatedClosedSnap: RA2RoomStateSnapshot?
+    hostAdapter.updateRoom(.init(slots: closedMutationSlots)) { res in
+        if case .success(let s) = res { updatedClosedSnap = s }
+    }
+    check(
+        waitUntil(timeout: 2.0, { updatedClosedSnap != nil }) &&
+        updatedClosedSnap?.requiresToken == true &&
+        updatedClosedSnap?.slots[1].kind == .empty &&
+        (2..<8).allSatisfy({ updatedClosedSnap?.slots[$0].kind == .closed }),
+        "Host closes slots 3..8 in private password-protected room while keeping slot 2 Open"
+    )
+
+    var g1JoinedSlot2 = false
+    guest1.joinRoom(.init(
+        host: "127.0.0.1",
+        port: initial.httpPort,
+        useHTTPS: false,
+        token: "priv-pass-88",
+        nickname: "GuestOne"
+    )) { res in
+        if case .success(let s) = res {
+            g1JoinedSlot2 = (s.slots[1].kind == .human && s.slots[1].clientId == "ipad-closed-g1")
+        }
+    }
+    check(waitUntil(timeout: 2.0, { g1JoinedSlot2 }), "GuestOne seats into sole Open slot 2")
+
+    var g2RejectedRoomFull = false
+    guest2.joinRoom(.init(
+        host: "127.0.0.1",
+        port: initial.httpPort,
+        useHTTPS: false,
+        token: "priv-pass-88",
+        nickname: "GuestTwo"
+    )) { res in
+        if case .failure(.roomFull) = res {
+            g2RejectedRoomFull = true
+        }
+    }
+    check(
+        waitUntil(timeout: 2.0, { g2RejectedRoomFull }),
+        "Closed slots 3..8 block extra guests with .roomFull instead of seating into closed slots"
+    )
+
+    // 5. Structural UI audit on RA2RoomViewController.swift, RA2MapPreviewImageRenderer.swift & RA2LANHallViewController.swift
+    if let ipadDirPath = ProcessInfo.processInfo.environment["RA2_IPAD_DIR_PATH"] {
+        let baseURL = URL(fileURLWithPath: ipadDirPath, isDirectory: true)
+        let roomVCSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2RoomViewController.swift"), encoding: .utf8)) ?? ""
+        let hallVCSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2LANHallViewController.swift"), encoding: .utf8)) ?? ""
+        let previewRendererSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2MapPreviewImageRenderer.swift"), encoding: .utf8)) ?? ""
+
+        let roomClosedUIOK =
+            roomVCSource.contains("occupantTitle = \"Closed\"") &&
+            roomVCSource.contains("setAttributeColumnsHidden(true)") &&
+            roomVCSource.contains("title: \"Closed\"") &&
+            roomVCSource.contains("isWithinMapCapacity") &&
+            roomVCSource.contains("refreshDynamicHostAuthority()")
+        let hallPrivateRoomOK =
+            hallVCSource.contains("Create HTPlatform Room") &&
+            hallVCSource.contains("Private Room") &&
+            hallVCSource.contains("configureAlertSecureTextField")
+        let previewIgnoresClosedOK =
+            previewRendererSource.contains("slot.kind == .human || slot.kind == .ai")
+
+        check(
+            roomClosedUIOK && hallPrivateRoomOK && previewIgnoresClosedOK,
+            "RA2RoomViewController renders gray Closed with hidden columns & maxPlayers gate, refreshes host dynamically, and Hall supports private room password"
+        )
+    } else {
+        check(false, "RA2_IPAD_DIR_PATH available for closed-slot UI audit")
+    }
+}
+
 func runAllIPadLobbyTests() -> Int32 {
     testSourceTreeEnglishOnlyAndNativeGroupedTableRules()
     testAppVersionInfoAndPlistBaseline()
@@ -2704,6 +3273,8 @@ func runAllIPadLobbyTests() -> Int32 {
     testDirectLegacyBridgeFallbackHTTPAndHTTPS()
     testMapPreviewDecodingAndEndpointFallback()
     testHTPlatformUIBoundaryAndAntiJitterContracts()
+    testHTPlatformSignInFormStabilityAndResponsiveSheetRules()
+    testClosedSlotsDynamicHostAuthorityAndPrivateRoomContracts()
 
     if failureLabels.isEmpty {
         print("ALL \(passCount) IPAD NATIVE LOBBY TESTS PASSED")

@@ -1034,7 +1034,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
     private func chooseAvailableColorLocked(forSeatIndex seatIdx: Int) -> Int {
         let baseColor = RA2LobbyCatalog.defaultSlotColors[seatIdx]
         var usedColors: Set<Int> = []
-        for (idx, s) in slots.enumerated() where idx != seatIdx && s.kind != .empty {
+        for (idx, s) in slots.enumerated() where idx != seatIdx && (s.kind == .human || s.kind == .ai) {
             usedColors.insert(min(max(s.color, 0), 7))
         }
         if !usedColors.contains(baseColor) {
@@ -1086,6 +1086,21 @@ final class RA2EmbeddedBridgeServer: NSObject {
                         updatedSlots[idx] = empty
                         slotManuallyEdited[idx] = true
                     }
+                case .closed:
+                    if prev.kind == .human && prev.isHost {
+                        continue
+                    }
+                    if prev.kind == .human, let kickedCid = prev.clientId, !kickedCid.isEmpty {
+                        targetedJobs.removeValue(forKey: kickedCid)
+                        clients.removeValue(forKey: kickedCid)
+                    }
+                    var closed = RA2RoomSlot.closedSlot(number: idx + 1)
+                    closed.side = min(max(inc.side, 0), 10)
+                    closed.color = min(max(inc.color, 0), 7)
+                    closed.pos = RA2RoomSlot.normalizePos(inc.pos)
+                    closed.team = min(max(inc.team, 0), 4)
+                    updatedSlots[idx] = closed
+                    slotManuallyEdited[idx] = true
                 case .ai:
                     if prev.kind == .human && prev.isHost {
                         continue
@@ -1137,6 +1152,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
     private func buildDiscoveryBeaconLocked() -> [String: Any] {
         let humans = slots.filter { $0.kind == .human }.count
         let ais = slots.filter { $0.kind == .ai }.count
+        let closedCount = slots.filter { $0.kind == .closed }.count
         let maps = discoverLocalMaps()
         let mapTitle = maps.first(where: { $0.id.caseInsensitiveCompare(settings.mapName) == .orderedSame })?.label
             ?? settings.mapName
@@ -1153,7 +1169,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
             "map_name": mapTitle,
             "human_count": humans,
             "ai_count": ais,
-            "max_slots": 8,
+            "max_slots": max(1, 8 - closedCount),
             "status": status.rawValue,
             "rev": rev
         ]
