@@ -693,7 +693,11 @@ final class RA2MixCatalog {
             {
                 var currentSection = ""
                 var waypointCount = 0
-                for rawLine in headText.components(separatedBy: .newlines) {
+                let lines = headText
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
+                    .split(separator: "\n", omittingEmptySubsequences: false)
+                for rawLine in lines {
                     let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                     if line.isEmpty || line.hasPrefix(";") { continue }
                     if line.hasPrefix("["), let close = line.firstIndex(of: "]") {
@@ -982,7 +986,12 @@ final class RA2MixCatalog {
         var pendingComment: String?
         var currentSection: String?
 
-        for rawLine in text.components(separatedBy: .newlines) {
+        let lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+
+        for rawLine in lines {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 pendingComment = nil

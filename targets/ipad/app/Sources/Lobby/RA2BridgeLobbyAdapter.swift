@@ -1449,7 +1449,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
 
             self.stateLock.lock()
             self.activeDirectPollTask = nil
-            guard var liveConn = self.guestConnection,
+            guard let liveConn = self.guestConnection,
                   liveConn.isDirectBridge,
                   liveConn.directBridgeReady,
                   self.guestPollGeneration == generation,
