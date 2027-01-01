@@ -62,18 +62,18 @@ final class RA2UDPTunnelRelay {
     ) throws -> Int32 {
         stop()
         guard preferredPort >= 0 && preferredPort <= 65535 else {
-            throw RA2LobbyError.invalidConfiguration("UDP 中继端口超出有效范围: \(preferredPort)")
+            throw RA2LobbyError.invalidConfiguration("UDP relay port out of valid range: \(preferredPort)")
         }
 
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
-            throw RA2LobbyError.networkError("无法创建 UDP 中继套接字 (errno=\(errno))")
+            throw RA2LobbyError.networkError("Failed to create UDP relay socket (errno=\(errno))")
         }
 
         var yes: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
 
-        var tv = timeval(tv_sec: 0, tv_usec: 200_000) // 200 ms poll interval
+        var tv = timeval(tv_sec: 0, tv_usec: 200_000)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         func bindPort(_ port: Int32) -> Bool {
@@ -106,7 +106,7 @@ final class RA2UDPTunnelRelay {
             } else {
                 let err = errno
                 close(fd)
-                throw RA2LobbyError.networkError("无法绑定 UDP 中继端口 \(preferredPort) (errno=\(err))")
+                throw RA2LobbyError.networkError("Failed to bind UDP relay port \(preferredPort) (errno=\(err))")
             }
         }
 
@@ -119,7 +119,7 @@ final class RA2UDPTunnelRelay {
         }
         guard gsRC == 0 else {
             close(fd)
-            throw RA2LobbyError.networkError("无法读取 UDP 中继实际绑定端口")
+            throw RA2LobbyError.networkError("Failed to read bound UDP relay socket port")
         }
         let port = Int32(UInt16(bigEndian: actualAddr.sin_port))
 

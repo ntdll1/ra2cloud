@@ -81,8 +81,8 @@ enum RA2HostLog {
         case 0: return "OK"
         case -1: return "BAD_CONFIG"
         case -2: return "ALREADY_RUN"
-        case -3: return "ARENA (4 GB 映射失败)"
-        case -4: return "BAKED (baked 加载失败)"
+        case -3: return "ARENA (4 GB reservation failed)"
+        case -4: return "BAKED (baked image load failed)"
         case -5: return "GUEST_FATAL"
         default: return "exit \(rc)"
         }

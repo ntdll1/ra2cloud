@@ -7,11 +7,14 @@ import Glibc
 
 #if !RA2_LOBBY_TEST_COMPILED
 // Self-bootstrapping entry so `swift targets/ipad/tests/test_ipad_lobby.swift`
-// stages this file as `main.swift` (satisfying Xcode 16.4 multi-file `swiftc` rules)
-// and compiles all pure-Foundation Bridge & Lobby modules into a single test binary.
+// compiles `RA2MixArchive.c` via `clang -std=c11`, stages this file as `main.swift`
+// (satisfying Xcode 16.4 multi-file `swiftc` rules), and links all pure-Foundation
+// Bridge & Lobby modules into a single test binary.
 func bootstrapAndRunLobbyTests() -> Never {
     let testFileURL = URL(fileURLWithPath: #filePath).standardizedFileURL
     let ipadDirURL = testFileURL.deletingLastPathComponent().deletingLastPathComponent()
+    let mixHeaderURL = ipadDirURL.appendingPathComponent("app/Sources/Lobby/RA2MixArchive.h")
+    let mixCSourceURL = ipadDirURL.appendingPathComponent("app/Sources/Lobby/RA2MixArchive.c")
     let sourceRelPaths = [
         "app/Sources/Bridge/RA2BridgeCore.swift",
         "app/Sources/Bridge/RA2BridgeSession.swift",
@@ -19,10 +22,17 @@ func bootstrapAndRunLobbyTests() -> Never {
         "app/Sources/Lobby/RA2LobbyAdapter.swift",
         "app/Sources/Lobby/RA2SpawnIniBuilder.swift",
         "app/Sources/Lobby/RA2UDPTunnelRelay.swift",
+        "app/Sources/Lobby/RA2MixCatalog.swift",
         "app/Sources/Lobby/RA2EmbeddedBridgeServer.swift",
         "app/Sources/Lobby/RA2BridgeLobbyAdapter.swift"
     ]
     let fm = FileManager.default
+    for requiredCFile in [mixHeaderURL, mixCSourceURL] {
+        guard fm.fileExists(atPath: requiredCFile.path) else {
+            FileHandle.standardError.write(Data("missing C source file: \(requiredCFile.path)\n".utf8))
+            exit(2)
+        }
+    }
     var sourceURLs: [URL] = []
     for rel in sourceRelPaths {
         let url = ipadDirURL.appendingPathComponent(rel)
@@ -47,6 +57,35 @@ func bootstrapAndRunLobbyTests() -> Never {
         try? fm.removeItem(at: tempDir)
     }
 
+    let mixObjURL = tempDir.appendingPathComponent("RA2MixArchive.o")
+    let cCompileProc = Process()
+    let cArgs = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-c", mixCSourceURL.path,
+        "-o", mixObjURL.path
+    ]
+    if fm.isExecutableFile(atPath: "/usr/bin/xcrun") {
+        cCompileProc.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        cCompileProc.arguments = ["clang"] + cArgs
+    } else {
+        cCompileProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        cCompileProc.arguments = ["clang"] + cArgs
+    }
+    do {
+        try cCompileProc.run()
+        cCompileProc.waitUntilExit()
+    } catch {
+        FileHandle.standardError.write(Data("failed to invoke clang: \(error)\n".utf8))
+        exit(2)
+    }
+    if cCompileProc.terminationStatus != 0 {
+        exit(cCompileProc.terminationStatus)
+    }
+
     let mainSwiftURL = tempDir.appendingPathComponent("main.swift")
     let binURL = tempDir.appendingPathComponent("test_ipad_lobby_bin")
     do {
@@ -58,8 +97,10 @@ func bootstrapAndRunLobbyTests() -> Never {
 
     let compilerArgs = [
         "-swift-version", "5",
-        "-DRA2_LOBBY_TEST_COMPILED"
+        "-DRA2_LOBBY_TEST_COMPILED",
+        "-import-objc-header", mixHeaderURL.path
     ] + sourceURLs.map { $0.path } + [
+        mixObjURL.path,
         mainSwiftURL.path,
         "-o", binURL.path
     ]
@@ -85,6 +126,9 @@ func bootstrapAndRunLobbyTests() -> Never {
 
     let runProc = Process()
     runProc.executableURL = binURL
+    runProc.environment = ProcessInfo.processInfo.environment.merging([
+        "RA2_IPAD_DIR_PATH": ipadDirURL.path
+    ]) { _, new in new }
     do {
         try runProc.run()
         runProc.waitUntilExit()
@@ -136,7 +180,95 @@ private func makeTempDir(_ prefix: String) -> URL {
     return url
 }
 
-// MARK: - 1. Multi-Adapter Registry & Endpoint Parsing
+private func containsCJKOrFullwidth(_ text: String) -> Bool {
+    for scalar in text.unicodeScalars {
+        let v = scalar.value
+        if (v >= 0x2E80 && v <= 0x9FFF)
+            || (v >= 0x3400 && v <= 0x4DBF)
+            || (v >= 0xF900 && v <= 0xFAFF)
+            || (v >= 0x3000 && v <= 0x303F)
+            || (v >= 0xFF00 && v <= 0xFFEF)
+            || (v >= 0x20000 && v <= 0x2FA1F)
+        {
+            return true
+        }
+    }
+    return false
+}
+
+// MARK: - 1. Source Tree Audit (0 CJK across Sources/**, 0 cornerRadius/borderWidth in Sources/Lobby/**, Unified Single UI)
+
+private func testSourceTreeEnglishOnlyAndNativeGroupedTableRules() {
+    guard let ipadDirPath = ProcessInfo.processInfo.environment["RA2_IPAD_DIR_PATH"] else {
+        check(false, "RA2_IPAD_DIR_PATH environment variable set by test bootstrapper")
+        return
+    }
+    let sourcesRoot = URL(fileURLWithPath: ipadDirPath, isDirectory: true)
+        .appendingPathComponent("app/Sources", isDirectory: true)
+    let fm = FileManager.default
+    guard let enumerator = fm.enumerator(at: sourcesRoot, includingPropertiesForKeys: nil) else {
+        check(false, "enumerated targets/ipad/app/Sources")
+        return
+    }
+
+    let forbiddenCornerProp = "corner" + "Radius"
+    let forbiddenBorderProp = "border" + "Width"
+
+    var scannedFileCount = 0
+    var cjkViolations: [String] = []
+    var lobbyStyleViolations: [String] = []
+
+    for case let fileURL as URL in enumerator {
+        let ext = fileURL.pathExtension.lowercased()
+        guard ext == "swift" || ext == "c" || ext == "h" else { continue }
+        scannedFileCount += 1
+        let relPath = fileURL.path.replacingOccurrences(of: sourcesRoot.path + "/", with: "")
+        guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            check(false, "UTF-8 readable source file \(relPath)")
+            continue
+        }
+
+        if containsCJKOrFullwidth(content) {
+            cjkViolations.append(relPath)
+        }
+        if relPath.hasPrefix("Lobby/") {
+            if content.contains(forbiddenCornerProp) || content.contains(forbiddenBorderProp) {
+                lobbyStyleViolations.append(relPath)
+            }
+        }
+    }
+
+    check(
+        scannedFileCount >= 18 && cjkViolations.isEmpty,
+        "all \(scannedFileCount) files under targets/ipad/app/Sources/** contain 0 CJK characters (violations: \(cjkViolations))"
+    )
+    check(
+        lobbyStyleViolations.isEmpty,
+        "all files under targets/ipad/app/Sources/Lobby/** contain 0 occurrences of custom corner/border layer properties (violations: \(lobbyStyleViolations))"
+    )
+
+    let deletedSettingsVC = sourcesRoot.appendingPathComponent("Bridge/RA2BridgeSettingsViewController.swift")
+    let mapPickerVC = sourcesRoot.appendingPathComponent("Lobby/RA2MapPickerViewController.swift")
+    check(
+        !fm.fileExists(atPath: deletedSettingsVC.path) && fm.fileExists(atPath: mapPickerVC.path),
+        "RA2BridgeSettingsViewController.swift is removed and RA2MapPickerViewController.swift is present"
+    )
+
+    let gameVCURL = sourcesRoot.appendingPathComponent("App/RA2GameViewController.swift")
+    if let gameVCSource = try? String(contentsOf: gameVCURL, encoding: .utf8) {
+        check(
+            !gameVCSource.contains("(\"Lobby\"") &&
+            !gameVCSource.contains("(\"Bridge\"") &&
+            gameVCSource.contains("overrideUserInterfaceStyle = .light") &&
+            gameVCSource.contains("setNavigationBarHidden(false"),
+            "RA2GameViewController keeps 3-button tactical HUD only and forces light native UINavigationBar"
+        )
+    } else {
+        check(false, "read RA2GameViewController.swift")
+    }
+}
+
+// MARK: - 2. Multi-Adapter Registry & Endpoint Parsing
 
 private func testMultiAdapterRegistryAndJoinParser() {
     let tempDir = makeTempDir("ra2-reg")
@@ -184,7 +316,6 @@ private func testMultiAdapterRegistryAndJoinParser() {
     }
     check(stubCreateFailed, "reserved stub createRoom returns .adapterUnavailable")
 
-    // Manual join endpoint helper tests
     let shorthand = RA2BridgeLobbyEndpointHelper.parseJoinEndpoint(
         rawAddress: "192.168.1.25:16080",
         rawPort: "18080"
@@ -220,10 +351,10 @@ private func testMultiAdapterRegistryAndJoinParser() {
     if case .failure(.invalidEndpoint(let msg)) = badVNC {
         rejectedVNC = (msg == RA2BridgeEndpointParser.rootURLPathError)
     }
-    check(rejectedVNC, "pasting /vnc.html into LAN Hall Join field returns exact root URL error")
+    check(rejectedVNC, "pasting /vnc.html into LAN Lobby Join field returns exact root URL error")
 }
 
-// MARK: - 2. RA2SpawnIniBuilder Parity (13 Rules, Alliances, Positions, Win uint32 Tunnel IP, Direct Mode)
+// MARK: - 3. RA2SpawnIniBuilder Parity (13 Rules, Alliances, Positions, Win uint32 Tunnel IP, Direct Mode)
 
 private func testSpawnIniBuilderParity() {
     check(
@@ -231,8 +362,9 @@ private func testSpawnIniBuilderParity() {
         RA2SpawnIniBuilder.dottedIPv4ToUInt32Decimal("192.168.1.50") == "3232235826",
         "dottedIPv4ToUInt32Decimal matches Python ipaddress.IPv4Address int conversion"
     )
+    let nonASCIIName = "Cmdr \u{706B}\u{7EBF}!@#_01-LongNameExceeding16"
     check(
-        RA2SpawnIniBuilder.sanitizePlayerName("Cmdr 火线!@#_01-LongNameExceeding16", fallback: "P1") == "Cmdr_01-LongName",
+        RA2SpawnIniBuilder.sanitizePlayerName(nonASCIIName, fallback: "P1") == "Cmdr_01-LongName",
         "sanitizePlayerName strips non-ASCII/symbols and truncates to 16 chars"
     )
 
@@ -291,13 +423,11 @@ private func testSpawnIniBuilderParity() {
         let hostIni = built.entries[0].spawnIni
         let winIni = built.entries[2].spawnIni
 
-        // Verify CRLF line endings
         check(
             hostIni.contains("\r\n") && !hostIni.replacingOccurrences(of: "\r\n", with: "").contains("\n"),
             "spawn.ini uses strict CRLF line endings"
         )
 
-        // Verify Host settings, Yes/No vs True/False rules, Other1/Other2, AI Multi4, Alliances, SpawnLocations, and dotted Tunnel IP
         check(
             hostIni.contains("Name=HostPad\r\n") &&
             hostIni.contains("PlayerCount=3\r\n") &&
@@ -316,7 +446,6 @@ private func testSpawnIniBuilderParity() {
             "all 13 boolean rules serialize with exact True/False vs Yes/No casing"
         )
 
-        // For Host: ordered_houses = [Host(team 1, idx 0), GuestPad(team 2, idx 1), WinPlayer(team 2, idx 2), AI(team 1, idx 3)]
         check(
             hostIni.contains("[HouseHandicaps]\r\nMulti4=0\r\n") &&
             hostIni.contains("[HouseCountries]\r\nMulti4=7\r\n") &&
@@ -336,7 +465,6 @@ private func testSpawnIniBuilderParity() {
             "iPad Host spawn.ini uses dotted [Tunnel] Ip and 0.0.0.0 peer IPs"
         )
 
-        // For WinPlayer: ordered_houses = [WinPlayer(team 2, idx 0, pos 5), Host(team 1, idx 1, pos 0), GuestPad(team 2, idx 2, pos ""), AI(team 1, idx 3, pos 7)]
         check(
             winIni.contains("Name=WinPlayer\r\n") &&
             winIni.contains("Port=28583\r\n") &&
@@ -346,7 +474,6 @@ private func testSpawnIniBuilderParity() {
             "Windows platform=win spawn.ini rotates ordered_houses and writes uint32 [Tunnel] Ip=3232235966"
         )
 
-        // Direct mode check
         let directBuilt = try RA2SpawnIniBuilder.buildRoomSpawnInis(.init(
             slots: slots,
             settings: settings,
@@ -368,7 +495,7 @@ private func testSpawnIniBuilderParity() {
     }
 }
 
-// MARK: - 3. RA2UDPTunnelRelay Forwarding, 15s Queue, Port Fallback & Session Reset
+// MARK: - 4. RA2UDPTunnelRelay Forwarding, 15s Queue, Port Fallback & Session Reset
 
 private func makeBoundUDPSocket() -> (fd: Int32, port: Int32) {
     let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -453,14 +580,12 @@ private func testUDPTunnelRelayForwardingAndQueue() {
             close(sockB)
         }
 
-        // 1. Client A (28581) sends packet to unregistered Client B (28582) -> should queue!
         sendTunnelPacket(from: sockA, toPort: relayPort, srcId: 28581, dstId: 28582, text: "HELLO_FROM_A")
         let queuedOK = waitUntil(timeout: 2.0) {
             relay.stats().packetsQueuedInitially == 1 && relay.stats().pendingPackets == 1
         }
         check(queuedOK, "packet to unregistered dst_id=28582 is buffered in 15s pending queue")
 
-        // 2. Client B (28582) sends keepalive (dst=0) -> registers B and flushes queued packet!
         sendTunnelPacket(from: sockB, toPort: relayPort, srcId: 28582, dstId: 0, text: "KEEPALIVE")
         let gotQueuedAtB = recvTunnelPacket(on: sockB)
         let gotTextB = gotQueuedAtB.flatMap { String(data: $0.dropFirst(4), encoding: .utf8) }
@@ -469,7 +594,6 @@ private func testUDPTunnelRelayForwardingAndQueue() {
             "Client B receives buffered packet from A immediately upon registering with relay"
         )
 
-        // 3. Client B replies directly to registered Client A (28581)
         sendTunnelPacket(from: sockB, toPort: relayPort, srcId: 28582, dstId: 28581, text: "REPLY_FROM_B")
         let gotReplyAtA = recvTunnelPacket(on: sockA)
         let gotTextA = gotReplyAtA.flatMap { String(data: $0.dropFirst(4), encoding: .utf8) }
@@ -478,7 +602,6 @@ private func testUDPTunnelRelayForwardingAndQueue() {
             "registered bidirectional UDP tunnel forwarding succeeds"
         )
 
-        // 4. Session clear resets mappings
         relay.clearSessions()
         let st = relay.stats()
         check(
@@ -490,7 +613,7 @@ private func testUDPTunnelRelayForwardingAndQueue() {
     }
 }
 
-// MARK: - 4. Full End-to-End Loopback Flow (Discovery -> Join -> Ready Gate -> since_rev -> Win Auto-Seat -> 3-Way Launch -> /api/done Reset)
+// MARK: - 5. Full End-to-End Loopback Flow (Discovery -> Join -> Ready Gate -> since_rev -> Win Auto-Seat -> 3-Way Launch -> /api/done Reset)
 
 private func testEndToEndLobbyRoomLifecycle() {
     let hostAssetsDir = makeTempDir("ra2-host-assets")
@@ -503,7 +626,6 @@ private func testEndToEndLobbyRoomLifecycle() {
         }
     }
 
-    // Populate Maps/ subdirectory + spawner2.xdp fallback (no spawner.xdp!) to test asset scanning
     let mapsSubdir = hostAssetsDir.appendingPathComponent("Maps", isDirectory: true)
     try! FileManager.default.createDirectory(at: mapsSubdir, withIntermediateDirectories: true)
     let customMapBytes = Data("; Custom YR Arena Map\r\n[Basic]\r\nName=Snow Arena\r\n".utf8)
@@ -511,7 +633,6 @@ private func testEndToEndLobbyRoomLifecycle() {
     try! customMapBytes.write(to: mapsSubdir.appendingPathComponent("snow_arena.yrm"))
     try! spawner2Bytes.write(to: hostAssetsDir.appendingPathComponent("spawner2.xdp"))
 
-    // Reserve and release an ephemeral UDP port for deterministic local discovery test
     let (probeFD, candidateDiscPort) = makeBoundUDPSocket()
     close(probeFD)
 
@@ -527,13 +648,12 @@ private func testEndToEndLobbyRoomLifecycle() {
         reportDoneRetryBackoff: [0.05]
     ))
 
-    // 1. Host creates room
     var createdSnap: RA2RoomStateSnapshot?
     hostAdapter.createRoom(.init(
         roomName: "Red Alert LAN Room",
         hostNickname: "HostCmdr",
-        httpPort: 0, // ephemeral free HTTP port
-        udpRelayPort: 0, // ephemeral free UDP relay port
+        httpPort: 0,
+        udpRelayPort: 0,
         discoveryPort: candidateDiscPort,
         token: "",
         preferredLanIP: "192.168.1.50"
@@ -557,14 +677,13 @@ private func testEndToEndLobbyRoomLifecycle() {
     check(
         actualHTTPPort > 0 &&
         actualDiscPort > 0 &&
-        initialHostSnap.maps.contains(where: { $0.id == "snow_arena.yrm" }) &&
+        initialHostSnap.maps.contains(where: { $0.id == "snow_arena.yrm" && $0.label == "Snow Arena" }) &&
         initialHostSnap.slots[0].kind == .human &&
         initialHostSnap.slots[0].isHost &&
         initialHostSnap.slots[7].kind == .ai,
-        "Host starts embedded HTTP + UDP discovery responder and scans Maps/snow_arena.yrm"
+        "Host starts embedded HTTP + UDP discovery responder and scans Maps/snow_arena.yrm with ASCII [Basic] Name"
     )
 
-    // 2. Guest discovers Host room via UDP discovery
     let guestAdapter = RA2BridgeLobbyAdapter(configuration: .init(
         clientId: "ipad-guest-02",
         assetDirectoriesProvider: { [guestAssetsDir] },
@@ -594,7 +713,6 @@ private func testEndToEndLobbyRoomLifecycle() {
     guestAdapter.stopDiscovery()
     check(foundViaUDP, "Guest discovers Host room via UDP RA2BRIDGE_DISCOVER_V1 -> RA2BRIDGE_ROOM_V1")
 
-    // 3. Guest joins room -> seated in Slot 2 with ready == false
     var guestLatestSnap: RA2RoomStateSnapshot?
     var hostLatestSnap: RA2RoomStateSnapshot = initialHostSnap
     hostAdapter.onRoomStateChanged = { snap in
@@ -625,7 +743,6 @@ private func testEndToEndLobbyRoomLifecycle() {
         "iPad Guest joins Slot 2 with ready=false and syncs to Host"
     )
 
-    // 4. Unready guest blocks Host match start!
     var blockedByUnready = false
     hostAdapter.startMatch { res in
         if case .failure(.notReady) = res {
@@ -635,7 +752,6 @@ private func testEndToEndLobbyRoomLifecycle() {
     let checkedBlock = waitUntil { blockedByUnready }
     check(checkedBlock, "Host startMatch is blocked with .notReady while iPad Guest is unready")
 
-    // 5. Host updates settings -> Guest wakes via `/api/room/state?since_rev=...` long-poll
     var newSettings = hostLatestSnap.settings
     newSettings.mapName = "snow_arena.yrm"
     newSettings.credits = 35000
@@ -655,7 +771,6 @@ private func testEndToEndLobbyRoomLifecycle() {
     }
     check(guestSyncedSettings, "Host room update immediately wakes Guest since_rev long-poll")
 
-    // 6. Headless Windows `ra2ol_win_client.ps1` (`platform=win`) starts polling `/api/launch`
     let winLock = NSLock()
     var winLaunchResponseData: Data?
     var winLaunchHTTPCode: Int = 0
@@ -676,7 +791,6 @@ private func testEndToEndLobbyRoomLifecycle() {
     }
     winThread.start()
 
-    // Wait for Windows poller to auto-seat into Slot 3 with ready == true (`autoReady == true`)
     let winAutoSeated = waitUntil(timeout: 4.0) {
         hostLatestSnap.slots[2].kind == .human &&
         hostLatestSnap.slots[2].clientId == "win-pc-03" &&
@@ -689,7 +803,6 @@ private func testEndToEndLobbyRoomLifecycle() {
         "headless Windows platform=win poller auto-seats into Slot 3 with ready=true on Host & Guest"
     )
 
-    // 7. iPad Guest toggles ready = true -> Host starts match -> all 3 endpoints receive their jobs!
     var hostLaunchCtx: RA2LobbyLaunchContext?
     var guestLaunchCtx: RA2LobbyLaunchContext?
     hostAdapter.onMatchLaunch = { ctx in hostLaunchCtx = ctx }
@@ -718,7 +831,6 @@ private func testEndToEndLobbyRoomLifecycle() {
     }
     check(allThreeLaunched, "Host iPad, Guest iPad, and Windows poller all receive match launch jobs")
 
-    // Verify Host files on disk
     let hostSpawnText = (try? String(contentsOf: hostUserDir.appendingPathComponent("spawn.ini"), encoding: .utf8)) ?? ""
     let hostMapDisk = try? Data(contentsOf: hostUserDir.appendingPathComponent("mp.dat"))
     let hostXdpDisk = try? Data(contentsOf: hostUserDir.appendingPathComponent("spawner.xdp"))
@@ -731,10 +843,9 @@ private func testEndToEndLobbyRoomLifecycle() {
         hostSpawnText.contains("[Tunnel]\r\nIp=192.168.1.50\r\n") &&
         hostMapDisk == customMapBytes &&
         hostXdpDisk == spawner2Bytes,
-        "Host iPad commits spawn.ini (dotted Tunnel IP), Maps/snow_arena.yrm as mp.dat, and spawner2.xdp fallback"
+        "Host iPad commits spawn.ini (dotted Tunnel IP), Maps/snow_arena.yrm as mp.dat, and fixture spawner2.xdp"
     )
 
-    // Verify Guest iPad files on disk
     let guestSpawnText = (try? String(contentsOf: guestUserDir.appendingPathComponent("spawn.ini"), encoding: .utf8)) ?? ""
     let guestMapDisk = try? Data(contentsOf: guestUserDir.appendingPathComponent("mp.dat"))
     check(
@@ -745,7 +856,6 @@ private func testEndToEndLobbyRoomLifecycle() {
         "Guest iPad wakes via pending_launch_for_client and commits dotted Tunnel IP spawn.ini + mp.dat"
     )
 
-    // Verify Windows `platform=win` payload received uint32 `[Tunnel] Ip=3232235826`!
     winLock.lock()
     let winData = winLaunchResponseData ?? Data()
     winLock.unlock()
@@ -764,7 +874,6 @@ private func testEndToEndLobbyRoomLifecycle() {
         check(false, "Windows launch JSON parse failed")
     }
 
-    // 8. Post-match `/api/done/<job_id>` report resets room to `waiting` and interactive guest `ready=false`
     try! Data("FAKE_STATS_DMP_1660B".utf8).write(to: guestUserDir.appendingPathComponent("stats.dmp"))
     try! Data("HOST_STATS_DMP_1660B".utf8).write(to: hostUserDir.appendingPathComponent("stats.dmp"))
 
@@ -786,7 +895,7 @@ private func testEndToEndLobbyRoomLifecycle() {
         hostReported &&
         hostLatestSnap.status == .waiting &&
         hostLatestSnap.slots[1].ready == false &&
-        hostLatestSnap.slots[2].ready == true && // headless Win stays autoReady
+        hostLatestSnap.slots[2].ready == true &&
         guestLatestSnap?.status == .waiting &&
         guestLatestSnap?.slots[1].ready == false
     }
@@ -795,7 +904,6 @@ private func testEndToEndLobbyRoomLifecycle() {
         "POST /api/done resets room to waiting, resets interactive iPad Guest ready=false, and keeps Win autoReady=true"
     )
 
-    // 9. Guest leaves room -> Slot 2 returns to empty
     var guestLeft = false
     guestAdapter.leaveOrCloseRoom { guestLeft = true }
     let slotCleared = waitUntil(timeout: 3.0) {
@@ -804,7 +912,7 @@ private func testEndToEndLobbyRoomLifecycle() {
     check(slotCleared, "POST /api/room/leave clears Guest slot back to empty")
 }
 
-// MARK: - 5. Token Auth & 8-Human Room Full (Default AI Replacement + 409)
+// MARK: - 6. Token Auth & 8-Human Room Full (Default AI Replacement + 409)
 
 private func testTokenAuthAndEightHumanCapacity() {
     let tmp = makeTempDir("ra2-cap")
@@ -830,7 +938,6 @@ private func testTokenAuthAndEightHumanCapacity() {
     }
     let port = server.httpPort
 
-    // Public endpoints work without token
     let infoRes = RA2POSIXHTTPClient.request(host: "127.0.0.1", port: port, method: "GET", pathAndQuery: "/api/room/info")
     var publicInfoOK = false
     if case .success(let resp) = infoRes,
@@ -841,7 +948,6 @@ private func testTokenAuthAndEightHumanCapacity() {
     }
     check(publicInfoOK, "/api/room/info is public without token and reports requires_token=true")
 
-    // Protected join without token -> 401
     let unauthJoin = RA2POSIXHTTPClient.request(
         host: "127.0.0.1",
         port: port,
@@ -854,7 +960,6 @@ private func testTokenAuthAndEightHumanCapacity() {
     if case .success(let resp) = unauthJoin { saw401 = (resp.statusCode == 401) }
     check(saw401, "/api/room/join without Bearer token returns 401 Unauthorized")
 
-    // Fill slots 2..8 (7 guests -> 8th human automatically replaces unedited Slot 8 default Easy AI!)
     var allSevenJoined = true
     for n in 2...8 {
         let body = Data("{\"client_id\":\"guest-\(n)\",\"name\":\"Player\(n)\",\"platform\":\"ipad\"}".utf8)
@@ -877,7 +982,6 @@ private func testTokenAuthAndEightHumanCapacity() {
         "7 guests join slots 2..8 (8th human replaces unedited default Slot 8 AI)"
     )
 
-    // 9th human -> 409 Conflict room_full
     let ninthRes = RA2POSIXHTTPClient.request(
         host: "127.0.0.1",
         port: port,
@@ -891,12 +995,694 @@ private func testTokenAuthAndEightHumanCapacity() {
     check(saw409, "9th human joining an 8-human room receives 409 room_full")
 }
 
+// MARK: - 7. Encrypted/Unencrypted MIX Map Extraction, YR 1.001 spawner.xdp Auto-Assembly & Start Match
+
+private func testMixArchiveExtractionAndSpawnerXDPAssembly() {
+    let mixAssetsDir = makeTempDir("ra2-mix-assets")
+    let mixUserDir = makeTempDir("ra2-mix-user")
+    defer {
+        try? FileManager.default.removeItem(at: mixAssetsDir)
+        try? FileManager.default.removeItem(at: mixUserDir)
+    }
+
+    // 1. Build synthetic YR 1.000 `rulesmd.ini` exercising YR 1.001 patch ops + trailing blank-line trim,
+    //    pack inside encrypted `localmd.mix` (`0x00030000`), and nest inside encrypted `ra2md.mix` (`0x00030000`).
+    let syntheticRulesMD = [
+        "[GHOST]",
+        "VoiceSpecialAttack=SealSpecialAttack",
+        "",
+        "[YURIPR]",
+        "ImmuneToPsionics=yes",
+        "",
+        "[CLNT]",
+        "UIName=Name:CLNT",
+        "Name=Flint Westwood",
+        "VoiceSelect=ClintSelect",
+        "",
+        "[PRES]",
+        "Soylent=2000",
+        "IFVMode=12",
+        "",
+        "[GUARDWH]",
+        "ProneDamage=50%",
+        "",
+        "Verses=100%,100%,100%",
+        "",
+        "[PsiPulse]",
+        "PsychicDamage=yes ;gs psychic, but not mind control",
+        "13=Hospital",
+        "",
+        "",
+        "",
+        ""
+    ].joined(separator: "\r\n")
+    let localmdMix = RA2MixArchiveBuilder.buildArchive(
+        files: [("rulesmd.ini", Data(syntheticRulesMD.utf8))],
+        encrypted: true,
+        includeSHA1Flag: true
+    )
+    let ra2mdMix = RA2MixArchiveBuilder.buildArchive(
+        files: [("localmd.mix", localmdMix)],
+        encrypted: true,
+        includeSHA1Flag: true
+    )
+    try! ra2mdMix.write(to: mixAssetsDir.appendingPathComponent("ra2md.mix"))
+
+    // Also place `spawner2.xdp` alongside `ra2md.mix` (mirroring real `pack_ipad_assets.py` output)
+    // to verify `ra2md.mix` YR 1.001 assembly takes precedence over `spawner2.xdp`!
+    try! Data("CLASSIC_RA2_SPAWNER2_DO_NOT_USE_FOR_YR".utf8)
+        .write(to: mixAssetsDir.appendingPathComponent("spawner2.xdp"))
+
+    // 2. Build `langmd.mix` (`0x00010000`) with `missionsmd.pkt` and encrypted `multimd.mix` (`0x00020000`)
+    //    with 3 official `.map` payloads (comment-named, cross-section Megawealth, and static dictionary fallback).
+    let syntheticPKT = [
+        "[MultiMaps]",
+        "1=XMP29U2",
+        "2=XMP29MW",
+        "3=XMP4CRN",
+        "",
+        ";The Alamo [XMP29U2]",
+        "[XMP29U2]",
+        "Description=DESC:MP29U2",
+        "CD=0,1",
+        "MinPlayers=2",
+        "MaxPlayers=2",
+        "GameMode=standard, meatgrind",
+        "",
+        "[XMP29MW]",
+        "Description=DESC:MP29U2",
+        "CD=0,1",
+        "MinPlayers=2",
+        "MaxPlayers=2",
+        "GameMode=megawealth",
+        "",
+        "[XMP4CRN]",
+        "Description=NAME:4CRNERS",
+        "CD=0,1",
+        "MinPlayers=2",
+        "MaxPlayers=4",
+        "GameMode=standard, teamgame",
+        ""
+    ].joined(separator: "\r\n")
+    let langmdMix = RA2MixArchiveBuilder.buildArchive(
+        files: [("missionsmd.pkt", Data(syntheticPKT.utf8))],
+        encrypted: false,
+        includeSHA1Flag: true
+    )
+    try! langmdMix.write(to: mixAssetsDir.appendingPathComponent("langmd.mix"))
+
+    let alamoMapBytes = Data("; The Alamo Official YR Map Payload\r\n[Map]\r\nSize=0,0,90,90\r\n".utf8)
+    let alamoMWBytes = Data("; The Alamo Megawealth Map Payload\r\n[Map]\r\nSize=0,0,90,90\r\n".utf8)
+    let fourCornersBytes = Data("; Four Corners Official YR Map Payload\r\n[Map]\r\nSize=0,0,110,110\r\n".utf8)
+    let multimdMix = RA2MixArchiveBuilder.buildArchive(
+        files: [
+            ("XMP29U2.map", alamoMapBytes),
+            ("XMP29MW.map", alamoMWBytes),
+            ("XMP4CRN.map", fourCornersBytes)
+        ],
+        encrypted: true,
+        includeSHA1Flag: false
+    )
+    try! multimdMix.write(to: mixAssetsDir.appendingPathComponent("multimd.mix"))
+
+    // 3. Verify MIX-only room creation + Start Match launch callback with 0 loose .map / spawner.xdp files!
+    let catalog = RA2MixCatalog()
+    let extractedMaps = catalog.officialMaps(in: [mixAssetsDir])
+    check(
+        extractedMaps.count == 3 &&
+        extractedMaps[0].id == "XMP29U2.map" &&
+        extractedMaps[0].label == "The Alamo" &&
+        extractedMaps[1].id == "XMP29MW.map" &&
+        extractedMaps[1].label == "The Alamo (Megawealth)" &&
+        extractedMaps[2].id == "XMP4CRN.map" &&
+        extractedMaps[2].label == "Four Corners" &&
+        extractedMaps.allSatisfy({ !containsCJKOrFullwidth($0.label) && !containsCJKOrFullwidth($0.subtitleText) }),
+        "RA2MixCatalog decrypts multimd.mix + missionsmd.pkt and resolves 100% pure-English titles"
+    )
+
+    let hostAdapter = RA2BridgeLobbyAdapter(configuration: .init(
+        clientId: "ipad-mix-host",
+        assetDirectoriesProvider: { [mixAssetsDir] },
+        userDirectoryProvider: { mixUserDir },
+        discoveryPort: 0,
+        enableSubnetUnicastSweep: false,
+        enableBonjourDiscovery: false,
+        enableBonjourAdvertising: false
+    ))
+    defer {
+        hostAdapter.leaveOrCloseRoom(completion: nil)
+        pumpMainRunLoop(for: 0.05)
+    }
+
+    var roomSnap: RA2RoomStateSnapshot?
+    hostAdapter.createRoom(.init(
+        roomName: "MIX Only Room",
+        hostNickname: "MixHost",
+        httpPort: 0,
+        udpRelayPort: 0,
+        discoveryPort: 0
+    )) { res in
+        if case .success(let s) = res { roomSnap = s }
+    }
+    guard waitUntil(timeout: 3.0, { roomSnap != nil }), let initialSnap = roomSnap else {
+        check(false, "createRoom on MIX-only asset directory")
+        return
+    }
+    check(
+        initialSnap.settings.mapName == "XMP29U2.map" &&
+        initialSnap.selectedMapDisplayTitle == "The Alamo",
+        "MIX-only room automatically selects first official YR multiplayer map ('The Alamo')"
+    )
+
+    var launchedCtx: RA2LobbyLaunchContext?
+    hostAdapter.onMatchLaunch = { ctx in launchedCtx = ctx }
+    var startResult: Result<Void, RA2LobbyError>?
+    hostAdapter.startMatch { res in startResult = res }
+
+    let didLaunch = waitUntil(timeout: 4.0) { startResult != nil && launchedCtx != nil }
+    check(didLaunch, "Start Match succeeds on MIX-only directory and fires onMatchLaunch callback")
+
+    let committedMap = try? Data(contentsOf: mixUserDir.appendingPathComponent("mp.dat"))
+    let committedXDP = (try? Data(contentsOf: mixUserDir.appendingPathComponent("spawner.xdp"))) ?? Data()
+    let committedXDPText = String(data: committedXDP, encoding: .isoLatin1) ?? ""
+    check(
+        committedMap == alamoMapBytes &&
+        committedXDPText.contains("CreateSound=SealCreated\r\n") &&
+        committedXDPText.contains("ImmuneToPsionicWeapons=yes ;gs Patch\r\n") &&
+        committedXDPText.contains("UIName=Name:Hero1\r\nName=Cowboy\r\nVoiceSelect=GISelect\r\n") &&
+        committedXDPText.contains("Soylent=10\r\nIFVMode=0\r\n") &&
+        committedXDPText.contains("ProneDamage=50%\r\nCellSpread=.5;gs patch\r\nPercentAtMax=.5;gs patch\r\nVerses=100%,100%,100%\r\n") &&
+        committedXDPText.contains("AffectsAllies=no;gs Patch Defaults to yes.\r\n13=Hospital\r\n") &&
+        committedXDPText.hasSuffix("13=Hospital\r\n\r\n") &&
+        !committedXDPText.hasSuffix("13=Hospital\r\n\r\n\r\n"),
+        "Start Match extracts XMP29U2.map from encrypted multimd.mix and assembles YR 1.001 spawner.xdp from encrypted ra2md.mix"
+    )
+
+    // Report match done, then verify custom loose `Documents/RA2/spawner.xdp` overrides MIX assembly!
+    if let jobId = launchedCtx?.job.jobId {
+        var doneOK = false
+        hostAdapter.reportMatchDone(jobId: jobId, exitCode: 0) { ok in doneOK = ok }
+        _ = waitUntil(timeout: 2.0) { doneOK }
+    }
+
+    let customOverrideXDP = Data("; Custom User Override spawner.xdp\r\n[General]\r\n".utf8)
+    try! customOverrideXDP.write(to: mixAssetsDir.appendingPathComponent("spawner.xdp"))
+    launchedCtx = nil
+    startResult = nil
+    hostAdapter.startMatch { res in startResult = res }
+    _ = waitUntil(timeout: 3.0) { launchedCtx != nil }
+    let overriddenXDP = try? Data(contentsOf: mixUserDir.appendingPathComponent("spawner.xdp"))
+    check(
+        overriddenXDP == customOverrideXDP,
+        "custom loose Documents/RA2/spawner.xdp takes priority over ra2md.mix automatic assembly"
+    )
+
+    // Optional real-game parity check when `/workspace/HTRA2Game` is mounted locally
+    let realGameDir = URL(fileURLWithPath: "/workspace/HTRA2Game", isDirectory: true)
+    let realRA2MD = realGameDir.appendingPathComponent("ra2md.mix")
+    let realSpawner = realGameDir.appendingPathComponent("spawner.xdp")
+    if FileManager.default.fileExists(atPath: realRA2MD.path),
+       let expectedSpawner = try? Data(contentsOf: realSpawner)
+    {
+        let realCatalog = RA2MixCatalog()
+        let realMaps = realCatalog.officialMaps(in: [realGameDir])
+        let realAssembled = realCatalog.assembledSpawnerXDP(in: [realGameDir])
+        let sampleMapData = realMaps.first.flatMap { realCatalog.extractMapData(named: $0.id, in: [realGameDir]) }
+        check(
+            realMaps.count >= 280 &&
+            realMaps.allSatisfy({ !containsCJKOrFullwidth($0.label) }) &&
+            (sampleMapData?.count ?? 0) > 1024 &&
+            realAssembled?.count == 743_207 &&
+            realAssembled == expectedSpawner,
+            "real /workspace/HTRA2Game ra2md.mix assembles byte-identical 743,207 B spawner.xdp and 280+ English maps"
+        )
+    }
+}
+
+// MARK: - 8. Direct Legacy/Cloud Bridge Guest Mode (`POST /api/room/join -> 404` -> `GET /api/health` -> `Ready` -> `/api/launch` -> `/api/done`)
+
+private final class MockLaunchOnlyPOSIXBridgeServer {
+    private let lock = NSLock()
+    private var listenFD: Int32 = -1
+    private(set) var port: Int32 = 0
+    private var running = false
+    private let requiredToken: String
+    private var launchPollCount = 0
+    private var queuedPayload: Data?
+    private(set) var donePayloads: [String: Data] = [:]
+
+    init(token: String) {
+        self.requiredToken = token
+    }
+
+    func start() -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        #if canImport(Darwin)
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+
+        var addr = sockaddr_in()
+        #if canImport(Darwin)
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+        _ = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        _ = listen(fd, 16)
+
+        var actual = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actual) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = Int32(UInt16(bigEndian: actual.sin_port))
+        self.running = true
+
+        let thread = Thread { [weak self] in
+            self?.acceptLoop(fd: fd)
+        }
+        thread.start()
+        return self.port
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        let fd = listenFD
+        listenFD = -1
+        lock.unlock()
+        if fd >= 0 { close(fd) }
+    }
+
+    func enqueueLaunchJob(_ data: Data) {
+        lock.lock()
+        queuedPayload = data
+        lock.unlock()
+    }
+
+    func recordedDoneBody(for jobId: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return donePayloads[jobId]
+    }
+
+    private func acceptLoop(fd: Int32) {
+        while true {
+            lock.lock()
+            let active = running && (listenFD == fd)
+            lock.unlock()
+            if !active { break }
+
+            var caddr = sockaddr_in()
+            var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &caddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    accept(fd, sa, &clen)
+                }
+            }
+            if cfd < 0 { break }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleClient(cfd)
+            }
+        }
+    }
+
+    private func handleClient(_ fd: Int32) {
+        defer { close(fd) }
+        #if canImport(Darwin)
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        var buf = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var sepRange: Range<Data.Index>?
+        while sepRange == nil {
+            let n = recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { return }
+            buf.append(chunk, count: n)
+            sepRange = buf.range(of: sep)
+        }
+        guard let sr = sepRange,
+              let hdrStr = String(data: buf.subdata(in: 0..<sr.lowerBound), encoding: .isoLatin1)
+        else { return }
+
+        let lines = hdrStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { return }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let method = String(parts[0])
+        let rawTarget = String(parts[1])
+        let path = rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget
+
+        var authHeader = ""
+        var contentLength = 0
+        for line in lines.dropFirst() {
+            guard let c = line.firstIndex(of: ":") else { continue }
+            let k = line[..<c].trimmingCharacters(in: .whitespaces).lowercased()
+            let v = line[line.index(after: c)...].trimmingCharacters(in: .whitespaces)
+            if k == "authorization" { authHeader = v }
+            if k == "content-length" { contentLength = Int(v) ?? 0 }
+        }
+
+        var body = Data(buf[sr.upperBound...])
+        while body.count < contentLength {
+            let n = recv(fd, &chunk, min(chunk.count, contentLength - body.count), 0)
+            if n <= 0 { break }
+            body.append(chunk, count: n)
+        }
+
+        if !requiredToken.isEmpty && authHeader != "Bearer \(requiredToken)" {
+            sendResp(fd, code: 401, phrase: "Unauthorized", body: Data("{\"error\":\"unauthorized\"}".utf8))
+            return
+        }
+
+        // Launch-only bridge: `/api/room/join` returns 404!
+        if method == "POST" && path == "/api/room/join" {
+            sendResp(fd, code: 404, phrase: "Not Found", body: Data("{\"error\":\"not found\"}".utf8))
+            return
+        }
+        if method == "GET" && path == "/api/health" {
+            let health = "{\"ok\":true,\"transport\":\"http\",\"auth\":\(!requiredToken.isEmpty)}"
+            sendResp(fd, code: 200, phrase: "OK", body: Data(health.utf8))
+            return
+        }
+        if method == "GET" && path == "/api/launch" {
+            lock.lock()
+            launchPollCount += 1
+            let pollNo = launchPollCount
+            let jobData = (pollNo >= 2) ? queuedPayload : nil
+            if pollNo >= 2 { queuedPayload = nil }
+            lock.unlock()
+
+            if let payload = jobData {
+                sendResp(fd, code: 200, phrase: "OK", body: payload)
+            } else {
+                sendResp(fd, code: 204, phrase: "No Content", body: Data(), noContent: true)
+            }
+            return
+        }
+        if method == "POST" && path.hasPrefix("/api/done/") {
+            let jobId = String(path.dropFirst("/api/done/".count))
+            lock.lock()
+            donePayloads[jobId] = body
+            lock.unlock()
+            sendResp(fd, code: 200, phrase: "OK", body: Data("{\"ok\":true}".utf8))
+            return
+        }
+        sendResp(fd, code: 404, phrase: "Not Found", body: Data("{\"error\":\"not found\"}".utf8))
+    }
+
+    private func sendResp(_ fd: Int32, code: Int, phrase: String, body: Data, noContent: Bool = false) {
+        var hdr = "HTTP/1.1 \(code) \(phrase)\r\nConnection: close\r\n"
+        if noContent {
+            hdr += "Content-Length: 0\r\n\r\n"
+        } else {
+            hdr += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n\r\n"
+        }
+        let packet = Data(hdr.utf8) + (noContent ? Data() : body)
+        packet.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var sent = 0
+            while sent < raw.count {
+                let n = send(fd, ptr.advanced(by: sent), raw.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+}
+
+private final class MockHTTPSDirectBridgeURLProtocol: URLProtocol {
+    static let lock = NSLock()
+    static var queuedLaunchJSON: Data?
+    static var launchCalls = 0
+    static var doneJobIds: [String] = []
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "cloudbridge.example.com"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let path = url.path
+        let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+
+        if auth != "Bearer https-secret" {
+            respond(statusCode: 401, body: Data("{\"error\":\"unauthorized\"}".utf8))
+            return
+        }
+        if request.httpMethod == "POST" && path == "/api/room/join" {
+            respond(statusCode: 404, body: Data("{\"error\":\"not found\"}".utf8))
+            return
+        }
+        if request.httpMethod == "GET" && path == "/api/health" {
+            respond(statusCode: 200, body: Data("{\"ok\":true,\"transport\":\"http\",\"auth\":true}".utf8))
+            return
+        }
+        if request.httpMethod == "GET" && path == "/api/launch" {
+            Self.lock.lock()
+            Self.launchCalls += 1
+            let job = Self.queuedLaunchJSON
+            Self.queuedLaunchJSON = nil
+            Self.lock.unlock()
+            if let payload = job {
+                respond(statusCode: 200, body: payload)
+            } else {
+                respond(statusCode: 204, body: Data())
+            }
+            return
+        }
+        if request.httpMethod == "POST" && path.hasPrefix("/api/done/") {
+            let jid = String(path.dropFirst("/api/done/".count))
+            Self.lock.lock()
+            Self.doneJobIds.append(jid)
+            Self.lock.unlock()
+            respond(statusCode: 200, body: Data("{\"ok\":true}".utf8))
+            return
+        }
+        respond(statusCode: 404, body: Data("{\"error\":\"not found\"}".utf8))
+    }
+
+    override func stopLoading() {}
+
+    private func respond(statusCode: Int, body: Data) {
+        let resp = HTTPURLResponse(
+            url: request.url!,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        if !body.isEmpty {
+            client?.urlProtocol(self, didLoad: body)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private func makeSampleBridgeLaunchJSON(jobId: String) -> Data {
+    // Negative int32 -1062731734 == 0xC0A8002A == 192.168.0.42
+    let spawnText = "[Settings]\r\nName=CloudGuest\r\nPort=28581\r\n\r\n[Tunnel]\r\nIp=-1062731734\r\nPort=50000\r\n"
+    let obj: [String: Any] = [
+        "job_id": jobId,
+        "cmd": Data("gamemd-spawn.exe -SPAWN".utf8).base64EncodedString(),
+        "files": [
+            "spawn.ini": Data(spawnText.utf8).base64EncodedString(),
+            "mp.dat": Data("CLOUD_MAP_BYTES".utf8).base64EncodedString(),
+            "spawner.xdp": Data("CLOUD_XDP_BYTES".utf8).base64EncodedString()
+        ]
+    ]
+    return try! JSONSerialization.data(withJSONObject: obj, options: [])
+}
+
+private func testDirectLegacyBridgeFallbackHTTPAndHTTPS() {
+    // Part A: POSIX Plain HTTP Launch-Only Bridge (`404 -> /api/health -> Ready -> 204 -> 200 -> /api/done`)
+    let userDirHTTP = makeTempDir("ra2-direct-http-user")
+    let mockServer = MockLaunchOnlyPOSIXBridgeServer(token: "docker-token-99")
+    let port = mockServer.start()
+    defer {
+        mockServer.stop()
+        try? FileManager.default.removeItem(at: userDirHTTP)
+    }
+
+    let httpAdapter = RA2BridgeLobbyAdapter(configuration: .init(
+        clientId: "ipad-direct-http",
+        assetDirectoriesProvider: { [userDirHTTP] },
+        userDirectoryProvider: { userDirHTTP },
+        discoveryPort: 0,
+        enableSubnetUnicastSweep: false,
+        enableBonjourDiscovery: false,
+        enableBonjourAdvertising: false,
+        reportDoneRetryBackoff: [0.05],
+        directBridgePollTimeoutSec: 2
+    ))
+    defer {
+        httpAdapter.leaveOrCloseRoom(completion: nil)
+        pumpMainRunLoop(for: 0.05)
+    }
+
+    // 1. Missing token rejected with .unauthorized
+    var unauthRejected = false
+    httpAdapter.joinRoom(.init(
+        host: "127.0.0.1",
+        port: port,
+        useHTTPS: false,
+        token: "",
+        nickname: "CloudPad"
+    )) { res in
+        if case .failure(.unauthorized) = res {
+            unauthRejected = true
+        }
+    }
+    check(waitUntil(timeout: 2.0, { unauthRejected }), "Direct Bridge join without required token fails with .unauthorized")
+
+    // 2. Valid token -> POST /api/room/join returns 404 -> GET /api/health returns 200 -> enters Direct Bridge Guest Mode
+    var directSnap: RA2RoomStateSnapshot?
+    httpAdapter.onRoomStateChanged = { snap in directSnap = snap }
+    var joinedDirect = false
+    httpAdapter.joinRoom(.init(
+        host: "127.0.0.1",
+        port: port,
+        useHTTPS: false,
+        token: "docker-token-99",
+        nickname: "CloudPad"
+    )) { res in
+        if case .success(let s) = res {
+            directSnap = s
+            joinedDirect = true
+        }
+    }
+    check(
+        waitUntil(timeout: 3.0, { joinedDirect }) &&
+        directSnap?.isDirectBridgeMode == true &&
+        directSnap?.slots.first?.ready == false,
+        "POST /api/room/join 404 automatically probes /api/health and enters Direct Bridge Guest Mode (ready=false)"
+    )
+
+    // 3. Tapping Ready starts long-polling /api/launch (survives first 204, claims 200 on second poll, normalizes negative Tunnel IP)
+    mockServer.enqueueLaunchJob(makeSampleBridgeLaunchJSON(jobId: "cloud_job_01"))
+    var directLaunchCtx: RA2LobbyLaunchContext?
+    httpAdapter.onMatchLaunch = { ctx in directLaunchCtx = ctx }
+
+    var markedReady = false
+    httpAdapter.setReady(true) { res in
+        if case .success(let s) = res {
+            markedReady = (s.slots.first?.ready == true)
+        }
+    }
+
+    let launchedFromDirect = waitUntil(timeout: 4.0) {
+        markedReady && directLaunchCtx?.job.jobId == "cloud_job_01"
+    }
+    let normalizedSpawn = (try? String(contentsOf: userDirHTTP.appendingPathComponent("spawn.ini"), encoding: .isoLatin1)) ?? ""
+    check(
+        launchedFromDirect && normalizedSpawn.contains("Ip=192.168.0.42\r\n"),
+        "Direct Bridge Ready polls /api/launch (204 -> 200), normalizes negative int32 [Tunnel] Ip, and fires onMatchLaunch"
+    )
+
+    // 4. Post-match /api/done/<job_id> uploads stats.dmp and returns Room snapshot to waiting (ready=false)
+    try! Data("CLOUD_STATS_1660B".utf8).write(to: userDirHTTP.appendingPathComponent("stats.dmp"))
+    var reportedHTTPDone = false
+    httpAdapter.reportMatchDone(jobId: "cloud_job_01", exitCode: 0) { ok in
+        reportedHTTPDone = ok
+    }
+    let resetAfterDirectDone = waitUntil(timeout: 3.0) {
+        reportedHTTPDone &&
+        directSnap?.status == .waiting &&
+        directSnap?.slots.first?.ready == false &&
+        mockServer.recordedDoneBody(for: "cloud_job_01") != nil
+    }
+    check(
+        resetAfterDirectDone,
+        "Direct Bridge reportMatchDone posts /api/done/cloud_job_01 and resets Room state to waiting (ready=false)"
+    )
+
+    // Part B: HTTPS URLSession Direct Cloud Bridge (`https://cloudbridge.example.com`)
+    let userDirHTTPS = makeTempDir("ra2-direct-https-user")
+    defer { try? FileManager.default.removeItem(at: userDirHTTPS) }
+
+    MockHTTPSDirectBridgeURLProtocol.lock.lock()
+    MockHTTPSDirectBridgeURLProtocol.queuedLaunchJSON = makeSampleBridgeLaunchJSON(jobId: "https_cloud_job_02")
+    MockHTTPSDirectBridgeURLProtocol.launchCalls = 0
+    MockHTTPSDirectBridgeURLProtocol.doneJobIds = []
+    MockHTTPSDirectBridgeURLProtocol.lock.unlock()
+
+    let httpsAdapter = RA2BridgeLobbyAdapter(configuration: .init(
+        clientId: "ipad-direct-https",
+        assetDirectoriesProvider: { [userDirHTTPS] },
+        userDirectoryProvider: { userDirHTTPS },
+        discoveryPort: 0,
+        enableSubnetUnicastSweep: false,
+        enableBonjourDiscovery: false,
+        enableBonjourAdvertising: false,
+        urlProtocolClasses: [MockHTTPSDirectBridgeURLProtocol.self],
+        reportDoneRetryBackoff: [0.05],
+        directBridgePollTimeoutSec: 5
+    ))
+    defer {
+        httpsAdapter.leaveOrCloseRoom(completion: nil)
+        pumpMainRunLoop(for: 0.05)
+    }
+
+    var httpsJoined = false
+    httpsAdapter.joinRoom(.init(
+        host: "cloudbridge.example.com",
+        port: 443,
+        useHTTPS: true,
+        token: "https-secret",
+        nickname: "HTTPSPad"
+    )) { res in
+        if case .success(let s) = res {
+            httpsJoined = s.isDirectBridgeMode && (s.joinURLString == "https://cloudbridge.example.com")
+        }
+    }
+    check(
+        waitUntil(timeout: 2.0, { httpsJoined }),
+        "HTTPS Cloud Bridge URL (port 443) enters Direct Bridge Guest Mode with canonical https:// authority"
+    )
+
+    var httpsLaunchCtx: RA2LobbyLaunchContext?
+    httpsAdapter.onMatchLaunch = { ctx in httpsLaunchCtx = ctx }
+    httpsAdapter.setReady(true) { _ in }
+    check(
+        waitUntil(timeout: 3.0, { httpsLaunchCtx?.job.jobId == "https_cloud_job_02" }),
+        "HTTPS Direct Bridge Ready receives launch payload over URLSession"
+    )
+
+    var httpsDone = false
+    httpsAdapter.reportMatchDone(jobId: "https_cloud_job_02", exitCode: 0) { ok in httpsDone = ok }
+    check(
+        waitUntil(timeout: 2.0, { httpsDone }) &&
+        MockHTTPSDirectBridgeURLProtocol.doneJobIds == ["https_cloud_job_02"],
+        "HTTPS Direct Bridge posts /api/done/https_cloud_job_02 over URLSession"
+    )
+}
+
 func runAllIPadLobbyTests() -> Int32 {
+    testSourceTreeEnglishOnlyAndNativeGroupedTableRules()
     testMultiAdapterRegistryAndJoinParser()
     testSpawnIniBuilderParity()
     testUDPTunnelRelayForwardingAndQueue()
     testEndToEndLobbyRoomLifecycle()
     testTokenAuthAndEightHumanCapacity()
+    testMixArchiveExtractionAndSpawnerXDPAssembly()
+    testDirectLegacyBridgeFallbackHTTPAndHTTPS()
 
     if failureLabels.isEmpty {
         print("ALL \(passCount) IPAD NATIVE LOBBY TESTS PASSED")

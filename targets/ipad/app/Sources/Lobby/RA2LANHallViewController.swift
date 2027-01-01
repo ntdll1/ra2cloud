@@ -1,219 +1,33 @@
 import UIKit
 
-/// Visual palette shared by `RA2LANHallViewController` and `RA2RoomViewController`.
-enum RA2LobbyTheme {
-    static let background = UIColor(red: 0.07, green: 0.09, blue: 0.13, alpha: 1.0)
-    static let barBackground = UIColor(red: 0.10, green: 0.13, blue: 0.18, alpha: 1.0)
-    static let cardBackground = UIColor(red: 0.12, green: 0.15, blue: 0.21, alpha: 1.0)
-    static let fieldBackground = UIColor(red: 0.08, green: 0.10, blue: 0.15, alpha: 1.0)
-    static let border = UIColor(red: 0.22, green: 0.28, blue: 0.38, alpha: 1.0)
-    static let accentRed = UIColor(red: 0.80, green: 0.20, blue: 0.20, alpha: 1.0)
-    static let accentBlue = UIColor(red: 0.18, green: 0.46, blue: 0.82, alpha: 1.0)
-    static let accentGreen = UIColor(red: 0.16, green: 0.62, blue: 0.34, alpha: 1.0)
-    static let accentAmber = UIColor(red: 0.82, green: 0.54, blue: 0.14, alpha: 1.0)
-    static let primaryText = UIColor(white: 0.95, alpha: 1.0)
-    static let secondaryText = UIColor(red: 0.66, green: 0.72, blue: 0.82, alpha: 1.0)
+/// Level 1 of the unified iPadOS multiplayer interface: pure native Light Grouped Table (`LAN Lobby`).
+/// Supports Bonjour + UDP LAN room discovery, one-step local room creation, and direct IP/URL joining
+/// (seamlessly connecting to both room-capable LAN hosts and launch-only HTTP/HTTPS Cloud Bridges).
+final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate {
+    typealias AssetCheckCompletion = ([String]) -> Void
 
-    static func color(fromHex hex: UInt32) -> UIColor {
-        let r = CGFloat((hex >> 16) & 0xFF) / 255.0
-        let g = CGFloat((hex >> 8) & 0xFF) / 255.0
-        let b = CGFloat(hex & 0xFF) / 255.0
-        return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+    private enum Section: Int, CaseIterable {
+        case playerAndNetwork = 0
+        case localRooms = 1
     }
 
-    static func styleCard(_ view: UIView) {
-        view.backgroundColor = cardBackground
-        view.layer.cornerRadius = 10
-        view.layer.borderWidth = 1
-        view.layer.borderColor = border.cgColor
-    }
+    private static let basicCellId = "RA2HallBasicCell"
+    private static let playerNameCellId = "RA2HallPlayerNameCell"
+    private static let protocolCellId = "RA2HallProtocolCell"
+    private static let roomCellId = "RA2HallDiscoveredRoomCell"
 
-    static func styleTextField(_ field: UITextField, placeholder: String) {
-        field.backgroundColor = fieldBackground
-        field.textColor = primaryText
-        field.layer.cornerRadius = 6
-        field.layer.borderWidth = 1
-        field.layer.borderColor = border.cgColor
-        field.attributedPlaceholder = NSAttributedString(
-            string: placeholder,
-            attributes: [.foregroundColor: secondaryText.withAlphaComponent(0.65)]
-        )
-        field.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 10, height: 1))
-        field.leftViewMode = .always
-        field.rightView = UIView(frame: CGRect(x: 0, y: 0, width: 8, height: 1))
-        field.rightViewMode = .always
-        field.autocorrectionType = .no
-        field.smartDashesType = .no
-        field.smartQuotesType = .no
-    }
-
-    static func makeActionButton(title: String, backgroundColor: UIColor) -> UIButton {
-        let btn = UIButton(type: .system)
-        btn.setTitle(title, for: .normal)
-        btn.setTitleColor(.white, for: .normal)
-        btn.setTitleColor(UIColor.white.withAlphaComponent(0.45), for: .disabled)
-        btn.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
-        btn.backgroundColor = backgroundColor
-        btn.layer.cornerRadius = 7
-        btn.contentEdgeInsets = UIEdgeInsets(top: 9, left: 14, bottom: 9, right: 14)
-        return btn
-    }
-}
-
-private final class RA2DiscoveredRoomCell: UITableViewCell {
-    static let reuseIdentifier = "RA2DiscoveredRoomCell"
-
-    private let container = UIView()
-    private let titleLabel = UILabel()
-    private let statusBadge = UILabel()
-    private let metaLabel = UILabel()
-    private let addressLabel = UILabel()
-
-    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
-        super.init(style: style, reuseIdentifier: reuseIdentifier)
-        backgroundColor = .clear
-        contentView.backgroundColor = .clear
-        selectionStyle = .none
-
-        container.translatesAutoresizingMaskIntoConstraints = false
-        container.backgroundColor = RA2LobbyTheme.fieldBackground
-        container.layer.cornerRadius = 8
-        container.layer.borderWidth = 1
-        container.layer.borderColor = RA2LobbyTheme.border.cgColor
-        contentView.addSubview(container)
-
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 15, weight: .bold)
-        titleLabel.textColor = RA2LobbyTheme.primaryText
-
-        statusBadge.translatesAutoresizingMaskIntoConstraints = false
-        statusBadge.font = .systemFont(ofSize: 11, weight: .bold)
-        statusBadge.textColor = .white
-        statusBadge.textAlignment = .center
-        statusBadge.layer.cornerRadius = 5
-        statusBadge.clipsToBounds = true
-
-        metaLabel.translatesAutoresizingMaskIntoConstraints = false
-        metaLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-        metaLabel.textColor = RA2LobbyTheme.secondaryText
-
-        addressLabel.translatesAutoresizingMaskIntoConstraints = false
-        addressLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        addressLabel.textColor = RA2LobbyTheme.secondaryText.withAlphaComponent(0.85)
-
-        container.addSubview(titleLabel)
-        container.addSubview(statusBadge)
-        container.addSubview(metaLabel)
-        container.addSubview(addressLabel)
-
-        NSLayoutConstraint.activate([
-            container.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
-            container.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4),
-            container.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 2),
-            container.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -2),
-
-            titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: 9),
-            titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusBadge.leadingAnchor, constant: -8),
-
-            statusBadge.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-            statusBadge.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-            statusBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 58),
-            statusBadge.heightAnchor.constraint(equalToConstant: 21),
-
-            metaLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
-            metaLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-            metaLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-
-            addressLabel.topAnchor.constraint(equalTo: metaLabel.bottomAnchor, constant: 3),
-            addressLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-            addressLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
-            addressLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -9)
-        ])
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) not supported")
-    }
-
-    func configure(with room: RA2DiscoveredRoom, isSelectedRow: Bool) {
-        let lockPrefix = room.requiresToken ? "[加密] " : ""
-        titleLabel.text = lockPrefix + room.roomName
-        statusBadge.text = "  \(room.status.displayTitle)  "
-        statusBadge.backgroundColor = (room.status == .waiting)
-            ? RA2LobbyTheme.accentGreen
-            : RA2LobbyTheme.accentAmber
-
-        let total = room.humanCount + room.aiCount
-        metaLabel.text = "房主: \(room.hostName)  ·  地图: \(room.mapName)  ·  人数: \(total)/\(room.maxSlots) (真人 \(room.humanCount))"
-        addressLabel.text = "\(room.endpointDisplay)  ·  协议: Bridge (\(room.discoverySource))"
-
-        container.layer.borderWidth = isSelectedRow ? 2.0 : 1.0
-        container.layer.borderColor = isSelectedRow
-            ? RA2LobbyTheme.accentBlue.cgColor
-            : RA2LobbyTheme.border.cgColor
-        container.backgroundColor = isSelectedRow
-            ? RA2LobbyTheme.accentBlue.withAlphaComponent(0.18)
-            : RA2LobbyTheme.fieldBackground
-    }
-}
-
-/// Level 1 of the native iPad multiplayer lobby:
-///   - Top bar: Nickname editor, Multi-adapter selector (Bridge + 5 reserved platforms),
-///     Local LAN IP & asset readiness badge, External Cloud Bridge switch button.
-///   - Left column: Live Bonjour + UDP `16081` LAN room list with refresh & join.
-///   - Right column: Create Room (as Host) & Manual IP:Port / URL direct join (as Guest).
-final class RA2LANHallViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
     private let registry: RA2LobbyAdapterRegistry
-
-    var onSwitchToExternalBridge: (() -> Void)?
-    var onRequestAssetCheck: (() -> Void)?
-    var assetProblemsProvider: (() -> [String])?
-
-    // Top bar controls
-    private let nicknameField = UITextField()
-    private let adapterButton = UIButton(type: .system)
-    private let ipStatusLabel = UILabel()
-    private let assetStatusButton = UIButton(type: .system)
-    private let externalBridgeButton = UIButton(type: .system)
-
-    // Left column (Discovered Rooms)
-    private let roomsHeaderLabel = UILabel()
-    private let refreshRoomsButton = UIButton(type: .system)
-    private let joinSelectedButton = RA2LobbyTheme.makeActionButton(
-        title: "加入选中房间",
-        backgroundColor: RA2LobbyTheme.accentBlue
-    )
-    private let tableView = UITableView(frame: .zero, style: .plain)
-    private let emptyRoomsLabel = UILabel()
-
-    // Right column (Create Room + Manual Join)
-    private let createRoomNameField = UITextField()
-    private let createPortField = UITextField()
-    private let createTokenField = UITextField()
-    private let createRoomButton = RA2LobbyTheme.makeActionButton(
-        title: "创建房间 (作为主机)",
-        backgroundColor: RA2LobbyTheme.accentRed
-    )
-
-    private let joinAddressField = UITextField()
-    private let joinPortField = UITextField()
-    private let joinTokenField = UITextField()
-    private let joinDirectButton = RA2LobbyTheme.makeActionButton(
-        title: "直连加入 (作为从机)",
-        backgroundColor: RA2LobbyTheme.accentBlue
-    )
-
-    private let feedbackLabel = UILabel()
-
     private var discoveredRooms: [RA2DiscoveredRoom] = []
-    private var selectedRoomKey: String?
-    private var isBusyConnecting = false
-    private weak var activeRoomViewController: RA2RoomViewController?
+    private var localIPSummary: String = ""
+    private var isSubmittingRoomAction = false
+    private weak var activeNicknameField: UITextField?
+
+    var assetProblemsProvider: (() -> [String])?
+    var onRequestAssetCheck: ((AssetCheckCompletion?) -> Void)?
 
     init(registry: RA2LobbyAdapterRegistry) {
         self.registry = registry
-        super.init(nibName: nil, bundle: nil)
+        super.init(style: .grouped)
     }
 
     required init?(coder: NSCoder) {
@@ -222,638 +36,376 @@ final class RA2LANHallViewController: UIViewController, UITableViewDataSource, U
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = RA2LobbyTheme.background
-        navigationController?.setNavigationBarHidden(true, animated: false)
+        overrideUserInterfaceStyle = .light
+        title = "LAN Lobby"
+        view.backgroundColor = .systemGroupedBackground
 
-        buildTopBar()
-        buildMainColumns()
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.basicCellId)
+        tableView.register(RA2PlayerNameTableCell.self, forCellReuseIdentifier: Self.playerNameCellId)
+        tableView.register(RA2AccessoryControlTableCell.self, forCellReuseIdentifier: Self.protocolCellId)
+        tableView.register(RA2DiscoveredRoomTableCell.self, forCellReuseIdentifier: Self.roomCellId)
+        tableView.keyboardDismissMode = .onDrag
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 52
+
+        let rc = UIRefreshControl()
+        rc.addTarget(self, action: #selector(pullToRefreshTriggered), for: .valueChanged)
+        refreshControl = rc
+
+        refreshLocalIPSummary()
+        configureNavigationItems()
         bindActiveAdapterCallbacks()
-        refreshHeaderDiagnostics()
-        rebuildAdapterMenu()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        navigationController?.setNavigationBarHidden(true, animated: false)
+        refreshLocalIPSummary()
+        configureNavigationItems()
         bindActiveAdapterCallbacks()
-        refreshHeaderDiagnostics()
         registry.activeAdapter.startDiscovery()
+        tableView.reloadData()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        persistDraftInputs()
+        commitNicknameIfEditing()
     }
 
     func notifyAssetsUpdated() {
         guard isViewLoaded else { return }
-        refreshHeaderDiagnostics()
-        activeRoomViewController?.refreshReadinessState()
+        configureNavigationItems()
+        tableView.reloadData()
     }
 
-    // MARK: - Layout Construction
+    // MARK: - Navigation Bar & Discovery Wiring
 
-    private let topBar = UIView()
+    private func configureNavigationItems() {
+        let refreshItem = UIBarButtonItem(
+            title: "Refresh",
+            style: .plain,
+            target: self,
+            action: #selector(refreshTapped)
+        )
+        refreshItem.isEnabled = !isSubmittingRoomAction
 
-    private func buildTopBar() {
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-        topBar.backgroundColor = RA2LobbyTheme.barBackground
-        topBar.layer.borderWidth = 1
-        topBar.layer.borderColor = RA2LobbyTheme.border.cgColor
-        view.addSubview(topBar)
+        var leftItems: [UIBarButtonItem] = [refreshItem]
+        let problems = assetProblemsProvider?() ?? []
+        if !problems.isEmpty {
+            let missingItem = UIBarButtonItem(
+                title: "Missing Assets",
+                style: .plain,
+                target: self,
+                action: #selector(missingAssetsTapped)
+            )
+            missingItem.tintColor = .systemRed
+            leftItems.append(missingItem)
+        }
+        navigationItem.leftBarButtonItems = leftItems
 
-        let titleLabel = UILabel()
-        titleLabel.text = "RA2 局域网大厅"
-        titleLabel.font = .systemFont(ofSize: 17, weight: .bold)
-        titleLabel.textColor = RA2LobbyTheme.primaryText
-        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let createItem = UIBarButtonItem(
+            title: isSubmittingRoomAction ? "Working..." : "Create Room",
+            style: .done,
+            target: self,
+            action: #selector(createRoomTapped)
+        )
+        createItem.isEnabled = !isSubmittingRoomAction
 
-        let nickTitle = UILabel()
-        nickTitle.text = "昵称:"
-        nickTitle.font = .systemFont(ofSize: 13, weight: .semibold)
-        nickTitle.textColor = RA2LobbyTheme.secondaryText
+        let joinItem = UIBarButtonItem(
+            title: "Join Address...",
+            style: .plain,
+            target: self,
+            action: #selector(joinAddressTapped)
+        )
+        joinItem.isEnabled = !isSubmittingRoomAction
 
-        RA2LobbyTheme.styleTextField(nicknameField, placeholder: "指挥官昵称")
-        nicknameField.text = RA2LobbyPreferences.nickname
-        nicknameField.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        nicknameField.autocapitalizationType = .none
-        nicknameField.delegate = self
-        nicknameField.addTarget(self, action: #selector(nicknameEdited), for: [.editingChanged, .editingDidEnd])
-        nicknameField.widthAnchor.constraint(equalToConstant: 128).isActive = true
-        nicknameField.heightAnchor.constraint(equalToConstant: 32).isActive = true
-
-        adapterButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        adapterButton.setTitleColor(RA2LobbyTheme.primaryText, for: .normal)
-        adapterButton.backgroundColor = RA2LobbyTheme.cardBackground
-        adapterButton.layer.cornerRadius = 6
-        adapterButton.layer.borderWidth = 1
-        adapterButton.layer.borderColor = RA2LobbyTheme.border.cgColor
-        adapterButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        adapterButton.showsMenuAsPrimaryAction = true
-
-        ipStatusLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
-        ipStatusLabel.textColor = RA2LobbyTheme.secondaryText
-
-        assetStatusButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        assetStatusButton.layer.cornerRadius = 6
-        assetStatusButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        assetStatusButton.addTarget(self, action: #selector(assetBadgeTapped), for: .touchUpInside)
-
-        externalBridgeButton.setTitle("外部云桥接", for: .normal)
-        externalBridgeButton.setTitleColor(RA2LobbyTheme.primaryText, for: .normal)
-        externalBridgeButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        externalBridgeButton.backgroundColor = RA2LobbyTheme.cardBackground
-        externalBridgeButton.layer.cornerRadius = 6
-        externalBridgeButton.layer.borderWidth = 1
-        externalBridgeButton.layer.borderColor = RA2LobbyTheme.border.cgColor
-        externalBridgeButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        externalBridgeButton.addTarget(self, action: #selector(externalBridgeTapped), for: .touchUpInside)
-
-        let spacer = UIView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = UIStackView(arrangedSubviews: [
-            titleLabel,
-            nickTitle,
-            nicknameField,
-            adapterButton,
-            ipStatusLabel,
-            spacer,
-            assetStatusButton,
-            externalBridgeButton
-        ])
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.axis = .horizontal
-        row.alignment = .center
-        row.spacing = 10
-        topBar.addSubview(row)
-
-        NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topBar.heightAnchor.constraint(equalToConstant: 52),
-
-            row.leadingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            row.trailingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            row.centerYAnchor.constraint(equalTo: topBar.centerYAnchor)
-        ])
+        navigationItem.rightBarButtonItems = [createItem, joinItem]
     }
-
-    private func buildMainColumns() {
-        let leftCard = UIView()
-        leftCard.translatesAutoresizingMaskIntoConstraints = false
-        RA2LobbyTheme.styleCard(leftCard)
-        view.addSubview(leftCard)
-
-        roomsHeaderLabel.text = "局域网房间列表 (0)"
-        roomsHeaderLabel.font = .systemFont(ofSize: 15, weight: .bold)
-        roomsHeaderLabel.textColor = RA2LobbyTheme.primaryText
-
-        refreshRoomsButton.setTitle("刷新搜索", for: .normal)
-        refreshRoomsButton.setTitleColor(RA2LobbyTheme.primaryText, for: .normal)
-        refreshRoomsButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        refreshRoomsButton.backgroundColor = RA2LobbyTheme.fieldBackground
-        refreshRoomsButton.layer.cornerRadius = 6
-        refreshRoomsButton.layer.borderWidth = 1
-        refreshRoomsButton.layer.borderColor = RA2LobbyTheme.border.cgColor
-        refreshRoomsButton.contentEdgeInsets = UIEdgeInsets(top: 7, left: 12, bottom: 7, right: 12)
-        refreshRoomsButton.addTarget(self, action: #selector(refreshTapped), for: .touchUpInside)
-
-        joinSelectedButton.isEnabled = false
-        joinSelectedButton.alpha = 0.55
-        joinSelectedButton.addTarget(self, action: #selector(joinSelectedTapped), for: .touchUpInside)
-
-        let leftHeaderSpacer = UIView()
-        let leftHeader = UIStackView(arrangedSubviews: [
-            roomsHeaderLabel,
-            leftHeaderSpacer,
-            refreshRoomsButton,
-            joinSelectedButton
-        ])
-        leftHeader.translatesAutoresizingMaskIntoConstraints = false
-        leftHeader.axis = .horizontal
-        leftHeader.alignment = .center
-        leftHeader.spacing = 8
-        leftCard.addSubview(leftHeader)
-
-        tableView.translatesAutoresizingMaskIntoConstraints = false
-        tableView.backgroundColor = .clear
-        tableView.separatorStyle = .none
-        tableView.dataSource = self
-        tableView.delegate = self
-        tableView.rowHeight = UITableView.automaticDimension
-        tableView.estimatedRowHeight = 76
-        tableView.register(RA2DiscoveredRoomCell.self, forCellReuseIdentifier: RA2DiscoveredRoomCell.reuseIdentifier)
-        leftCard.addSubview(tableView)
-
-        emptyRoomsLabel.text = "正在通过 Bonjour 与 UDP 16081 搜索局域网内的 iPad / PC 房间…\n\n• 同一局域网下的其他 iPad 房间或 Python lan_lobby.py 房间将自动显示在此列表\n• 若跨网段 / Tailscale / 公网隧道，可在右侧直接输入 IP:端口 或 URL 加入"
-        emptyRoomsLabel.font = .systemFont(ofSize: 13, weight: .regular)
-        emptyRoomsLabel.textColor = RA2LobbyTheme.secondaryText
-        emptyRoomsLabel.numberOfLines = 0
-        emptyRoomsLabel.textAlignment = .center
-        tableView.backgroundView = emptyRoomsLabel
-
-        // Right column scroll view
-        let rightScroll = UIScrollView()
-        rightScroll.translatesAutoresizingMaskIntoConstraints = false
-        rightScroll.alwaysBounceVertical = true
-        rightScroll.keyboardDismissMode = .interactive
-        view.addSubview(rightScroll)
-
-        let createCard = buildCreateRoomCard()
-        let joinCard = buildManualJoinCard()
-
-        feedbackLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-        feedbackLabel.textColor = .systemRed
-        feedbackLabel.numberOfLines = 0
-
-        let rightStack = UIStackView(arrangedSubviews: [createCard, joinCard, feedbackLabel])
-        rightStack.translatesAutoresizingMaskIntoConstraints = false
-        rightStack.axis = .vertical
-        rightStack.spacing = 12
-        rightScroll.addSubview(rightStack)
-
-        NSLayoutConstraint.activate([
-            leftCard.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 12),
-            leftCard.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            leftCard.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
-            leftCard.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.55),
-
-            leftHeader.topAnchor.constraint(equalTo: leftCard.topAnchor, constant: 12),
-            leftHeader.leadingAnchor.constraint(equalTo: leftCard.leadingAnchor, constant: 14),
-            leftHeader.trailingAnchor.constraint(equalTo: leftCard.trailingAnchor, constant: -14),
-
-            tableView.topAnchor.constraint(equalTo: leftHeader.bottomAnchor, constant: 10),
-            tableView.leadingAnchor.constraint(equalTo: leftCard.leadingAnchor, constant: 12),
-            tableView.trailingAnchor.constraint(equalTo: leftCard.trailingAnchor, constant: -12),
-            tableView.bottomAnchor.constraint(equalTo: leftCard.bottomAnchor, constant: -10),
-
-            rightScroll.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 12),
-            rightScroll.leadingAnchor.constraint(equalTo: leftCard.trailingAnchor, constant: 12),
-            rightScroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            rightScroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
-
-            rightStack.topAnchor.constraint(equalTo: rightScroll.contentLayoutGuide.topAnchor),
-            rightStack.leadingAnchor.constraint(equalTo: rightScroll.contentLayoutGuide.leadingAnchor),
-            rightStack.trailingAnchor.constraint(equalTo: rightScroll.contentLayoutGuide.trailingAnchor),
-            rightStack.bottomAnchor.constraint(equalTo: rightScroll.contentLayoutGuide.bottomAnchor, constant: -12),
-            rightStack.widthAnchor.constraint(equalTo: rightScroll.frameLayoutGuide.widthAnchor)
-        ])
-    }
-
-    private func buildCreateRoomCard() -> UIView {
-        let card = UIView()
-        RA2LobbyTheme.styleCard(card)
-
-        let title = makeSectionTitle("创建房间 (作为主机)")
-        let subtitle = makeCaption("本机内嵌开启 HTTP 房间服务、UDP 50000 隧道中继与局域网广播，其他 iPad 及 Windows 脚本可直接发现加入。")
-
-        RA2LobbyTheme.styleTextField(createRoomNameField, placeholder: "房间名称")
-        createRoomNameField.text = RA2LobbyPreferences.lastRoomName
-        createRoomNameField.font = .systemFont(ofSize: 13.5)
-        createRoomNameField.heightAnchor.constraint(equalToConstant: 34).isActive = true
-
-        RA2LobbyTheme.styleTextField(createPortField, placeholder: "16080")
-        createPortField.text = String(RA2LobbyPreferences.lastHostPort)
-        createPortField.keyboardType = .numberPad
-        createPortField.font = .monospacedSystemFont(ofSize: 13.5, weight: .regular)
-        createPortField.heightAnchor.constraint(equalToConstant: 34).isActive = true
-
-        RA2LobbyTheme.styleTextField(createTokenField, placeholder: "留空为免密公开房间")
-        createTokenField.isSecureTextEntry = true
-        createTokenField.autocapitalizationType = .none
-        createTokenField.font = .systemFont(ofSize: 13.5)
-        createTokenField.heightAnchor.constraint(equalToConstant: 34).isActive = true
-
-        let portCol = makeLabeledField("HTTP 端口", createPortField)
-        let tokenCol = makeLabeledField("可选 Token", createTokenField)
-        let row2 = UIStackView(arrangedSubviews: [portCol, tokenCol])
-        row2.axis = .horizontal
-        row2.spacing = 10
-        row2.distribution = .fillProportionally
-        portCol.widthAnchor.constraint(equalToConstant: 105).isActive = true
-
-        createRoomButton.addTarget(self, action: #selector(createRoomTapped), for: .touchUpInside)
-
-        let stack = UIStackView(arrangedSubviews: [
-            title,
-            subtitle,
-            makeLabeledField("房间名", createRoomNameField),
-            row2,
-            createRoomButton
-        ])
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .vertical
-        stack.spacing = 9
-        card.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14)
-        ])
-        return card
-    }
-
-    private func buildManualJoinCard() -> UIView {
-        let card = UIView()
-        RA2LobbyTheme.styleCard(card)
-
-        let title = makeSectionTitle("输入 IP:端口 / URL 加入 (作为从机)")
-        let subtitle = makeCaption("支持填写局域网/Tailscale IP（如 192.168.1.20:16080）或粘贴完整 http(s):// 根链接。")
-
-        RA2LobbyTheme.styleTextField(joinAddressField, placeholder: "如 192.168.1.20 或 http://192.168.1.20:16080")
-        joinAddressField.text = RA2LobbyPreferences.lastJoinAddress
-        joinAddressField.keyboardType = .URL
-        joinAddressField.autocapitalizationType = .none
-        joinAddressField.clearButtonMode = .whileEditing
-        joinAddressField.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        joinAddressField.delegate = self
-        joinAddressField.addTarget(self, action: #selector(joinAddressEditingEnded), for: [.editingDidEnd, .editingDidEndOnExit])
-        joinAddressField.heightAnchor.constraint(equalToConstant: 34).isActive = true
-
-        RA2LobbyTheme.styleTextField(joinPortField, placeholder: "16080")
-        joinPortField.text = String(RA2LobbyPreferences.lastJoinPort)
-        joinPortField.keyboardType = .numberPad
-        joinPortField.font = .monospacedSystemFont(ofSize: 13.5, weight: .regular)
-        joinPortField.heightAnchor.constraint(equalToConstant: 34).isActive = true
-
-        RA2LobbyTheme.styleTextField(joinTokenField, placeholder: "房间如有密码请填写")
-        joinTokenField.isSecureTextEntry = true
-        joinTokenField.autocapitalizationType = .none
-        joinTokenField.font = .systemFont(ofSize: 13.5)
-        joinTokenField.heightAnchor.constraint(equalToConstant: 34).isActive = true
-
-        let portCol = makeLabeledField("端口", joinPortField)
-        let tokenCol = makeLabeledField("可选 Token", joinTokenField)
-        let row2 = UIStackView(arrangedSubviews: [portCol, tokenCol])
-        row2.axis = .horizontal
-        row2.spacing = 10
-        portCol.widthAnchor.constraint(equalToConstant: 105).isActive = true
-
-        joinDirectButton.addTarget(self, action: #selector(joinDirectTapped), for: .touchUpInside)
-
-        let stack = UIStackView(arrangedSubviews: [
-            title,
-            subtitle,
-            makeLabeledField("房间地址 / URL", joinAddressField),
-            row2,
-            joinDirectButton
-        ])
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .vertical
-        stack.spacing = 9
-        card.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14)
-        ])
-        return card
-    }
-
-    private func makeSectionTitle(_ text: String) -> UILabel {
-        let l = UILabel()
-        l.text = text
-        l.font = .systemFont(ofSize: 14.5, weight: .bold)
-        l.textColor = RA2LobbyTheme.primaryText
-        return l
-    }
-
-    private func makeCaption(_ text: String) -> UILabel {
-        let l = UILabel()
-        l.text = text
-        l.font = .systemFont(ofSize: 11.5, weight: .regular)
-        l.textColor = RA2LobbyTheme.secondaryText
-        l.numberOfLines = 0
-        return l
-    }
-
-    private func makeLabeledField(_ title: String, _ field: UIView) -> UIStackView {
-        let l = UILabel()
-        l.text = title
-        l.font = .systemFont(ofSize: 12, weight: .semibold)
-        l.textColor = RA2LobbyTheme.secondaryText
-        let s = UIStackView(arrangedSubviews: [l, field])
-        s.axis = .vertical
-        s.spacing = 4
-        return s
-    }
-
-    // MARK: - Adapter Binding & Menu
 
     private func bindActiveAdapterCallbacks() {
-        let adapter = registry.activeAdapter
-        adapter.onDiscoveredRoomsChanged = { [weak self] rooms in
+        registry.activeAdapter.onDiscoveredRoomsChanged = { [weak self] rooms in
             guard let self = self else { return }
             self.discoveredRooms = rooms
-            self.roomsHeaderLabel.text = "局域网房间列表 (\(rooms.count))"
-            self.emptyRoomsLabel.isHidden = !rooms.isEmpty
-            if let sel = self.selectedRoomKey, !rooms.contains(where: { $0.uniqueKey == sel }) {
-                self.selectedRoomKey = nil
+            if self.isViewLoaded {
+                self.tableView.reloadSections(IndexSet(integer: Section.localRooms.rawValue), with: .none)
             }
-            if self.selectedRoomKey == nil, let first = rooms.first {
-                self.selectedRoomKey = first.uniqueKey
-            }
-            self.updateJoinSelectedButtonState()
-            self.tableView.reloadData()
         }
     }
 
-    private func rebuildAdapterMenu() {
-        let activeId = registry.activeAdapterId
-        let activeDesc = registry.activeAdapter.descriptor
-        adapterButton.setTitle("协议: \(activeDesc.displayName) ▾", for: .normal)
-
-        let actions = registry.descriptors.map { desc -> UIAction in
-            let suffix = desc.isAvailable ? "" : " (预留)"
-            let state: UIMenuElement.State = (desc.id == activeId) ? .on : .off
-            return UIAction(
-                title: desc.displayName + suffix,
-                subtitle: desc.subtitle,
-                state: state
-            ) { [weak self] _ in
-                self?.handleAdapterSelection(desc)
-            }
-        }
-        adapterButton.menu = UIMenu(title: "选择联机协议适配器", children: actions)
-    }
-
-    private func handleAdapterSelection(_ desc: RA2LobbyAdapterDescriptor) {
-        switch registry.selectAdapter(id: desc.id) {
-        case .success(let adapter):
-            RA2LobbyPreferences.selectedAdapterId = adapter.descriptor.id
-            rebuildAdapterMenu()
-            bindActiveAdapterCallbacks()
-            adapter.startDiscovery()
-            showFeedback(nil, isError: false)
-        case .failure(let err):
-            rebuildAdapterMenu()
-            showFeedback(err.localizedDescription, isError: false)
-        }
-    }
-
-    private func refreshHeaderDiagnostics() {
-        let lanIP = RA2LANInterfaceEnumerator.primaryLANIPv4()
-        ipStatusLabel.text = lanIP.isEmpty ? "本机 IP: 未连接局域网" : "本机 IP: \(lanIP)"
-
-        let problems = assetProblemsProvider?() ?? []
-        if problems.isEmpty {
-            assetStatusButton.setTitle("游戏资源就绪 ✓", for: .normal)
-            assetStatusButton.setTitleColor(.white, for: .normal)
-            assetStatusButton.backgroundColor = RA2LobbyTheme.accentGreen.withAlphaComponent(0.85)
+    private func refreshLocalIPSummary() {
+        let interfaces = RA2LANInterfaceEnumerator.enumerateIPv4Interfaces()
+        if let primary = interfaces.first {
+            localIPSummary = "\(primary.ip) (\(primary.interfaceName))"
         } else {
-            assetStatusButton.setTitle("缺少资源 (\(problems.count)) · 点此检查", for: .normal)
-            assetStatusButton.setTitleColor(.white, for: .normal)
-            assetStatusButton.backgroundColor = RA2LobbyTheme.accentAmber
+            localIPSummary = "Unavailable"
         }
     }
 
-    private func updateJoinSelectedButtonState() {
-        let enabled = !isBusyConnecting && (selectedRoomKey != nil)
-        joinSelectedButton.isEnabled = enabled
-        joinSelectedButton.alpha = enabled ? 1.0 : 0.55
-    }
-
-    private func setConnectingBusy(_ busy: Bool) {
-        isBusyConnecting = busy
-        createRoomButton.isEnabled = !busy
-        createRoomButton.alpha = busy ? 0.55 : 1.0
-        joinDirectButton.isEnabled = !busy
-        joinDirectButton.alpha = busy ? 0.55 : 1.0
-        updateJoinSelectedButtonState()
-    }
-
-    private func showFeedback(_ text: String?, isError: Bool = true) {
-        feedbackLabel.text = text
-        feedbackLabel.textColor = isError
-            ? UIColor(red: 1.0, green: 0.42, blue: 0.42, alpha: 1.0)
-            : RA2LobbyTheme.accentAmber
-    }
-
-    private func persistDraftInputs() {
-        let nick = (nicknameField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !nick.isEmpty {
-            RA2LobbyPreferences.nickname = nick
-        }
-        let rname = (createRoomNameField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !rname.isEmpty {
-            RA2LobbyPreferences.lastRoomName = rname
-        }
-        if let hp = Int32((createPortField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)),
-           hp >= 1 && hp <= 65535
-        {
-            RA2LobbyPreferences.lastHostPort = hp
-        }
-        RA2LobbyPreferences.lastJoinAddress = (joinAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if let jp = Int32((joinPortField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)),
-           jp >= 1 && jp <= 65535
-        {
-            RA2LobbyPreferences.lastJoinPort = jp
+    private func commitNicknameIfEditing() {
+        if let field = activeNicknameField {
+            let text = (field.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                RA2LobbyPreferences.nickname = text
+            }
+            field.text = RA2LobbyPreferences.nickname
+            field.resignFirstResponder()
         }
     }
 
     // MARK: - Actions
 
-    @objc private func nicknameEdited() {
-        let trimmed = (nicknameField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            RA2LobbyPreferences.nickname = trimmed
-        }
-    }
-
     @objc private func refreshTapped() {
-        refreshHeaderDiagnostics()
+        commitNicknameIfEditing()
+        refreshLocalIPSummary()
         registry.activeAdapter.refreshDiscovery()
-        showFeedback("已发送局域网 Bonjour 与 UDP 16081 探测。", isError: false)
+        tableView.reloadSections(IndexSet(integer: Section.playerAndNetwork.rawValue), with: .none)
     }
 
-    @objc private func assetBadgeTapped() {
-        let problems = assetProblemsProvider?() ?? []
-        if problems.isEmpty {
-            onRequestAssetCheck?()
-            refreshHeaderDiagnostics()
-            return
+    @objc private func pullToRefreshTriggered() {
+        refreshLocalIPSummary()
+        registry.activeAdapter.refreshDiscovery()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            self?.refreshControl?.endRefreshing()
+            self?.tableView.reloadData()
         }
-        let detail = RA2Assets.importInstructions + "\n\n" + problems.map { "• " + $0 }.joined(separator: "\n")
-        let alert = UIAlertController(title: "游戏资源检查", message: detail, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "重新检查", style: .default) { [weak self] _ in
-            self?.onRequestAssetCheck?()
+    }
+
+    @objc private func missingAssetsTapped() {
+        let problems = assetProblemsProvider?() ?? []
+        let detailText: String
+        if problems.isEmpty {
+            detailText = "All required Red Alert 2 / Yuri's Revenge assets are verified."
+        } else {
+            let bullets = problems.map { "- " + $0 }.joined(separator: "\n")
+            detailText = RA2Assets.importInstructions + "\n\nDetected issues:\n" + bullets
+        }
+
+        let alert = UIAlertController(
+            title: problems.isEmpty ? "Game Assets Ready" : "Missing Game Assets",
+            message: detailText,
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Check Again", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            if let checker = self.onRequestAssetCheck {
+                checker { [weak self] updatedProblems in
+                    guard let self = self else { return }
+                    self.configureNavigationItems()
+                    if updatedProblems.isEmpty {
+                        self.presentSimpleAlert(
+                            title: "Assets Verified",
+                            message: "All required game assets are ready in Documents/RA2."
+                        )
+                    } else {
+                        self.missingAssetsTapped()
+                    }
+                }
+            }
         })
-        alert.addAction(UIAlertAction(title: "关闭", style: .cancel))
+        alert.addAction(UIAlertAction(title: "OK", style: .cancel))
         present(alert, animated: true)
     }
 
-    @objc private func externalBridgeTapped() {
-        view.endEditing(true)
-        persistDraftInputs()
-        onSwitchToExternalBridge?()
-    }
-
     @objc private func createRoomTapped() {
-        view.endEditing(true)
-        persistDraftInputs()
-
-        let portText = (createPortField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectivePortText = portText.isEmpty ? "16080" : portText
-        guard let port = Int32(effectivePortText), port >= 1 && port <= 65535 else {
-            showFeedback("HTTP 端口必须在 1 到 65535 之间。")
-            return
-        }
+        guard !isSubmittingRoomAction else { return }
+        commitNicknameIfEditing()
 
         let nick = RA2LobbyPreferences.nickname
-        let roomNameRaw = (createRoomNameField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let roomName = roomNameRaw.isEmpty ? "\(nick)'s Room" : roomNameRaw
-        let token = (createTokenField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard RA2BridgeWireContract.isValidHeaderToken(token) else {
-            showFeedback("Token 包含非法字符。")
-            return
+        let defaultRoomName = "\(nick)'s Room"
+        let savedRoomName = RA2LobbyPreferences.lastRoomName
+        let initialRoomName = savedRoomName.isEmpty ? defaultRoomName : savedRoomName
+
+        let alert = UIAlertController(
+            title: "Create Room",
+            message: "Host a multiplayer room and embedded UDP relay on this iPad.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "Room Name"
+            tf.text = initialRoomName
+            tf.clearButtonMode = .whileEditing
+            tf.autocapitalizationType = .words
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "HTTP Port (Default 16080)"
+            tf.text = String(RA2LobbyPreferences.lastHostPort)
+            tf.keyboardType = .numberPad
+            tf.clearButtonMode = .whileEditing
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "Token (Optional)"
+            tf.isSecureTextEntry = true
+            tf.clearButtonMode = .whileEditing
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
         }
 
-        setConnectingBusy(true)
-        showFeedback("正在启动本机房间服务与 UDP 隧道中继…", isError: false)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Create", style: .default) { [weak self, weak alert] _ in
+            guard let self = self, let fields = alert?.textFields, fields.count >= 3 else { return }
+            let rawRoomName = (fields[0].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawPortText = (fields[1].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawToken = (fields[2].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
+            let portText = rawPortText.isEmpty ? "16080" : rawPortText
+            guard portText.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let portVal = Int32(portText),
+                  portVal >= 1 && portVal <= 65535
+            else {
+                self.presentSimpleAlert(
+                    title: "Unable to Create Room",
+                    message: "HTTP port must be an integer between 1 and 65535."
+                )
+                return
+            }
+            guard RA2BridgeWireContract.isValidHeaderToken(rawToken) else {
+                self.presentSimpleAlert(
+                    title: "Unable to Create Room",
+                    message: "Room token contains invalid control characters."
+                )
+                return
+            }
+
+            let effectiveRoomName = rawRoomName.isEmpty ? defaultRoomName : rawRoomName
+            RA2LobbyPreferences.lastRoomName = effectiveRoomName
+            RA2LobbyPreferences.lastHostPort = portVal
+
+            self.performCreateRoom(
+                roomName: effectiveRoomName,
+                httpPort: portVal,
+                token: rawToken
+            )
+        })
+        present(alert, animated: true)
+    }
+
+    @objc private func joinAddressTapped() {
+        guard !isSubmittingRoomAction else { return }
+        commitNicknameIfEditing()
+
+        let alert = UIAlertController(
+            title: "Join by IP Address or URL",
+            message: "Enter a LAN room IP (e.g. 192.168.1.20:16080) or a root http(s):// Cloud Bridge URL.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "Server Address or URL"
+            tf.text = RA2LobbyPreferences.lastJoinAddress
+            tf.keyboardType = .URL
+            tf.clearButtonMode = .whileEditing
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "Token (Optional)"
+            tf.text = RA2Keychain.readToken() ?? ""
+            tf.isSecureTextEntry = true
+            tf.clearButtonMode = .whileEditing
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+        }
+
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
+            guard let self = self, let fields = alert?.textFields, fields.count >= 2 else { return }
+            let rawAddress = (fields[0].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawToken = (fields[1].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+            switch RA2BridgeLobbyEndpointHelper.parseJoinEndpoint(rawAddress: rawAddress, rawPort: "16080") {
+            case .failure(let err):
+                self.presentSimpleAlert(
+                    title: "Unable to Join Room",
+                    message: err.localizedDescription
+                )
+            case .success(let endpoint):
+                guard RA2BridgeWireContract.isValidHeaderToken(rawToken) else {
+                    self.presentSimpleAlert(
+                        title: "Unable to Join Room",
+                        message: "Token contains invalid control characters."
+                    )
+                    return
+                }
+                RA2LobbyPreferences.lastJoinAddress = rawAddress
+                RA2LobbyPreferences.lastJoinPort = endpoint.port
+                if !rawToken.isEmpty {
+                    RA2Keychain.writeToken(rawToken)
+                }
+                self.performJoinRoom(
+                    host: endpoint.host,
+                    port: endpoint.port,
+                    useHTTPS: endpoint.useHTTPS,
+                    token: rawToken
+                )
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func promptTokenAndJoinDiscoveredRoom(_ room: RA2DiscoveredRoom) {
+        let alert = UIAlertController(
+            title: "Token Required",
+            message: "\"\(room.roomName)\" requires an authentication token.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "Room Token"
+            tf.text = RA2Keychain.readToken() ?? ""
+            tf.isSecureTextEntry = true
+            tf.clearButtonMode = .whileEditing
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
+            guard let self = self else { return }
+            let tok = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tok.isEmpty {
+                RA2Keychain.writeToken(tok)
+            }
+            self.performJoinRoom(
+                host: room.hostAddress,
+                port: room.httpPort,
+                useHTTPS: room.useHTTPS,
+                token: tok
+            )
+        })
+        present(alert, animated: true)
+    }
+
+    private func performCreateRoom(roomName: String, httpPort: Int32, token: String) {
+        setSubmitting(true)
+        let adapter = registry.activeAdapter
         let params = RA2LobbyCreateRoomParams(
             roomName: roomName,
-            hostNickname: nick,
-            httpPort: port,
+            hostNickname: RA2LobbyPreferences.nickname,
+            httpPort: httpPort,
             udpRelayPort: 50000,
             discoveryPort: 16081,
             token: token,
             preferredLanIP: RA2LANInterfaceEnumerator.primaryLANIPv4()
         )
-        let adapter = registry.activeAdapter
         adapter.createRoom(params) { [weak self] result in
             guard let self = self else { return }
-            self.setConnectingBusy(false)
+            self.setSubmitting(false)
             switch result {
-            case .failure(let err):
-                self.showFeedback(err.localizedDescription)
             case .success(let snapshot):
-                self.showFeedback(nil)
-                self.pushRoomViewController(adapter: adapter, isHost: true, initialSnapshot: snapshot)
-            }
-        }
-    }
-
-    @objc private func joinSelectedTapped() {
-        guard let key = selectedRoomKey,
-              let room = discoveredRooms.first(where: { $0.uniqueKey == key })
-        else {
-            return
-        }
-        joinDiscoveredRoom(room)
-    }
-
-    private func joinDiscoveredRoom(_ room: RA2DiscoveredRoom) {
-        view.endEditing(true)
-        persistDraftInputs()
-
-        let existingToken = (joinTokenField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if room.requiresToken && existingToken.isEmpty {
-            let alert = UIAlertController(
-                title: "需要房间 Token",
-                message: "房间「\(room.roomName)」启用了访问验证，请输入 Token：",
-                preferredStyle: .alert
-            )
-            alert.addTextField { tf in
-                tf.placeholder = "Token"
-                tf.isSecureTextEntry = true
-                tf.autocorrectionType = .no
-                tf.autocapitalizationType = .none
-            }
-            alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-            alert.addAction(UIAlertAction(title: "加入", style: .default) { [weak self] _ in
-                let entered = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                self?.joinTokenField.text = entered
-                self?.performJoin(
-                    host: room.hostAddress,
-                    port: room.httpPort,
-                    useHTTPS: room.useHTTPS,
-                    token: entered
+                adapter.stopDiscovery()
+                let roomVC = RA2RoomViewController(
+                    adapter: adapter,
+                    initialSnapshot: snapshot,
+                    isHost: true
                 )
-            })
-            present(alert, animated: true)
-            return
-        }
-
-        performJoin(
-            host: room.hostAddress,
-            port: room.httpPort,
-            useHTTPS: room.useHTTPS,
-            token: existingToken
-        )
-    }
-
-    @objc private func joinDirectTapped() {
-        view.endEditing(true)
-        persistDraftInputs()
-
-        let rawAddr = joinAddressField.text ?? ""
-        let rawPort = joinPortField.text ?? ""
-        let token = (joinTokenField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
-        switch RA2BridgeLobbyEndpointHelper.parseJoinEndpoint(rawAddress: rawAddr, rawPort: rawPort) {
-        case .failure(let err):
-            showFeedback(err.localizedDescription)
-        case .success(let ep):
-            joinAddressField.text = ep.useHTTPS ? "https://\(ep.host)" + (ep.port == 443 ? "" : ":\(ep.port)") : ep.host
-            joinPortField.text = String(ep.port)
-            RA2LobbyPreferences.lastJoinAddress = ep.host
-            RA2LobbyPreferences.lastJoinPort = ep.port
-            performJoin(host: ep.host, port: ep.port, useHTTPS: ep.useHTTPS, token: token)
+                self.navigationController?.pushViewController(roomVC, animated: true)
+            case .failure(let err):
+                self.presentSimpleAlert(
+                    title: "Unable to Create Room",
+                    message: err.localizedDescription
+                )
+            }
         }
     }
 
-    private func performJoin(host: String, port: Int32, useHTTPS: Bool, token: String) {
-        setConnectingBusy(true)
-        let scheme = useHTTPS ? "https" : "http"
-        showFeedback("正在加入房间 \(scheme)://\(host):\(port)…", isError: false)
-
+    private func performJoinRoom(host: String, port: Int32, useHTTPS: Bool, token: String) {
+        setSubmitting(true)
         let adapter = registry.activeAdapter
         let params = RA2LobbyJoinRoomParams(
             host: host,
@@ -864,46 +416,85 @@ final class RA2LANHallViewController: UIViewController, UITableViewDataSource, U
         )
         adapter.joinRoom(params) { [weak self] result in
             guard let self = self else { return }
-            self.setConnectingBusy(false)
+            self.setSubmitting(false)
             switch result {
-            case .failure(let err):
-                self.showFeedback(err.localizedDescription)
             case .success(let snapshot):
-                self.showFeedback(nil)
-                self.pushRoomViewController(adapter: adapter, isHost: false, initialSnapshot: snapshot)
+                adapter.stopDiscovery()
+                let roomVC = RA2RoomViewController(
+                    adapter: adapter,
+                    initialSnapshot: snapshot,
+                    isHost: false
+                )
+                self.navigationController?.pushViewController(roomVC, animated: true)
+            case .failure(let err):
+                self.presentSimpleAlert(
+                    title: "Unable to Join Room",
+                    message: err.localizedDescription
+                )
             }
         }
     }
 
-    private func pushRoomViewController(
-        adapter: RA2LobbyProtocolAdapter,
-        isHost: Bool,
-        initialSnapshot: RA2RoomStateSnapshot
-    ) {
-        adapter.stopDiscovery()
-        let roomVC = RA2RoomViewController(
-            adapter: adapter,
-            isHost: isHost,
-            initialSnapshot: initialSnapshot,
-            assetProblemsProvider: assetProblemsProvider,
-            onRequestAssetCheck: onRequestAssetCheck
-        )
-        activeRoomViewController = roomVC
-        navigationController?.pushViewController(roomVC, animated: true)
+    private func setSubmitting(_ busy: Bool) {
+        isSubmittingRoomAction = busy
+        configureNavigationItems()
     }
 
-    // MARK: - UITextField Paste Helper
-
-    @objc private func joinAddressEditingEnded() {
-        let raw = (joinAddressField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard raw.contains("://") else { return }
-        let parsed = RA2BridgeEndpointParser.parsePastedURL(raw)
-        if let ep = parsed.endpoint {
-            joinPortField.text = String(ep.port)
-            showFeedback(nil)
-        } else if let err = parsed.error {
-            showFeedback(err)
+    private func buildProtocolMenu() -> UIMenu {
+        let activeId = registry.activeAdapterId
+        let actions: [UIAction] = registry.descriptors.map { desc in
+            let menuTitle = desc.isAvailable ? desc.displayName : "\(desc.displayName) (Coming Soon)"
+            let state: UIMenuElement.State = (desc.id == activeId) ? .on : .off
+            return UIAction(title: menuTitle, state: state) { [weak self] _ in
+                guard let self = self else { return }
+                let result = self.registry.selectAdapter(id: desc.id)
+                switch result {
+                case .success:
+                    RA2LobbyPreferences.selectedAdapterId = desc.id
+                    self.bindActiveAdapterCallbacks()
+                    self.registry.activeAdapter.startDiscovery()
+                    self.tableView.reloadData()
+                case .failure(let err):
+                    self.tableView.reloadSections(IndexSet(integer: Section.playerAndNetwork.rawValue), with: .none)
+                    self.presentSimpleAlert(
+                        title: "\(desc.displayName) - Coming Soon",
+                        message: err.localizedDescription
+                    )
+                }
+            }
         }
+        return UIMenu(title: "Multiplayer Protocol", children: actions)
+    }
+
+    private func presentSimpleAlert(title: String, message: String) {
+        var presenter: UIViewController = self
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+            presenter = presented
+        }
+        if presenter is UIAlertController {
+            presenter.dismiss(animated: false) { [weak self] in
+                self?.presentSimpleAlert(title: title, message: message)
+            }
+            return
+        }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        presenter.present(alert, animated: true)
+    }
+
+    // MARK: - UITextFieldDelegate
+
+    @objc private func nicknameEditingChanged(_ sender: UITextField) {
+        let text = (sender.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty {
+            RA2LobbyPreferences.nickname = text
+        }
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+        let trimmed = (textField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        RA2LobbyPreferences.nickname = trimmed.isEmpty ? "Commander" : trimmed
+        textField.text = RA2LobbyPreferences.nickname
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -911,36 +502,315 @@ final class RA2LANHallViewController: UIViewController, UITableViewDataSource, U
         return true
     }
 
-    // MARK: - UITableViewDataSource & Delegate
+    // MARK: - UITableViewDataSource & UITableViewDelegate
 
-    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        discoveredRooms.count
+    override func numberOfSections(in tableView: UITableView) -> Int {
+        Section.allCases.count
     }
 
-    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        guard let cell = tableView.dequeueReusableCell(
-            withIdentifier: RA2DiscoveredRoomCell.reuseIdentifier,
-            for: indexPath
-        ) as? RA2DiscoveredRoomCell else {
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        guard let sec = Section(rawValue: section) else { return nil }
+        switch sec {
+        case .playerAndNetwork:
+            return "PLAYER & NETWORK"
+        case .localRooms:
+            return "LOCAL NETWORK ROOMS"
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        guard let sec = Section(rawValue: section) else { return nil }
+        switch sec {
+        case .playerAndNetwork:
+            return nil
+        case .localRooms:
+            return "Tap a discovered LAN room to join immediately, or tap Join by IP Address or URL to connect to a LAN host or an HTTP/HTTPS Cloud Bridge."
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        guard let sec = Section(rawValue: section) else { return 0 }
+        switch sec {
+        case .playerAndNetwork:
+            return 3
+        case .localRooms:
+            // Discovered rooms (or 1 searching placeholder row when empty) + 1 bottom "Join by IP Address or URL..." row
+            return max(1, discoveredRooms.count) + 1
+        }
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        guard let sec = Section(rawValue: indexPath.section) else {
             return UITableViewCell()
         }
-        let room = discoveredRooms[indexPath.row]
-        cell.configure(with: room, isSelectedRow: room.uniqueKey == selectedRoomKey)
-        return cell
+
+        switch sec {
+        case .playerAndNetwork:
+            switch indexPath.row {
+            case 0:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: Self.playerNameCellId,
+                    for: indexPath
+                ) as! RA2PlayerNameTableCell
+                cell.titleLabel.text = "Player Name"
+                cell.textField.text = RA2LobbyPreferences.nickname
+                cell.textField.delegate = self
+                cell.textField.removeTarget(self, action: #selector(nicknameEditingChanged(_:)), for: .editingChanged)
+                cell.textField.addTarget(self, action: #selector(nicknameEditingChanged(_:)), for: .editingChanged)
+                activeNicknameField = cell.textField
+                return cell
+
+            case 1:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: Self.protocolCellId,
+                    for: indexPath
+                ) as! RA2AccessoryControlTableCell
+                cell.configure(
+                    title: "Protocol",
+                    buttonTitle: registry.activeAdapter.descriptor.displayName,
+                    menu: buildProtocolMenu(),
+                    enabled: !isSubmittingRoomAction
+                )
+                return cell
+
+            default:
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.valueCell()
+                content.text = "Local IP"
+                content.secondaryText = localIPSummary
+                content.secondaryTextProperties.color = .secondaryLabel
+                cell.contentConfiguration = content
+                cell.accessoryType = .none
+                cell.accessoryView = nil
+                cell.selectionStyle = .none
+                return cell
+            }
+
+        case .localRooms:
+            let joinRowIndex = max(1, discoveredRooms.count)
+            if indexPath.row == joinRowIndex {
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.cell()
+                content.text = "Join by IP Address or URL..."
+                content.textProperties.color = isSubmittingRoomAction ? .tertiaryLabel : .systemBlue
+                cell.contentConfiguration = content
+                cell.accessoryType = .none
+                cell.accessoryView = nil
+                cell.selectionStyle = isSubmittingRoomAction ? .none : .default
+                return cell
+            }
+
+            if discoveredRooms.isEmpty {
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.subtitleCell()
+                content.text = "No LAN Rooms Found Yet"
+                content.textProperties.color = .secondaryLabel
+                content.secondaryText = "Listening via Bonjour (_ra2bridge._tcp) and UDP port 16081. Pull down to refresh."
+                content.secondaryTextProperties.color = .secondaryLabel
+                cell.contentConfiguration = content
+                cell.accessoryType = .none
+                cell.accessoryView = nil
+                cell.selectionStyle = .none
+                return cell
+            }
+
+            let room = discoveredRooms[indexPath.row]
+            let cell = tableView.dequeueReusableCell(
+                withIdentifier: Self.roomCellId,
+                for: indexPath
+            ) as! RA2DiscoveredRoomTableCell
+            cell.configure(with: room, enabled: !isSubmittingRoomAction)
+            return cell
+        }
     }
 
-    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        guard indexPath.row < discoveredRooms.count else { return }
-        let room = discoveredRooms[indexPath.row]
-        if selectedRoomKey == room.uniqueKey {
-            // Second tap on an already selected room joins directly
-            joinDiscoveredRoom(room)
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard !isSubmittingRoomAction, let sec = Section(rawValue: indexPath.section) else { return }
+
+        if sec == .playerAndNetwork {
+            if indexPath.row == 0 {
+                activeNicknameField?.becomeFirstResponder()
+            }
             return
         }
-        selectedRoomKey = room.uniqueKey
-        joinAddressField.text = room.hostAddress
-        joinPortField.text = String(room.httpPort)
-        updateJoinSelectedButtonState()
-        tableView.reloadData()
+
+        let joinRowIndex = max(1, discoveredRooms.count)
+        if indexPath.row == joinRowIndex {
+            joinAddressTapped()
+            return
+        }
+
+        guard indexPath.row < discoveredRooms.count else { return }
+        commitNicknameIfEditing()
+        let room = discoveredRooms[indexPath.row]
+        if room.requiresToken {
+            promptTokenAndJoinDiscoveredRoom(room)
+        } else {
+            performJoinRoom(
+                host: room.hostAddress,
+                port: room.httpPort,
+                useHTTPS: room.useHTTPS,
+                token: ""
+            )
+        }
+    }
+}
+
+// MARK: - Pure Native Grouped Table Cells
+
+private final class RA2PlayerNameTableCell: UITableViewCell {
+    let titleLabel = UILabel()
+    let textField = UITextField()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 17, weight: .regular)
+        titleLabel.textColor = .label
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        textField.translatesAutoresizingMaskIntoConstraints = false
+        textField.borderStyle = .none
+        textField.font = .systemFont(ofSize: 17, weight: .regular)
+        textField.textColor = .label
+        textField.textAlignment = .right
+        textField.placeholder = "Commander"
+        textField.returnKeyType = .done
+        textField.clearButtonMode = .whileEditing
+        textField.autocorrectionType = .no
+        textField.autocapitalizationType = .words
+
+        contentView.addSubview(titleLabel)
+        contentView.addSubview(textField)
+
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            titleLabel.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 12),
+            titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -12),
+
+            textField.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 16),
+            textField.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            textField.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+}
+
+private final class RA2AccessoryControlTableCell: UITableViewCell {
+    private let titleLabel = UILabel()
+    private let menuButton = UIButton(type: .system)
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 17, weight: .regular)
+        titleLabel.textColor = .label
+
+        menuButton.translatesAutoresizingMaskIntoConstraints = false
+        menuButton.showsMenuAsPrimaryAction = true
+        menuButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .regular)
+        menuButton.contentHorizontalAlignment = .trailing
+
+        contentView.addSubview(titleLabel)
+        contentView.addSubview(menuButton)
+
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            titleLabel.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 12),
+            titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -12),
+
+            menuButton.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 16),
+            menuButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            menuButton.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(title: String, buttonTitle: String, menu: UIMenu, enabled: Bool) {
+        titleLabel.text = title
+        menuButton.setTitle(buttonTitle, for: .normal)
+        menuButton.menu = menu
+        menuButton.isEnabled = enabled
+    }
+}
+
+private final class RA2DiscoveredRoomTableCell: UITableViewCell {
+    private let roomTitleLabel = UILabel()
+    private let roomSubtitleLabel = UILabel()
+    private let roomDetailLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        accessoryType = .disclosureIndicator
+
+        roomTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        roomTitleLabel.font = .systemFont(ofSize: 17, weight: .regular)
+        roomTitleLabel.textColor = .label
+
+        roomSubtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        roomSubtitleLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        roomSubtitleLabel.textColor = .secondaryLabel
+
+        roomDetailLabel.translatesAutoresizingMaskIntoConstraints = false
+        roomDetailLabel.font = .systemFont(ofSize: 15, weight: .regular)
+        roomDetailLabel.textColor = .secondaryLabel
+        roomDetailLabel.textAlignment = .right
+        roomDetailLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        roomDetailLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let textStack = UIStackView(arrangedSubviews: [roomTitleLabel, roomSubtitleLabel])
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.axis = .vertical
+        textStack.spacing = 2
+
+        contentView.addSubview(textStack)
+        contentView.addSubview(roomDetailLabel)
+
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            textStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            textStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 9),
+            textStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -9),
+
+            roomDetailLabel.leadingAnchor.constraint(greaterThanOrEqualTo: textStack.trailingAnchor, constant: 12),
+            roomDetailLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            roomDetailLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(with room: RA2DiscoveredRoom, enabled: Bool) {
+        let lockSuffix = room.requiresToken ? " (Protected)" : ""
+        roomTitleLabel.text = room.roomName + lockSuffix
+        let hostEndpoint: String
+        if room.useHTTPS && room.httpPort == 443 {
+            hostEndpoint = room.hostAddress
+        } else {
+            hostEndpoint = "\(room.hostAddress):\(room.httpPort)"
+        }
+        roomSubtitleLabel.text = "Host: \(room.hostName) · Map: \(room.mapName) · \(hostEndpoint)"
+        let occupied = min(room.humanCount + room.aiCount, room.maxSlots)
+        roomDetailLabel.text = "\(occupied)/\(room.maxSlots) · \(room.status.displayTitle)"
+        selectionStyle = enabled ? .default : .none
     }
 }

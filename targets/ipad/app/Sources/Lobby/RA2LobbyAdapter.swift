@@ -54,9 +54,9 @@ enum RA2LobbyError: LocalizedError, Equatable {
         case .invalidEndpoint(let msg):
             return msg
         case .unauthorized:
-            return "鉴权失败：房间需要正确的访问 Token。"
+            return "Authentication failed: a valid room or bridge token is required."
         case .roomFull:
-            return "房间已满（8 个槽位均已被玩家占用）。"
+            return "The room is full (all 8 player slots are occupied)."
         case .notReady(let msg):
             return msg
         case .invalidConfiguration(let msg):
@@ -223,36 +223,36 @@ final class RA2LobbyAdapterRegistry {
             register(RA2ReservedLobbyAdapter(
                 id: "cncnet",
                 displayName: "CnCNet",
-                subtitle: "CnCNet YR Spawner / UDP Tunnel 协议扩展桩（预留）",
-                unavailableDetail: "CnCNet 原生大厅适配器为预留扩展接口；当前局域网与跨端联机请使用 RA2Cloud Bridge。",
+                subtitle: "CnCNet YR Spawner / UDP Tunnel Protocol (Coming Soon)",
+                unavailableDetail: "The native CnCNet adapter is reserved for a future release. Use RA2Cloud Bridge for LAN and cross-platform matches.",
                 clientId: cid
             ))
             register(RA2ReservedLobbyAdapter(
                 id: "hongtu",
-                displayName: "鸿图对战平台",
-                subtitle: "鸿图原生大厅协议扩展桩（预留，现可通过右上角「外部云桥接」HTTPS 接入）",
-                unavailableDetail: "鸿图原生房间列表适配器为预留扩展接口；对接鸿图 Docker 云大厅请点击顶部「外部云桥接」使用 HTTP/HTTPS Bridge。",
+                displayName: "HongTu Platform",
+                subtitle: "Native HongTu Lobby Adapter (Coming Soon; join Docker Cloud Bridge via URL)",
+                unavailableDetail: "The native HongTu lobby list adapter is reserved. To connect to a HongTu Docker Cloud Bridge, stay on RA2Cloud Bridge and tap Join Address... with your HTTP/HTTPS bridge URL.",
                 clientId: cid
             ))
             register(RA2ReservedLobbyAdapter(
                 id: "lanbowan",
-                displayName: "兰博玩",
-                subtitle: "兰博玩对战平台协议扩展桩（预留）",
-                unavailableDetail: "兰博玩平台协议适配器尚未启用（预留扩展桩）。",
+                displayName: "LanBoWan",
+                subtitle: "LanBoWan Platform Adapter (Coming Soon)",
+                unavailableDetail: "The LanBoWan protocol adapter is reserved for a future release.",
                 clientId: cid
             ))
             register(RA2ReservedLobbyAdapter(
                 id: "battlenet",
-                displayName: "红警战网",
-                subtitle: "红警战网大厅协议扩展桩（预留）",
-                unavailableDetail: "红警战网协议适配器尚未启用（预留扩展桩）。",
+                displayName: "RA2 Battle.net",
+                subtitle: "Red Alert 2 Battle.net Adapter (Coming Soon)",
+                unavailableDetail: "The RA2 Battle.net protocol adapter is reserved for a future release.",
                 clientId: cid
             ))
             register(RA2ReservedLobbyAdapter(
                 id: "ipx_udp",
-                displayName: "原版 IPX-over-UDP",
-                subtitle: "Westwood 原版局域网 IPX-over-UDP 广播协议扩展桩（预留）",
-                unavailableDetail: "原版 IPX-over-UDP 局域网广播适配器尚未启用（预留扩展桩）；请使用 RA2Cloud Bridge 进行 iPad / Windows / Linux 局域网联机。",
+                displayName: "Classic IPX/UDP",
+                subtitle: "Westwood Legacy IPX-over-UDP LAN Protocol (Coming Soon)",
+                unavailableDetail: "The legacy IPX-over-UDP LAN adapter is reserved. Use RA2Cloud Bridge for iPad, Windows, and Linux LAN multiplayer.",
                 clientId: cid
             ))
         }
@@ -285,12 +285,11 @@ final class RA2LobbyAdapterRegistry {
     @discardableResult
     func selectAdapter(id: String) -> Result<RA2LobbyProtocolAdapter, RA2LobbyError> {
         guard let target = adaptersById[id] else {
-            return .failure(.adapterUnavailable("未找到协议适配器：\(id)"))
+            return .failure(.adapterUnavailable("Protocol adapter not found: \(id)"))
         }
         guard target.descriptor.isAvailable else {
-            return .failure(.adapterUnavailable(
-                "\(target.descriptor.displayName) 为预留协议扩展桩，当前请使用 RA2Cloud Bridge（或切至外部云桥接）。"
-            ))
+            return .failure(.adapterUnavailable(target.descriptor.subtitle + "\n\n" +
+                "RA2Cloud Bridge remains active and supports both LAN rooms and HTTP/HTTPS Cloud Bridges."))
         }
         if activeAdapterId != id {
             adaptersById[activeAdapterId]?.stopDiscovery()

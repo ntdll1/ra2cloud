@@ -1,221 +1,46 @@
 import UIKit
 
-/// Single row in the 8-slot Room table (`1..8`), shared by Host (editable) and Guest (read-only).
-private final class RA2RoomSlotRowView: UIView {
-    let slotNumber: Int
-
-    private let indexLabel = UILabel()
-    let roleButton = UIButton(type: .system)
-    private let readyBadge = UILabel()
-    let countryButton = UIButton(type: .system)
-    let colorButton = UIButton(type: .system)
-    private let colorSwatch = UIView()
-    let positionButton = UIButton(type: .system)
-    let teamButton = UIButton(type: .system)
-
-    init(slotNumber: Int) {
-        self.slotNumber = slotNumber
-        super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        backgroundColor = RA2LobbyTheme.fieldBackground
-        layer.cornerRadius = 6
-        layer.borderWidth = 1
-        layer.borderColor = RA2LobbyTheme.border.cgColor
-
-        indexLabel.text = "\(slotNumber)"
-        indexLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
-        indexLabel.textColor = RA2LobbyTheme.secondaryText
-        indexLabel.textAlignment = .center
-        indexLabel.widthAnchor.constraint(equalToConstant: 22).isActive = true
-
-        stylePickerButton(roleButton, alignment: .left)
-        roleButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        readyBadge.font = .systemFont(ofSize: 11, weight: .bold)
-        readyBadge.textAlignment = .center
-        readyBadge.layer.cornerRadius = 4
-        readyBadge.clipsToBounds = true
-        readyBadge.widthAnchor.constraint(equalToConstant: 64).isActive = true
-        readyBadge.heightAnchor.constraint(equalToConstant: 22).isActive = true
-
-        stylePickerButton(countryButton)
-        countryButton.widthAnchor.constraint(equalToConstant: 78).isActive = true
-
-        stylePickerButton(colorButton)
-        colorButton.contentEdgeInsets = UIEdgeInsets(top: 5, left: 22, bottom: 5, right: 6)
-        colorButton.widthAnchor.constraint(equalToConstant: 78).isActive = true
-
-        colorSwatch.translatesAutoresizingMaskIntoConstraints = false
-        colorSwatch.layer.cornerRadius = 5
-        colorSwatch.layer.borderWidth = 1
-        colorSwatch.layer.borderColor = UIColor.white.withAlphaComponent(0.5).cgColor
-        colorSwatch.isUserInteractionEnabled = false
-        colorButton.addSubview(colorSwatch)
-
-        stylePickerButton(positionButton)
-        positionButton.widthAnchor.constraint(equalToConstant: 70).isActive = true
-
-        stylePickerButton(teamButton)
-        teamButton.widthAnchor.constraint(equalToConstant: 58).isActive = true
-
-        let row = UIStackView(arrangedSubviews: [
-            indexLabel,
-            roleButton,
-            readyBadge,
-            countryButton,
-            colorButton,
-            positionButton,
-            teamButton
-        ])
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.axis = .horizontal
-        row.alignment = .center
-        row.spacing = 5
-        addSubview(row)
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 36),
-
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            colorSwatch.leadingAnchor.constraint(equalTo: colorButton.leadingAnchor, constant: 7),
-            colorSwatch.centerYAnchor.constraint(equalTo: colorButton.centerYAnchor),
-            colorSwatch.widthAnchor.constraint(equalToConstant: 10),
-            colorSwatch.heightAnchor.constraint(equalToConstant: 10)
-        ])
+/// Level 2 of the unified iPadOS multiplayer interface: pure native Light Grouped Table `Room` screen.
+/// Renders two side-by-side standard `UITableView(frame: .zero, style: .grouped)` columns separated
+/// by a single 1px `UIColor.separator` divider:
+///   - Left (~62%): `PLAYERS (1-8)` + `GAME RULES` (13 standard `UISwitch` rows)
+///   - Right (~38%): `MATCH SETTINGS` (`Map` -> `RA2MapPickerViewController`, `Starting Units`,
+///     `Starting Credits`, `Game Speed`) + `NETWORK & STATUS`
+/// Supports Host Mode, Room Guest Mode, and Direct Bridge Guest Mode (`POST /api/room/join -> 404`).
+final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+    private enum LeftSection: Int, CaseIterable {
+        case players = 0
+        case gameRules = 1
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) not supported")
+    private enum RightSection: Int, CaseIterable {
+        case matchSettings = 0
+        case networkAndStatus = 1
     }
 
-    private func stylePickerButton(_ btn: UIButton, alignment: UIControl.ContentHorizontalAlignment = .center) {
-        btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        btn.titleLabel?.lineBreakMode = .byTruncatingTail
-        btn.setTitleColor(RA2LobbyTheme.primaryText, for: .normal)
-        btn.setTitleColor(RA2LobbyTheme.secondaryText.withAlphaComponent(0.65), for: .disabled)
-        btn.backgroundColor = RA2LobbyTheme.cardBackground
-        btn.layer.cornerRadius = 5
-        btn.layer.borderWidth = 1
-        btn.layer.borderColor = RA2LobbyTheme.border.cgColor
-        btn.contentHorizontalAlignment = alignment
-        btn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 7, bottom: 5, right: 7)
-        btn.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        btn.showsMenuAsPrimaryAction = true
-    }
+    private static let slotCellId = "RA2RoomPlayerSlotCell"
+    private static let ruleCellId = "RA2RoomRuleSwitchCell"
+    private static let settingMenuCellId = "RA2RoomSettingMenuCell"
+    private static let basicCellId = "RA2RoomBasicValueCell"
 
-    func render(slot: RA2RoomSlot, isHostViewer: Bool) {
-        let isEmpty = (slot.kind == .empty)
-        alpha = isEmpty ? 0.72 : 1.0
-
-        switch slot.kind {
-        case .empty:
-            roleButton.setTitle("空位 (Empty)", for: .normal)
-            readyBadge.text = "-"
-            readyBadge.textColor = RA2LobbyTheme.secondaryText
-            readyBadge.backgroundColor = .clear
-        case .ai:
-            let aiName = RA2LobbyCatalog.aiDifficultyName(for: slot.difficulty ?? 2)
-            roleButton.setTitle("🤖 \(aiName)", for: .normal)
-            readyBadge.text = "电脑"
-            readyBadge.textColor = RA2LobbyTheme.secondaryText
-            readyBadge.backgroundColor = RA2LobbyTheme.cardBackground
-        case .human:
-            let pTag = slot.platformBadgeText
-            let pName = slot.name ?? slot.clientId ?? "Player\(slot.slot)"
-            roleButton.setTitle("\(pTag) \(pName)", for: .normal)
-            if slot.isHost {
-                readyBadge.text = "房主"
-                readyBadge.textColor = .white
-                readyBadge.backgroundColor = RA2LobbyTheme.accentBlue
-            } else if slot.ready {
-                readyBadge.text = "已准备 ✓"
-                readyBadge.textColor = .white
-                readyBadge.backgroundColor = RA2LobbyTheme.accentGreen
-            } else {
-                readyBadge.text = "未准备"
-                readyBadge.textColor = .white
-                readyBadge.backgroundColor = RA2LobbyTheme.accentAmber
-            }
-        }
-
-        let countryTitle = RA2LobbyCatalog.countryName(for: slot.side)
-        countryButton.setTitle(countryTitle, for: .normal)
-
-        let colorItem = RA2LobbyCatalog.colorItem(for: slot.color)
-        colorButton.setTitle(colorItem.name, for: .normal)
-        colorSwatch.backgroundColor = RA2LobbyTheme.color(fromHex: colorItem.rgbHex)
-        colorSwatch.isHidden = isEmpty
-
-        positionButton.setTitle(RA2LobbyCatalog.positionLabel(for: slot.pos), for: .normal)
-        teamButton.setTitle(RA2LobbyCatalog.teamName(for: slot.team), for: .normal)
-
-        let canEditRole = isHostViewer && !(slot.kind == .human && slot.isHost)
-        let canEditAttrs = isHostViewer && !isEmpty
-        roleButton.isEnabled = canEditRole
-        countryButton.isEnabled = canEditAttrs
-        colorButton.isEnabled = canEditAttrs
-        positionButton.isEnabled = canEditAttrs
-        teamButton.isEnabled = canEditAttrs
-    }
-}
-
-/// Level 2 of the native iPad multiplayer lobby (shared by Host & Guest):
-///   - Left column: 8-slot table (`1..8` with `[iPad]`/`[Win]` tags, Ready badges, 11 countries,
-///     8 color swatches, start position, team) + 13 Game Rules switches.
-///   - Right column: Map, Starting Units (0..10), Starting Credits (0..100000), Game Speed (0..4),
-///     Network Mode (`UDP Tunnel` default / `LAN Direct` + local IP selector) + Start / Ready button.
-final class RA2RoomViewController: UIViewController {
     private let adapter: RA2LobbyProtocolAdapter
     private let isHost: Bool
     private var snapshot: RA2RoomStateSnapshot
-    private let assetProblemsProvider: (() -> [String])?
-    private let onRequestAssetCheck: (() -> Void)?
+    private var isSubmittingPrimaryAction = false
+    private var isLeavingRoom = false
 
-    // Top bar
-    private let leaveButton = UIButton(type: .system)
-    private let roomTitleLabel = UILabel()
-    private let renameRoomButton = UIButton(type: .system)
-    private let roleBadgeLabel = UILabel()
-    private let addressLabel = UILabel()
-    private let copyAddressButton = UIButton(type: .system)
-    private let copyWinCmdButton = UIButton(type: .system)
-    private let winHintLabel = UILabel()
-
-    // Left column: 8 slot rows + 13 rule toggle buttons
-    private var slotRows: [RA2RoomSlotRowView] = []
-    private var ruleButtons: [String: UIButton] = [:]
-
-    // Right column: match settings + network mode + primary action button
-    private let mapPickerButton = UIButton(type: .system)
-    private let unitsPickerButton = UIButton(type: .system)
-    private let creditsPickerButton = UIButton(type: .system)
-    private let speedPickerButton = UIButton(type: .system)
-    private let netModeControl = UISegmentedControl(items: ["UDP 中继 (推荐)", "局域网直连"])
-    private let lanIPPickerButton = UIButton(type: .system)
-    private let netHintLabel = UILabel()
-    private let readinessLabel = UILabel()
-    private let primaryActionButton = RA2LobbyTheme.makeActionButton(
-        title: "开始游戏",
-        backgroundColor: RA2LobbyTheme.accentRed
-    )
-
-    private var isMutatingOrStarting = false
+    private let leftTableView = UITableView(frame: .zero, style: .grouped)
+    private let rightTableView = UITableView(frame: .zero, style: .grouped)
+    private let verticalSeparator = UIView()
 
     init(
         adapter: RA2LobbyProtocolAdapter,
-        isHost: Bool,
         initialSnapshot: RA2RoomStateSnapshot,
-        assetProblemsProvider: (() -> [String])?,
-        onRequestAssetCheck: (() -> Void)?
+        isHost: Bool
     ) {
         self.adapter = adapter
-        self.isHost = isHost
         self.snapshot = initialSnapshot
-        self.assetProblemsProvider = assetProblemsProvider
-        self.onRequestAssetCheck = onRequestAssetCheck
+        self.isHost = isHost
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -225,858 +50,1128 @@ final class RA2RoomViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = RA2LobbyTheme.background
-        navigationController?.setNavigationBarHidden(true, animated: false)
+        overrideUserInterfaceStyle = .light
+        view.backgroundColor = .systemGroupedBackground
+        navigationItem.hidesBackButton = true
 
-        buildTopBar()
-        buildColumns()
+        setupSplitGroupedTables()
         bindAdapterCallbacks()
-        renderSnapshot()
+        refreshAllUI()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        navigationController?.setNavigationBarHidden(true, animated: false)
-        bindAdapterCallbacks()
         if let latest = adapter.currentRoomSnapshot {
             snapshot = latest
         }
-        renderSnapshot()
+        refreshAllUI()
     }
 
-    func refreshReadinessState() {
-        guard isViewLoaded else { return }
-        renderReadinessAndPrimaryButton()
-    }
+    // MARK: - Layout & Adapter Binding
 
-    // MARK: - Top Bar & Two-Column Layout
+    private func setupSplitGroupedTables() {
+        leftTableView.translatesAutoresizingMaskIntoConstraints = false
+        leftTableView.dataSource = self
+        leftTableView.delegate = self
+        leftTableView.register(RA2PlayerSlotTableCell.self, forCellReuseIdentifier: Self.slotCellId)
+        leftTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.ruleCellId)
+        leftTableView.rowHeight = UITableView.automaticDimension
+        leftTableView.estimatedRowHeight = 44
 
-    private let topBar = UIView()
+        rightTableView.translatesAutoresizingMaskIntoConstraints = false
+        rightTableView.dataSource = self
+        rightTableView.delegate = self
+        rightTableView.register(RA2RightMenuTableCell.self, forCellReuseIdentifier: Self.settingMenuCellId)
+        rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.basicCellId)
+        rightTableView.rowHeight = UITableView.automaticDimension
+        rightTableView.estimatedRowHeight = 44
 
-    private func buildTopBar() {
-        topBar.translatesAutoresizingMaskIntoConstraints = false
-        topBar.backgroundColor = RA2LobbyTheme.barBackground
-        topBar.layer.borderWidth = 1
-        topBar.layer.borderColor = RA2LobbyTheme.border.cgColor
-        view.addSubview(topBar)
+        verticalSeparator.translatesAutoresizingMaskIntoConstraints = false
+        verticalSeparator.backgroundColor = .separator
 
-        leaveButton.setTitle(isHost ? "关闭房间" : "离开房间", for: .normal)
-        leaveButton.setTitleColor(.white, for: .normal)
-        leaveButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        leaveButton.backgroundColor = isHost
-            ? RA2LobbyTheme.accentRed.withAlphaComponent(0.85)
-            : RA2LobbyTheme.cardBackground
-        leaveButton.layer.cornerRadius = 6
-        leaveButton.layer.borderWidth = 1
-        leaveButton.layer.borderColor = RA2LobbyTheme.border.cgColor
-        leaveButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
-        leaveButton.addTarget(self, action: #selector(leaveTapped), for: .touchUpInside)
+        view.addSubview(leftTableView)
+        view.addSubview(verticalSeparator)
+        view.addSubview(rightTableView)
 
-        roomTitleLabel.font = .systemFont(ofSize: 16, weight: .bold)
-        roomTitleLabel.textColor = RA2LobbyTheme.primaryText
-
-        renameRoomButton.setTitle("改名", for: .normal)
-        renameRoomButton.setTitleColor(RA2LobbyTheme.secondaryText, for: .normal)
-        renameRoomButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        renameRoomButton.backgroundColor = RA2LobbyTheme.cardBackground
-        renameRoomButton.layer.cornerRadius = 5
-        renameRoomButton.layer.borderWidth = 1
-        renameRoomButton.layer.borderColor = RA2LobbyTheme.border.cgColor
-        renameRoomButton.contentEdgeInsets = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
-        renameRoomButton.isHidden = !isHost
-        renameRoomButton.addTarget(self, action: #selector(renameRoomTapped), for: .touchUpInside)
-
-        roleBadgeLabel.font = .systemFont(ofSize: 11.5, weight: .bold)
-        roleBadgeLabel.textColor = .white
-        roleBadgeLabel.layer.cornerRadius = 5
-        roleBadgeLabel.clipsToBounds = true
-
-        addressLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
-        addressLabel.textColor = RA2LobbyTheme.secondaryText
-
-        styleSmallHeaderButton(copyAddressButton, title: "复制联机地址")
-        copyAddressButton.addTarget(self, action: #selector(copyAddressTapped), for: .touchUpInside)
-
-        styleSmallHeaderButton(copyWinCmdButton, title: "复制 Win 命令")
-        copyWinCmdButton.addTarget(self, action: #selector(copyWinCommandTapped), for: .touchUpInside)
-
-        let spacer = UIView()
-        let topRow = UIStackView(arrangedSubviews: [
-            leaveButton,
-            roomTitleLabel,
-            renameRoomButton,
-            roleBadgeLabel,
-            spacer,
-            addressLabel,
-            copyAddressButton,
-            copyWinCmdButton
-        ])
-        topRow.axis = .horizontal
-        topRow.alignment = .center
-        topRow.spacing = 8
-
-        winHintLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        winHintLabel.textColor = RA2LobbyTheme.secondaryText.withAlphaComponent(0.85)
-        winHintLabel.lineBreakMode = .byTruncatingMiddle
-
-        let barStack = UIStackView(arrangedSubviews: [topRow, winHintLabel])
-        barStack.translatesAutoresizingMaskIntoConstraints = false
-        barStack.axis = .vertical
-        barStack.spacing = 3
-        topBar.addSubview(barStack)
+        let hairlineWidth = 1.0 / max(traitCollection.displayScale, 2.0)
 
         NSLayoutConstraint.activate([
-            topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topBar.heightAnchor.constraint(equalToConstant: 58),
+            leftTableView.topAnchor.constraint(equalTo: view.topAnchor),
+            leftTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            leftTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            leftTableView.widthAnchor.constraint(equalTo: view.widthAnchor, multiplier: 0.62),
 
-            barStack.leadingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.leadingAnchor, constant: 14),
-            barStack.trailingAnchor.constraint(equalTo: topBar.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            barStack.centerYAnchor.constraint(equalTo: topBar.centerYAnchor)
+            verticalSeparator.topAnchor.constraint(equalTo: view.topAnchor),
+            verticalSeparator.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            verticalSeparator.leadingAnchor.constraint(equalTo: leftTableView.trailingAnchor),
+            verticalSeparator.widthAnchor.constraint(equalToConstant: hairlineWidth),
+
+            rightTableView.topAnchor.constraint(equalTo: view.topAnchor),
+            rightTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            rightTableView.leadingAnchor.constraint(equalTo: verticalSeparator.trailingAnchor),
+            rightTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
     }
-
-    private func styleSmallHeaderButton(_ btn: UIButton, title: String) {
-        btn.setTitle(title, for: .normal)
-        btn.setTitleColor(RA2LobbyTheme.primaryText, for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        btn.backgroundColor = RA2LobbyTheme.cardBackground
-        btn.layer.cornerRadius = 5
-        btn.layer.borderWidth = 1
-        btn.layer.borderColor = RA2LobbyTheme.border.cgColor
-        btn.contentEdgeInsets = UIEdgeInsets(top: 5, left: 9, bottom: 5, right: 9)
-    }
-
-    private func buildColumns() {
-        // Left scroll view (8 Slots + 13 Rules)
-        let leftScroll = UIScrollView()
-        leftScroll.translatesAutoresizingMaskIntoConstraints = false
-        leftScroll.alwaysBounceVertical = true
-        view.addSubview(leftScroll)
-
-        let slotsCard = buildSlotsCard()
-        let rulesCard = buildRulesCard()
-
-        let leftStack = UIStackView(arrangedSubviews: [slotsCard, rulesCard])
-        leftStack.translatesAutoresizingMaskIntoConstraints = false
-        leftStack.axis = .vertical
-        leftStack.spacing = 10
-        leftScroll.addSubview(leftStack)
-
-        // Right card (Match Settings + Network Mode + Pinned Start/Ready Button)
-        let rightCard = UIView()
-        rightCard.translatesAutoresizingMaskIntoConstraints = false
-        RA2LobbyTheme.styleCard(rightCard)
-        view.addSubview(rightCard)
-
-        let settingsScroll = UIScrollView()
-        settingsScroll.translatesAutoresizingMaskIntoConstraints = false
-        settingsScroll.alwaysBounceVertical = true
-        rightCard.addSubview(settingsScroll)
-
-        let settingsContent = buildRightSettingsStack()
-        settingsContent.translatesAutoresizingMaskIntoConstraints = false
-        settingsScroll.addSubview(settingsContent)
-
-        let footer = UIView()
-        footer.translatesAutoresizingMaskIntoConstraints = false
-        footer.backgroundColor = RA2LobbyTheme.barBackground.withAlphaComponent(0.6)
-        rightCard.addSubview(footer)
-
-        readinessLabel.translatesAutoresizingMaskIntoConstraints = false
-        readinessLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        readinessLabel.textColor = RA2LobbyTheme.secondaryText
-        readinessLabel.numberOfLines = 0
-
-        primaryActionButton.translatesAutoresizingMaskIntoConstraints = false
-        primaryActionButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .bold)
-        primaryActionButton.addTarget(self, action: #selector(primaryActionTapped), for: .touchUpInside)
-
-        footer.addSubview(readinessLabel)
-        footer.addSubview(primaryActionButton)
-
-        NSLayoutConstraint.activate([
-            leftScroll.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 10),
-            leftScroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
-            leftScroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
-            leftScroll.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.63),
-
-            leftStack.topAnchor.constraint(equalTo: leftScroll.contentLayoutGuide.topAnchor),
-            leftStack.leadingAnchor.constraint(equalTo: leftScroll.contentLayoutGuide.leadingAnchor),
-            leftStack.trailingAnchor.constraint(equalTo: leftScroll.contentLayoutGuide.trailingAnchor),
-            leftStack.bottomAnchor.constraint(equalTo: leftScroll.contentLayoutGuide.bottomAnchor, constant: -8),
-            leftStack.widthAnchor.constraint(equalTo: leftScroll.frameLayoutGuide.widthAnchor),
-
-            rightCard.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 10),
-            rightCard.leadingAnchor.constraint(equalTo: leftScroll.trailingAnchor, constant: 10),
-            rightCard.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            rightCard.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
-
-            settingsScroll.topAnchor.constraint(equalTo: rightCard.topAnchor, constant: 12),
-            settingsScroll.leadingAnchor.constraint(equalTo: rightCard.leadingAnchor, constant: 12),
-            settingsScroll.trailingAnchor.constraint(equalTo: rightCard.trailingAnchor, constant: -12),
-            settingsScroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -8),
-
-            settingsContent.topAnchor.constraint(equalTo: settingsScroll.contentLayoutGuide.topAnchor),
-            settingsContent.leadingAnchor.constraint(equalTo: settingsScroll.contentLayoutGuide.leadingAnchor),
-            settingsContent.trailingAnchor.constraint(equalTo: settingsScroll.contentLayoutGuide.trailingAnchor),
-            settingsContent.bottomAnchor.constraint(equalTo: settingsScroll.contentLayoutGuide.bottomAnchor, constant: -8),
-            settingsContent.widthAnchor.constraint(equalTo: settingsScroll.frameLayoutGuide.widthAnchor),
-
-            footer.leadingAnchor.constraint(equalTo: rightCard.leadingAnchor),
-            footer.trailingAnchor.constraint(equalTo: rightCard.trailingAnchor),
-            footer.bottomAnchor.constraint(equalTo: rightCard.bottomAnchor),
-
-            readinessLabel.topAnchor.constraint(equalTo: footer.topAnchor, constant: 10),
-            readinessLabel.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 12),
-            readinessLabel.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -12),
-
-            primaryActionButton.topAnchor.constraint(equalTo: readinessLabel.bottomAnchor, constant: 8),
-            primaryActionButton.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 12),
-            primaryActionButton.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -12),
-            primaryActionButton.bottomAnchor.constraint(equalTo: footer.bottomAnchor, constant: -12),
-            primaryActionButton.heightAnchor.constraint(equalToConstant: 44)
-        ])
-    }
-
-    private func buildSlotsCard() -> UIView {
-        let card = UIView()
-        RA2LobbyTheme.styleCard(card)
-
-        let title = UILabel()
-        title.text = isHost
-            ? "玩家与电脑槽位 (1 - 8) · 主机可点击编辑"
-            : "玩家与电脑槽位 (1 - 8) · 实时同步只读"
-        title.font = .systemFont(ofSize: 14, weight: .bold)
-        title.textColor = RA2LobbyTheme.primaryText
-
-        let headerRow = makeSlotHeaderRow()
-        var rows: [UIView] = [title, headerRow]
-        slotRows.removeAll()
-        for num in 1...8 {
-            let rowView = RA2RoomSlotRowView(slotNumber: num)
-            slotRows.append(rowView)
-            rows.append(rowView)
-        }
-
-        let stack = UIStackView(arrangedSubviews: rows)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .vertical
-        stack.spacing = 5
-        card.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12)
-        ])
-        return card
-    }
-
-    private func makeSlotHeaderRow() -> UIView {
-        func col(_ text: String, width: CGFloat? = nil, align: NSTextAlignment = .center) -> UILabel {
-            let l = UILabel()
-            l.text = text
-            l.font = .systemFont(ofSize: 11, weight: .semibold)
-            l.textColor = RA2LobbyTheme.secondaryText
-            l.textAlignment = align
-            if let w = width {
-                l.widthAnchor.constraint(equalToConstant: w).isActive = true
-            }
-            return l
-        }
-        let playerHeader = col("玩家 / 电脑", align: .left)
-        playerHeader.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let row = UIStackView(arrangedSubviews: [
-            col("#", width: 22),
-            playerHeader,
-            col("状态", width: 64),
-            col("国家", width: 78),
-            col("颜色", width: 78),
-            col("位置", width: 70),
-            col("队伍", width: 58)
-        ])
-        row.axis = .horizontal
-        row.spacing = 5
-        return row
-    }
-
-    private func buildRulesCard() -> UIView {
-        let card = UIView()
-        RA2LobbyTheme.styleCard(card)
-
-        let title = UILabel()
-        title.text = "游戏规则 (13 项)"
-        title.font = .systemFont(ofSize: 14, weight: .bold)
-        title.textColor = RA2LobbyTheme.primaryText
-
-        ruleButtons.removeAll()
-        var gridRows: [UIView] = [title]
-        let descriptors = RA2LobbyCatalog.allRuleDescriptors
-        let columns = 4
-        var idx = 0
-        while idx < descriptors.count {
-            var rowViews: [UIView] = []
-            for colIdx in 0..<columns {
-                let itemIdx = idx + colIdx
-                if itemIdx < descriptors.count {
-                    let desc = descriptors[itemIdx]
-                    let btn = UIButton(type: .system)
-                    btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-                    btn.titleLabel?.lineBreakMode = .byTruncatingTail
-                    btn.contentHorizontalAlignment = .left
-                    btn.contentEdgeInsets = UIEdgeInsets(top: 6, left: 8, bottom: 6, right: 6)
-                    btn.layer.cornerRadius = 6
-                    btn.layer.borderWidth = 1
-                    btn.isEnabled = isHost
-                    btn.addAction(UIAction { [weak self] _ in
-                        self?.toggleRule(key: desc.key)
-                    }, for: .touchUpInside)
-                    ruleButtons[desc.key] = btn
-                    rowViews.append(btn)
-                } else {
-                    rowViews.append(UIView())
-                }
-            }
-            let hStack = UIStackView(arrangedSubviews: rowViews)
-            hStack.axis = .horizontal
-            hStack.spacing = 6
-            hStack.distribution = .fillEqually
-            gridRows.append(hStack)
-            idx += columns
-        }
-
-        let stack = UIStackView(arrangedSubviews: gridRows)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.axis = .vertical
-        stack.spacing = 6
-        card.addSubview(stack)
-
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12)
-        ])
-        return card
-    }
-
-    private func buildRightSettingsStack() -> UIStackView {
-        let title = UILabel()
-        title.text = "对局设置与联机模式"
-        title.font = .systemFont(ofSize: 14.5, weight: .bold)
-        title.textColor = RA2LobbyTheme.primaryText
-
-        for btn in [mapPickerButton, unitsPickerButton, creditsPickerButton, speedPickerButton, lanIPPickerButton] {
-            btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-            btn.titleLabel?.lineBreakMode = .byTruncatingMiddle
-            btn.setTitleColor(RA2LobbyTheme.primaryText, for: .normal)
-            btn.setTitleColor(RA2LobbyTheme.secondaryText.withAlphaComponent(0.65), for: .disabled)
-            btn.backgroundColor = RA2LobbyTheme.fieldBackground
-            btn.layer.cornerRadius = 6
-            btn.layer.borderWidth = 1
-            btn.layer.borderColor = RA2LobbyTheme.border.cgColor
-            btn.contentHorizontalAlignment = .left
-            btn.contentEdgeInsets = UIEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
-            btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
-            btn.showsMenuAsPrimaryAction = true
-            btn.isEnabled = isHost
-        }
-
-        netModeControl.selectedSegmentIndex = 0
-        netModeControl.isEnabled = isHost
-        netModeControl.addTarget(self, action: #selector(netModeChanged), for: .valueChanged)
-
-        netHintLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-        netHintLabel.textColor = RA2LobbyTheme.secondaryText
-        netHintLabel.numberOfLines = 0
-
-        let unitsCol = labeledControl("初始单位 (0-10)", unitsPickerButton)
-        let creditsCol = labeledControl("初始资金", creditsPickerButton)
-        let row2 = UIStackView(arrangedSubviews: [unitsCol, creditsCol])
-        row2.axis = .horizontal
-        row2.spacing = 8
-        row2.distribution = .fillEqually
-
-        let stack = UIStackView(arrangedSubviews: [
-            title,
-            labeledControl("对战地图", mapPickerButton),
-            row2,
-            labeledControl("游戏速度", speedPickerButton),
-            labeledControl("联机模式", netModeControl),
-            labeledControl("主机联机 IP (UDP 中继地址)", lanIPPickerButton),
-            netHintLabel
-        ])
-        stack.axis = .vertical
-        stack.spacing = 9
-        return stack
-    }
-
-    private func labeledControl(_ labelText: String, _ control: UIView) -> UIStackView {
-        let l = UILabel()
-        l.text = labelText
-        l.font = .systemFont(ofSize: 12, weight: .semibold)
-        l.textColor = RA2LobbyTheme.secondaryText
-        let s = UIStackView(arrangedSubviews: [l, control])
-        s.axis = .vertical
-        s.spacing = 4
-        return s
-    }
-
-    // MARK: - Adapter Binding & Rendering
 
     private func bindAdapterCallbacks() {
-        adapter.onRoomStateChanged = { [weak self] newSnap in
+        adapter.onRoomStateChanged = { [weak self] updated in
             guard let self = self else { return }
-            guard let snap = newSnap else {
-                self.navigationController?.popViewController(animated: true)
+            guard let snap = updated else {
+                if !self.isLeavingRoom {
+                    self.isLeavingRoom = true
+                    self.navigationController?.popToRootViewController(animated: true)
+                }
                 return
             }
             self.snapshot = snap
-            self.renderSnapshot()
+            self.refreshAllUI()
         }
-        adapter.onRoomError = { [weak self] errText in
-            self?.readinessLabel.text = "⚠️ \(errText)"
-            self?.readinessLabel.textColor = UIColor(red: 1.0, green: 0.45, blue: 0.45, alpha: 1.0)
+
+        adapter.onRoomError = { [weak self] errorMessage in
+            guard let self = self, !self.isLeavingRoom else { return }
+            self.presentErrorAlert(
+                title: "Room Error",
+                message: errorMessage,
+                replaceExistingAlert: false
+            )
         }
     }
 
-    private func renderSnapshot() {
-        roomTitleLabel.text = snapshot.roomName
-        let roleText = isHost ? "主机 (Host)" : "从机 (Guest)"
-        roleBadgeLabel.text = "  \(roleText) · \(snapshot.status.displayTitle)  "
-        roleBadgeLabel.backgroundColor = isHost ? RA2LobbyTheme.accentBlue : RA2LobbyTheme.accentGreen
+    private var canEditRoomSettings: Bool {
+        isHost && !snapshot.isDirectBridgeMode && snapshot.status == .waiting && !isSubmittingPrimaryAction
+    }
 
-        let joinURL = snapshot.joinURLString
-        addressLabel.text = joinURL
-        winHintLabel.text = "Windows 加入: powershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \(joinURL)  (或 -Discover 自动发现)"
-
-        // Render 8 slots + menus
-        for (idx, rowView) in slotRows.enumerated() where idx < snapshot.slots.count {
-            let slot = snapshot.slots[idx]
-            rowView.render(slot: slot, isHostViewer: isHost)
-            if isHost {
-                configureMenus(for: rowView, slot: slot)
-            }
+    private var currentGuestReadyState: Bool {
+        if snapshot.isDirectBridgeMode {
+            return snapshot.slots.first?.ready ?? false
         }
+        return snapshot.slots.first(where: { $0.kind == .human && $0.clientId == adapter.clientId })?.ready ?? false
+    }
 
-        // Render 13 rules
-        for desc in RA2LobbyCatalog.allRuleDescriptors {
-            guard let btn = ruleButtons[desc.key] else { continue }
-            let isOn = snapshot.settings.ruleValue(forKey: desc.key)
-            let mark = isOn ? "☑" : "☐"
-            btn.setTitle("\(mark) \(desc.title)", for: .normal)
-            btn.setTitleColor(isOn ? .white : RA2LobbyTheme.secondaryText, for: .normal)
-            btn.backgroundColor = isOn
-                ? RA2LobbyTheme.accentBlue.withAlphaComponent(0.32)
-                : RA2LobbyTheme.fieldBackground
-            btn.layer.borderColor = isOn
-                ? RA2LobbyTheme.accentBlue.cgColor
-                : RA2LobbyTheme.border.cgColor
-        }
+    private func refreshAllUI() {
+        title = snapshot.roomName
+        configureNavigationBarItems()
+        leftTableView.reloadData()
+        rightTableView.reloadData()
+    }
 
-        // Render right column settings
-        let mapTitle = snapshot.maps.first(where: { $0.id == snapshot.settings.mapName })?.label
-            ?? snapshot.settings.mapName
-        mapPickerButton.setTitle("\(mapTitle) ▾", for: .normal)
-        unitsPickerButton.setTitle("\(snapshot.settings.unitCount) 单位 ▾", for: .normal)
-        creditsPickerButton.setTitle("$\(snapshot.settings.credits) ▾", for: .normal)
-        speedPickerButton.setTitle("\(RA2LobbyCatalog.gameSpeedName(for: snapshot.settings.gameSpeed)) ▾", for: .normal)
-        netModeControl.selectedSegmentIndex = (snapshot.networkMode == .tunnel) ? 0 : 1
+    private func configureNavigationBarItems() {
+        let leaveTitle = isHost ? "Close Room" : "Leave"
+        let leaveItem = UIBarButtonItem(
+            title: leaveTitle,
+            style: .plain,
+            target: self,
+            action: #selector(leaveTapped)
+        )
+        leaveItem.isEnabled = !isSubmittingPrimaryAction
+        navigationItem.leftBarButtonItem = leaveItem
 
-        let ipShown = snapshot.tunnelIP.isEmpty
-            ? (snapshot.detectedLanIP.isEmpty ? "127.0.0.1" : snapshot.detectedLanIP)
-            : snapshot.tunnelIP
-        lanIPPickerButton.setTitle("\(ipShown) ▾", for: .normal)
-        lanIPPickerButton.isEnabled = isHost && (snapshot.networkMode == .tunnel)
+        let copyItem = UIBarButtonItem(
+            title: "Copy URL",
+            style: .plain,
+            target: self,
+            action: #selector(copyURLTapped)
+        )
 
-        if snapshot.networkMode == .tunnel {
-            netHintLabel.text = "UDP 隧道中继已就绪（端口 \(snapshot.udpPort)）：兼容 iPad 与 Windows Binkw64 uint32 隧道握手，无需手动配置路由器端口转发。"
+        let primaryItem: UIBarButtonItem
+        if isHost {
+            let startTitle = isSubmittingPrimaryAction ? "Starting..." : "Start Match"
+            primaryItem = UIBarButtonItem(
+                title: startTitle,
+                style: .done,
+                target: self,
+                action: #selector(primaryActionTapped)
+            )
+            // Keep Start Match enabled while waiting so tapping ALWAYS either launches
+            // or surfaces an explicit UIAlertController explaining what is blocking start.
+            primaryItem.isEnabled = !isSubmittingPrimaryAction && (snapshot.status == .waiting)
         } else {
-            netHintLabel.text = "局域网直连模式：各设备通过 UDP 28581+ 端口直接点对点通信（请确保 Windows 防火墙放行 gamemd-spawn.exe）。"
+            let ready = currentGuestReadyState
+            let guestTitle: String
+            if isSubmittingPrimaryAction {
+                guestTitle = "Updating..."
+            } else {
+                guestTitle = ready ? "Unready" : "Ready"
+            }
+            primaryItem = UIBarButtonItem(
+                title: guestTitle,
+                style: ready ? .plain : .done,
+                target: self,
+                action: #selector(primaryActionTapped)
+            )
+            primaryItem.isEnabled = !isSubmittingPrimaryAction && (snapshot.status == .waiting)
         }
+
+        navigationItem.rightBarButtonItems = [primaryItem, copyItem]
+    }
+
+    // MARK: - Navigation & Primary Actions
+
+    @objc private func leaveTapped() {
+        guard !isLeavingRoom else { return }
+        isLeavingRoom = true
+        adapter.leaveOrCloseRoom { [weak self] in
+            self?.navigationController?.popToRootViewController(animated: true)
+        }
+    }
+
+    @objc private func copyURLTapped() {
+        let urlText = snapshot.joinURLString
+        UIPasteboard.general.string = urlText
+        presentErrorAlert(
+            title: "Address Copied",
+            message: "\(urlText) has been copied to the clipboard.",
+            replaceExistingAlert: true
+        )
+    }
+
+    @objc private func primaryActionTapped() {
+        guard !isSubmittingPrimaryAction else { return }
 
         if isHost {
-            configureRightSettingsMenus()
-        }
+            isSubmittingPrimaryAction = true
+            configureNavigationBarItems()
 
-        renderReadinessAndPrimaryButton()
-    }
+            adapter.startMatch { [weak self] result in
+                guard let self = self else { return }
+                self.isSubmittingPrimaryAction = false
+                self.configureNavigationBarItems()
 
-    private func renderReadinessAndPrimaryButton() {
-        let problems = assetProblemsProvider?() ?? []
-        let assetsOK = problems.isEmpty
-
-        if isHost {
-            primaryActionButton.setTitle(isMutatingOrStarting ? "正在下发开局任务…" : "开始游戏 (Start Match)", for: .normal)
-            primaryActionButton.backgroundColor = RA2LobbyTheme.accentRed
-
-            if snapshot.status == .inGame {
-                readinessLabel.text = "对局进行中，比赛结束后将自动返回本房间。"
-                readinessLabel.textColor = RA2LobbyTheme.accentAmber
-                primaryActionButton.isEnabled = false
-                primaryActionButton.alpha = 0.5
-                return
+                if case .failure(let err) = result {
+                    self.presentErrorAlert(
+                        title: "Unable to Start Match",
+                        message: err.localizedDescription,
+                        replaceExistingAlert: true
+                    )
+                }
             }
-            if !assetsOK {
-                readinessLabel.text = "⚠️ 本机缺少游戏资源 (\(problems.count) 项)，请先在文件 App 导入 Documents/RA2/。"
-                readinessLabel.textColor = RA2LobbyTheme.accentAmber
-                primaryActionButton.isEnabled = false
-                primaryActionButton.alpha = 0.5
-                return
-            }
-            if snapshot.participantCount < 2 {
-                readinessLabel.text = "⚠️ 至少需要 2 名参战方（真人或电脑）才能开始游戏。"
-                readinessLabel.textColor = RA2LobbyTheme.accentAmber
-                primaryActionButton.isEnabled = false
-                primaryActionButton.alpha = 0.5
-                return
-            }
-            let unready = snapshot.unreadyHumanGuestNames
-            if !unready.isEmpty {
-                readinessLabel.text = "⏳ 等待从机准备：\(unready.joined(separator: "、"))"
-                readinessLabel.textColor = RA2LobbyTheme.accentAmber
-                primaryActionButton.isEnabled = false
-                primaryActionButton.alpha = 0.5
-                return
-            }
-
-            readinessLabel.text = "✓ 参战方 \(snapshot.participantCount) 人（真人 \(snapshot.humanCount) / 电脑 \(snapshot.aiCount)）全部就绪，可点击开始游戏。"
-            readinessLabel.textColor = RA2LobbyTheme.accentGreen
-            let canStart = !isMutatingOrStarting
-            primaryActionButton.isEnabled = canStart
-            primaryActionButton.alpha = canStart ? 1.0 : 0.55
         } else {
-            let mySlot = snapshot.slots.first(where: { $0.kind == .human && $0.clientId == adapter.clientId })
-            let myReady = mySlot?.ready ?? false
+            let targetReady = !currentGuestReadyState
+            isSubmittingPrimaryAction = true
+            configureNavigationBarItems()
 
-            if myReady {
-                primaryActionButton.setTitle("已准备 ✓ (点击取消准备)", for: .normal)
-                primaryActionButton.backgroundColor = RA2LobbyTheme.accentAmber
-            } else {
-                primaryActionButton.setTitle("准备 (Ready)", for: .normal)
-                primaryActionButton.backgroundColor = RA2LobbyTheme.accentGreen
+            adapter.setReady(targetReady) { [weak self] result in
+                guard let self = self else { return }
+                self.isSubmittingPrimaryAction = false
+                switch result {
+                case .success(let updated):
+                    self.snapshot = updated
+                    self.refreshAllUI()
+                case .failure(let err):
+                    self.configureNavigationBarItems()
+                    self.presentErrorAlert(
+                        title: "Unable to Update Ready State",
+                        message: err.localizedDescription,
+                        replaceExistingAlert: true
+                    )
+                }
             }
-
-            if !assetsOK {
-                readinessLabel.text = "⚠️ 本机缺少游戏资源 (\(problems.count) 项)，请先导入资源后再准备。"
-                readinessLabel.textColor = RA2LobbyTheme.accentAmber
-            } else if snapshot.status == .inGame {
-                readinessLabel.text = "主机已发车，正在载入对局…"
-                readinessLabel.textColor = RA2LobbyTheme.accentGreen
-            } else if myReady {
-                readinessLabel.text = "✓ 你已准备就绪，等待主机点击开始游戏…"
-                readinessLabel.textColor = RA2LobbyTheme.accentGreen
-            } else {
-                readinessLabel.text = "请核对房间设置后点击下方「准备」，所有从机准备后主机即可开局。"
-                readinessLabel.textColor = RA2LobbyTheme.secondaryText
-            }
-
-            let canToggle = assetsOK && snapshot.status == .waiting && !isMutatingOrStarting
-            primaryActionButton.isEnabled = canToggle || myReady
-            primaryActionButton.alpha = primaryActionButton.isEnabled ? 1.0 : 0.5
         }
     }
 
-    // MARK: - Host Menus & Mutations
-
-    private func configureMenus(for rowView: RA2RoomSlotRowView, slot: RA2RoomSlot) {
-        let idx = slot.slot - 1
-
-        // Role menu (Empty / Easy AI / Normal AI / Hard AI; or Keep current human)
-        var roleActions: [UIAction] = []
-        if slot.kind == .human && !slot.isHost {
-            let pName = slot.name ?? "玩家"
-            roleActions.append(UIAction(title: "\(slot.platformBadgeText) \(pName)", state: .on) { _ in })
-            roleActions.append(UIAction(title: "移出槽位 (设为空位)", attributes: .destructive) { [weak self] _ in
-                self?.mutateSlot(at: idx) { $0 = RA2RoomSlot.emptySlot(number: idx + 1) }
-            })
-        } else {
-            roleActions.append(UIAction(
-                title: "空位 (Empty)",
-                state: slot.kind == .empty ? .on : .off
-            ) { [weak self] _ in
-                self?.mutateSlot(at: idx) { s in
-                    var empty = RA2RoomSlot.emptySlot(number: idx + 1)
-                    empty.side = s.side
-                    empty.color = s.color
-                    s = empty
-                }
-            })
-        }
-        for ai in RA2LobbyCatalog.aiDifficulties {
-            let selected = (slot.kind == .ai && (slot.difficulty ?? 2) == ai.id)
-            roleActions.append(UIAction(
-                title: "🤖 \(ai.name)",
-                state: selected ? .on : .off
-            ) { [weak self] _ in
-                self?.mutateSlot(at: idx) { s in
-                    var next = RA2RoomSlot.aiSlot(number: idx + 1, difficulty: ai.id, side: s.side, color: s.color)
-                    next.pos = s.pos
-                    next.team = s.team
-                    s = next
-                }
-            })
-        }
-        rowView.roleButton.menu = UIMenu(title: "槽位 \(slot.slot)", children: roleActions)
-
-        // Country menu (0..10)
-        rowView.countryButton.menu = UIMenu(
-            title: "选择国家",
-            children: RA2LobbyCatalog.countries.map { item in
-                UIAction(title: item.name, state: slot.side == item.id ? .on : .off) { [weak self] _ in
-                    self?.mutateSlot(at: idx) { $0.side = item.id }
-                }
-            }
-        )
-
-        // Color menu (0..7)
-        rowView.colorButton.menu = UIMenu(
-            title: "选择颜色",
-            children: RA2LobbyCatalog.colors.map { item in
-                UIAction(title: item.name, state: slot.color == item.id ? .on : .off) { [weak self] _ in
-                    self?.mutateSlot(at: idx) { $0.color = item.id }
-                }
-            }
-        )
-
-        // Position menu (Random / 1..8 -> "" / "0".."7")
-        var posActions: [UIAction] = [
-            UIAction(title: "随机", state: slot.pos.isEmpty ? .on : .off) { [weak self] _ in
-                self?.mutateSlot(at: idx) { $0.pos = "" }
-            }
-        ]
-        for p in 0..<8 {
-            let pStr = String(p)
-            posActions.append(UIAction(
-                title: "位置 \(p + 1)",
-                state: slot.pos == pStr ? .on : .off
-            ) { [weak self] _ in
-                self?.mutateSlot(at: idx) { $0.pos = pStr }
-            })
-        }
-        rowView.positionButton.menu = UIMenu(title: "出生位置", children: posActions)
-
-        // Team menu (0..4)
-        rowView.teamButton.menu = UIMenu(
-            title: "选择队伍",
-            children: RA2LobbyCatalog.teams.map { t in
-                UIAction(title: t.name, state: slot.team == t.id ? .on : .off) { [weak self] _ in
-                    self?.mutateSlot(at: idx) { $0.team = t.id }
-                }
-            }
-        )
-    }
-
-    private func configureRightSettingsMenus() {
-        // Map menu
-        mapPickerButton.menu = UIMenu(
-            title: "选择地图",
-            children: snapshot.maps.map { m in
-                UIAction(title: m.label, state: snapshot.settings.mapName == m.id ? .on : .off) { [weak self] _ in
-                    self?.mutateSettings { $0.mapName = m.id }
-                }
-            }
-        )
-
-        // Starting units (0..10)
-        unitsPickerButton.menu = UIMenu(
-            title: "初始单位数量",
-            children: (0...10).map { count in
-                UIAction(title: "\(count) 单位", state: snapshot.settings.unitCount == count ? .on : .off) { [weak self] _ in
-                    self?.mutateSettings { $0.unitCount = count }
-                }
-            }
-        )
-
-        // Credits presets + custom prompt
-        var creditActions = RA2LobbyCatalog.creditPresets.map { amount in
-            UIAction(title: "$\(amount)", state: snapshot.settings.credits == amount ? .on : .off) { [weak self] _ in
-                self?.mutateSettings { $0.credits = amount }
-            }
-        }
-        creditActions.append(UIAction(title: "自定义金额 (0 - 100000)…") { [weak self] _ in
-            self?.promptCustomCredits()
-        })
-        creditsPickerButton.menu = UIMenu(title: "初始资金", children: creditActions)
-
-        // Game speed (0..4)
-        speedPickerButton.menu = UIMenu(
-            title: "游戏速度",
-            children: RA2LobbyCatalog.gameSpeeds.map { sp in
-                UIAction(title: sp.name, state: snapshot.settings.gameSpeed == sp.id ? .on : .off) { [weak self] _ in
-                    self?.mutateSettings { $0.gameSpeed = sp.id }
-                }
-            }
-        )
-
-        // Local LAN / Tailscale IP selector
-        var ipActions = snapshot.availableLanIPs.map { iface in
-            UIAction(title: iface.label, state: snapshot.tunnelIP == iface.ip ? .on : .off) { [weak self] _ in
-                self?.sendRoomMutation(.init(tunnelIP: iface.ip))
-            }
-        }
-        ipActions.append(UIAction(title: "手动输入主机 IP…") { [weak self] _ in
-            self?.promptCustomTunnelIP()
-        })
-        lanIPPickerButton.menu = UIMenu(title: "选择本机联机 IPv4", children: ipActions)
-    }
-
-    private func mutateSlot(at index: Int, transform: (inout RA2RoomSlot) -> Void) {
-        guard isHost, index >= 0 && index < snapshot.slots.count else { return }
-        var updated = snapshot.slots
-        transform(&updated[index])
-        sendRoomMutation(.init(slots: updated))
-    }
-
-    private func mutateSettings(_ transform: (inout RA2RoomMatchSettings) -> Void) {
-        guard isHost else { return }
-        var updated = snapshot.settings
-        transform(&updated)
-        sendRoomMutation(.init(settings: updated))
-    }
-
-    private func toggleRule(key: String) {
-        guard isHost else { return }
-        let current = snapshot.settings.ruleValue(forKey: key)
-        mutateSettings { $0.setRuleValue(!current, forKey: key) }
-    }
-
-    @objc private func netModeChanged() {
-        guard isHost else { return }
-        let mode: RA2LobbyNetworkMode = (netModeControl.selectedSegmentIndex == 0) ? .tunnel : .direct
-        sendRoomMutation(.init(networkMode: mode))
-    }
+    // MARK: - Host Room Mutations
 
     private func sendRoomMutation(_ mutation: RA2LobbyRoomUpdateMutation) {
         adapter.updateRoom(mutation) { [weak self] result in
             guard let self = self else { return }
             switch result {
-            case .success(let snap):
-                self.snapshot = snap
-                self.renderSnapshot()
+            case .success(let updated):
+                self.snapshot = updated
+                self.refreshAllUI()
             case .failure(let err):
-                self.readinessLabel.text = "⚠️ \(err.localizedDescription)"
-                self.readinessLabel.textColor = .systemRed
+                self.refreshAllUI()
+                self.presentErrorAlert(
+                    title: "Unable to Update Room",
+                    message: err.localizedDescription,
+                    replaceExistingAlert: true
+                )
             }
         }
     }
 
-    // MARK: - Prompts & Button Actions
-
-    @objc private func renameRoomTapped() {
-        guard isHost else { return }
-        let alert = UIAlertController(title: "修改房间名", message: nil, preferredStyle: .alert)
-        alert.addTextField { [weak self] tf in
-            tf.text = self?.snapshot.roomName
-            tf.placeholder = "房间名称"
-        }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            let name = (alert.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { return }
-            RA2LobbyPreferences.lastRoomName = name
-            self.sendRoomMutation(.init(roomName: name))
-        })
-        present(alert, animated: true)
+    private func mutateSlot(at index: Int, transform: (inout RA2RoomSlot) -> Void) {
+        guard canEditRoomSettings, index >= 0, index < snapshot.slots.count else { return }
+        var slotsCopy = snapshot.slots
+        transform(&slotsCopy[index])
+        sendRoomMutation(RA2LobbyRoomUpdateMutation(slots: slotsCopy))
     }
 
-    private func promptCustomCredits() {
-        let alert = UIAlertController(title: "自定义初始资金", message: "请输入 0 到 100000 之间的整数：", preferredStyle: .alert)
-        alert.addTextField { [weak self] tf in
-            tf.text = String(self?.snapshot.settings.credits ?? 10000)
-            tf.keyboardType = .numberPad
-        }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "确定", style: .default) { [weak self] _ in
-            guard let raw = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  let val = Int(raw)
-            else { return }
-            self?.mutateSettings { $0.credits = min(max(val, 0), 100_000) }
-        })
-        present(alert, animated: true)
+    private func mutateSettings(transform: (inout RA2RoomMatchSettings) -> Void) {
+        guard canEditRoomSettings else { return }
+        var settingsCopy = snapshot.settings
+        transform(&settingsCopy)
+        sendRoomMutation(RA2LobbyRoomUpdateMutation(settings: settingsCopy))
     }
 
-    private func promptCustomTunnelIP() {
-        let alert = UIAlertController(title: "手动指定主机联机 IPv4", message: "例如局域网或 Tailscale 100.x 地址：", preferredStyle: .alert)
-        alert.addTextField { [weak self] tf in
-            tf.text = self?.snapshot.tunnelIP
-            tf.keyboardType = .URL
-            tf.autocorrectionType = .no
+    @objc private func ruleSwitchChanged(_ sender: UISwitch) {
+        let idx = sender.tag
+        guard canEditRoomSettings,
+              idx >= 0,
+              idx < RA2LobbyCatalog.allRuleDescriptors.count
+        else {
+            sender.setOn(!sender.isOn, animated: true)
+            return
         }
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        alert.addAction(UIAlertAction(title: "确定", style: .default) { [weak self] _ in
-            let raw = (alert.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard RA2LANInterfaceEnumerator.parseIPv4Octets(raw) != nil else { return }
-            self?.sendRoomMutation(.init(tunnelIP: raw))
-        })
-        present(alert, animated: true)
-    }
-
-    @objc private func copyAddressTapped() {
-        UIPasteboard.general.string = snapshot.joinURLString
-        copyAddressButton.setTitle("已复制 ✓", for: .normal)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.copyAddressButton.setTitle("复制联机地址", for: .normal)
+        let descriptor = RA2LobbyCatalog.allRuleDescriptors[idx]
+        let newValue = sender.isOn
+        mutateSettings { settings in
+            settings.setRuleValue(newValue, forKey: descriptor.key)
         }
     }
 
-    @objc private func copyWinCommandTapped() {
-        let cmd = "powershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \(snapshot.joinURLString)"
-        UIPasteboard.general.string = cmd
-        copyWinCmdButton.setTitle("已复制 ✓", for: .normal)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.copyWinCmdButton.setTitle("复制 Win 命令", for: .normal)
+    private func pushMapPicker() {
+        guard canEditRoomSettings else { return }
+        let picker = RA2MapPickerViewController(
+            maps: snapshot.maps,
+            selectedMapId: snapshot.settings.mapName
+        ) { [weak self] chosenMap in
+            self?.mutateSettings { settings in
+                settings.mapName = chosenMap.id
+            }
+        }
+        navigationController?.pushViewController(picker, animated: true)
+    }
+
+    private func presentErrorAlert(
+        title: String,
+        message: String,
+        replaceExistingAlert: Bool
+    ) {
+        var presenter: UIViewController = self
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+            presenter = presented
+        }
+        if presenter is UIAlertController {
+            if !replaceExistingAlert {
+                return
+            }
+            presenter.dismiss(animated: false) { [weak self] in
+                self?.presentErrorAlert(title: title, message: message, replaceExistingAlert: false)
+            }
+            return
+        }
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        presenter.present(alert, animated: true)
+    }
+
+    // MARK: - Menus for Match & Network Settings
+
+    private func makeStartingUnitsMenu() -> UIMenu {
+        let current = snapshot.settings.unitCount
+        let actions = (0...10).map { count in
+            UIAction(
+                title: "\(count)",
+                state: (count == current) ? .on : .off
+            ) { [weak self] _ in
+                self?.mutateSettings { $0.unitCount = count }
+            }
+        }
+        return UIMenu(title: "Starting Units", children: actions)
+    }
+
+    private func makeStartingCreditsMenu() -> UIMenu {
+        let current = snapshot.settings.credits
+        let actions = RA2LobbyCatalog.creditPresets.map { amount in
+            UIAction(
+                title: Self.formatCredits(amount),
+                state: (amount == current) ? .on : .off
+            ) { [weak self] _ in
+                self?.mutateSettings { $0.credits = amount }
+            }
+        }
+        return UIMenu(title: "Starting Credits", children: actions)
+    }
+
+    private func makeGameSpeedMenu() -> UIMenu {
+        let current = snapshot.settings.gameSpeed
+        let actions = RA2LobbyCatalog.gameSpeeds.map { item in
+            UIAction(
+                title: item.name,
+                state: (item.id == current) ? .on : .off
+            ) { [weak self] _ in
+                self?.mutateSettings { $0.gameSpeed = item.id }
+            }
+        }
+        return UIMenu(title: "Game Speed", children: actions)
+    }
+
+    private func makeConnectionModeMenu() -> UIMenu {
+        let current = snapshot.networkMode
+        let modes: [RA2LobbyNetworkMode] = [.tunnel, .direct]
+        let actions = modes.map { mode in
+            UIAction(
+                title: mode.displayTitle,
+                state: (mode == current) ? .on : .off
+            ) { [weak self] _ in
+                self?.sendRoomMutation(RA2LobbyRoomUpdateMutation(networkMode: mode))
+            }
+        }
+        return UIMenu(title: "Connection Mode", children: actions)
+    }
+
+    private func makeHostInterfaceMenu() -> UIMenu {
+        let currentIP = snapshot.tunnelIP
+        let actions = snapshot.availableLanIPs.map { iface in
+            UIAction(
+                title: iface.label,
+                state: (iface.ip == currentIP) ? .on : .off
+            ) { [weak self] _ in
+                self?.sendRoomMutation(RA2LobbyRoomUpdateMutation(tunnelIP: iface.ip))
+            }
+        }
+        return UIMenu(title: "Advertise Host IP", children: actions)
+    }
+
+    private func readinessStatusText() -> String {
+        if snapshot.status == .inGame {
+            return "Match in Progress"
+        }
+        if snapshot.isDirectBridgeMode {
+            return currentGuestReadyState ? "Polling /api/launch..." : "Connected (Tap Ready)"
+        }
+        if !snapshot.allGuestsReady {
+            return "Waiting: \(snapshot.unreadyHumanGuestNames.joined(separator: ", "))"
+        }
+        if snapshot.participantCount < 2 {
+            return "Add AI or Wait for Guest"
+        }
+        return "All Ready (\(snapshot.humanCount) Human, \(snapshot.aiCount) AI)"
+    }
+
+    private static func formatCredits(_ value: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    // MARK: - UITableViewDataSource & UITableViewDelegate
+
+    func numberOfSections(in tableView: UITableView) -> Int {
+        if tableView === leftTableView {
+            return LeftSection.allCases.count
+        }
+        return RightSection.allCases.count
+    }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        if tableView === leftTableView {
+            guard let sec = LeftSection(rawValue: section) else { return nil }
+            switch sec {
+            case .players:
+                return "PLAYERS (1-8)"
+            case .gameRules:
+                return "GAME RULES"
+            }
+        } else {
+            guard let sec = RightSection(rawValue: section) else { return nil }
+            switch sec {
+            case .matchSettings:
+                return "MATCH SETTINGS"
+            case .networkAndStatus:
+                return "NETWORK & STATUS"
+            }
         }
     }
 
-    @objc private func leaveTapped() {
-        adapter.leaveOrCloseRoom { [weak self] in
-            self?.navigationController?.popViewController(animated: true)
+    func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        if tableView === leftTableView {
+            if section == LeftSection.players.rawValue && snapshot.isDirectBridgeMode {
+                return "Connected to a launch-only remote bridge. Player slots and match rules are assigned by the remote server."
+            }
+            return nil
+        }
+
+        guard let sec = RightSection(rawValue: section), sec == .networkAndStatus else {
+            return nil
+        }
+        if snapshot.isDirectBridgeMode {
+            return "Direct Bridge Guest Mode (\(snapshot.joinURLString)). Tap Ready in the top-right bar to poll /api/launch; after the match ends, results are reported to /api/done and you return here automatically."
+        }
+        return "Windows PC players on the same network can join with PowerShell:\npowershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \(snapshot.joinURLString)"
+    }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        if tableView === leftTableView {
+            guard let sec = LeftSection(rawValue: section) else { return 0 }
+            switch sec {
+            case .players:
+                return 8
+            case .gameRules:
+                return RA2LobbyCatalog.allRuleDescriptors.count
+            }
+        } else {
+            guard let sec = RightSection(rawValue: section) else { return 0 }
+            switch sec {
+            case .matchSettings:
+                return 4
+            case .networkAndStatus:
+                return snapshot.isDirectBridgeMode ? 3 : 4
+            }
         }
     }
 
-    @objc private func primaryActionTapped() {
-        let problems = assetProblemsProvider?() ?? []
-        if !problems.isEmpty {
-            onRequestAssetCheck?()
-            renderReadinessAndPrimaryButton()
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        if tableView === leftTableView {
+            return configureLeftCell(at: indexPath)
+        }
+        return configureRightCell(at: indexPath)
+    }
+
+    private func configureLeftCell(at indexPath: IndexPath) -> UITableViewCell {
+        guard let sec = LeftSection(rawValue: indexPath.section) else {
+            return UITableViewCell()
+        }
+
+        switch sec {
+        case .players:
+            let cell = leftTableView.dequeueReusableCell(
+                withIdentifier: Self.slotCellId,
+                for: indexPath
+            ) as! RA2PlayerSlotTableCell
+            let slotIndex = indexPath.row
+            let slot = (slotIndex < snapshot.slots.count)
+                ? snapshot.slots[slotIndex]
+                : RA2RoomSlot.emptySlot(number: slotIndex + 1)
+            cell.configure(
+                slot: slot,
+                editableByHost: canEditRoomSettings,
+                isDirectBridgeMode: snapshot.isDirectBridgeMode,
+                onSelectOccupant: { [weak self] action in
+                    self?.mutateSlot(at: slotIndex) { s in
+                        switch action {
+                        case .open:
+                            s = RA2RoomSlot.emptySlot(number: slotIndex + 1)
+                        case .ai(let diff):
+                            let prevSide = s.side
+                            let prevColor = s.color
+                            let prevPos = s.pos
+                            let prevTeam = s.team
+                            s = RA2RoomSlot.aiSlot(
+                                number: slotIndex + 1,
+                                difficulty: diff,
+                                side: prevSide,
+                                color: prevColor
+                            )
+                            s.pos = prevPos
+                            s.team = prevTeam
+                        }
+                    }
+                },
+                onSelectSide: { [weak self] sideId in
+                    self?.mutateSlot(at: slotIndex) { $0.side = sideId }
+                },
+                onSelectColor: { [weak self] colorId in
+                    self?.mutateSlot(at: slotIndex) { $0.color = colorId }
+                },
+                onSelectPos: { [weak self] posRaw in
+                    self?.mutateSlot(at: slotIndex) { $0.pos = posRaw }
+                },
+                onSelectTeam: { [weak self] teamId in
+                    self?.mutateSlot(at: slotIndex) { $0.team = teamId }
+                }
+            )
+            return cell
+
+        case .gameRules:
+            let cell = leftTableView.dequeueReusableCell(withIdentifier: Self.ruleCellId, for: indexPath)
+            let descriptor = RA2LobbyCatalog.allRuleDescriptors[indexPath.row]
+            var content = UIListContentConfiguration.cell()
+            content.text = descriptor.title
+            content.textProperties.color = snapshot.isDirectBridgeMode ? .secondaryLabel : .label
+            cell.contentConfiguration = content
+            cell.selectionStyle = .none
+
+            let toggle = UISwitch()
+            toggle.tag = indexPath.row
+            toggle.isOn = snapshot.settings.ruleValue(forKey: descriptor.key)
+            toggle.isEnabled = canEditRoomSettings
+            toggle.addTarget(self, action: #selector(ruleSwitchChanged(_:)), for: .valueChanged)
+            cell.accessoryView = toggle
+            return cell
+        }
+    }
+
+    private func configureRightCell(at indexPath: IndexPath) -> UITableViewCell {
+        guard let sec = RightSection(rawValue: indexPath.section) else {
+            return UITableViewCell()
+        }
+
+        switch sec {
+        case .matchSettings:
+            switch indexPath.row {
+            case 0:
+                let cell = rightTableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.valueCell()
+                content.text = "Map"
+                content.secondaryText = snapshot.selectedMapDisplayTitle
+                content.secondaryTextProperties.color = canEditRoomSettings ? .systemBlue : .secondaryLabel
+                content.secondaryTextProperties.numberOfLines = 1
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = canEditRoomSettings ? .disclosureIndicator : .none
+                cell.selectionStyle = canEditRoomSettings ? .default : .none
+                return cell
+
+            case 1:
+                let valText = snapshot.isDirectBridgeMode ? "Remote" : "\(snapshot.settings.unitCount)"
+                if canEditRoomSettings {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Starting Units", valueTitle: valText, menu: makeStartingUnitsMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Starting Units", value: valText, at: indexPath)
+
+            case 2:
+                let valText = snapshot.isDirectBridgeMode
+                    ? "Remote"
+                    : Self.formatCredits(snapshot.settings.credits)
+                if canEditRoomSettings {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Starting Credits", valueTitle: valText, menu: makeStartingCreditsMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Starting Credits", value: valText, at: indexPath)
+
+            default:
+                let valText = snapshot.isDirectBridgeMode
+                    ? "Remote"
+                    : RA2LobbyCatalog.gameSpeedName(for: snapshot.settings.gameSpeed)
+                if canEditRoomSettings {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Game Speed", valueTitle: valText, menu: makeGameSpeedMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Game Speed", value: valText, at: indexPath)
+            }
+
+        case .networkAndStatus:
+            switch indexPath.row {
+            case 0:
+                let modeText = snapshot.isDirectBridgeMode
+                    ? "Remote Cloud Bridge"
+                    : snapshot.networkMode.displayTitle
+                if canEditRoomSettings {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Connection Mode", valueTitle: modeText, menu: makeConnectionModeMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Connection Mode", value: modeText, at: indexPath)
+
+            case 1:
+                let urlText = snapshot.joinURLString
+                if canEditRoomSettings && snapshot.availableLanIPs.count > 1 {
+                    let cell = rightTableView.dequeueReusableCell(
+                        withIdentifier: Self.settingMenuCellId,
+                        for: indexPath
+                    ) as! RA2RightMenuTableCell
+                    cell.configure(title: "Host Address", valueTitle: urlText, menu: makeHostInterfaceMenu())
+                    return cell
+                }
+                return makeReadOnlyRightValueCell(title: "Host Address", value: urlText, at: indexPath)
+
+            case 2:
+                return makeReadOnlyRightValueCell(title: "Status", value: readinessStatusText(), at: indexPath)
+
+            default:
+                let cell = rightTableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.cell()
+                content.text = "Copy Windows Join Command"
+                content.textProperties.color = .systemBlue
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = .none
+                cell.selectionStyle = .default
+                return cell
+            }
+        }
+    }
+
+    private func makeReadOnlyRightValueCell(
+        title: String,
+        value: String,
+        at indexPath: IndexPath
+    ) -> UITableViewCell {
+        let cell = rightTableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+        var content = UIListContentConfiguration.valueCell()
+        content.text = title
+        content.secondaryText = value
+        content.secondaryTextProperties.color = .secondaryLabel
+        content.secondaryTextProperties.numberOfLines = 1
+        cell.contentConfiguration = content
+        cell.accessoryView = nil
+        cell.accessoryType = .none
+        cell.selectionStyle = .none
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        guard tableView === rightTableView, let sec = RightSection(rawValue: indexPath.section) else {
+            return
+        }
+        switch sec {
+        case .matchSettings:
+            if indexPath.row == 0 && canEditRoomSettings {
+                pushMapPicker()
+            }
+        case .networkAndStatus:
+            if indexPath.row == 3 && !snapshot.isDirectBridgeMode {
+                let cmd = "powershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \"\(snapshot.joinURLString)\""
+                UIPasteboard.general.string = cmd
+                presentErrorAlert(
+                    title: "Command Copied",
+                    message: "Copied Windows PowerShell join command to the clipboard:\n\n\(cmd)",
+                    replaceExistingAlert: true
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Native Flat Grouped Cells for Room View
+
+private final class RA2RightMenuTableCell: UITableViewCell {
+    private let titleLabel = UILabel()
+    private let menuButton = UIButton(type: .system)
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 16, weight: .regular)
+        titleLabel.textColor = .label
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        menuButton.translatesAutoresizingMaskIntoConstraints = false
+        menuButton.showsMenuAsPrimaryAction = true
+        menuButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .regular)
+        menuButton.titleLabel?.lineBreakMode = .byTruncatingMiddle
+        menuButton.contentHorizontalAlignment = .trailing
+
+        contentView.addSubview(titleLabel)
+        contentView.addSubview(menuButton)
+
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            titleLabel.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 11),
+            titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -11),
+
+            menuButton.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 12),
+            menuButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            menuButton.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(title: String, valueTitle: String, menu: UIMenu) {
+        titleLabel.text = title
+        menuButton.setTitle(valueTitle, for: .normal)
+        menuButton.menu = menu
+    }
+}
+
+private final class RA2PlayerSlotTableCell: UITableViewCell {
+    enum OccupantSelection {
+        case open
+        case ai(Int)
+    }
+
+    private static var cachedColorCircleImages: [UInt32: UIImage] = [:]
+
+    private static func circleSwatchImage(rgbHex: UInt32) -> UIImage {
+        if let existing = cachedColorCircleImages[rgbHex] {
+            return existing
+        }
+        let r = CGFloat((rgbHex >> 16) & 0xFF) / 255.0
+        let g = CGFloat((rgbHex >> 8) & 0xFF) / 255.0
+        let b = CGFloat(rgbHex & 0xFF) / 255.0
+        let color = UIColor(red: r, green: g, blue: b, alpha: 1.0)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 10, height: 10))
+        let img = renderer.image { ctx in
+            color.setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 0.5, y: 0.5, width: 9.0, height: 9.0))
+            UIColor.separator.setStroke()
+            ctx.cgContext.setLineWidth(0.5)
+            ctx.cgContext.strokeEllipse(in: CGRect(x: 0.5, y: 0.5, width: 9.0, height: 9.0))
+        }.withRenderingMode(.alwaysOriginal)
+        cachedColorCircleImages[rgbHex] = img
+        return img
+    }
+
+    private let slotNumberLabel = UILabel()
+
+    private let occupantButton = UIButton(type: .system)
+    private let occupantReadOnlyLabel = UILabel()
+
+    private let statusLabel = UILabel()
+
+    private let countryButton = UIButton(type: .system)
+    private let countryReadOnlyLabel = UILabel()
+
+    private let colorButton = UIButton(type: .system)
+    private let colorReadOnlyStack = UIStackView()
+    private let colorReadOnlyDot = UIImageView()
+    private let colorReadOnlyLabel = UILabel()
+
+    private let posButton = UIButton(type: .system)
+    private let posReadOnlyLabel = UILabel()
+
+    private let teamButton = UIButton(type: .system)
+    private let teamReadOnlyLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        slotNumberLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        slotNumberLabel.textColor = .secondaryLabel
+        slotNumberLabel.widthAnchor.constraint(equalToConstant: 18).isActive = true
+
+        Self.stylePullDownButton(occupantButton)
+        Self.styleReadOnlyLabel(occupantReadOnlyLabel)
+
+        let occupantContainer = Self.makeSwappableContainer(button: occupantButton, label: occupantReadOnlyLabel)
+
+        statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        statusLabel.textColor = .secondaryLabel
+        statusLabel.widthAnchor.constraint(equalToConstant: 68).isActive = true
+
+        Self.stylePullDownButton(countryButton)
+        Self.styleReadOnlyLabel(countryReadOnlyLabel)
+        let countryContainer = Self.makeSwappableContainer(button: countryButton, label: countryReadOnlyLabel)
+        countryContainer.widthAnchor.constraint(equalToConstant: 96).isActive = true
+
+        Self.stylePullDownButton(colorButton)
+        colorButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 4)
+        colorButton.titleEdgeInsets = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
+
+        colorReadOnlyDot.contentMode = .scaleAspectFit
+        colorReadOnlyDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            colorReadOnlyDot.widthAnchor.constraint(equalToConstant: 10),
+            colorReadOnlyDot.heightAnchor.constraint(equalToConstant: 10)
+        ])
+        Self.styleReadOnlyLabel(colorReadOnlyLabel)
+        colorReadOnlyStack.axis = .horizontal
+        colorReadOnlyStack.spacing = 4
+        colorReadOnlyStack.alignment = .center
+        colorReadOnlyStack.addArrangedSubview(colorReadOnlyDot)
+        colorReadOnlyStack.addArrangedSubview(colorReadOnlyLabel)
+
+        let colorContainer = Self.makeSwappableContainer(button: colorButton, customReadOnly: colorReadOnlyStack)
+        colorContainer.widthAnchor.constraint(equalToConstant: 86).isActive = true
+
+        Self.stylePullDownButton(posButton)
+        Self.styleReadOnlyLabel(posReadOnlyLabel)
+        let posContainer = Self.makeSwappableContainer(button: posButton, label: posReadOnlyLabel)
+        posContainer.widthAnchor.constraint(equalToConstant: 56).isActive = true
+
+        Self.stylePullDownButton(teamButton)
+        Self.styleReadOnlyLabel(teamReadOnlyLabel)
+        let teamContainer = Self.makeSwappableContainer(button: teamButton, label: teamReadOnlyLabel)
+        teamContainer.widthAnchor.constraint(equalToConstant: 48).isActive = true
+
+        let rowStack = UIStackView(arrangedSubviews: [
+            slotNumberLabel,
+            occupantContainer,
+            statusLabel,
+            countryContainer,
+            colorContainer,
+            posContainer,
+            teamContainer
+        ])
+        rowStack.translatesAutoresizingMaskIntoConstraints = false
+        rowStack.axis = .horizontal
+        rowStack.spacing = 8
+        rowStack.alignment = .center
+
+        contentView.addSubview(rowStack)
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            rowStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            rowStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            rowStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            rowStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    private static func stylePullDownButton(_ button: UIButton) {
+        button.showsMenuAsPrimaryAction = true
+        button.contentHorizontalAlignment = .leading
+        button.titleLabel?.font = .systemFont(ofSize: 13, weight: .regular)
+        button.titleLabel?.lineBreakMode = .byTruncatingTail
+        button.setTitleColor(.systemBlue, for: .normal)
+    }
+
+    private static func styleReadOnlyLabel(_ label: UILabel) {
+        label.font = .systemFont(ofSize: 13, weight: .regular)
+        label.textColor = .label
+        label.lineBreakMode = .byTruncatingTail
+    }
+
+    private static func makeSwappableContainer(button: UIButton, label: UILabel) -> UIView {
+        makeSwappableContainer(button: button, customReadOnly: label)
+    }
+
+    private static func makeSwappableContainer(button: UIButton, customReadOnly: UIView) -> UIView {
+        let box = UIView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        button.translatesAutoresizingMaskIntoConstraints = false
+        customReadOnly.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(button)
+        box.addSubview(customReadOnly)
+        NSLayoutConstraint.activate([
+            button.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            button.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            button.topAnchor.constraint(equalTo: box.topAnchor),
+            button.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+
+            customReadOnly.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            customReadOnly.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            customReadOnly.topAnchor.constraint(equalTo: box.topAnchor),
+            customReadOnly.bottomAnchor.constraint(equalTo: box.bottomAnchor)
+        ])
+        return box
+    }
+
+    func configure(
+        slot: RA2RoomSlot,
+        editableByHost: Bool,
+        isDirectBridgeMode: Bool,
+        onSelectOccupant: @escaping (OccupantSelection) -> Void,
+        onSelectSide: @escaping (Int) -> Void,
+        onSelectColor: @escaping (Int) -> Void,
+        onSelectPos: @escaping (String) -> Void,
+        onSelectTeam: @escaping (Int) -> Void
+    ) {
+        slotNumberLabel.text = "\(slot.slot)"
+
+        // 1. Occupant (Player / AI / Open)
+        let occupantTitle: String
+        switch slot.kind {
+        case .empty:
+            occupantTitle = "Open"
+        case .ai:
+            occupantTitle = RA2LobbyCatalog.aiDifficultyName(for: slot.difficulty ?? 2)
+        case .human:
+            let base = slot.name ?? slot.playerId ?? "Player \(slot.slot)"
+            let badge = slot.platformBadgeText
+            occupantTitle = badge.isEmpty ? base : "\(base) \(badge)"
+        }
+
+        let canChangeOccupant = editableByHost && !(slot.kind == .human && slot.isHost)
+        if canChangeOccupant {
+            occupantButton.isHidden = false
+            occupantReadOnlyLabel.isHidden = true
+            occupantButton.setTitle(occupantTitle, for: .normal)
+
+            var actions: [UIAction] = []
+            if slot.kind == .human {
+                actions.append(UIAction(
+                    title: "Remove Player (Set Open)",
+                    attributes: .destructive
+                ) { _ in
+                    onSelectOccupant(.open)
+                })
+            } else {
+                actions.append(UIAction(
+                    title: "Open",
+                    state: (slot.kind == .empty) ? .on : .off
+                ) { _ in
+                    onSelectOccupant(.open)
+                })
+                for ai in RA2LobbyCatalog.aiDifficulties {
+                    let isSelected = (slot.kind == .ai) && ((slot.difficulty ?? 2) == ai.id)
+                    actions.append(UIAction(
+                        title: ai.name,
+                        state: isSelected ? .on : .off
+                    ) { _ in
+                        onSelectOccupant(.ai(ai.id))
+                    })
+                }
+            }
+            occupantButton.menu = UIMenu(title: "Slot \(slot.slot)", children: actions)
+        } else {
+            occupantButton.isHidden = true
+            occupantReadOnlyLabel.isHidden = false
+            occupantReadOnlyLabel.text = occupantTitle
+            occupantReadOnlyLabel.font = .systemFont(
+                ofSize: 13,
+                weight: (slot.kind == .human && slot.isHost) ? .semibold : .regular
+            )
+            occupantReadOnlyLabel.textColor = (slot.kind == .empty) ? .tertiaryLabel : .label
+        }
+
+        // 2. Status (plain text: Host / Ready / Not Ready / AI / -)
+        statusLabel.text = slot.statusDisplayText
+        switch slot.kind {
+        case .empty:
+            statusLabel.textColor = .tertiaryLabel
+        case .ai:
+            statusLabel.textColor = .secondaryLabel
+        case .human:
+            if slot.isHost {
+                statusLabel.textColor = .secondaryLabel
+            } else {
+                statusLabel.textColor = slot.ready ? .systemGreen : .systemOrange
+            }
+        }
+
+        // Empty slots or Direct Bridge slots show dashes for Country / Color / Pos / Team
+        let showAttributes = (slot.kind != .empty) && !isDirectBridgeMode
+        guard showAttributes else {
+            countryButton.isHidden = true
+            countryReadOnlyLabel.isHidden = false
+            countryReadOnlyLabel.text = "-"
+            countryReadOnlyLabel.textColor = .tertiaryLabel
+
+            colorButton.isHidden = true
+            colorReadOnlyStack.isHidden = false
+            colorReadOnlyDot.isHidden = true
+            colorReadOnlyLabel.text = "-"
+            colorReadOnlyLabel.textColor = .tertiaryLabel
+
+            posButton.isHidden = true
+            posReadOnlyLabel.isHidden = false
+            posReadOnlyLabel.text = "-"
+            posReadOnlyLabel.textColor = .tertiaryLabel
+
+            teamButton.isHidden = true
+            teamReadOnlyLabel.isHidden = false
+            teamReadOnlyLabel.text = "-"
+            teamReadOnlyLabel.textColor = .tertiaryLabel
             return
         }
 
-        if isHost {
-            isMutatingOrStarting = true
-            renderReadinessAndPrimaryButton()
-            adapter.startMatch { [weak self] result in
-                guard let self = self else { return }
-                self.isMutatingOrStarting = false
-                if case .failure(let err) = result {
-                    self.readinessLabel.text = "⚠️ 无法开始游戏：\(err.localizedDescription)"
-                    self.readinessLabel.textColor = .systemRed
+        let sideText = RA2LobbyCatalog.countryName(for: slot.side)
+        let colorItem = RA2LobbyCatalog.colorItem(for: slot.color)
+        let colorCircle = Self.circleSwatchImage(rgbHex: colorItem.rgbHex)
+        let posLabel = RA2LobbyCatalog.positionLabel(for: slot.pos)
+        let posDisplay = (posLabel == "Random") ? "Random" : "Pos \(posLabel)"
+        let teamShort = RA2LobbyCatalog.teamShortName(for: slot.team)
+        let teamDisplay = (teamShort == "None") ? "None" : "Team \(teamShort)"
+
+        if editableByHost {
+            // Country pull-down
+            countryButton.isHidden = false
+            countryReadOnlyLabel.isHidden = true
+            countryButton.setTitle(sideText, for: .normal)
+            countryButton.menu = UIMenu(
+                title: "Country",
+                children: RA2LobbyCatalog.countries.map { item in
+                    UIAction(
+                        title: item.name,
+                        state: (item.id == slot.side) ? .on : .off
+                    ) { _ in
+                        onSelectSide(item.id)
+                    }
                 }
-                self.renderReadinessAndPrimaryButton()
+            )
+
+            // Color pull-down with vector circle swatch
+            colorButton.isHidden = false
+            colorReadOnlyStack.isHidden = true
+            colorButton.setImage(colorCircle, for: .normal)
+            colorButton.setTitle(colorItem.name, for: .normal)
+            colorButton.menu = UIMenu(
+                title: "Color",
+                children: RA2LobbyCatalog.colors.map { item in
+                    UIAction(
+                        title: item.name,
+                        image: Self.circleSwatchImage(rgbHex: item.rgbHex),
+                        state: (item.id == slot.color) ? .on : .off
+                    ) { _ in
+                        onSelectColor(item.id)
+                    }
+                }
+            )
+
+            // Position pull-down (Random or 1-8 stored as "" or "0".."7")
+            posButton.isHidden = false
+            posReadOnlyLabel.isHidden = true
+            posButton.setTitle(posDisplay, for: .normal)
+            var posActions: [UIAction] = [
+                UIAction(
+                    title: "Random",
+                    state: (posLabel == "Random") ? .on : .off
+                ) { _ in
+                    onSelectPos("")
+                }
+            ]
+            for idx in 0...7 {
+                let rawVal = String(idx)
+                posActions.append(UIAction(
+                    title: "Position \(idx + 1)",
+                    state: (slot.pos == rawVal) ? .on : .off
+                ) { _ in
+                    onSelectPos(rawVal)
+                })
             }
+            posButton.menu = UIMenu(title: "Starting Position", children: posActions)
+
+            // Team pull-down (None or A-D)
+            teamButton.isHidden = false
+            teamReadOnlyLabel.isHidden = true
+            teamButton.setTitle(teamDisplay, for: .normal)
+            teamButton.menu = UIMenu(
+                title: "Team",
+                children: RA2LobbyCatalog.teams.map { item in
+                    UIAction(
+                        title: item.name,
+                        state: (item.id == slot.team) ? .on : .off
+                    ) { _ in
+                        onSelectTeam(item.id)
+                    }
+                }
+            )
         } else {
-            let mySlot = snapshot.slots.first(where: { $0.kind == .human && $0.clientId == adapter.clientId })
-            let targetReady = !(mySlot?.ready ?? false)
-            isMutatingOrStarting = true
-            renderReadinessAndPrimaryButton()
-            adapter.setReady(targetReady) { [weak self] result in
-                guard let self = self else { return }
-                self.isMutatingOrStarting = false
-                switch result {
-                case .success(let snap):
-                    self.snapshot = snap
-                    self.renderSnapshot()
-                case .failure(let err):
-                    self.readinessLabel.text = "⚠️ \(err.localizedDescription)"
-                    self.readinessLabel.textColor = .systemRed
-                    self.renderReadinessAndPrimaryButton()
-                }
-            }
+            countryButton.isHidden = true
+            countryReadOnlyLabel.isHidden = false
+            countryReadOnlyLabel.text = sideText
+            countryReadOnlyLabel.textColor = .label
+
+            colorButton.isHidden = true
+            colorReadOnlyStack.isHidden = false
+            colorReadOnlyDot.isHidden = false
+            colorReadOnlyDot.image = colorCircle
+            colorReadOnlyLabel.text = colorItem.name
+            colorReadOnlyLabel.textColor = .label
+
+            posButton.isHidden = true
+            posReadOnlyLabel.isHidden = false
+            posReadOnlyLabel.text = posDisplay
+            posReadOnlyLabel.textColor = .label
+
+            teamButton.isHidden = true
+            teamReadOnlyLabel.isHidden = false
+            teamReadOnlyLabel.text = teamDisplay
+            teamReadOnlyLabel.textColor = .label
         }
     }
 }

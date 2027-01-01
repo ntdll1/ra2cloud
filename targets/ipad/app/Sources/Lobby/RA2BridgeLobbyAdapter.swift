@@ -8,7 +8,7 @@ import Glibc
 import Network
 #endif
 
-/// Parses manual join inputs entered in the LAN Hall (`IP` + `Port`, `IP:Port`, `[IPv6]:Port`,
+/// Parses manual join inputs entered in the LAN Lobby (`IP` + `Port`, `IP:Port`, `[IPv6]:Port`,
 /// or pasted root `http(s)://...` URLs) without requiring `NSAllowsArbitraryLoads`.
 enum RA2BridgeLobbyEndpointHelper {
     static func parseJoinEndpoint(
@@ -18,7 +18,7 @@ enum RA2BridgeLobbyEndpointHelper {
     ) -> Result<RA2BridgeEndpointParser.ResolvedEndpoint, RA2LobbyError> {
         let trimmedAddr = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedAddr.isEmpty else {
-            return .failure(.invalidEndpoint("请输入房间 IP 地址或完整 http(s):// 链接。"))
+            return .failure(.invalidEndpoint("Enter a room IP address or a root http(s):// bridge URL."))
         }
 
         if trimmedAddr.contains("://") {
@@ -26,10 +26,10 @@ enum RA2BridgeLobbyEndpointHelper {
             if let ep = parsed.endpoint {
                 return .success(ep)
             }
-            return .failure(.invalidEndpoint(parsed.error ?? "无效的房间 URL。"))
+            return .failure(.invalidEndpoint(parsed.error ?? "Invalid room or bridge URL."))
         }
 
-        // Also accept `host:port` or `[ipv6]:port` typed directly into the Join address field.
+        // Accept `[ipv6]:port` typed directly into the Join address field.
         if trimmedAddr.hasPrefix("["),
            let closeRange = trimmedAddr.range(of: "]:")
         {
@@ -43,9 +43,10 @@ enum RA2BridgeLobbyEndpointHelper {
             if let ep = resolved.endpoint {
                 return .success(ep)
             }
-            return .failure(.invalidEndpoint(resolved.error ?? "无效的 IPv6 地址或端口。"))
+            return .failure(.invalidEndpoint(resolved.error ?? "Invalid IPv6 address or port."))
         }
 
+        // Accept `host:port` shorthand typed directly into the Join address field.
         let colonCount = trimmedAddr.filter { $0 == ":" }.count
         if colonCount == 1 {
             let parts = trimmedAddr.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
@@ -59,7 +60,7 @@ enum RA2BridgeLobbyEndpointHelper {
             if let ep = resolved.endpoint {
                 return .success(ep)
             }
-            return .failure(.invalidEndpoint(resolved.error ?? "无效的主机名或端口。"))
+            return .failure(.invalidEndpoint(resolved.error ?? "Invalid hostname or port."))
         }
 
         let effectivePort = rawPort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -73,13 +74,13 @@ enum RA2BridgeLobbyEndpointHelper {
         if let ep = resolved.endpoint {
             return .success(ep)
         }
-        return .failure(.invalidEndpoint(resolved.error ?? "无效的房间地址或端口。"))
+        return .failure(.invalidEndpoint(resolved.error ?? "Invalid room address or port."))
     }
 }
 
-/// Lightweight POSIX TCP HTTP/1.1 client for plain `http://` room requests (`useHTTPS == false`).
+/// Lightweight POSIX TCP HTTP/1.1 client for plain `http://` room and bridge requests (`useHTTPS == false`).
 /// Using POSIX sockets instead of `URLSession` for plain HTTP guarantees zero ATS regression
-/// across LAN (`192.168.x`, `10.x`), loopback, AND Tailscale CGNAT (`100.64.0.0/10`) without
+/// across LAN (`192.168.x`, `10.x`), loopback, and Tailscale CGNAT (`100.64.0.0/10`) without
 /// enabling `NSAllowsArbitraryLoads` in `Info.plist`.
 enum RA2POSIXHTTPClient {
     struct Response {
@@ -103,10 +104,10 @@ enum RA2POSIXHTTPClient {
             cleanHost = host
         }
         guard !cleanHost.isEmpty, port >= 1 && port <= 65535 else {
-            return .failure(.invalidEndpoint("无效的主机或端口。"))
+            return .failure(.invalidEndpoint("Invalid host or port."))
         }
         guard RA2BridgeWireContract.isValidHeaderToken(token) else {
-            return .failure(.invalidEndpoint("Token 包含非法控制字符。"))
+            return .failure(.invalidEndpoint("Token contains invalid control characters."))
         }
 
         var hints = addrinfo()
@@ -122,7 +123,7 @@ enum RA2POSIXHTTPClient {
             }
         }
         guard gaiRC == 0, let head = resPtr else {
-            return .failure(.networkError("无法解析房间地址 \(host):\(port)"))
+            return .failure(.networkError("Could not resolve server address \(host):\(port)."))
         }
         defer { freeaddrinfo(head) }
 
@@ -151,12 +152,14 @@ enum RA2POSIXHTTPClient {
         }
 
         guard sockFD >= 0 else {
-            return .failure(.networkError("无法连接到房间 http://\(host):\(port)"))
+            return .failure(.networkError("Could not connect to http://\(host):\(port)."))
         }
         defer { close(sockFD) }
 
         let path = pathAndQuery.hasPrefix("/") ? pathAndQuery : "/" + pathAndQuery
-        let hostHeader = "\(RA2BridgeEndpointParser.formatAuthorityHost(cleanHost)):\(port)"
+        let hostHeader = (port == 80)
+            ? RA2BridgeEndpointParser.formatAuthorityHost(cleanHost)
+            : "\(RA2BridgeEndpointParser.formatAuthorityHost(cleanHost)):\(port)"
         let payload = body ?? Data()
 
         var lines: [String] = [
@@ -164,7 +167,7 @@ enum RA2POSIXHTTPClient {
             "Host: \(hostHeader)",
             "Accept: application/json",
             "Accept-Encoding: identity",
-            "User-Agent: RA2iPad/1.0",
+            "User-Agent: RA2iPad/2.0",
             "Connection: close"
         ]
         if !token.isEmpty {
@@ -177,11 +180,11 @@ enum RA2POSIXHTTPClient {
         let headerData = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
 
         guard sendAll(fd: sockFD, data: headerData) else {
-            return .failure(.networkError("发送请求头失败"))
+            return .failure(.networkError("Failed to send HTTP request headers."))
         }
         if !payload.isEmpty {
             guard sendAll(fd: sockFD, data: payload) else {
-                return .failure(.networkError("发送请求体失败"))
+                return .failure(.networkError("Failed to send HTTP request body."))
             }
         }
 
@@ -192,12 +195,12 @@ enum RA2POSIXHTTPClient {
             let n = recv(sockFD, &buf, buf.count, 0)
             if n < 0 {
                 if errno == EINTR { continue }
-                return .failure(.networkError("读取房间响应超时或连接中断"))
+                return .failure(.networkError("Connection timed out or closed while reading server response."))
             }
             if n == 0 { break }
             rawResp.append(buf, count: n)
             if rawResp.count > maxResponseBytes {
-                return .failure(.networkError("房间响应超过安全大小上限"))
+                return .failure(.networkError("Server response exceeded the 32 MB safety limit."))
             }
         }
 
@@ -205,16 +208,16 @@ enum RA2POSIXHTTPClient {
         guard let sepRange = rawResp.range(of: sep),
               let headerText = String(data: rawResp.subdata(in: 0..<sepRange.lowerBound), encoding: .isoLatin1)
         else {
-            return .failure(.networkError("无效的 HTTP 响应格式"))
+            return .failure(.networkError("Received malformed HTTP response headers."))
         }
 
         let headerLines = headerText.components(separatedBy: "\r\n")
         guard let statusLine = headerLines.first else {
-            return .failure(.networkError("缺少 HTTP 状态行"))
+            return .failure(.networkError("Missing HTTP status line."))
         }
         let statusParts = statusLine.split(separator: " ", omittingEmptySubsequences: true)
         guard statusParts.count >= 2, let statusCode = Int(statusParts[1]) else {
-            return .failure(.networkError("无法解析 HTTP 状态码"))
+            return .failure(.networkError("Failed to parse HTTP status code."))
         }
 
         var isChunked = false
@@ -234,12 +237,12 @@ enum RA2POSIXHTTPClient {
         let finalBody: Data
         if isChunked {
             guard let decoded = decodeChunked(rawBody) else {
-                return .failure(.networkError("解析 chunked 响应失败"))
+                return .failure(.networkError("Failed to decode chunked HTTP response body."))
             }
             finalBody = decoded
         } else if let cl = expectedLength {
             guard rawBody.count >= cl else {
-                return .failure(.networkError("HTTP 响应体被截断"))
+                return .failure(.networkError("HTTP response body was truncated."))
             }
             finalBody = (rawBody.count == cl) ? rawBody : rawBody.subdata(in: 0..<cl)
         } else {
@@ -304,7 +307,9 @@ enum RA2POSIXHTTPClient {
 /// Primary `RA2LobbyProtocolAdapter` (`id: "bridge"`) supporting:
 ///   - Bonjour `_ra2bridge._tcp.` + UDP `16081` broadcast & `/24` subnet unicast LAN discovery
 ///   - iPad Host mode via `RA2EmbeddedBridgeServer` + `RA2UDPTunnelRelay`
-///   - iPad Guest mode against another iPad Host or Python `lobby/lan_lobby.py` (HTTP or HTTPS)
+///   - iPad Room Guest mode against another iPad Host or Python `lobby/lan_lobby.py` (HTTP or HTTPS)
+///   - Direct Bridge Guest Mode (`POST /api/room/join -> 404` -> `GET /api/health -> 200`) for
+///     Launch-Only HTTP/HTTPS Cloud Bridges (`docker/http_bridge.py`, Cloudflare Tunnel, etc.)
 final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetServiceBrowserDelegate, NetServiceDelegate {
     struct Configuration {
         var clientId: String
@@ -317,6 +322,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         var enableBonjourAdvertising: Bool = true
         var urlProtocolClasses: [AnyClass]? = nil
         var reportDoneRetryBackoff: [TimeInterval] = [1.0, 2.0, 4.0]
+        var directBridgePollTimeoutSec: Int = 12
         var logger: (String) -> Void = { _ in }
     }
 
@@ -326,12 +332,15 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         var useHTTPS: Bool
         var token: String
         var nickname: String
+        var isDirectBridge: Bool = false
+        var directBridgeReady: Bool = false
+        var requiresToken: Bool = false
     }
 
     let descriptor = RA2LobbyAdapterDescriptor(
         id: "bridge",
         displayName: "RA2Cloud Bridge",
-        subtitle: "iPad 主客局域网联机 · 兼容 Windows ps1 与 Python lan_lobby.py (HTTP/HTTPS)",
+        subtitle: "LAN Rooms, Windows PowerShell Client, and HTTP/HTTPS Cloud Bridges",
         isAvailable: true,
         supportsHosting: true,
         supportsDiscovery: true,
@@ -354,6 +363,8 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
     private var guestPollGeneration: UInt64 = 0
     private var guestLastRev: Int = 0
     private var guestClaimingLaunch = false
+    private var activeDirectPollTask: URLSessionDataTask?
+    private var directPollReportedError = false
     private var matchInProgress = false
     private var latestSnapshot: RA2RoomStateSnapshot?
 
@@ -387,6 +398,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
 
     deinit {
         stopDiscovery()
+        activeDirectPollTask?.cancel()
         embeddedServer?.stop()
         urlSession.invalidateAndCancel()
     }
@@ -504,7 +516,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         var yes: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 0, tv_usec: 120_000) // 120 ms receive slices
+        var tv = timeval(tv_sec: 0, tv_usec: 120_000)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         let probeJSON: [String: Any] = [
@@ -534,14 +546,12 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             let subnetPeers = RA2LANInterfaceEnumerator.privateSubnetUnicastTargets(maxSubnets: 1)
             for (idx, peerIP) in subnetPeers.enumerated() {
                 sendUDPDatagram(fd: fd, payload: probeData, ip: peerIP, port: discPort)
-                // Drain replies periodically during the /24 sweep so kernel socket buffer stays fresh
                 if idx % 48 == 47 {
                     drainDiscoveryResponses(fd: fd)
                 }
             }
         }
 
-        // Listen up to ~360 ms for unicast replies
         let listenDeadline = Date().addingTimeInterval(0.36)
         while Date() < listenDeadline {
             stateLock.lock()
@@ -614,7 +624,6 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         let httpPort = Int32((dict["http_port"] as? NSNumber)?.intValue ?? 16080)
         guard httpPort >= 1 && httpPort <= 65535 else { return }
 
-        // Avoid listing duplicate loopback + LAN entries for the same room_id: prefer LAN IP over 127.0.0.1
         let roomName = (dict["room_name"] as? String) ?? "RA2 Room"
         let hostName = (dict["host_name"] as? String) ?? "Host"
         let useHTTPS = (dict["use_https"] as? Bool) ?? false
@@ -876,14 +885,16 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
     ) {
         leaveOrCloseRoom { [weak self] in
             guard let self = self else { return }
+            let trimmedNick = params.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
             let conn = GuestConnection(
                 host: params.host,
                 port: params.port,
                 useHTTPS: params.useHTTPS,
                 token: params.token,
-                nickname: params.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? "Commander"
-                    : params.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                nickname: trimmedNick.isEmpty ? "Commander" : trimmedNick,
+                isDirectBridge: false,
+                directBridgeReady: false,
+                requiresToken: !params.token.isEmpty
             )
             let joinBody: [String: Any] = [
                 "client_id": self.clientId,
@@ -904,7 +915,6 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                         completion(.failure(err))
                     }
                 case .success(let (statusCode, data)):
-                    let dict = ((try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any]) ?? [:]
                     if statusCode == 401 {
                         DispatchQueue.main.async { completion(.failure(.unauthorized)) }
                         return
@@ -913,6 +923,14 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                         DispatchQueue.main.async { completion(.failure(.roomFull)) }
                         return
                     }
+                    // HTTP 404 indicates a Launch-Only legacy/cloud Bridge (e.g. Docker `http_bridge.py`
+                    // or Cloudflare HTTPS tunnel) supporting `/api/health`, `/api/launch`, `/api/done`.
+                    if statusCode == 404 {
+                        self.probeDirectBridgeHealthAndEnter(connection: conn, completion: completion)
+                        return
+                    }
+
+                    let dict = ((try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any]) ?? [:]
                     guard statusCode == 200,
                           let snap = RA2RoomStateSnapshot.fromJSON(
                               dict,
@@ -923,16 +941,19 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     else {
                         let errMsg = (dict["detail"] as? String)
                             ?? (dict["error"] as? String)
-                            ?? "加入房间失败 (HTTP \(statusCode))，请确认对方已开启 Bridge 房间服务。"
+                            ?? "Failed to join room (HTTP \(statusCode)). Verify that the server is running RA2Cloud Bridge."
                         DispatchQueue.main.async {
                             completion(.failure(.networkError(errMsg)))
                         }
                         return
                     }
 
+                    var activeConn = conn
+                    activeConn.requiresToken = snap.requiresToken || !conn.token.isEmpty
+
                     self.stateLock.lock()
                     self.embeddedServer = nil
-                    self.guestConnection = conn
+                    self.guestConnection = activeConn
                     self.guestPollGeneration &+= 1
                     let gen = self.guestPollGeneration
                     self.guestLastRev = snap.rev
@@ -947,9 +968,90 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     }
 
                     if snap.pendingLaunchForClient {
-                        self.claimGuestLaunchIfNeeded(connection: conn, generation: gen, roomId: snap.roomId)
+                        self.claimGuestLaunchIfNeeded(connection: activeConn, generation: gen, roomId: snap.roomId)
                     }
-                    self.guestStatePollStep(connection: conn, generation: gen)
+                    self.guestStatePollStep(connection: activeConn, generation: gen)
+                }
+            }
+        }
+    }
+
+    private func probeDirectBridgeHealthAndEnter(
+        connection: GuestConnection,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        _ = sendRawRequest(
+            connection: connection,
+            method: "GET",
+            pathAndQuery: "/api/health",
+            body: nil,
+            timeoutSec: 10
+        ) { [weak self] healthResult in
+            guard let self = self else { return }
+            switch healthResult {
+            case .failure(let err):
+                DispatchQueue.main.async {
+                    completion(.failure(err))
+                }
+            case .success(let (healthCode, healthData)):
+                if healthCode == 401 {
+                    DispatchQueue.main.async {
+                        completion(.failure(.unauthorized))
+                    }
+                    return
+                }
+                let healthDict = ((try? JSONSerialization.jsonObject(with: healthData, options: [])) as? [String: Any]) ?? [:]
+                let serverRequiresAuth = ((healthDict["auth"] as? Bool) == true)
+                    || ((healthDict["requires_token"] as? Bool) == true)
+                if serverRequiresAuth && connection.token.isEmpty {
+                    DispatchQueue.main.async {
+                        completion(.failure(.unauthorized))
+                    }
+                    return
+                }
+                let okFlag = (healthDict["ok"] as? Bool) ?? true
+                guard healthCode == 200 && okFlag else {
+                    let detail = (healthDict["error"] as? String)
+                        ?? "The server does not expose a healthy RA2Cloud Room or Launch Bridge (HTTP \(healthCode))."
+                    DispatchQueue.main.async {
+                        completion(.failure(.networkError(detail)))
+                    }
+                    return
+                }
+
+                var directConn = connection
+                directConn.isDirectBridge = true
+                directConn.directBridgeReady = false
+                directConn.requiresToken = serverRequiresAuth || !connection.token.isEmpty
+
+                let snap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+                    rev: 1,
+                    clientId: self.clientId,
+                    nickname: directConn.nickname,
+                    host: directConn.host,
+                    port: directConn.port,
+                    useHTTPS: directConn.useHTTPS,
+                    requiresToken: directConn.requiresToken,
+                    ready: false,
+                    status: .waiting
+                )
+
+                self.stateLock.lock()
+                self.embeddedServer = nil
+                self.guestConnection = directConn
+                self.guestPollGeneration &+= 1
+                self.guestLastRev = 1
+                self.guestClaimingLaunch = false
+                self.activeDirectPollTask?.cancel()
+                self.activeDirectPollTask = nil
+                self.directPollReportedError = false
+                self.matchInProgress = false
+                self.latestSnapshot = snap
+                self.stateLock.unlock()
+
+                DispatchQueue.main.async {
+                    self.onRoomStateChanged?(snap)
+                    completion(.success(snap))
                 }
             }
         }
@@ -977,7 +1079,13 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
 
         guard let conn = guestConn else {
             DispatchQueue.main.async {
-                completion(.failure(.invalidConfiguration("当前未在房间内。")))
+                completion(.failure(.invalidConfiguration("Not currently connected to a room.")))
+            }
+            return
+        }
+        if conn.isDirectBridge {
+            DispatchQueue.main.async {
+                completion(.failure(.invalidConfiguration("Match settings are controlled by the remote bridge.")))
             }
             return
         }
@@ -1001,6 +1109,10 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             case .failure(let err):
                 DispatchQueue.main.async { completion(.failure(err)) }
             case .success(let (code, data)):
+                if code == 401 {
+                    DispatchQueue.main.async { completion(.failure(.unauthorized)) }
+                    return
+                }
                 let dict = ((try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any]) ?? [:]
                 guard code == 200,
                       let snap = RA2RoomStateSnapshot.fromJSON(
@@ -1011,7 +1123,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                       )
                 else {
                     DispatchQueue.main.async {
-                        completion(.failure(.networkError("更新房间设置失败 (HTTP \(code))")))
+                        completion(.failure(.networkError("Failed to update room settings (HTTP \(code)).")))
                     }
                     return
                 }
@@ -1034,6 +1146,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         stateLock.lock()
         let hostServer = embeddedServer
         let guestConn = guestConnection
+        let inMatch = matchInProgress
         stateLock.unlock()
 
         if let server = hostServer {
@@ -1042,9 +1155,53 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             return
         }
 
-        guard let conn = guestConn else {
+        guard var conn = guestConn else {
             DispatchQueue.main.async {
-                completion(.failure(.invalidConfiguration("当前未加入房间。")))
+                completion(.failure(.invalidConfiguration("Not currently connected to a room.")))
+            }
+            return
+        }
+
+        if conn.isDirectBridge {
+            if inMatch {
+                DispatchQueue.main.async {
+                    completion(.failure(.invalidConfiguration("A match is already running.")))
+                }
+                return
+            }
+
+            stateLock.lock()
+            let oldTask = activeDirectPollTask
+            activeDirectPollTask = nil
+            conn.directBridgeReady = ready
+            guestConnection = conn
+            guestPollGeneration &+= 1
+            let gen = guestPollGeneration
+            guestLastRev += 1
+            let nextRev = guestLastRev
+            directPollReportedError = false
+            let snap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+                rev: nextRev,
+                clientId: clientId,
+                nickname: conn.nickname,
+                host: conn.host,
+                port: conn.port,
+                useHTTPS: conn.useHTTPS,
+                requiresToken: conn.requiresToken,
+                ready: ready,
+                status: .waiting
+            )
+            latestSnapshot = snap
+            stateLock.unlock()
+
+            oldTask?.cancel()
+
+            DispatchQueue.main.async {
+                self.onRoomStateChanged?(snap)
+                completion(.success(snap))
+            }
+            if ready {
+                directBridgeLaunchPollStep(connection: conn, generation: gen)
             }
             return
         }
@@ -1061,6 +1218,10 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             case .failure(let err):
                 DispatchQueue.main.async { completion(.failure(err)) }
             case .success(let (code, data)):
+                if code == 401 {
+                    DispatchQueue.main.async { completion(.failure(.unauthorized)) }
+                    return
+                }
                 let dict = ((try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any]) ?? [:]
                 guard code == 200,
                       let snap = RA2RoomStateSnapshot.fromJSON(
@@ -1071,7 +1232,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                       )
                 else {
                     DispatchQueue.main.async {
-                        completion(.failure(.networkError("更新准备状态失败 (HTTP \(code))")))
+                        completion(.failure(.networkError("Failed to update ready state (HTTP \(code)).")))
                     }
                     return
                 }
@@ -1092,14 +1253,14 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         guard let server = embeddedServer else {
             stateLock.unlock()
             DispatchQueue.main.async {
-                completion(.failure(.invalidConfiguration("只有房主可以开始游戏。")))
+                completion(.failure(.invalidConfiguration("Only the room host can start the match.")))
             }
             return
         }
         if matchInProgress {
             stateLock.unlock()
             DispatchQueue.main.async {
-                completion(.failure(.invalidConfiguration("当前对局已在进行中。")))
+                completion(.failure(.invalidConfiguration("A match is already in progress.")))
             }
             return
         }
@@ -1111,7 +1272,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                 try server.startMatchLocal()
                 guard let hostJob = server.claimLaunchJobLocal(forClientId: self.clientId) else {
                     DispatchQueue.main.async {
-                        completion(.failure(.invalidConfiguration("主机未分配到对局槽位。")))
+                        completion(.failure(.invalidConfiguration("No player slot is assigned to the room host.")))
                     }
                     return
                 }
@@ -1119,7 +1280,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                 let userDir = self.config.userDirectoryProvider().path
                 guard RA2BridgeWireContract.commitLaunchFiles(hostJob.rawFiles, userDir: userDir) else {
                     DispatchQueue.main.async {
-                        completion(.failure(.assetsUnavailable("无法将 spawn.ini / mp.dat / spawner.xdp 写入用户目录。")))
+                        completion(.failure(.assetsUnavailable("Failed to write spawn.ini, mp.dat, and spawner.xdp to the user directory.")))
                     }
                     return
                 }
@@ -1208,6 +1369,9 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         embeddedServer = nil
         let oldGuest = guestConnection
         guestConnection = nil
+        let oldTask = activeDirectPollTask
+        activeDirectPollTask = nil
+        directPollReportedError = false
         guestPollGeneration &+= 1
         guestLastRev = 0
         guestClaimingLaunch = false
@@ -1215,6 +1379,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         latestSnapshot = nil
         stateLock.unlock()
 
+        oldTask?.cancel()
         let stateCallback = onRoomStateChanged
 
         if let srv = oldServer {
@@ -1229,6 +1394,13 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         }
 
         if let conn = oldGuest {
+            if conn.isDirectBridge {
+                DispatchQueue.main.async {
+                    stateCallback?(nil)
+                    completion?()
+                }
+                return
+            }
             let cid = clientId
             sendJSONRequest(
                 connection: conn,
@@ -1250,18 +1422,210 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         }
     }
 
-    // MARK: - Guest Background Long-Poll & Launch Claim
+    // MARK: - Direct Bridge Guest Mode Long-Polling (`GET /api/launch`)
+
+    private func directBridgeLaunchPollStep(connection: GuestConnection, generation: UInt64) {
+        stateLock.lock()
+        let active = (guestConnection?.isDirectBridge == true)
+            && (guestConnection?.directBridgeReady == true)
+            && (guestPollGeneration == generation)
+            && !matchInProgress
+        stateLock.unlock()
+        guard active else { return }
+
+        let pollTimeout = min(max(config.directBridgePollTimeoutSec, 1), 50)
+        let encCid = clientId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clientId
+        let encName = connection.nickname.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Commander"
+        let path = "/api/launch?timeout=\(pollTimeout)&target=\(encCid)&client_id=\(encCid)&name=\(encName)&platform=ipad"
+
+        let task = sendRawRequest(
+            connection: connection,
+            method: "GET",
+            pathAndQuery: path,
+            body: nil,
+            timeoutSec: pollTimeout + 8
+        ) { [weak self] result in
+            guard let self = self else { return }
+
+            self.stateLock.lock()
+            self.activeDirectPollTask = nil
+            guard var liveConn = self.guestConnection,
+                  liveConn.isDirectBridge,
+                  liveConn.directBridgeReady,
+                  self.guestPollGeneration == generation,
+                  !self.matchInProgress
+            else {
+                self.stateLock.unlock()
+                return
+            }
+            self.stateLock.unlock()
+
+            switch result {
+            case .failure(let err):
+                self.stateLock.lock()
+                let shouldAlert = !self.directPollReportedError
+                self.directPollReportedError = true
+                self.stateLock.unlock()
+
+                if shouldAlert {
+                    DispatchQueue.main.async {
+                        self.onRoomError?(err.localizedDescription)
+                    }
+                }
+                self.ioQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    self?.directBridgeLaunchPollStep(connection: connection, generation: generation)
+                }
+
+            case .success(let (code, data)):
+                if code == 204 {
+                    self.stateLock.lock()
+                    self.directPollReportedError = false
+                    self.stateLock.unlock()
+                    self.ioQueue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                        self?.directBridgeLaunchPollStep(connection: connection, generation: generation)
+                    }
+                    return
+                }
+
+                if code == 401 {
+                    self.resetDirectBridgeReadyOnFailure(
+                        message: "Authentication failed while polling /api/launch (HTTP 401). Check your Bearer token."
+                    )
+                    return
+                }
+
+                if code == 200 {
+                    guard let payload = RA2BridgeWireContract.parseLaunchResponseJSON(data) else {
+                        self.resetDirectBridgeReadyOnFailure(
+                            message: "Received an invalid launch payload from the remote bridge."
+                        )
+                        return
+                    }
+                    let userDir = self.config.userDirectoryProvider().path
+                    guard RA2BridgeWireContract.commitLaunchFiles(payload.files, userDir: userDir) else {
+                        self.resetDirectBridgeReadyOnFailure(
+                            message: "Failed to write spawn.ini, mp.dat, and spawner.xdp to the user directory."
+                        )
+                        return
+                    }
+
+                    self.stateLock.lock()
+                    guard var curConn = self.guestConnection,
+                          curConn.isDirectBridge,
+                          !self.matchInProgress
+                    else {
+                        self.stateLock.unlock()
+                        return
+                    }
+                    curConn.directBridgeReady = false
+                    self.guestConnection = curConn
+                    self.matchInProgress = true
+                    self.directPollReportedError = false
+                    self.guestLastRev += 1
+                    let inGameSnap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+                        rev: self.guestLastRev,
+                        clientId: self.clientId,
+                        nickname: curConn.nickname,
+                        host: curConn.host,
+                        port: curConn.port,
+                        useHTTPS: curConn.useHTTPS,
+                        requiresToken: curConn.requiresToken,
+                        ready: false,
+                        status: .inGame
+                    )
+                    self.latestSnapshot = inGameSnap
+                    self.stateLock.unlock()
+
+                    let ctx = RA2LobbyLaunchContext(
+                        job: RA2BridgeSession.LaunchJob(
+                            jobId: payload.jobId,
+                            commandLine: payload.commandLine,
+                            filesWritten: Int32(payload.files.count)
+                        ),
+                        adapterId: self.descriptor.id,
+                        isHost: false,
+                        roomId: inGameSnap.roomId
+                    )
+                    DispatchQueue.main.async {
+                        self.onRoomStateChanged?(inGameSnap)
+                        self.onMatchLaunch?(ctx)
+                    }
+                    return
+                }
+
+                self.stateLock.lock()
+                let shouldAlert = !self.directPollReportedError
+                self.directPollReportedError = true
+                let _ = liveConn
+                self.stateLock.unlock()
+
+                if shouldAlert {
+                    DispatchQueue.main.async {
+                        self.onRoomError?("Remote bridge returned HTTP \(code) while polling /api/launch.")
+                    }
+                }
+                self.ioQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    self?.directBridgeLaunchPollStep(connection: connection, generation: generation)
+                }
+            }
+        }
+
+        if let task = task {
+            stateLock.lock()
+            if guestConnection?.isDirectBridge == true,
+               guestConnection?.directBridgeReady == true,
+               guestPollGeneration == generation
+            {
+                activeDirectPollTask = task
+            } else {
+                task.cancel()
+            }
+            stateLock.unlock()
+        }
+    }
+
+    private func resetDirectBridgeReadyOnFailure(message: String) {
+        stateLock.lock()
+        guard var conn = guestConnection, conn.isDirectBridge else {
+            stateLock.unlock()
+            return
+        }
+        conn.directBridgeReady = false
+        guestConnection = conn
+        guestPollGeneration &+= 1
+        guestLastRev += 1
+        let snap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+            rev: guestLastRev,
+            clientId: clientId,
+            nickname: conn.nickname,
+            host: conn.host,
+            port: conn.port,
+            useHTTPS: conn.useHTTPS,
+            requiresToken: conn.requiresToken,
+            ready: false,
+            status: .waiting
+        )
+        latestSnapshot = snap
+        stateLock.unlock()
+
+        DispatchQueue.main.async {
+            self.onRoomStateChanged?(snap)
+            self.onRoomError?(message)
+        }
+    }
+
+    // MARK: - Room Guest Background Long-Poll & Launch Claim
 
     private func guestStatePollStep(connection: GuestConnection, generation: UInt64) {
         stateLock.lock()
-        let active = (guestConnection != nil) && (guestPollGeneration == generation)
+        let active = (guestConnection != nil)
+            && (guestConnection?.isDirectBridge == false)
+            && (guestPollGeneration == generation)
         let sinceRev = guestLastRev
         let inMatch = matchInProgress
         stateLock.unlock()
         guard active else { return }
 
-        // While a match is running on the guest iPad, poll slowly just for heartbeat;
-        // while in the room UI, long-poll `since_rev` with 10s server hold for instant updates.
         if inMatch {
             ioQueue.asyncAfter(deadline: .now() + 4.0) { [weak self] in
                 self?.guestStatePollStep(connection: connection, generation: generation)
@@ -1272,7 +1636,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         let encodedCid = clientId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clientId
         let path = "/api/room/state?client_id=\(encodedCid)&since_rev=\(sinceRev)&timeout=10"
 
-        sendRawRequest(
+        _ = sendRawRequest(
             connection: connection,
             method: "GET",
             pathAndQuery: path,
@@ -1281,7 +1645,9 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         ) { [weak self] result in
             guard let self = self else { return }
             self.stateLock.lock()
-            let stillActive = (self.guestConnection != nil) && (self.guestPollGeneration == generation)
+            let stillActive = (self.guestConnection != nil)
+                && (self.guestConnection?.isDirectBridge == false)
+                && (self.guestPollGeneration == generation)
             self.stateLock.unlock()
             guard stillActive else { return }
 
@@ -1296,7 +1662,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             case .success(let (code, data)):
                 if code == 401 {
                     DispatchQueue.main.async {
-                        self.onRoomError?("房间鉴权失败（Token 不匹配）。")
+                        self.onRoomError?("Room authentication failed (token mismatch).")
                     }
                     self.ioQueue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                         self?.guestStatePollStep(connection: connection, generation: generation)
@@ -1343,6 +1709,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
     private func claimGuestLaunchIfNeeded(connection: GuestConnection, generation: UInt64, roomId: String) {
         stateLock.lock()
         guard guestConnection != nil,
+              guestConnection?.isDirectBridge == false,
               guestPollGeneration == generation,
               !guestClaimingLaunch,
               !matchInProgress
@@ -1357,7 +1724,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         let encName = connection.nickname.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "Player"
         let path = "/api/launch?timeout=8&client_id=\(encCid)&name=\(encName)&platform=ipad"
 
-        sendRawRequest(
+        _ = sendRawRequest(
             connection: connection,
             method: "GET",
             pathAndQuery: path,
@@ -1381,7 +1748,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             let userDir = self.config.userDirectoryProvider().path
             guard RA2BridgeWireContract.commitLaunchFiles(payload.files, userDir: userDir) else {
                 DispatchQueue.main.async {
-                    self.onRoomError?("无法写入对局文件到用户目录。")
+                    self.onRoomError?("Failed to write launch files to the user directory.")
                 }
                 return
             }
@@ -1413,7 +1780,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         attempt: Int,
         completion: @escaping (Bool) -> Void
     ) {
-        sendRawRequest(
+        _ = sendRawRequest(
             connection: connection,
             method: "POST",
             pathAndQuery: "/api/done/\(jobId)",
@@ -1452,7 +1819,33 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
     ) {
         stateLock.lock()
         matchInProgress = false
-        guestLastRev = 0 // Force immediate fresh snapshot pull after match exit
+        if var liveConn = guestConnection, liveConn.isDirectBridge {
+            liveConn.directBridgeReady = false
+            guestConnection = liveConn
+            guestPollGeneration &+= 1
+            guestLastRev += 1
+            let resetSnap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+                rev: guestLastRev,
+                clientId: clientId,
+                nickname: liveConn.nickname,
+                host: liveConn.host,
+                port: liveConn.port,
+                useHTTPS: liveConn.useHTTPS,
+                requiresToken: liveConn.requiresToken,
+                ready: false,
+                status: .waiting
+            )
+            latestSnapshot = resetSnap
+            stateLock.unlock()
+
+            DispatchQueue.main.async {
+                self.onRoomStateChanged?(resetSnap)
+                completion(succeeded)
+            }
+            return
+        }
+
+        guestLastRev = 0
         let gen = guestPollGeneration
         let active = (guestConnection != nil)
         stateLock.unlock()
@@ -1476,7 +1869,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         completion: @escaping (Result<(Int, Data), RA2LobbyError>) -> Void
     ) {
         let data = try? JSONSerialization.data(withJSONObject: jsonBody, options: [])
-        sendRawRequest(
+        _ = sendRawRequest(
             connection: connection,
             method: method,
             pathAndQuery: pathAndQuery,
@@ -1486,6 +1879,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         )
     }
 
+    @discardableResult
     private func sendRawRequest(
         connection: GuestConnection,
         method: String,
@@ -1493,7 +1887,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         body: Data?,
         timeoutSec: Int,
         completion: @escaping (Result<(Int, Data), RA2LobbyError>) -> Void
-    ) {
+    ) -> URLSessionDataTask? {
         if connection.useHTTPS {
             guard RA2BridgeWireContract.isValidHeaderToken(connection.token),
                   let url = RA2BridgeEndpointParser.buildHTTPSURL(
@@ -1502,8 +1896,8 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                       pathAndQuery: pathAndQuery
                   )
             else {
-                completion(.failure(.invalidEndpoint("无效的 HTTPS 房间地址。")))
-                return
+                completion(.failure(.invalidEndpoint("Invalid HTTPS server URL.")))
+                return nil
             }
             var req = URLRequest(
                 url: url,
@@ -1520,16 +1914,21 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             }
             let task = urlSession.dataTask(with: req) { data, resp, err in
                 if let err = err {
+                    let nsErr = err as NSError
+                    if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                        return
+                    }
                     completion(.failure(.networkError(err.localizedDescription)))
                     return
                 }
                 guard let http = resp as? HTTPURLResponse else {
-                    completion(.failure(.networkError("无效的 HTTPS 响应")))
+                    completion(.failure(.networkError("Invalid HTTPS response.")))
                     return
                 }
                 completion(.success((http.statusCode, data ?? Data())))
             }
             task.resume()
+            return task
         } else {
             ioQueue.async {
                 let res = RA2POSIXHTTPClient.request(
@@ -1548,6 +1947,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     completion(.success((resp.statusCode, resp.body)))
                 }
             }
+            return nil
         }
     }
 }

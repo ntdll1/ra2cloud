@@ -6,7 +6,7 @@ import Glibc
 #endif
 
 /// Constants, metadata tables, room snapshots, and local IPv4 enumerator shared by
-/// the multi-adapter protocol stack and the UIKit native LAN lobby views.
+/// the multi-adapter protocol stack and the native iPadOS Grouped Table lobby views.
 /// Pure Foundation + POSIX so it compiles standalone under `swiftc` on macOS.
 enum RA2LobbyCatalog {
     struct OptionItem: Equatable {
@@ -28,50 +28,50 @@ enum RA2LobbyCatalog {
     }
 
     static let countries: [OptionItem] = [
-        .init(id: 0, name: "随机"),
-        .init(id: 1, name: "美国"),
-        .init(id: 2, name: "韩国"),
-        .init(id: 3, name: "法国"),
-        .init(id: 4, name: "德国"),
-        .init(id: 5, name: "英国"),
-        .init(id: 6, name: "利比亚"),
-        .init(id: 7, name: "伊拉克"),
-        .init(id: 8, name: "苏俄"),
-        .init(id: 9, name: "古巴"),
-        .init(id: 10, name: "尤里")
+        .init(id: 0, name: "Random"),
+        .init(id: 1, name: "America"),
+        .init(id: 2, name: "Korea"),
+        .init(id: 3, name: "France"),
+        .init(id: 4, name: "Germany"),
+        .init(id: 5, name: "Great Britain"),
+        .init(id: 6, name: "Libya"),
+        .init(id: 7, name: "Iraq"),
+        .init(id: 8, name: "Russia"),
+        .init(id: 9, name: "Cuba"),
+        .init(id: 10, name: "Yuri")
     ]
 
     static let colors: [ColorItem] = [
-        .init(id: 0, name: "黄色", rgbHex: 0xF2CE2B),
-        .init(id: 1, name: "红色", rgbHex: 0xE03636),
-        .init(id: 2, name: "蓝色", rgbHex: 0x3574E8),
-        .init(id: 3, name: "绿色", rgbHex: 0x32B850),
-        .init(id: 4, name: "橙色", rgbHex: 0xEE8A24),
-        .init(id: 5, name: "天蓝", rgbHex: 0x3CC4E8),
-        .init(id: 6, name: "紫色", rgbHex: 0x9B4AE2),
-        .init(id: 7, name: "粉色", rgbHex: 0xE868B8)
+        .init(id: 0, name: "Yellow", rgbHex: 0xF2CE2B),
+        .init(id: 1, name: "Red", rgbHex: 0xE03636),
+        .init(id: 2, name: "Blue", rgbHex: 0x3574E8),
+        .init(id: 3, name: "Green", rgbHex: 0x32B850),
+        .init(id: 4, name: "Orange", rgbHex: 0xEE8A24),
+        .init(id: 5, name: "Sky Blue", rgbHex: 0x3CC4E8),
+        .init(id: 6, name: "Purple", rgbHex: 0x9B4AE2),
+        .init(id: 7, name: "Pink", rgbHex: 0xE868B8)
     ]
 
     static let aiDifficulties: [OptionItem] = [
-        .init(id: 2, name: "简单电脑"),
-        .init(id: 1, name: "中等电脑"),
-        .init(id: 0, name: "冷酷电脑")
+        .init(id: 2, name: "Easy AI"),
+        .init(id: 1, name: "Normal AI"),
+        .init(id: 0, name: "Hard AI")
     ]
 
     static let teams: [OptionItem] = [
-        .init(id: 0, name: "无"),
-        .init(id: 1, name: "A 队"),
-        .init(id: 2, name: "B 队"),
-        .init(id: 3, name: "C 队"),
-        .init(id: 4, name: "D 队")
+        .init(id: 0, name: "None"),
+        .init(id: 1, name: "Team A"),
+        .init(id: 2, name: "Team B"),
+        .init(id: 3, name: "Team C"),
+        .init(id: 4, name: "Team D")
     ]
 
     static let gameSpeeds: [OptionItem] = [
-        .init(id: 0, name: "0 - 极快 (不限帧)"),
-        .init(id: 1, name: "1 - 默认 (62.5 fps)"),
-        .init(id: 2, name: "2 - 较快 (31 fps)"),
-        .init(id: 3, name: "3 - 中速 (21 fps)"),
-        .init(id: 4, name: "4 - 较慢 (16 fps)")
+        .init(id: 0, name: "0 - Fastest (Uncapped)"),
+        .init(id: 1, name: "1 - Default (62.5 FPS)"),
+        .init(id: 2, name: "2 - Fast (31 FPS)"),
+        .init(id: 3, name: "3 - Medium (21 FPS)"),
+        .init(id: 4, name: "4 - Slow (16 FPS)")
     ]
 
     static let creditPresets: [Int] = [5000, 10000, 15000, 20000, 30000, 50000, 100000]
@@ -81,23 +81,23 @@ enum RA2LobbyCatalog {
 
     /// All 13 room boolean options (2 top-level + 11 in `settings.rules`).
     static let allRuleDescriptors: [RuleDescriptor] = [
-        .init(key: "Superweapons", title: "超级武器", defaultValue: true, usesYesNo: false),
-        .init(key: "Crates", title: "随机宝箱", defaultValue: true, usesYesNo: false),
-        .init(key: "ShortGame", title: "快速游戏", defaultValue: true, usesYesNo: false),
-        .init(key: "MCVRedeploy", title: "基地可重部署", defaultValue: true, usesYesNo: false),
-        .init(key: "BuildOffAlly", title: "盟友旁建造", defaultValue: true, usesYesNo: false),
-        .init(key: "MultiEngineer", title: "多工程师", defaultValue: false, usesYesNo: false),
-        .init(key: "BridgeDestroy", title: "桥梁可摧毁", defaultValue: true, usesYesNo: false),
-        .init(key: "AlliesAllowed", title: "允许结盟", defaultValue: true, usesYesNo: false),
-        .init(key: "FogOfWar", title: "战争迷雾", defaultValue: false, usesYesNo: true),
-        .init(key: "Ra2Mode", title: "原版RA2模式", defaultValue: false, usesYesNo: false),
-        .init(key: "Bases", title: "初始基地", defaultValue: true, usesYesNo: true),
-        .init(key: "AttackNeutralUnits", title: "攻击中立", defaultValue: true, usesYesNo: true),
-        .init(key: "DisableChat", title: "禁用聊天", defaultValue: false, usesYesNo: false)
+        .init(key: "Superweapons", title: "Superweapons", defaultValue: true, usesYesNo: false),
+        .init(key: "Crates", title: "Crates", defaultValue: true, usesYesNo: false),
+        .init(key: "ShortGame", title: "Short Game", defaultValue: true, usesYesNo: false),
+        .init(key: "MCVRedeploy", title: "MCV Redeploys", defaultValue: true, usesYesNo: false),
+        .init(key: "BuildOffAlly", title: "Build Off Ally", defaultValue: true, usesYesNo: false),
+        .init(key: "MultiEngineer", title: "Multi Engineer", defaultValue: false, usesYesNo: false),
+        .init(key: "BridgeDestroy", title: "Destroyable Bridges", defaultValue: true, usesYesNo: false),
+        .init(key: "AlliesAllowed", title: "Alliances Allowed", defaultValue: true, usesYesNo: false),
+        .init(key: "FogOfWar", title: "Fog of War", defaultValue: false, usesYesNo: true),
+        .init(key: "Ra2Mode", title: "Classic RA2 Mode", defaultValue: false, usesYesNo: false),
+        .init(key: "Bases", title: "Bases", defaultValue: true, usesYesNo: true),
+        .init(key: "AttackNeutralUnits", title: "Attack Neutral Units", defaultValue: true, usesYesNo: true),
+        .init(key: "DisableChat", title: "Disable Chat", defaultValue: false, usesYesNo: false)
     ]
 
     static func countryName(for id: Int) -> String {
-        countries.first(where: { $0.id == id })?.name ?? "国家 \(id)"
+        countries.first(where: { $0.id == id })?.name ?? "Side \(id)"
     }
 
     static func colorItem(for id: Int) -> ColorItem {
@@ -105,22 +105,32 @@ enum RA2LobbyCatalog {
     }
 
     static func aiDifficultyName(for id: Int) -> String {
-        aiDifficulties.first(where: { $0.id == id })?.name ?? "电脑"
+        aiDifficulties.first(where: { $0.id == id })?.name ?? "AI"
     }
 
     static func teamName(for id: Int) -> String {
-        teams.first(where: { $0.id == id })?.name ?? "无"
+        teams.first(where: { $0.id == id })?.name ?? "None"
+    }
+
+    static func teamShortName(for id: Int) -> String {
+        switch id {
+        case 1: return "A"
+        case 2: return "B"
+        case 3: return "C"
+        case 4: return "D"
+        default: return "None"
+        }
     }
 
     static func positionLabel(for pos: String) -> String {
         let trimmed = pos.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty, trimmed != "0" {
-            return "随机"
+        if trimmed.isEmpty {
+            return "Random"
         }
         if let idx = Int(trimmed), idx >= 0 && idx <= 7 {
-            return "位置 \(idx + 1)"
+            return "\(idx + 1)"
         }
-        return "随机"
+        return "Random"
     }
 
     static func gameSpeedName(for speed: Int) -> String {
@@ -134,8 +144,8 @@ enum RA2LobbyRoomStatus: String, Equatable {
 
     var displayTitle: String {
         switch self {
-        case .waiting: return "等待中"
-        case .inGame: return "对局中"
+        case .waiting: return "Waiting"
+        case .inGame: return "In Game"
         }
     }
 }
@@ -146,8 +156,8 @@ enum RA2LobbyNetworkMode: String, Equatable {
 
     var displayTitle: String {
         switch self {
-        case .tunnel: return "UDP 中继 (推荐)"
-        case .direct: return "局域网直连"
+        case .tunnel: return "UDP Relay"
+        case .direct: return "LAN Direct"
         }
     }
 }
@@ -184,10 +194,42 @@ struct RA2DiscoveredRoom: Equatable {
 struct RA2LobbyMapItem: Equatable {
     var id: String
     var label: String
-    var filePath: String?
+    var minPlayers: Int = 2
+    var maxPlayers: Int = 8
+    var gameMode: String = "standard"
+    var isClassicRA2: Bool = false
+    var sourceArchive: String? = nil
+    var filePath: String? = nil
+
+    var playerRangeText: String {
+        if minPlayers > 0 && maxPlayers > 0 {
+            return minPlayers == maxPlayers ? "\(maxPlayers)P" : "\(minPlayers)-\(maxPlayers)P"
+        }
+        return "2-8P"
+    }
+
+    var subtitleText: String {
+        var parts: [String] = [playerRangeText]
+        if !gameMode.isEmpty {
+            parts.append(gameMode)
+        }
+        if let src = sourceArchive, !src.isEmpty {
+            parts.append(src)
+        } else if filePath != nil {
+            parts.append("Custom File")
+        }
+        parts.append(id)
+        return parts.joined(separator: " · ")
+    }
 
     func toJSON() -> [String: Any] {
-        return ["id": id, "label": label]
+        return [
+            "id": id,
+            "label": label,
+            "min_players": minPlayers,
+            "max_players": maxPlayers,
+            "game_mode": gameMode
+        ]
     }
 
     static func fromJSON(_ dict: [String: Any]) -> RA2LobbyMapItem? {
@@ -195,7 +237,19 @@ struct RA2LobbyMapItem: Equatable {
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty else { return nil }
         let label = ((dict["label"] as? String) ?? trimmedId).trimmingCharacters(in: .whitespacesAndNewlines)
-        return RA2LobbyMapItem(id: trimmedId, label: label.isEmpty ? trimmedId : label, filePath: nil)
+        let minP = (dict["min_players"] as? NSNumber)?.intValue ?? 2
+        let maxP = (dict["max_players"] as? NSNumber)?.intValue ?? 8
+        let gm = ((dict["game_mode"] as? String) ?? "standard").trimmingCharacters(in: .whitespacesAndNewlines)
+        return RA2LobbyMapItem(
+            id: trimmedId,
+            label: label.isEmpty ? trimmedId : label,
+            minPlayers: max(1, minP),
+            maxPlayers: max(max(1, minP), maxP),
+            gameMode: gm.isEmpty ? "standard" : gm,
+            isClassicRA2: false,
+            sourceArchive: nil,
+            filePath: nil
+        )
     }
 }
 
@@ -408,6 +462,18 @@ struct RA2RoomSlot: Equatable {
         return "[PC]"
     }
 
+    var statusDisplayText: String {
+        switch kind {
+        case .empty:
+            return "-"
+        case .ai:
+            return "AI"
+        case .human:
+            if isHost { return "Host" }
+            return ready ? "Ready" : "Not Ready"
+        }
+    }
+
     func toJSON() -> [String: Any] {
         var obj: [String: Any] = [
             "slot": slot,
@@ -539,6 +605,8 @@ struct RA2RoomStateSnapshot: Equatable {
     var slots: [RA2RoomSlot]
     var pendingLaunchForClient: Bool
     var serverHostAddress: String
+    /// True when connected to a Launch-Only legacy/cloud HTTP(S) Bridge (`/api/room/join` returned 404).
+    var isDirectBridgeMode: Bool = false
 
     var humanCount: Int {
         slots.filter { $0.kind == .human }.count
@@ -563,6 +631,16 @@ struct RA2RoomStateSnapshot: Equatable {
         unreadyHumanGuestNames.isEmpty
     }
 
+    var selectedMapDisplayTitle: String {
+        if isDirectBridgeMode {
+            return "Assigned by Remote Bridge"
+        }
+        if let found = maps.first(where: { $0.id.caseInsensitiveCompare(settings.mapName) == .orderedSame }) {
+            return found.label
+        }
+        return settings.mapName
+    }
+
     var joinURLString: String {
         let hostAddr = serverHostAddress.isEmpty
             ? (tunnelIP.isEmpty ? (detectedLanIP.isEmpty ? "127.0.0.1" : detectedLanIP) : tunnelIP)
@@ -570,6 +648,9 @@ struct RA2RoomStateSnapshot: Equatable {
         let scheme = useHTTPS ? "https" : "http"
         let formattedHost = RA2BridgeEndpointParser.formatAuthorityHost(hostAddr)
         if useHTTPS && httpPort == 443 {
+            return "\(scheme)://\(formattedHost)"
+        }
+        if !useHTTPS && httpPort == 80 {
             return "\(scheme)://\(formattedHost)"
         }
         return "\(scheme)://\(formattedHost):\(httpPort)"
@@ -597,6 +678,61 @@ struct RA2RoomStateSnapshot: Equatable {
             "slots": slots.map { $0.toJSON() },
             "pending_launch_for_client": pendingLaunchForClient
         ]
+    }
+
+    static func makeDirectBridgeSnapshot(
+        rev: Int = 1,
+        clientId: String,
+        nickname: String,
+        host: String,
+        port: Int32,
+        useHTTPS: Bool,
+        requiresToken: Bool,
+        ready: Bool,
+        status: RA2LobbyRoomStatus = .waiting
+    ) -> RA2RoomStateSnapshot {
+        var slots = (1...8).map { RA2RoomSlot.emptySlot(number: $0) }
+        slots[0] = RA2RoomSlot(
+            slot: 1,
+            kind: .human,
+            clientId: clientId,
+            playerId: "P1",
+            name: nickname,
+            platform: "ipad",
+            isHost: false,
+            ready: ready,
+            autoReady: false,
+            online: true,
+            difficulty: nil,
+            side: 0,
+            color: 1,
+            pos: "",
+            team: 0,
+            lanIP: RA2LANInterfaceEnumerator.primaryLANIPv4(),
+            tunnelIPFormat: "dotted"
+        )
+        return RA2RoomStateSnapshot(
+            rev: rev,
+            roomId: "direct-bridge-\(host):\(port)",
+            roomName: "Remote Bridge (\(host))",
+            hostName: host,
+            hostClientId: "",
+            status: status,
+            networkMode: .tunnel,
+            detectedLanIP: RA2LANInterfaceEnumerator.primaryLANIPv4(),
+            availableLanIPs: RA2LANInterfaceEnumerator.enumerateIPv4Interfaces(),
+            tunnelIP: host,
+            httpPort: port,
+            udpPort: 50000,
+            useHTTPS: useHTTPS,
+            requiresToken: requiresToken,
+            maps: [RA2LobbyMapItem(id: "mp.dat", label: "Assigned by Remote Bridge")],
+            settings: RA2RoomMatchSettings(),
+            slots: slots,
+            pendingLaunchForClient: false,
+            serverHostAddress: host,
+            isDirectBridgeMode: true
+        )
     }
 
     static func fromJSON(
@@ -628,7 +764,7 @@ struct RA2RoomStateSnapshot: Equatable {
             parsedMaps = rawMaps.compactMap { RA2LobbyMapItem.fromJSON($0) }
         }
         if parsedMaps.isEmpty {
-            parsedMaps = [RA2LobbyMapItem(id: "mp.dat", label: "mp.dat", filePath: nil)]
+            parsedMaps = [RA2LobbyMapItem(id: "mp.dat", label: "mp.dat")]
         }
 
         let settings = RA2RoomMatchSettings.fromJSON(dict["settings"] as? [String: Any])
@@ -663,7 +799,8 @@ struct RA2RoomStateSnapshot: Equatable {
             settings: settings,
             slots: normalizedSlots,
             pendingLaunchForClient: pending,
-            serverHostAddress: serverHostAddress
+            serverHostAddress: serverHostAddress,
+            isDirectBridgeMode: false
         )
     }
 }
@@ -705,7 +842,6 @@ enum RA2LANInterfaceEnumerator {
             guard let ipStr = ipv4String(from: addrPtr) else { continue }
             let octets = parseIPv4Octets(ipStr)
             guard let o = octets else { continue }
-            // Skip loopback (127.x), unspecified (0.x), link-local (169.254.x), multicast (>=224)
             if o.0 == 127 || o.0 == 0 || (o.0 == 169 && o.1 == 254) || o.0 >= 224 {
                 continue
             }
