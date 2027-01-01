@@ -27,6 +27,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
         var preferredLanIP: String? = nil
         var assetDirectories: [URL]
         var userDirectory: URL
+        var mixCatalog: RA2MixCatalog = .shared
         var logger: (String) -> Void = { _ in }
     }
 
@@ -178,6 +179,13 @@ final class RA2EmbeddedBridgeServer: NSObject {
             lastSeen: Date().timeIntervalSince1970
         )
         self.nextPlayerNumber = 2
+
+        let initialMaps = discoverLocalMaps()
+        if !initialMaps.contains(where: { $0.id.caseInsensitiveCompare(self.settings.mapName) == .orderedSame }),
+           let firstAvailable = initialMaps.first
+        {
+            self.settings.mapName = firstAvailable.id
+        }
     }
 
     deinit {
@@ -320,7 +328,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
         condition.lock()
         if status == .inGame {
             condition.unlock()
-            throw RA2LobbyError.invalidConfiguration("当前对局已在进行中。")
+            throw RA2LobbyError.invalidConfiguration("A match is already in progress.")
         }
 
         let currentSlots = slots
@@ -331,11 +339,11 @@ final class RA2EmbeddedBridgeServer: NSObject {
 
         let unready = currentSlots.compactMap { s -> String? in
             guard s.kind == .human, !s.isHost, !s.ready else { return nil }
-            return s.name ?? s.clientId ?? "槽位 \(s.slot)"
+            return s.name ?? s.clientId ?? "Slot \(s.slot)"
         }
         if !unready.isEmpty {
             condition.unlock()
-            throw RA2LobbyError.notReady("仍有玩家未准备：\(unready.joined(separator: "、"))")
+            throw RA2LobbyError.notReady("Waiting for players to mark Ready: \(unready.joined(separator: ", ")).")
         }
 
         var preparedSlots: [RA2RoomSlot] = []
@@ -360,7 +368,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
         }
         condition.unlock()
 
-        // Load map + spawner outside lock
+        // Extract selected map + assemble/load spawner.xdp outside lock
         mapData = try loadMapData(named: currentSettings.mapName)
         spawnerData = try loadSpawnerData()
 
@@ -880,8 +888,6 @@ final class RA2EmbeddedBridgeServer: NSObject {
         }
         condition.unlock()
 
-        // Notify the local iPad Host Room UI immediately upon auto-seating a headless poller
-        // (before holding the HTTP connection in the long-poll wait loop below).
         if didMutateRoom, let snap = hostSnapForNotify {
             updateBonjourTXTRecord(from: snap)
             notifyStateChanged(snap)
@@ -955,8 +961,6 @@ final class RA2EmbeddedBridgeServer: NSObject {
             statsBytesCount: statsLen,
             ok: (rc == 0 && statsLen > 0)
         )
-        // Reset room back to waiting and reset interactive non-host guests to ready=false
-        // (preserving autoReady=true on headless Windows pollers).
         status = .waiting
         for idx in 0..<slots.count where slots[idx].kind == .human {
             if slots[idx].isHost || slots[idx].autoReady {
@@ -980,7 +984,6 @@ final class RA2EmbeddedBridgeServer: NSObject {
         if let emptyIdx = slots.firstIndex(where: { $0.kind == .empty }) {
             return emptyIdx
         }
-        // Fallback: replace the highest-numbered unedited default AI slot (e.g. Slot 8)
         for idx in stride(from: slots.count - 1, through: 0, by: -1) {
             if slots[idx].kind == .ai && !slotManuallyEdited[idx] {
                 return idx
@@ -1018,7 +1021,6 @@ final class RA2EmbeddedBridgeServer: NSObject {
                 let prev = slots[idx]
                 switch inc.kind {
                 case .empty:
-                    // Never allow emptying the Host's own slot
                     if prev.kind == .human && prev.isHost {
                         updatedSlots[idx].side = min(max(inc.side, 0), 10)
                         updatedSlots[idx].color = min(max(inc.color, 0), 7)
@@ -1084,6 +1086,9 @@ final class RA2EmbeddedBridgeServer: NSObject {
     private func buildDiscoveryBeaconLocked() -> [String: Any] {
         let humans = slots.filter { $0.kind == .human }.count
         let ais = slots.filter { $0.kind == .ai }.count
+        let maps = discoverLocalMaps()
+        let mapTitle = maps.first(where: { $0.id.caseInsensitiveCompare(settings.mapName) == .orderedSame })?.label
+            ?? settings.mapName
         return [
             "magic": "RA2BRIDGE_ROOM_V1",
             "protocol_version": 1,
@@ -1094,7 +1099,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
             "http_port": Int(httpPort),
             "use_https": false,
             "requires_token": !config.token.isEmpty,
-            "map_name": settings.mapName,
+            "map_name": mapTitle,
             "human_count": humans,
             "ai_count": ais,
             "max_slots": 8,
@@ -1105,6 +1110,11 @@ final class RA2EmbeddedBridgeServer: NSObject {
 
     private func buildSnapshotLocked(forClientId cid: String) -> RA2RoomStateSnapshot {
         let maps = discoverLocalMaps()
+        if !maps.contains(where: { $0.id.caseInsensitiveCompare(settings.mapName) == .orderedSame }),
+           let firstMap = maps.first
+        {
+            settings.mapName = firstMap.id
+        }
         let pending = !(targetedJobs[cid]?.isEmpty ?? true)
         let ifaces = RA2LANInterfaceEnumerator.enumerateIPv4Interfaces()
         let primaryIP = ifaces.first?.ip ?? detectedLanIP
@@ -1140,9 +1150,12 @@ final class RA2EmbeddedBridgeServer: NSObject {
         }
     }
 
-    // MARK: - Local Asset Discovery (Maps & spawner.xdp / spawner2.xdp)
+    // MARK: - Asset & MIX Discovery (Maps & spawner.xdp)
 
-    private func candidateSearchDirectories() -> [URL] {
+    /// Returns the game asset directories (and any `Maps/` or `maps/` subfolders) while
+    /// intentionally excluding `config.userDirectory` when separate so runtime match files
+    /// (`userDirectory/mp.dat` and `userDirectory/spawner.xdp`) never self-pollute future matches.
+    private func assetSearchDirectories() -> [URL] {
         var dirs: [URL] = []
         var seen: Set<String> = []
         func appendIfDirectory(_ url: URL) {
@@ -1155,9 +1168,8 @@ final class RA2EmbeddedBridgeServer: NSObject {
             }
         }
 
-        appendIfDirectory(config.userDirectory)
-        appendIfDirectory(config.userDirectory.appendingPathComponent("Maps", isDirectory: true))
-        for dir in config.assetDirectories {
+        let baseDirs = config.assetDirectories.isEmpty ? [config.userDirectory] : config.assetDirectories
+        for dir in baseDirs {
             appendIfDirectory(dir)
             appendIfDirectory(dir.appendingPathComponent("Maps", isDirectory: true))
             appendIfDirectory(dir.appendingPathComponent("maps", isDirectory: true))
@@ -1167,10 +1179,10 @@ final class RA2EmbeddedBridgeServer: NSObject {
 
     func discoverLocalMaps() -> [RA2LobbyMapItem] {
         let fm = FileManager.default
-        var found: [RA2LobbyMapItem] = []
+        var looseMaps: [RA2LobbyMapItem] = []
         var seenIds: Set<String> = []
 
-        for dir in candidateSearchDirectories() {
+        for dir in assetSearchDirectories() {
             guard let entries = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
             for name in entries.sorted() {
                 let low = name.lowercased()
@@ -1189,27 +1201,41 @@ final class RA2EmbeddedBridgeServer: NSObject {
                 let dedupKey = canonicalId.lowercased()
                 guard !seenIds.contains(dedupKey) else { continue }
                 seenIds.insert(dedupKey)
-                found.append(RA2LobbyMapItem(id: canonicalId, label: canonicalId, filePath: fileURL.path))
+                looseMaps.append(RA2MixCatalog.inspectLooseMapFile(at: fileURL, canonicalId: canonicalId))
             }
         }
 
-        found.sort { a, b in
+        looseMaps.sort { a, b in
             if a.id.lowercased() == "mp.dat" { return true }
             if b.id.lowercased() == "mp.dat" { return false }
             return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
         }
 
-        if found.isEmpty {
-            found.append(RA2LobbyMapItem(id: "mp.dat", label: "mp.dat (默认地图)", filePath: nil))
+        let mixMaps = config.mixCatalog.officialMaps(in: config.assetDirectories)
+        var combined = looseMaps
+        for item in mixMaps {
+            let dedupKey = item.id.lowercased()
+            if !seenIds.contains(dedupKey) {
+                seenIds.insert(dedupKey)
+                combined.append(item)
+            }
         }
-        return found
+
+        if combined.isEmpty {
+            combined.append(RA2LobbyMapItem(
+                id: "mp.dat",
+                label: "Default Map (mp.dat)",
+                filePath: nil
+            ))
+        }
+        return combined
     }
 
     private func loadMapData(named mapName: String) throws -> Data {
         let wanted = mapName.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetName = wanted.isEmpty ? "mp.dat" : wanted
 
-        // Direct path check if full path was supplied
+        // 1. Direct path check if full path was supplied
         if targetName.contains("/"),
            FileManager.default.isReadableFile(atPath: targetName),
            let raw = try? Data(contentsOf: URL(fileURLWithPath: targetName)),
@@ -1218,7 +1244,8 @@ final class RA2EmbeddedBridgeServer: NSObject {
             return raw
         }
 
-        for dir in candidateSearchDirectories() {
+        // 2. Loose custom map file in Documents/RA2/ (or Maps/)
+        for dir in assetSearchDirectories() {
             if let fileURL = locateCaseInsensitive(targetName, in: dir),
                let raw = try? Data(contentsOf: fileURL),
                !raw.isEmpty
@@ -1227,27 +1254,74 @@ final class RA2EmbeddedBridgeServer: NSObject {
             }
         }
 
-        // Fallback to any `mp.dat` if `targetName` was default
-        if targetName.lowercased() != "mp.dat" {
-            throw RA2LobbyError.assetsUnavailable("未找到所选地图文件：\(targetName)")
+        // 3. Official map inside multimd.mix / expand*.mix / multi.mix
+        if let mixData = config.mixCatalog.extractMapData(named: targetName, in: config.assetDirectories),
+           !mixData.isEmpty
+        {
+            return mixData
         }
-        for item in discoverLocalMaps() {
-            if let path = item.filePath,
-               let raw = try? Data(contentsOf: URL(fileURLWithPath: path)),
+
+        // 4. Default "mp.dat" fallback -> pick first available map from loose files or MIX catalog
+        if targetName.lowercased() == "mp.dat" {
+            for item in discoverLocalMaps() where item.id.lowercased() != "mp.dat" {
+                if let path = item.filePath,
+                   let raw = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                   !raw.isEmpty
+                {
+                    return raw
+                }
+                if let mixData = config.mixCatalog.extractMapData(named: item.id, in: config.assetDirectories),
+                   !mixData.isEmpty
+                {
+                    return mixData
+                }
+            }
+            throw RA2LobbyError.assetsUnavailable(
+                "No multiplayer maps were found in Documents/RA2. Import multimd.mix, multi.mix, and langmd.mix (or place a custom .map / .yrm file in Documents/RA2)."
+            )
+        }
+
+        throw RA2LobbyError.assetsUnavailable(
+            "Selected map '\(targetName)' could not be found in Documents/RA2 or in multimd.mix / multi.mix."
+        )
+    }
+
+    private func loadSpawnerData() throws -> Data {
+        let searchDirs = assetSearchDirectories()
+
+        // 1. User override: explicit loose `spawner.xdp` placed in Documents/RA2/
+        for dir in searchDirs {
+            if let fileURL = locateCaseInsensitive("spawner.xdp", in: dir),
+               let raw = try? Data(contentsOf: fileURL),
                !raw.isEmpty
             {
                 return raw
             }
         }
-        throw RA2LobbyError.assetsUnavailable(
-            "未在 Documents/RA2/（或 Maps/）中找到 mp.dat 或 *.map / *.yrm 地图文件。"
-        )
-    }
 
-    private func loadSpawnerData() throws -> Data {
-        for candidate in ["spawner.xdp", "spawner2.xdp"] {
-            for dir in candidateSearchDirectories() {
-                if let fileURL = locateCaseInsensitive(candidate, in: dir),
+        // 2. Deterministic YR 1.001 assembly from Documents/RA2/ra2md.mix -> localmd.mix -> rulesmd.ini
+        if let assembled = config.mixCatalog.assembledSpawnerXDP(in: config.assetDirectories),
+           !assembled.isEmpty
+        {
+            return assembled
+        }
+
+        // 3. Loose `rulesmd.ini` fallback if someone unpacked archives without `ra2md.mix`
+        for dir in searchDirs {
+            if let rulesURL = locateCaseInsensitive("rulesmd.ini", in: dir),
+               let rawRules = try? Data(contentsOf: rulesURL),
+               let assembled = RA2SpawnerXDPAssembler.assembleYR1001SpawnerXDP(fromRulesMD: rawRules),
+               !assembled.isEmpty
+            {
+                return assembled
+            }
+        }
+
+        // 4. Lightweight test-fixture fallback (`spawner2.xdp`) ONLY when `ra2md.mix` is absent
+        let hasRA2MDMix = searchDirs.contains { locateCaseInsensitive("ra2md.mix", in: $0) != nil }
+        if !hasRA2MDMix {
+            for dir in searchDirs {
+                if let fileURL = locateCaseInsensitive("spawner2.xdp", in: dir),
                    let raw = try? Data(contentsOf: fileURL),
                    !raw.isEmpty
                 {
@@ -1255,7 +1329,10 @@ final class RA2EmbeddedBridgeServer: NSObject {
                 }
             }
         }
-        throw RA2LobbyError.assetsUnavailable("未找到必需的联机规则文件 spawner.xdp / spawner2.xdp。")
+
+        throw RA2LobbyError.assetsUnavailable(
+            "Could not load spawner.xdp or assemble it from ra2md.mix. Verify that ra2md.mix is imported into Documents/RA2."
+        )
     }
 
     private func locateCaseInsensitive(_ fileName: String, in dir: URL) -> URL? {
@@ -1290,11 +1367,11 @@ final class RA2EmbeddedBridgeServer: NSObject {
         allowFallback: Bool
     ) throws -> (fd: Int32, port: Int32) {
         guard preferredPort >= 0 && preferredPort <= 65535 else {
-            throw RA2LobbyError.invalidConfiguration("HTTP 监听端口超出有效范围: \(preferredPort)")
+            throw RA2LobbyError.invalidConfiguration("HTTP port is out of range: \(preferredPort).")
         }
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else {
-            throw RA2LobbyError.networkError("无法创建 HTTP 监听套接字 (errno=\(errno))")
+            throw RA2LobbyError.networkError("Failed to create HTTP listening socket (errno=\(errno)).")
         }
         var yes: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -1328,18 +1405,18 @@ final class RA2EmbeddedBridgeServer: NSObject {
 
         if !tryBind(preferredPort) {
             if allowFallback && preferredPort != 0 && tryBind(0) {
-                // Fallback ephemeral port succeeded
+                // Ephemeral fallback succeeded
             } else {
                 let err = errno
                 close(fd)
-                throw RA2LobbyError.networkError("无法绑定房间 HTTP 端口 \(preferredPort) (errno=\(err))")
+                throw RA2LobbyError.networkError("Failed to bind room HTTP port \(preferredPort) (errno=\(err)).")
             }
         }
 
         guard listen(fd, 64) == 0 else {
             let err = errno
             close(fd)
-            throw RA2LobbyError.networkError("HTTP listen 失败 (errno=\(err))")
+            throw RA2LobbyError.networkError("HTTP listen failed (errno=\(err)).")
         }
 
         var actualAddr = sockaddr_in()
@@ -1351,7 +1428,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
         }
         guard gsRC == 0 else {
             close(fd)
-            throw RA2LobbyError.networkError("无法读取 HTTP 实际监听端口")
+            throw RA2LobbyError.networkError("Failed to inspect bound HTTP listening port.")
         }
         return (fd, Int32(UInt16(bigEndian: actualAddr.sin_port)))
     }
@@ -1470,7 +1547,7 @@ final class RA2EmbeddedBridgeServer: NSObject {
     }
 
     private func readHTTPRequest(fd: Int32, clientIP: String) -> HTTPRequest? {
-        let headerTerminator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+        let headerTerminator = Data([0x0D, 0x0A, 0x0D, 0x0A])
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 8192)
         var headerEndRange: Range<Data.Index>?
@@ -1517,7 +1594,6 @@ final class RA2EmbeddedBridgeServer: NSObject {
         for (k, v) in headers where k.lowercased() == "content-length" {
             contentLength = max(0, Int(v) ?? 0)
         }
-        // Cap max body to 24 MiB (accommodates Base64-encoded 16 MiB stats.dmp)
         if contentLength > 24 * 1024 * 1024 {
             return nil
         }

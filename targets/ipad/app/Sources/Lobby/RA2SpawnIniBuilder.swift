@@ -113,7 +113,7 @@ enum RA2SpawnIniBuilder {
                 let resolvedCid = cid.isEmpty ? "__default__" : cid
                 if resolvedCid != "__default__" {
                     if seenClients.contains(resolvedCid) {
-                        throw RA2LobbyError.invalidConfiguration("玩家 \(resolvedCid) 不能同时占用多个槽位。")
+                        throw RA2LobbyError.invalidConfiguration("Player \(resolvedCid) cannot occupy multiple slots.")
                     }
                     seenClients.insert(resolvedCid)
                 }
@@ -126,23 +126,23 @@ enum RA2SpawnIniBuilder {
         let nHumans = humans.count
         let nAIs = ais.count
         if nHumans < 1 {
-            throw RA2LobbyError.invalidConfiguration("房间内至少需要 1 名真人玩家。")
+            throw RA2LobbyError.invalidConfiguration("At least 1 human player is required in the room.")
         }
         if nHumans + nAIs < 2 {
-            throw RA2LobbyError.invalidConfiguration("至少需要 2 名参战方（真人或电脑）；单人测试请保留至少 1 个电脑槽位。")
+            throw RA2LobbyError.invalidConfiguration("At least 2 participants (human or AI) are required to start a match.")
         }
         if nHumans + nAIs > 8 {
-            throw RA2LobbyError.invalidConfiguration("参战总人数（真人 + 电脑）不能超过 8。")
+            throw RA2LobbyError.invalidConfiguration("Total participants (human + AI) cannot exceed 8.")
         }
 
         let tunnelIP = spec.tunnelIP.trimmingCharacters(in: .whitespacesAndNewlines)
         let tunnelPort = Int(spec.tunnelPort)
         if nHumans >= 2 && spec.networkMode == .tunnel {
             if tunnelIP.isEmpty {
-                throw RA2LobbyError.invalidConfiguration("UDP 中继联机模式需要有效的本机局域网 IP。")
+                throw RA2LobbyError.invalidConfiguration("UDP Relay mode requires a valid host IPv4 address.")
             }
             if tunnelPort < 1 || tunnelPort > 65535 {
-                throw RA2LobbyError.invalidConfiguration("UDP 中继端口必须在 1..65535 之间。")
+                throw RA2LobbyError.invalidConfiguration("UDP Relay port must be between 1 and 65535.")
             }
         }
 
@@ -189,7 +189,7 @@ enum RA2SpawnIniBuilder {
 
         var normAIs: [NormalizedHouse] = []
         normAIs.reserveCapacity(nAIs)
-        for (idx, a) in ais.enumerated() {
+        for a in ais {
             normAIs.append(NormalizedHouse(
                 isHuman: false,
                 clientId: "",
@@ -203,7 +203,6 @@ enum RA2SpawnIniBuilder {
                 tunnelIPFormat: "dotted",
                 difficulty: min(max(a.difficulty ?? 1, 0), 2)
             ))
-            _ = idx
         }
 
         let isDirect = (spec.networkMode == .direct && nHumans >= 2)
@@ -211,7 +210,7 @@ enum RA2SpawnIniBuilder {
             for h in normHumans {
                 if !isValidDirectIPv4(h.lanIP) {
                     throw RA2LobbyError.invalidConfiguration(
-                        "局域网直连模式需要玩家 \(h.name) (\(h.clientId)) 的有效局域网 IPv4 地址。"
+                        "LAN Direct mode requires a valid IPv4 address for player \(h.name) (\(h.clientId))."
                     )
                 }
             }
