@@ -33,6 +33,17 @@ final class RA2GameViewController: UIViewController {
     private var perfLastGameFrame: UInt32 = 0
     private var modeButtons: [(mode: ra2_input_mode_t, button: UIButton)] = []
     private var hudActionButtons: [UIButton] = []
+    private var appliedHUDMetrics: RA2GameViewportLayout.HUDMetrics?
+    private var statusTopConstraint: NSLayoutConstraint?
+    private var statusLeadingConstraint: NSLayoutConstraint?
+    private var statusHeightConstraint: NSLayoutConstraint?
+    private var statusMaxWidthConstraint: NSLayoutConstraint?
+    private var perfTopConstraint: NSLayoutConstraint?
+    private var perfLeadingConstraint: NSLayoutConstraint?
+    private var perfHeightConstraint: NSLayoutConstraint?
+    private var perfMaxWidthConstraint: NSLayoutConstraint?
+    private var hudLeadingConstraint: NSLayoutConstraint?
+    private var hudWidthConstraint: NSLayoutConstraint?
     private var checkingAssets = false
 
     private let engineController = RA2EngineController()
@@ -93,14 +104,19 @@ final class RA2GameViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemGroupedBackground
+        // Keep root backdrop pure black so horizontal notch/Dynamic Island safe-area margins
+        // blend seamlessly into the 4:3 Metal pillarboxes during active gameplay; the Native
+        // Lobby overlay provides its own full-screen .systemGroupedBackground when visible.
+        view.backgroundColor = .black
 
         setupCanvasViews()
         setupHUDOverlay()
         setupNativeLobbyOverlay()
+        applyViewportAndHUDLayout()
 
         engineController.onStatusUpdate = { [weak self] text in
-            self?.statusLabel.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            self?.statusLabel.text = trimmed.isEmpty ? "" : "  " + trimmed + "  "
         }
         engineController.onAssetProblems = { [weak self] problems in
             guard let self = self else { return }
@@ -151,11 +167,75 @@ final class RA2GameViewController: UIViewController {
         NotificationCenter.default.removeObserver(self)
     }
 
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        applyViewportAndHUDLayout()
+        metalView.syncViewportBounds()
+        publishHUDRects()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        applyViewportAndHUDLayout()
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        applyViewportAndHUDLayout()
         metalView.syncViewportBounds()
         keepTopLayersOrdered()
         publishHUDRects()
+    }
+
+    func resolveCurrentViewportLayout() -> RA2GameViewportLayout.ResolvedLayout {
+        var vw: UInt32 = 0
+        var vh: UInt32 = 0
+        var vfmt = RA2_PIXFMT_RGB565
+        ra2_video_get_size(&vw, &vh, &vfmt)
+        let gw = vw > 0 ? Int(vw) : 800
+        let gh = vh > 0 ? Int(vh) : 600
+        return RA2GameViewportLayout.resolve(
+            containerWidth: Double(view.bounds.width),
+            containerHeight: Double(view.bounds.height),
+            safeInsets: RA2GameViewportLayout.SafeInsets(view.safeAreaInsets),
+            gameWidth: gw,
+            gameHeight: gh,
+            isPhoneIdiom: traitCollection.userInterfaceIdiom == .phone
+        )
+    }
+
+    private func applyViewportAndHUDLayout() {
+        let resolved = resolveCurrentViewportLayout()
+        let m = resolved.hudMetrics
+        guard appliedHUDMetrics != m else { return }
+        appliedHUDMetrics = m
+
+        statusLabel.font = .monospacedSystemFont(ofSize: CGFloat(m.statusFontSize), weight: .medium)
+        perfLabel.font = .monospacedDigitSystemFont(ofSize: CGFloat(m.perfFontSize), weight: .medium)
+        hudStack.spacing = CGFloat(m.hudSpacing)
+
+        for btn in hudActionButtons {
+            btn.titleLabel?.font = .systemFont(ofSize: CGFloat(m.hudButtonFontSize), weight: .semibold)
+            btn.contentEdgeInsets = UIEdgeInsets(
+                top: CGFloat(m.hudButtonVerticalInset),
+                left: CGFloat(m.hudButtonHorizontalInset),
+                bottom: CGFloat(m.hudButtonVerticalInset),
+                right: CGFloat(m.hudButtonHorizontalInset)
+            )
+        }
+
+        statusTopConstraint?.constant = CGFloat(m.topMargin)
+        statusLeadingConstraint?.constant = CGFloat(m.leadingMargin)
+        statusHeightConstraint?.constant = CGFloat(m.statusHeight)
+        statusMaxWidthConstraint?.constant = CGFloat(m.maxTopLabelWidth)
+
+        perfTopConstraint?.constant = CGFloat(m.perfTopSpacing)
+        perfLeadingConstraint?.constant = CGFloat(m.leadingMargin)
+        perfHeightConstraint?.constant = CGFloat(m.perfHeight)
+        perfMaxWidthConstraint?.constant = CGFloat(m.maxTopLabelWidth)
+
+        hudLeadingConstraint?.constant = CGFloat(m.leadingMargin)
+        hudWidthConstraint?.constant = CGFloat(m.hudWidth)
     }
 
     /// Ensures the Native Lobby overlay sits above everything when not in a match,
@@ -329,6 +409,8 @@ final class RA2GameViewController: UIViewController {
         }
         keepTopLayersOrdered()
         publishHUDRects()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
         setNeedsUpdateOfPrefersPointerLocked()
         setNeedsFocusUpdate()
         if !visible {
@@ -423,15 +505,20 @@ final class RA2GameViewController: UIViewController {
         }
 
         NSLayoutConstraint.activate([
-            metalView.topAnchor.constraint(equalTo: view.topAnchor),
+            // Constrain Metal canvas horizontally within safeAreaLayoutGuide so iPhone 13
+            // left/right notch cutouts never clip the 4:3 game viewport, while using full
+            // landscape vertical height (Home Indicator auto-hides during gameplay).
+            // Pin touchView and cursorOverlay 1:1 to metalView so Metal aspect-fit, touch
+            // coordinates, HUD hit rects, and host cursor share the exact coordinate space.
+            metalView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             metalView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            metalView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            metalView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            metalView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            metalView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
 
-            touchView.topAnchor.constraint(equalTo: view.topAnchor),
-            touchView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            touchView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            touchView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            touchView.topAnchor.constraint(equalTo: metalView.topAnchor),
+            touchView.bottomAnchor.constraint(equalTo: metalView.bottomAnchor),
+            touchView.leadingAnchor.constraint(equalTo: metalView.leadingAnchor),
+            touchView.trailingAnchor.constraint(equalTo: metalView.trailingAnchor),
 
             cursorOverlay.topAnchor.constraint(equalTo: metalView.topAnchor),
             cursorOverlay.bottomAnchor.constraint(equalTo: metalView.bottomAnchor),
@@ -447,7 +534,9 @@ final class RA2GameViewController: UIViewController {
         statusLabel.backgroundColor = UIColor.black.withAlphaComponent(0.6)
         statusLabel.layer.cornerRadius = 6
         statusLabel.clipsToBounds = true
-        statusLabel.text = "Initializing..."
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.isUserInteractionEnabled = false
+        statusLabel.text = "  Initializing...  "
         view.addSubview(statusLabel)
 
         perfLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -456,6 +545,7 @@ final class RA2GameViewController: UIViewController {
         perfLabel.backgroundColor = UIColor.black.withAlphaComponent(0.55)
         perfLabel.layer.cornerRadius = 6
         perfLabel.clipsToBounds = true
+        perfLabel.lineBreakMode = .byTruncatingTail
         perfLabel.isUserInteractionEnabled = false
         perfLabel.text = "  FPS --  CPU --  MEM --  "
         view.addSubview(perfLabel)
@@ -489,18 +579,38 @@ final class RA2GameViewController: UIViewController {
             }
         }
 
+        let sTop = statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8)
+        let sLead = statusLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12)
+        let sHeight = statusLabel.heightAnchor.constraint(equalToConstant: 24)
+        let sMaxW = statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 460)
+
+        let pTop = perfLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4)
+        let pLead = perfLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12)
+        let pHeight = perfLabel.heightAnchor.constraint(equalToConstant: 22)
+        let pMaxW = perfLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 460)
+
+        let hLead = hudStack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12)
+        let hWidth = hudStack.widthAnchor.constraint(equalToConstant: 72)
+        let hCenterY = hudStack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        hCenterY.priority = .defaultHigh
+        let hTopMin = hudStack.topAnchor.constraint(greaterThanOrEqualTo: perfLabel.bottomAnchor, constant: 8)
+        let hBottomMax = hudStack.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8)
+
+        self.statusTopConstraint = sTop
+        self.statusLeadingConstraint = sLead
+        self.statusHeightConstraint = sHeight
+        self.statusMaxWidthConstraint = sMaxW
+        self.perfTopConstraint = pTop
+        self.perfLeadingConstraint = pLead
+        self.perfHeightConstraint = pHeight
+        self.perfMaxWidthConstraint = pMaxW
+        self.hudLeadingConstraint = hLead
+        self.hudWidthConstraint = hWidth
+
         NSLayoutConstraint.activate([
-            statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            statusLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            statusLabel.heightAnchor.constraint(equalToConstant: 24),
-
-            perfLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
-            perfLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            perfLabel.heightAnchor.constraint(equalToConstant: 22),
-
-            hudStack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            hudStack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            hudStack.widthAnchor.constraint(equalToConstant: 72)
+            sTop, sLead, sHeight, sMaxW,
+            pTop, pLead, pHeight, pMaxW,
+            hLead, hWidth, hCenterY, hTopMin, hBottomMax
         ])
     }
 
@@ -686,9 +796,12 @@ extension RA2GameViewController {
     var e2eIsLobbyVisible: Bool { isLobbyVisible }
     var e2eIsMatchRunning: Bool { engineController.isMatchRunning }
     var e2eAssetProblems: [String] { engineController.latestAssetProblems }
-    var e2eStatusText: String { statusLabel.text ?? "" }
+    var e2eStatusText: String { (statusLabel.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
     var e2ePerfText: String { perfLabel.text ?? "" }
     var e2eHUDButtonTitles: [String] { hudActionButtons.compactMap { $0.title(for: .normal) } }
+    var e2eHUDStackFrameInView: CGRect { hudStack.frame }
+    var e2eMetalCanvasFrameInView: CGRect { metalView.frame }
+    var e2eTouchCanvasFrameInView: CGRect { touchView.frame }
     var e2eBridgeAdapter: RA2BridgeLobbyAdapter { lobbyBridgeAdapter }
 
     func e2eRecheckAssetsSync() -> [String] {

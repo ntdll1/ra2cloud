@@ -16,6 +16,7 @@ func bootstrapAndRunLobbyTests() -> Never {
     let mixHeaderURL = ipadDirURL.appendingPathComponent("app/Sources/Lobby/RA2MixArchive.h")
     let mixCSourceURL = ipadDirURL.appendingPathComponent("app/Sources/Lobby/RA2MixArchive.c")
     let sourceRelPaths = [
+        "app/Sources/App/RA2GameViewportLayout.swift",
         "app/Sources/Bridge/RA2BridgeCore.swift",
         "app/Sources/Bridge/RA2BridgeSession.swift",
         "app/Sources/Lobby/RA2LobbyModels.swift",
@@ -2542,9 +2543,158 @@ private func testAppVersionInfoAndPlistBaseline() {
     }
 }
 
+private func testUniversalDeviceFamilyAndIPhone13ViewportLayout() {
+    guard let ipadDirPath = ProcessInfo.processInfo.environment["RA2_IPAD_DIR_PATH"] else {
+        check(false, "RA2_IPAD_DIR_PATH available for Universal project/plist checks")
+        return
+    }
+    let ipadDirURL = URL(fileURLWithPath: ipadDirPath, isDirectory: true)
+    let projectYMLURL = ipadDirURL.appendingPathComponent("app/project.yml")
+    let infoPlistURL = ipadDirURL.appendingPathComponent("app/Info.plist")
+    let workflowURL = ipadDirURL
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent(".github/workflows/ios-build.yml")
+
+    let projectYML = (try? String(contentsOf: projectYMLURL, encoding: .utf8)) ?? ""
+    check(
+        projectYML.contains("TARGETED_DEVICE_FAMILY: \"1,2\"") &&
+        !projectYML.contains("TARGETED_DEVICE_FAMILY: \"2\"") &&
+        projectYML.contains("PRODUCT_BUNDLE_IDENTIFIER: com.ra2ipad.client") &&
+        projectYML.contains("deploymentTarget: \"16.0\""),
+        "project.yml configures Universal TARGETED_DEVICE_FAMILY \"1,2\" while preserving com.ra2ipad.client and iOS 16.0"
+    )
+
+    let plistData = (try? Data(contentsOf: infoPlistURL)) ?? Data()
+    let plistDict = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any]
+    let expectedLandscape = [
+        "UIInterfaceOrientationLandscapeLeft",
+        "UIInterfaceOrientationLandscapeRight"
+    ]
+    let baseOrientations = plistDict?["UISupportedInterfaceOrientations"] as? [String]
+    let iphoneOrientations = plistDict?["UISupportedInterfaceOrientations~iphone"] as? [String]
+    let ipadOrientations = plistDict?["UISupportedInterfaceOrientations~ipad"] as? [String]
+    let hasLaunchScreen = (plistDict?["UILaunchScreen"] as? [String: Any]) != nil
+    let requiresFullScreen = (plistDict?["UIRequiresFullScreen"] as? Bool) == true
+    check(
+        baseOrientations == expectedLandscape &&
+        iphoneOrientations == expectedLandscape &&
+        ipadOrientations == expectedLandscape &&
+        hasLaunchScreen &&
+        requiresFullScreen,
+        "Info.plist locks both iPhone and iPad strictly to LandscapeLeft/LandscapeRight with UILaunchScreen native resolution enabled"
+    )
+
+    let workflowText = (try? String(contentsOf: workflowURL, encoding: .utf8)) ?? ""
+    check(
+        workflowText.contains("UIDeviceFamily") &&
+        workflowText.contains("dd-sim-iphone"),
+        "ios-build.yml enforces post-package UIDeviceFamily=[1,2] validation and iPhone Simulator stub verification"
+    )
+
+    // 1. iPhone 13 Landscape (844x390 pt, symmetric 47pt left/right notch safeAreaInsets + 21pt home bar)
+    let iphone13 = RA2GameViewportLayout.resolve(
+        containerWidth: 844.0,
+        containerHeight: 390.0,
+        safeInsets: .init(top: 0.0, left: 47.0, bottom: 21.0, right: 47.0),
+        gameWidth: 800,
+        gameHeight: 600,
+        isPhoneIdiom: true
+    )
+    check(
+        abs(iphone13.canvasFrameInView.x - 47.0) < 1e-6 &&
+        abs(iphone13.canvasFrameInView.width - 750.0) < 1e-6 &&
+        abs(iphone13.canvasFrameInView.height - 390.0) < 1e-6 &&
+        abs(iphone13.fittedGameRectInView.x - 162.0) < 1e-6 &&
+        abs(iphone13.fittedGameRectInView.y - 0.0) < 1e-6 &&
+        abs(iphone13.fittedGameRectInView.width - 520.0) < 1e-6 &&
+        abs(iphone13.fittedGameRectInView.height - 390.0) < 1e-6 &&
+        abs(iphone13.fittedGameRectInView.midX - 422.0) < 1e-6,
+        "iPhone 13 (844x390, safeArea 47/47) centers exact 520x390 4:3 game viewport outside left/right notch zones"
+    )
+
+    check(
+        iphone13.hudMetrics.isCompact &&
+        iphone13.estimatedHUDStackFrameInView.minX >= 47.0 &&
+        iphone13.estimatedHUDStackFrameInView.maxX <= iphone13.fittedGameRectInView.minX &&
+        iphone13.estimatedHUDStackFrameInView.minY >= iphone13.perfLabelMaxFrameInView.maxY + 7.9 &&
+        iphone13.estimatedHUDStackFrameInView.maxY <= 390.0 - 21.0 - 7.9 &&
+        !iphone13.estimatedHUDStackFrameInView.intersects(iphone13.rightBuildSidebarRectInView) &&
+        !iphone13.statusLabelMaxFrameInView.intersects(iphone13.rightBuildSidebarRectInView) &&
+        !iphone13.perfLabelMaxFrameInView.intersects(iphone13.rightBuildSidebarRectInView),
+        "iPhone 13 compact HUD stack and status/perf labels fit cleanly in left safe area with zero overlap on right-side build sidebar"
+    )
+
+    // 2. Zero-offset touch coordinate round-trip across symmetric, asymmetric notch, Dynamic Island, iPhone SE, and iPad
+    let testCases: [(String, Double, Double, RA2GameViewportLayout.SafeInsets, Int, Int, Bool, Double, Double, Double)] = [
+        ("iphone13-sym-800x600", 844, 390, .init(top: 0, left: 47, bottom: 21, right: 47), 800, 600, true, 1.0, 0.0, 0.0),
+        ("iphone13-sym-1024x768-zoom", 844, 390, .init(top: 0, left: 47, bottom: 21, right: 47), 1024, 768, true, 1.75, 0.12, -0.08),
+        ("iphone13-asym-left-notch", 844, 390, .init(top: 0, left: 47, bottom: 21, right: 0), 800, 600, true, 1.0, 0.0, 0.0),
+        ("iphone13-asym-right-notch", 844, 390, .init(top: 0, left: 0, bottom: 21, right: 47), 800, 600, true, 1.0, 0.0, 0.0),
+        ("narrow-notch-560x390", 560, 390, .init(top: 0, left: 47, bottom: 21, right: 47), 800, 600, true, 1.0, 0.0, 0.0),
+        ("dynamic-island-852x393", 852, 393, .init(top: 0, left: 59, bottom: 21, right: 59), 1024, 768, true, 1.0, 0.0, 0.0),
+        ("iphone-se-667x375", 667, 375, .zero, 800, 600, true, 1.0, 0.0, 0.0),
+        ("ipad-air-1180x820", 1180, 820, .init(top: 0, left: 0, bottom: 20, right: 0), 1024, 768, false, 1.0, 0.0, 0.0)
+    ]
+
+    var allTouchRoundTripsExact = true
+    for (name, w, h, insets, gw, gh, isPhone, zoom, panX, panY) in testCases {
+        let layout = RA2GameViewportLayout.resolve(
+            containerWidth: w,
+            containerHeight: h,
+            safeInsets: insets,
+            gameWidth: gw,
+            gameHeight: gh,
+            isPhoneIdiom: isPhone
+        )
+        let aspectRatio = layout.fittedGameRectInView.width / layout.fittedGameRectInView.height
+        if abs(aspectRatio - (Double(gw) / Double(gh))) > 1e-5 {
+            allTouchRoundTripsExact = false
+            print("viewport aspect mismatch on \(name): \(aspectRatio)")
+        }
+        if layout.fittedGameRectInView.minX < insets.left - 1e-5 ||
+           layout.fittedGameRectInView.maxX > (w - insets.right) + 1e-5 {
+            allTouchRoundTripsExact = false
+            print("notch bleed on \(name): \(layout.fittedGameRectInView)")
+        }
+        if layout.estimatedHUDStackFrameInView.intersects(layout.rightBuildSidebarRectInView) {
+            allTouchRoundTripsExact = false
+            print("HUD overlaps right build sidebar on \(name)")
+        }
+
+        let probePixels: [(Int, Int)] = [
+            (0, 0),
+            (gw / 2, gh / 2),
+            (gw - 168, gh / 3),
+            (gw - 24, gh - 24),
+            (gw - 1, gh - 1)
+        ]
+        for (px, py) in probePixels {
+            let viewPt = layout.gamePixelToViewPoint(gameX: px, gameY: py, zoom: zoom, panX: panX, panY: panY)
+            let mapped = layout.viewPointToGamePixel(viewX: viewPt.viewX, viewY: viewPt.viewY, zoom: zoom, panX: panX, panY: panY)
+            let canvasLocal = layout.viewToCanvasPoint(viewX: viewPt.viewX, viewY: viewPt.viewY)
+            let inFit = (
+                canvasLocal.x >= layout.fittedGameRectInCanvas.minX &&
+                canvasLocal.x <= layout.fittedGameRectInCanvas.maxX &&
+                canvasLocal.y >= layout.fittedGameRectInCanvas.minY &&
+                canvasLocal.y <= layout.fittedGameRectInCanvas.maxY
+            )
+            if inFit && (mapped.gameX != px || mapped.gameY != py || !mapped.inside) {
+                allTouchRoundTripsExact = false
+                print("touch offset on \(name) pixel (\(px),\(py)) -> (\(mapped.gameX),\(mapped.gameY)) inside=\(mapped.inside)")
+            }
+        }
+    }
+    check(
+        allTouchRoundTripsExact,
+        "4:3 viewport safe-area clipping, right-sidebar clearance, and zero-offset touch pixel round-trip hold across all 8 iPhone/iPad profiles"
+    )
+}
+
 func runAllIPadLobbyTests() -> Int32 {
     testSourceTreeEnglishOnlyAndNativeGroupedTableRules()
     testAppVersionInfoAndPlistBaseline()
+    testUniversalDeviceFamilyAndIPhone13ViewportLayout()
     testMultiAdapterRegistryAndJoinParser()
     testSpawnIniBuilderParity()
     testUDPTunnelRelayForwardingAndQueue()

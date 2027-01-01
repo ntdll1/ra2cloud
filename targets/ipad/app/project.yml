@@ -36,7 +36,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ra2ipad.client
-        TARGETED_DEVICE_FAMILY: "2"
+        TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: Info.plist
         CODE_SIGN_ENTITLEMENTS: RA2iPad.entitlements
         SWIFT_VERSION: "5.9"

@@ -312,16 +312,65 @@ final class RA2SimulatorE2EDriver {
             ]
         }
 
+        let idiomName: String
+        switch gvc.traitCollection.userInterfaceIdiom {
+        case .phone: idiomName = "phone"
+        case .pad: idiomName = "pad"
+        default: idiomName = "other"
+        }
+        gvc.view.layoutIfNeeded()
+        let vpLayout = gvc.resolveCurrentViewportLayout()
+        let metalFrame = gvc.e2eMetalCanvasFrameInView
+        let touchFrame = gvc.e2eTouchCanvasFrameInView
+        let hudFrame = gvc.e2eHUDStackFrameInView
+
         var payload: [String: Any] = [
             "ok": true,
             "pid": Int(getpid()),
             "client_id": gvc.e2eBridgeAdapter.clientId,
+            "device_idiom": idiomName,
             "active_protocol": gvc.e2eLobbyRegistry.activeAdapterId,
             "screen": screenName,
             "modal_screen": modalScreenName,
             "lobby_visible": gvc.e2eIsLobbyVisible,
             "match_running": gvc.e2eIsMatchRunning,
             "window_size_pt": [Double(winBounds.width), Double(winBounds.height)],
+            "safe_area_insets_pt": [
+                "top": vpLayout.safeInsets.top,
+                "left": vpLayout.safeInsets.left,
+                "bottom": vpLayout.safeInsets.bottom,
+                "right": vpLayout.safeInsets.right
+            ],
+            "canvas_frame_pt": [
+                Double(metalFrame.minX),
+                Double(metalFrame.minY),
+                Double(metalFrame.width),
+                Double(metalFrame.height)
+            ],
+            "touch_frame_pt": [
+                Double(touchFrame.minX),
+                Double(touchFrame.minY),
+                Double(touchFrame.width),
+                Double(touchFrame.height)
+            ],
+            "fitted_game_rect_pt": [
+                vpLayout.fittedGameRectInView.x,
+                vpLayout.fittedGameRectInView.y,
+                vpLayout.fittedGameRectInView.width,
+                vpLayout.fittedGameRectInView.height
+            ],
+            "right_sidebar_rect_pt": [
+                vpLayout.rightBuildSidebarRectInView.x,
+                vpLayout.rightBuildSidebarRectInView.y,
+                vpLayout.rightBuildSidebarRectInView.width,
+                vpLayout.rightBuildSidebarRectInView.height
+            ],
+            "hud_stack_frame_pt": [
+                Double(hudFrame.minX),
+                Double(hudFrame.minY),
+                Double(hudFrame.width),
+                Double(hudFrame.height)
+            ],
             "screen_scale": Double(scale),
             "interface_orientation": orientationName,
             "interface_orientation_raw": orientationRaw,

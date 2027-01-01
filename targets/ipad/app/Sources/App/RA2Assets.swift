@@ -62,7 +62,7 @@ enum RA2Assets {
     #if RA2_ASSETS_IN_BUNDLE
     static let importInstructions = "Development build: verify that RA2Assets/ inside the app bundle contains all required game files and baked images, then reinstall the app."
     #else
-    static let importInstructions = "Open the Files app, browse to On My iPad -> RA2 iPad -> RA2 (Documents/RA2/), place the required game MIX/INI files along with gamemd_baked.bin, htesport_baked.bin, and manifest.json directly inside that folder, then tap Check Again."
+    static let importInstructions = "Open the Files app, browse to On My iPhone or On My iPad -> RA2 iPad -> RA2 (Documents/RA2/), place the required game MIX/INI files along with gamemd_baked.bin, htesport_baked.bin, and manifest.json directly inside that folder, then tap Check Again."
     #endif
 
     static func prepareUserDirectory() throws {

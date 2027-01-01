@@ -494,7 +494,197 @@ jobs:
             CODE_SIGN_ENTITLEMENTS="" \
             build
 
-      - name: Build for iPadOS device (unsigned) and package IPA
+      - name: Build and verify iPhone Simulator target (stub mode)
+        if: ${{ env.BUILD_MODE == 'stub' }}
+        run: |
+          set -euo pipefail
+          IPHONE_SIM_UDID=""
+          cleanup_iphone_sim() {
+            if [ -n "${IPHONE_SIM_UDID:-}" ]; then
+              xcrun simctl terminate "$IPHONE_SIM_UDID" com.ra2ipad.client >/dev/null 2>&1 || true
+              xcrun simctl shutdown "$IPHONE_SIM_UDID" >/dev/null 2>&1 || true
+              xcrun simctl delete "$IPHONE_SIM_UDID" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_iphone_sim EXIT
+
+          IFS=$'\t' read -r DT_ID RT_ID DT_NAME < <(python3 - <<'PY'
+          import json, re, subprocess, sys
+
+          sdk_ver = subprocess.check_output(
+              ["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"],
+              text=True,
+          ).strip()
+          nums = [int(x) for x in re.findall(r"\d+", sdk_ver)]
+          sdk_major = nums[0] if nums else 18
+          sdk_minor = nums[1] if len(nums) > 1 else 0
+
+          info = json.loads(
+              subprocess.check_output(["xcrun", "simctl", "list", "-j"], text=True)
+          )
+          runtimes = [
+              r for r in info.get("runtimes", [])
+              if r.get("isAvailable") and "iOS" in (r.get("name", "") + r.get("identifier", ""))
+          ]
+          if not runtimes:
+              sys.exit("No available iOS Simulator runtime found")
+
+          def rt_key(rt):
+              parts = [int(x) for x in re.findall(r"\d+", str(rt.get("version", "0")))]
+              maj = parts[0] if parts else 0
+              mn = parts[1] if len(parts) > 1 else 0
+              tier = 3 if (maj == sdk_major and mn == sdk_minor) else (2 if maj == sdk_major else (1 if maj < sdk_major else 0))
+              return (tier, maj, mn)
+
+          runtimes.sort(key=rt_key, reverse=True)
+          rt = runtimes[0]
+          supported = {
+              d.get("identifier") for d in rt.get("supportedDeviceTypes", []) if d.get("identifier")
+          }
+          iphones = [
+              d for d in info.get("devicetypes", [])
+              if "iPhone" in d.get("name", "")
+              and (not supported or d.get("identifier") in supported)
+          ]
+          if not iphones:
+              sys.exit(f"No compatible iPhone device type for runtime {rt.get('identifier')}")
+
+          def phone_prio(d):
+              n = d.get("name", "")
+              if n == "iPhone 13":
+                  return 200
+              if n == "iPhone 14":
+                  return 190
+              if n.startswith("iPhone 13"):
+                  return 180
+              if n in ("iPhone 15", "iPhone 16"):
+                  return 175
+              if "Pro" in n and "Max" not in n:
+                  return 165
+              return 150
+
+          iphones.sort(key=phone_prio, reverse=True)
+          dt = iphones[0]
+          print(f"{dt['identifier']}\t{rt['identifier']}\t{dt['name']}")
+          PY
+          )
+          echo "Selected iPhone Simulator device type: ${DT_NAME} (${DT_ID}) on ${RT_ID}"
+          IPHONE_SIM_UDID="$(xcrun simctl create "RA2-CI-iPhone13" "$DT_ID" "$RT_ID")"
+          echo "Created ephemeral iPhone Simulator UDID: ${IPHONE_SIM_UDID}"
+
+          xcodebuild \
+            -project targets/ipad/app/RA2iPad.xcodeproj \
+            -scheme RA2iPad \
+            -configuration Release \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=${IPHONE_SIM_UDID}" \
+            -derivedDataPath "$RUNNER_TEMP/dd-sim-iphone" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+          SIM_APP_PATH="$RUNNER_TEMP/dd-sim-iphone/Build/Products/Release-iphonesimulator/RA2iPad.app"
+          test -d "$SIM_APP_PATH"
+
+          python3 - "$SIM_APP_PATH/Info.plist" "$APP_SHORT_VERSION" "$APP_BUILD_VERSION" <<'PY'
+          import plistlib, sys
+
+          plist_path, exp_short, exp_build = sys.argv[1:4]
+          with open(plist_path, "rb") as f:
+              pl = plistlib.load(f)
+
+          families = [int(x) for x in pl.get("UIDeviceFamily", [])]
+          if 1 not in families or 2 not in families:
+              sys.exit(f"iPhone Simulator Info.plist UIDeviceFamily={families} missing 1 or 2")
+          if pl.get("CFBundleIdentifier") != "com.ra2ipad.client":
+              sys.exit(f"Unexpected CFBundleIdentifier={pl.get('CFBundleIdentifier')}")
+          if pl.get("CFBundleShortVersionString") != exp_short or pl.get("CFBundleVersion") != exp_build:
+              sys.exit(
+                  f"Version mismatch: {pl.get('CFBundleShortVersionString')} ({pl.get('CFBundleVersion')}) "
+                  f"!= {exp_short} ({exp_build})"
+              )
+          expected_orient = [
+              "UIInterfaceOrientationLandscapeLeft",
+              "UIInterfaceOrientationLandscapeRight",
+          ]
+          for k in ("UISupportedInterfaceOrientations", "UISupportedInterfaceOrientations~iphone", "UISupportedInterfaceOrientations~ipad"):
+              got = pl.get(k)
+              if got != expected_orient:
+                  sys.exit(f"{k}={got} != {expected_orient}")
+          print(
+              f"Verified iPhone Simulator Info.plist: UIDeviceFamily={families}, "
+              f"version=v{exp_short} ({exp_build}), landscape-only orientations OK"
+          )
+          PY
+
+          if [ "$(uname -m)" = "arm64" ]; then
+            echo "Apple Silicon runner detected: booting ${DT_NAME} (${IPHONE_SIM_UDID}) to verify live iPhone install & landscape viewport..."
+            xcrun simctl boot "$IPHONE_SIM_UDID"
+            xcrun simctl bootstatus "$IPHONE_SIM_UDID" -b
+            xcrun simctl install "$IPHONE_SIM_UDID" "$SIM_APP_PATH"
+            SIMCTL_CHILD_RA2_SIM_E2E_PORT=19089 xcrun simctl launch "$IPHONE_SIM_UDID" com.ra2ipad.client
+
+            python3 - "$APP_DISPLAY_VERSION" <<'PY'
+          import json, sys, time, urllib.request
+
+          exp_display_ver = sys.argv[1]
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          deadline = time.monotonic() + 30.0
+          last_state = None
+          while time.monotonic() < deadline:
+              try:
+                  with opener.open("http://127.0.0.1:19089/e2e/state", timeout=3.0) as resp:
+                      st = json.loads(resp.read().decode("utf-8"))
+                  if st.get("ok"):
+                      last_state = st
+                      wsz = st.get("window_size_pt", [0, 0])
+                      if len(wsz) == 2 and wsz[0] > wsz[1] > 0:
+                          break
+              except Exception:
+                  pass
+              time.sleep(0.3)
+
+          if not last_state:
+              sys.exit("Timed out waiting for live iPhone Simulator /e2e/state")
+
+          idiom = last_state.get("device_idiom")
+          wsz = last_state.get("window_size_pt", [0, 0])
+          safe = last_state.get("safe_area_insets_pt", {})
+          canvas = last_state.get("canvas_frame_pt", [0, 0, 0, 0])
+          touch = last_state.get("touch_frame_pt", [0, 0, 0, 0])
+          fit = last_state.get("fitted_game_rect_pt", [0, 0, 0, 0])
+          sidebar = last_state.get("right_sidebar_rect_pt", [0, 0, 0, 0])
+          hud = last_state.get("hud_stack_frame_pt", [0, 0, 0, 0])
+          hall_ver = last_state.get("lan_lobby", {}).get("app_version")
+
+          print(
+              f"Live iPhone Simulator state: idiom={idiom} window={wsz} safe={safe} "
+              f"canvas={canvas} fit={fit} sidebar={sidebar} hud={hud} app_version={hall_ver}"
+          )
+          if idiom != "phone":
+              sys.exit(f"Expected device_idiom='phone' on iPhone Simulator, got {idiom!r}")
+          if not (len(wsz) == 2 and wsz[0] > wsz[1] > 0):
+              sys.exit(f"Expected landscape window_size_pt (w > h), got {wsz}")
+          if any(abs(a - b) > 0.5 for a, b in zip(canvas, touch)):
+              sys.exit(f"Metal canvas frame {canvas} != touch overlay frame {touch} (non-zero touch offset!)")
+          ratio = fit[2] / max(fit[3], 1e-6)
+          if abs(ratio - (4.0 / 3.0)) > 0.01:
+              sys.exit(f"Expected 4:3 fitted game rect aspect ratio, got {ratio:.4f} ({fit})")
+          if fit[0] < safe.get("left", 0.0) - 0.5 or (fit[0] + fit[2]) > (wsz[0] - safe.get("right", 0.0)) + 0.5:
+              sys.exit(f"4:3 fitted game rect {fit} bleeds into horizontal safeAreaInsets {safe} on window {wsz}")
+          if (hud[0] + hud[2]) > sidebar[0]:
+              sys.exit(f"HUD stack {hud} overlaps right-side build sidebar {sidebar}")
+          if hall_ver and hall_ver != exp_display_ver:
+              sys.exit(f"Hall app_version {hall_ver!r} != expected {exp_display_ver!r}")
+          print("Live iPhone Simulator runtime install, landscape lock, 4:3 safe-area fit, and HUD verification PASSED")
+          PY
+          fi
+
+      - name: Build Universal iOS/iPadOS device app (unsigned) and package IPA
         run: |
           set -euo pipefail
           xcodebuild \
@@ -535,11 +725,48 @@ jobs:
           echo "Verified packaged app bundle version: v${PACKED_SHORT} (${PACKED_BUILD})"
 
           (cd "$PKG_DIR" && zip -qry "$ART_DIR/RA2iPad-unsigned.ipa" Payload)
+
+          python3 - "$PKG_DIR/Payload/RA2iPad.app/Info.plist" "$ART_DIR/RA2iPad-unsigned.ipa" "$APP_SHORT_VERSION" "$APP_BUILD_VERSION" <<'PY'
+          import plistlib, re, sys, zipfile
+
+          staged_plist_path, ipa_path, exp_short, exp_build = sys.argv[1:5]
+          with open(staged_plist_path, "rb") as f:
+              staged_pl = plistlib.load(f)
+          with zipfile.ZipFile(ipa_path, "r") as zf:
+              ipa_pl = plistlib.loads(zf.read("Payload/RA2iPad.app/Info.plist"))
+
+          for label, pl in (("staged Payload/RA2iPad.app/Info.plist", staged_pl), ("IPA Payload/RA2iPad.app/Info.plist", ipa_pl)):
+              families = [int(x) for x in pl.get("UIDeviceFamily", [])]
+              if 1 not in families or 2 not in families:
+                  sys.exit(f"::error::{label} UIDeviceFamily={families} must include both 1 (iPhone) and 2 (iPad)")
+              if pl.get("CFBundleIdentifier") != "com.ra2ipad.client":
+                  sys.exit(f"::error::{label} CFBundleIdentifier={pl.get('CFBundleIdentifier')} != com.ra2ipad.client")
+              if pl.get("MinimumOSVersion") != "16.0":
+                  sys.exit(f"::error::{label} MinimumOSVersion={pl.get('MinimumOSVersion')} != 16.0")
+              short_ver = str(pl.get("CFBundleShortVersionString", ""))
+              build_ver = str(pl.get("CFBundleVersion", ""))
+              if short_ver != exp_short or build_ver != exp_build or not re.match(r"^0\.3\.[0-9]+$", short_ver):
+                  sys.exit(f"::error::{label} version {short_ver} ({build_ver}) != expected {exp_short} ({exp_build})")
+              expected_orient = [
+                  "UIInterfaceOrientationLandscapeLeft",
+                  "UIInterfaceOrientationLandscapeRight",
+              ]
+              for k in ("UISupportedInterfaceOrientations", "UISupportedInterfaceOrientations~iphone", "UISupportedInterfaceOrientations~ipad"):
+                  if pl.get(k) != expected_orient:
+                      sys.exit(f"::error::{label} {k}={pl.get(k)} != {expected_orient}")
+
+          print(
+              f"Verified Universal IPA Info.plist: UIDeviceFamily={ipa_pl['UIDeviceFamily']}, "
+              f"bundleId=com.ra2ipad.client, minOS=16.0, version=v{exp_short} ({exp_build}), landscape-only OK"
+          )
+          PY
+
           cp targets/ipad/app/RA2iPad.entitlements "$ART_DIR/RA2iPad.entitlements"
           {
             echo "version=${APP_DISPLAY_VERSION}"
             echo "CFBundleShortVersionString=${PACKED_SHORT}"
             echo "CFBundleVersion=${PACKED_BUILD}"
+            echo "UIDeviceFamily=1,2"
             echo "mode=${BUILD_MODE}"
             echo "commit=${GITHUB_SHA}"
           } > "$ART_DIR/VERSION.txt"
@@ -556,6 +783,7 @@ jobs:
             echo "- **Version**: \`v${PACKED_SHORT} (${PACKED_BUILD})\`"
             echo "- **CFBundleShortVersionString**: \`${PACKED_SHORT}\`"
             echo "- **CFBundleVersion**: \`${PACKED_BUILD}\`"
+            echo "- **Device Families**: \`Universal (1=iPhone, 2=iPad)\`"
             echo "- **Build Mode**: \`${BUILD_MODE}\`"
             echo "- **Commit**: \`${GITHUB_SHA}\`"
             echo "- **IPA SHA-256**: \`${IPA_SHA256}\`"
