@@ -1,7 +1,11 @@
 import Foundation
+#if canImport(Darwin)
 import CoreFoundation
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
-// MARK: - 0. Pure-Swift FIPS 180-4 SHA-1 & SHA-256 Digest Helpers
+// MARK: - 0. Pure-Swift RFC 1321 MD5 & FIPS 180-4 SHA-1 / SHA-256 Digest Helpers
 
 enum RA2HTCrypto {
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
@@ -210,11 +214,132 @@ enum RA2HTCrypto {
     static func sha256Hex(_ data: Data) -> String {
         hexString(sha256(data))
     }
+
+    private static let md5S: [UInt32] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+    ]
+
+    private static let md5K: [UInt32] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+    ]
+
+    /// Pure-Swift RFC 1321 MD5 digest (16 bytes), used by HTPlatform `c2g_Login.password` (`0x52e080`).
+    static func md5(_ data: Data) -> Data {
+        var a0: UInt32 = 0x6745_2301
+        var b0: UInt32 = 0xEFCD_AB89
+        var c0: UInt32 = 0x98BA_DCFE
+        var d0: UInt32 = 0x1032_5476
+
+        var msg = Array(data)
+        let bitLen = UInt64(msg.count) &* 8
+        msg.append(0x80)
+        while (msg.count % 64) != 56 {
+            msg.append(0x00)
+        }
+        for shift in stride(from: 0, through: 56, by: 8) {
+            msg.append(UInt8((bitLen >> UInt64(shift)) & 0xFF))
+        }
+
+        var m = [UInt32](repeating: 0, count: 16)
+        var offset = 0
+        while offset < msg.count {
+            for i in 0..<16 {
+                let idx = offset + i * 4
+                m[i] = UInt32(msg[idx])
+                    | (UInt32(msg[idx + 1]) << 8)
+                    | (UInt32(msg[idx + 2]) << 16)
+                    | (UInt32(msg[idx + 3]) << 24)
+            }
+
+            var A = a0
+            var B = b0
+            var C = c0
+            var D = d0
+
+            for i in 0..<64 {
+                let F: UInt32
+                let g: Int
+                if i < 16 {
+                    F = (B & C) | ((~B) & D)
+                    g = i
+                } else if i < 32 {
+                    F = (D & B) | ((~D) & C)
+                    g = (5 * i + 1) % 16
+                } else if i < 48 {
+                    F = B ^ C ^ D
+                    g = (3 * i + 5) % 16
+                } else {
+                    F = C ^ (B | (~D))
+                    g = (7 * i) % 16
+                }
+                let sum = F &+ A &+ md5K[i] &+ m[g]
+                let s = md5S[i]
+                let rotated = (sum << s) | (sum >> (32 - s))
+                A = D
+                D = C
+                C = B
+                B = B &+ rotated
+            }
+
+            a0 = a0 &+ A
+            b0 = b0 &+ B
+            c0 = c0 &+ C
+            d0 = d0 &+ D
+            offset += 64
+        }
+
+        var out = Data(capacity: 16)
+        for word in [a0, b0, c0, d0] {
+            out.append(UInt8(word & 0xFF))
+            out.append(UInt8((word >> 8) & 0xFF))
+            out.append(UInt8((word >> 16) & 0xFF))
+            out.append(UInt8((word >> 24) & 0xFF))
+        }
+        return out
+    }
+
+    static func md5Hex(_ data: Data) -> String {
+        hexString(md5(data))
+    }
+
+    static func is32CharHexMD5(_ raw: String) -> Bool {
+        guard raw.utf8.count == 32 else { return false }
+        for b in raw.utf8 {
+            let isDigit = (b >= 0x30 && b <= 0x39)
+            let isLowerHex = (b >= 0x61 && b <= 0x66)
+            let isUpperHex = (b >= 0x41 && b <= 0x46)
+            if !(isDigit || isLowerHex || isUpperHex) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Replicates `HTEsport.Client` `DoLogin` (`0x52148d -> 0x52e080`):
+    /// hashes `GB2312/GB18030(password)` into a 32-character lowercase MD5 hex string,
+    /// or normalizes an already-hashed 32-character hex digest to lowercase.
+    static func passwordWireMD5Hex(_ rawPassword: String) -> String {
+        if is32CharHexMD5(rawPassword) {
+            return rawPassword.lowercased()
+        }
+        return md5Hex(RA2HTGB18030Codec.encode(rawPassword))
+    }
 }
 
 // MARK: - 1. GB18030 / GB2312 <-> UTF-8 Transcoding
 
 enum RA2HTGB18030Codec {
+    #if canImport(Darwin)
     static let gb18030Encoding: String.Encoding = {
         let iana = CFStringConvertIANACharSetNameToEncoding("GB18030" as CFString)
         let cfEnc: CFStringEncoding = (iana != kCFStringEncodingInvalidId) ? iana : CFStringEncoding(0x0632)
@@ -240,6 +365,75 @@ enum RA2HTGB18030Codec {
         }
         return String(decoding: data, as: UTF8.self)
     }
+    #elseif canImport(Glibc)
+    private static func transcodeIconv(_ input: Data, fromEncoding: String, toEncoding: String) -> Data? {
+        guard !input.isEmpty else { return Data() }
+        let cd: iconv_t? = toEncoding.withCString { toCStr in
+            fromEncoding.withCString { fromCStr in
+                iconv_open(toCStr, fromCStr)
+            }
+        }
+        guard let cd = cd, cd != iconv_t(bitPattern: -1) else {
+            return nil
+        }
+        defer { _ = iconv_close(cd) }
+
+        var inBytes = [CChar](repeating: 0, count: input.count)
+        for (idx, b) in input.enumerated() {
+            inBytes[idx] = CChar(bitPattern: b)
+        }
+        let outCap = max(64, input.count * 4 + 16)
+        var outBytes = [CChar](repeating: 0, count: outCap)
+
+        let produced: Int? = inBytes.withUnsafeMutableBufferPointer { inBuf in
+            outBytes.withUnsafeMutableBufferPointer { outBuf in
+                var inPtr: UnsafeMutablePointer<CChar>? = inBuf.baseAddress
+                var inLeft = inBuf.count
+                var outPtr: UnsafeMutablePointer<CChar>? = outBuf.baseAddress
+                var outLeft = outBuf.count
+                let rc = iconv(cd, &inPtr, &inLeft, &outPtr, &outLeft)
+                if rc == -1 || inLeft != 0 {
+                    return nil
+                }
+                return outBuf.count - outLeft
+            }
+        }
+        guard let count = produced else { return nil }
+        var out = Data(capacity: count)
+        for i in 0..<count {
+            out.append(UInt8(bitPattern: outBytes[i]))
+        }
+        return out
+    }
+
+    static func encode(_ text: String) -> Data {
+        guard !text.isEmpty else { return Data() }
+        let utf8Data = Data(text.utf8)
+        if utf8Data.allSatisfy({ $0 < 0x80 }) {
+            return utf8Data
+        }
+        if let gb = transcodeIconv(utf8Data, fromEncoding: "UTF-8", toEncoding: "GB18030") {
+            return gb
+        }
+        return utf8Data
+    }
+
+    static func decode(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        if data.allSatisfy({ $0 < 0x80 }) {
+            return String(decoding: data, as: UTF8.self)
+        }
+        if let utf8Out = transcodeIconv(data, fromEncoding: "GB18030", toEncoding: "UTF-8"),
+           let str = String(data: utf8Out, encoding: .utf8)
+        {
+            return str
+        }
+        if let utf8Str = String(data: data, encoding: .utf8) {
+            return utf8Str
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+    #endif
 }
 
 // MARK: - 2. HP-Socket CTcpPackClient 4-Byte Little-Endian Pack Framing
@@ -249,6 +443,7 @@ enum RA2HTWireError: LocalizedError, Equatable {
     case frameTooLarge(Int)
     case invalidHeaderFlags(UInt32)
     case malformedProtobuf(String)
+    case malformedCompressedPayload(String)
 
     var errorDescription: String? {
         switch self {
@@ -260,7 +455,381 @@ enum RA2HTWireError: LocalizedError, Equatable {
             return String(format: "Unexpected HP-Socket header flag bits: 0x%08X.", raw)
         case .malformedProtobuf(let detail):
             return "Malformed Protobuf payload: \(detail)"
+        case .malformedCompressedPayload(let detail):
+            return "Malformed ZLIB/DEFLATE payload: \(detail)"
         }
+    }
+}
+
+// MARK: - 2B. Pure-Swift RFC 1951 DEFLATE & RFC 1950 ZLIB Decompressor
+
+enum RA2HTZlibDecompressor {
+    private struct HuffmanTable {
+        let maxBits: Int
+        let mask: Int
+        let entries: [UInt32] // (codeLen << 16) | symbol; 0 means invalid code
+    }
+
+    private static let codeLengthOrder: [Int] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+    ]
+
+    private static let lengthBases: [Int] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    ]
+
+    private static let lengthExtras: [Int] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    ]
+
+    private static let distBases: [Int] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    ]
+
+    private static let distExtras: [Int] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    ]
+
+    private static let fixedLitLenTable: HuffmanTable = {
+        var lengths = [Int](repeating: 0, count: 288)
+        for i in 0...143 { lengths[i] = 8 }
+        for i in 144...255 { lengths[i] = 9 }
+        for i in 256...279 { lengths[i] = 7 }
+        for i in 280...287 { lengths[i] = 8 }
+        return try! buildHuffmanTable(lengths: lengths, maxAllowedBits: 9)
+    }()
+
+    private static let fixedDistTable: HuffmanTable = {
+        let lengths = [Int](repeating: 5, count: 32)
+        return try! buildHuffmanTable(lengths: lengths, maxAllowedBits: 5)
+    }()
+
+    static func isRFC1950ZlibHeader(_ data: Data) -> Bool {
+        guard data.count >= 6 else { return false }
+        let idx0 = data.startIndex
+        let cmf = data[idx0]
+        let flg = data[data.index(after: idx0)]
+        let cm = cmf & 0x0F
+        let cinfo = (cmf >> 4) & 0x0F
+        guard cm == 8, cinfo <= 7 else { return false }
+        return (((Int(cmf) << 8) | Int(flg)) % 31) == 0
+    }
+
+    static func adler32(_ bytes: [UInt8]) -> UInt32 {
+        var s1: UInt32 = 1
+        var s2: UInt32 = 0
+        let mod: UInt32 = 65521
+        var idx = 0
+        let total = bytes.count
+        while idx < total {
+            let chunkEnd = min(idx + 5552, total)
+            while idx < chunkEnd {
+                s1 &+= UInt32(bytes[idx])
+                s2 &+= s1
+                idx += 1
+            }
+            s1 %= mod
+            s2 %= mod
+        }
+        return (s2 << 16) | s1
+    }
+
+    static func adler32(_ data: Data) -> UInt32 {
+        adler32([UInt8](data))
+    }
+
+    static func inflateZlib(_ data: Data, maxOutputBytes: Int = 64 * 1024 * 1024) throws -> Data {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 6, isRFC1950ZlibHeader(data) else {
+            throw RA2HTWireError.malformedCompressedPayload("Invalid RFC 1950 ZLIB header.")
+        }
+        let hasPresetDict = (bytes[1] & 0x20) != 0
+        let deflateOffset = hasPresetDict ? 6 : 2
+        guard deflateOffset + 4 <= bytes.count else {
+            throw RA2HTWireError.malformedCompressedPayload("Truncated RFC 1950 ZLIB stream.")
+        }
+
+        let (inflatedBytes, nextByteOffset) = try inflateDeflateStream(
+            bytes,
+            startOffset: deflateOffset,
+            endOffset: bytes.count - 4,
+            maxOutputBytes: maxOutputBytes
+        )
+        guard nextByteOffset + 4 <= bytes.count else {
+            throw RA2HTWireError.malformedCompressedPayload("Missing 4-byte RFC 1950 Adler-32 trailer.")
+        }
+        let expectedAdler = (UInt32(bytes[nextByteOffset]) << 24)
+            | (UInt32(bytes[nextByteOffset + 1]) << 16)
+            | (UInt32(bytes[nextByteOffset + 2]) << 8)
+            | UInt32(bytes[nextByteOffset + 3])
+        let actualAdler = adler32(inflatedBytes)
+        guard actualAdler == expectedAdler else {
+            throw RA2HTWireError.malformedCompressedPayload(
+                String(format: "ZLIB Adler-32 mismatch (expected 0x%08X, got 0x%08X).", expectedAdler, actualAdler)
+            )
+        }
+        return Data(inflatedBytes)
+    }
+
+    static func inflateRawDeflate(_ data: Data, maxOutputBytes: Int = 64 * 1024 * 1024) throws -> Data {
+        let bytes = [UInt8](data)
+        let (inflatedBytes, _) = try inflateDeflateStream(
+            bytes,
+            startOffset: 0,
+            endOffset: bytes.count,
+            maxOutputBytes: maxOutputBytes
+        )
+        return Data(inflatedBytes)
+    }
+
+    private static func inflateDeflateStream(
+        _ bytes: [UInt8],
+        startOffset: Int,
+        endOffset: Int,
+        maxOutputBytes: Int
+    ) throws -> ([UInt8], Int) {
+        var bytePos = startOffset
+        var bitBuf: UInt64 = 0
+        var bitCount = 0
+        var out: [UInt8] = []
+        out.reserveCapacity(min(max(256, (endOffset - startOffset) * 3), 1_048_576))
+
+        @inline(__always)
+        func ensureBits(_ needed: Int) {
+            while bitCount < needed && bytePos < endOffset {
+                bitBuf |= UInt64(bytes[bytePos]) << UInt64(bitCount)
+                bytePos += 1
+                bitCount += 8
+            }
+        }
+
+        @inline(__always)
+        func readBits(_ count: Int) throws -> Int {
+            if count == 0 { return 0 }
+            ensureBits(count)
+            guard bitCount >= count else {
+                throw RA2HTWireError.malformedCompressedPayload("Unexpected end of DEFLATE bitstream.")
+            }
+            let mask = (UInt64(1) << UInt64(count)) - 1
+            let val = Int(bitBuf & mask)
+            bitBuf >>= UInt64(count)
+            bitCount -= count
+            return val
+        }
+
+        @inline(__always)
+        func decodeSymbol(_ table: HuffmanTable) throws -> Int {
+            ensureBits(table.maxBits)
+            let entry = table.entries[Int(bitBuf) & table.mask]
+            guard entry != 0 else {
+                throw RA2HTWireError.malformedCompressedPayload("Invalid Huffman code in DEFLATE stream.")
+            }
+            let len = Int(entry >> 16)
+            guard bitCount >= len else {
+                throw RA2HTWireError.malformedCompressedPayload("Truncated Huffman code at end of DEFLATE stream.")
+            }
+            bitBuf >>= UInt64(len)
+            bitCount -= len
+            return Int(entry & 0xFFFF)
+        }
+
+        var isFinalBlock = false
+        while !isFinalBlock {
+            isFinalBlock = (try readBits(1)) != 0
+            let btype = try readBits(2)
+
+            switch btype {
+            case 0:
+                let discardBits = bitCount & 7
+                if discardBits > 0 {
+                    bitBuf >>= UInt64(discardBits)
+                    bitCount -= discardBits
+                }
+                if bitCount > 0 {
+                    bytePos -= (bitCount >> 3)
+                    bitBuf = 0
+                    bitCount = 0
+                }
+                guard bytePos + 4 <= endOffset else {
+                    throw RA2HTWireError.malformedCompressedPayload("Truncated stored DEFLATE block header.")
+                }
+                let len = UInt16(bytes[bytePos]) | (UInt16(bytes[bytePos + 1]) << 8)
+                let nlen = UInt16(bytes[bytePos + 2]) | (UInt16(bytes[bytePos + 3]) << 8)
+                bytePos += 4
+                guard len == (nlen ^ 0xFFFF) else {
+                    throw RA2HTWireError.malformedCompressedPayload("Stored DEFLATE block LEN/NLEN mismatch.")
+                }
+                let blockLen = Int(len)
+                guard bytePos + blockLen <= endOffset else {
+                    throw RA2HTWireError.malformedCompressedPayload("Truncated stored DEFLATE block payload.")
+                }
+                guard out.count + blockLen <= maxOutputBytes else {
+                    throw RA2HTWireError.malformedCompressedPayload("Inflated payload exceeds safety limit.")
+                }
+                if blockLen > 0 {
+                    out.append(contentsOf: bytes[bytePos..<(bytePos + blockLen)])
+                    bytePos += blockLen
+                }
+
+            case 1, 2:
+                let litLenTable: HuffmanTable
+                let distTable: HuffmanTable
+                if btype == 1 {
+                    litLenTable = fixedLitLenTable
+                    distTable = fixedDistTable
+                } else {
+                    let hlit = (try readBits(5)) + 257
+                    let hdist = (try readBits(5)) + 1
+                    let hclen = (try readBits(4)) + 4
+                    guard hlit <= 286, hdist <= 32 else {
+                        throw RA2HTWireError.malformedCompressedPayload("Invalid dynamic Huffman HLIT/HDIST.")
+                    }
+
+                    var clLengths = [Int](repeating: 0, count: 19)
+                    for i in 0..<hclen {
+                        clLengths[codeLengthOrder[i]] = try readBits(3)
+                    }
+                    let clTable = try buildHuffmanTable(lengths: clLengths, maxAllowedBits: 7)
+
+                    let totalCodes = hlit + hdist
+                    var unpackedLengths: [Int] = []
+                    unpackedLengths.reserveCapacity(totalCodes)
+
+                    while unpackedLengths.count < totalCodes {
+                        let sym = try decodeSymbol(clTable)
+                        if sym <= 15 {
+                            unpackedLengths.append(sym)
+                        } else if sym == 16 {
+                            guard let prev = unpackedLengths.last else {
+                                throw RA2HTWireError.malformedCompressedPayload("Repeat code 16 with no previous length.")
+                            }
+                            let rep = (try readBits(2)) + 3
+                            guard unpackedLengths.count + rep <= totalCodes else {
+                                throw RA2HTWireError.malformedCompressedPayload("Code length repeat 16 overflows table.")
+                            }
+                            for _ in 0..<rep { unpackedLengths.append(prev) }
+                        } else if sym == 17 {
+                            let rep = (try readBits(3)) + 3
+                            guard unpackedLengths.count + rep <= totalCodes else {
+                                throw RA2HTWireError.malformedCompressedPayload("Code length repeat 17 overflows table.")
+                            }
+                            for _ in 0..<rep { unpackedLengths.append(0) }
+                        } else if sym == 18 {
+                            let rep = (try readBits(7)) + 11
+                            guard unpackedLengths.count + rep <= totalCodes else {
+                                throw RA2HTWireError.malformedCompressedPayload("Code length repeat 18 overflows table.")
+                            }
+                            for _ in 0..<rep { unpackedLengths.append(0) }
+                        } else {
+                            throw RA2HTWireError.malformedCompressedPayload("Invalid code-length symbol \(sym).")
+                        }
+                    }
+
+                    let litLengths = Array(unpackedLengths[0..<hlit])
+                    let dstLengths = Array(unpackedLengths[hlit..<totalCodes])
+                    litLenTable = try buildHuffmanTable(lengths: litLengths, maxAllowedBits: 15)
+                    distTable = try buildHuffmanTable(lengths: dstLengths, maxAllowedBits: 15)
+                }
+
+                while true {
+                    let sym = try decodeSymbol(litLenTable)
+                    if sym < 256 {
+                        guard out.count + 1 <= maxOutputBytes else {
+                            throw RA2HTWireError.malformedCompressedPayload("Inflated payload exceeds safety limit.")
+                        }
+                        out.append(UInt8(sym))
+                    } else if sym == 256 {
+                        break
+                    } else if sym <= 285 {
+                        let lenIdx = sym - 257
+                        let matchLen = lengthBases[lenIdx] + (try readBits(lengthExtras[lenIdx]))
+                        let distSym = try decodeSymbol(distTable)
+                        guard distSym < 30 else {
+                            throw RA2HTWireError.malformedCompressedPayload("Invalid DEFLATE distance symbol \(distSym).")
+                        }
+                        let distance = distBases[distSym] + (try readBits(distExtras[distSym]))
+                        guard distance >= 1, distance <= out.count else {
+                            throw RA2HTWireError.malformedCompressedPayload("DEFLATE distance \(distance) exceeds window (\(out.count)).")
+                        }
+                        guard out.count + matchLen <= maxOutputBytes else {
+                            throw RA2HTWireError.malformedCompressedPayload("Inflated payload exceeds safety limit.")
+                        }
+                        var srcIdx = out.count - distance
+                        for _ in 0..<matchLen {
+                            out.append(out[srcIdx])
+                            srcIdx += 1
+                        }
+                    } else {
+                        throw RA2HTWireError.malformedCompressedPayload("Invalid DEFLATE literal/length symbol \(sym).")
+                    }
+                }
+
+            default:
+                throw RA2HTWireError.malformedCompressedPayload("Invalid DEFLATE block type 3.")
+            }
+        }
+
+        let remBits = bitCount & 7
+        if remBits > 0 {
+            bitBuf >>= UInt64(remBits)
+            bitCount -= remBits
+        }
+        let consumedEnd = bytePos - (bitCount >> 3)
+        return (out, consumedEnd)
+    }
+
+    private static func buildHuffmanTable(lengths: [Int], maxAllowedBits: Int) throws -> HuffmanTable {
+        var maxBits = 0
+        var blCount = [Int](repeating: 0, count: maxAllowedBits + 1)
+        for len in lengths {
+            guard len >= 0 && len <= maxAllowedBits else {
+                throw RA2HTWireError.malformedCompressedPayload("Huffman code length \(len) exceeds \(maxAllowedBits).")
+            }
+            if len > 0 {
+                blCount[len] += 1
+                if len > maxBits { maxBits = len }
+            }
+        }
+        if maxBits == 0 {
+            return HuffmanTable(maxBits: 1, mask: 1, entries: [0, 0])
+        }
+
+        var nextCode = [Int](repeating: 0, count: maxBits + 1)
+        var code = 0
+        for bits in 1...maxBits {
+            code = (code + blCount[bits - 1]) << 1
+            nextCode[bits] = code
+        }
+        guard code + blCount[maxBits] <= (1 << maxBits) else {
+            throw RA2HTWireError.malformedCompressedPayload("Over-subscribed Huffman tree in DEFLATE block.")
+        }
+
+        let tableSize = 1 << maxBits
+        var table = [UInt32](repeating: 0, count: tableSize)
+        for (sym, len) in lengths.enumerated() where len > 0 {
+            let canonical = nextCode[len]
+            nextCode[len] += 1
+
+            var reversed = 0
+            var tmp = canonical
+            for _ in 0..<len {
+                reversed = (reversed << 1) | (tmp & 1)
+                tmp >>= 1
+            }
+
+            let packed = UInt32((len << 16) | (sym & 0xFFFF))
+            let step = 1 << len
+            var slot = reversed
+            while slot < tableSize {
+                table[slot] = packed
+                slot += step
+            }
+        }
+        return HuffmanTable(maxBits: maxBits, mask: tableSize - 1, entries: table)
     }
 }
 
@@ -840,8 +1409,10 @@ enum RA2HTRoomEventCode {
 }
 
 enum RA2HTProtocolDefaults {
-    static let clientVersionString = "1.1.1.0"
-    static let clientProtocolVersion: Int32 = 1110
+    /// Numeric protocol revision `50` (`0x32`) initialized in `HTEsport.Client 1.1.1.0` (`0x5154e2`),
+    /// serialized via `Int32.ToString()` into `NetBag.clientver` (`0x52a27a`) and `c2g_CreateRoom.hostVer` (`0x50e9fe`).
+    static let clientVersionString = "50"
+    static let clientProtocolVersion: Int32 = 50
     static let ra2mpKeyPrefix = "159-*3PL"
 
     static let defaultParams29: [Int32] = [
@@ -994,11 +1565,11 @@ struct RA2HTWireLoginRequest: Equatable {
         password: String,
         verifycode: String = "",
         machinecode: String = "0123456789abcdef0123456789abcdef",
-        sku: String = "iPadOS-AOT",
-        system: Int32 = 10,
-        systemver: String = "iPadOS",
-        systemmaxmemory: Int32 = 8192,
-        systemvideo: String = "Apple Metal GPU"
+        sku: String = "",
+        system: Int32 = 0,
+        systemver: String = "",
+        systemmaxmemory: Int32 = 0,
+        systemvideo: String = ""
     ) {
         self.username = username
         self.password = password
@@ -1493,8 +2064,8 @@ struct RA2HTWireUpdateFile: Equatable {
 }
 
 struct RA2HTWireUpdateData: Equatable {
-    var version: Int32 = 1110
-    var verText: String = "1.1.1.0"
+    var version: Int32 = RA2HTProtocolDefaults.clientProtocolVersion
+    var verText: String = "1"
     var downloadURL: String = ""
     var mapURL: String = ""
     var files: [RA2HTWireUpdateFile] = []
@@ -1608,6 +2179,19 @@ struct RA2HTWireRoomList: Equatable {
             roomsvrid: r.int32(2),
             dtime: r.int64(3)
         )
+    }
+
+    /// Decodes `_304RoomList` from `NetBagReturn`, supporting both live HTPlatform RFC 1950 ZLIB
+    /// `databytes` (`0x78 0x9C` / `0x78 0xDA` with empty `anyPayload`) and uncompressed `databytes` / `anyPayload`.
+    static func decodeFromBagReturn(_ bagRet: RA2HTWireNetBagReturn) throws -> RA2HTWireRoomList {
+        if !bagRet.databytes.isEmpty {
+            if RA2HTZlibDecompressor.isRFC1950ZlibHeader(bagRet.databytes) {
+                let inflated = try RA2HTZlibDecompressor.inflateZlib(bagRet.databytes)
+                return try decode(inflated)
+            }
+            return try decode(bagRet.databytes)
+        }
+        return try decode(bagRet.anyPayload)
     }
 }
 

@@ -354,12 +354,79 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
     check(
         decodedBag.mtype == 102
             && decodedBag.uid == 10001
+            && decodedBag.clientVersion == "50"
             && decodedBag.anyTypeName == "c2g_ChangeParam"
             && decodedCP.key == 36
             && decodedCP.valint1 == 8
             && decodedCP.valstr2 == cnMapTitle
             && decodedCP.isPublic == true,
-        "NetBag + google.protobuf.Any + c2g_ChangeParam round-trips GB18030 and metadata fields"
+        "NetBag + google.protobuf.Any + c2g_ChangeParam round-trips GB18030, clientver=\"50\", and metadata fields"
+    )
+
+    // 2.4b Live auth wire parity: RFC 1321 MD5 lowercase hex password, clientver="50", hostVer=50, and restext error mapping
+    let gbPwdText = "Pass\u{7ea2}\u{8b66}123"
+    let expectedGBPwdMD5 = RA2HTCrypto.md5Hex(RA2HTGB18030Codec.encode(gbPwdText))
+    check(
+        RA2HTCrypto.md5Hex(Data()) == "d41d8cd98f00b204e9800998ecf8427e"
+            && RA2HTCrypto.md5Hex(Data("abc".utf8)) == "900150983cd24fb0d6963f7d28e17f72"
+            && RA2HTCrypto.md5Hex(Data("123456".utf8)) == "e10adc3949ba59abbe56e057f20f883e"
+            && RA2HTCrypto.passwordWireMD5Hex("123456") == "e10adc3949ba59abbe56e057f20f883e"
+            && RA2HTCrypto.passwordWireMD5Hex("E10ADC3949BA59ABBE56E057F20F883E") == "e10adc3949ba59abbe56e057f20f883e"
+            && RA2HTCrypto.passwordWireMD5Hex(gbPwdText) == expectedGBPwdMD5
+            && expectedGBPwdMD5.utf8.count == 32,
+        "RA2HTCrypto.md5Hex and passwordWireMD5Hex match HTEsport.Client 0x52e080 32-char lowercase MD5(GB18030(password))"
+    )
+
+    let defaultLoginReq = RA2HTWireLoginRequest(
+        username: "commander_alpha",
+        password: RA2HTCrypto.passwordWireMD5Hex("123456")
+    )
+    let defaultCreateReq = RA2HTWireCreateRoomRequest(roomname: "TestRoom", map: "0123456789abcdef0123456789abcdef01234567")
+    check(
+        RA2HTProtocolDefaults.clientVersionString == "50"
+            && RA2HTProtocolDefaults.clientProtocolVersion == 50
+            && defaultCreateReq.hostVer == 50
+            && defaultLoginReq.sku.isEmpty
+            && defaultLoginReq.system == 0
+            && defaultLoginReq.password == "e10adc3949ba59abbe56e057f20f883e",
+        "RA2HTProtocolDefaults uses numeric protocol revision 50 for NetBag.clientver and c2g_CreateRoom.hostVer"
+    )
+
+    let genericUnauthMsg = RA2LobbyError.unauthorized.localizedDescription
+    let errWrongPwd = RA2HTPlatformLobbyAdapter.translateLoginRejectionToEnglish(
+        code: 0,
+        rawRestext: "\u{8d26}\u{53f7}\u{6216}\u{5bc6}\u{7801}\u{9519}\u{8bef}",
+        fallback: "fallback"
+    )
+    let errOutdatedVer = RA2HTPlatformLobbyAdapter.translateLoginRejectionToEnglish(
+        code: 0,
+        rawRestext: "\u{5ba2}\u{6237}\u{7aef}\u{7248}\u{672c}\u{8fc7}\u{4f4e}\u{ff0c}\u{8bf7}\u{66f4}\u{65b0}",
+        fallback: "fallback"
+    )
+    let errNoSuchUser = RA2HTPlatformLobbyAdapter.translateLoginRejectionToEnglish(
+        code: 0,
+        rawRestext: "\u{8be5}\u{7528}\u{6237}\u{4e0d}\u{5b58}\u{5728}",
+        fallback: "fallback"
+    )
+    let errAsciiCustom = RA2HTPlatformLobbyAdapter.translateLoginRejectionToEnglish(
+        code: 0,
+        rawRestext: "Invalid client signature",
+        fallback: "fallback"
+    )
+    let errUnknownNonAscii = RA2HTPlatformLobbyAdapter.translateLoginRejectionToEnglish(
+        code: 0,
+        rawRestext: "\u{672a}\u{77e5}\u{5f02}\u{5e38}",
+        fallback: "fallback"
+    )
+    check(
+        errWrongPwd == "Sign-in failed: incorrect HTPlatform username or password."
+            && errOutdatedVer.contains("version is outdated")
+            && errNoSuchUser.contains("does not exist")
+            && errAsciiCustom == "Sign-in failed: Invalid client signature"
+            && errUnknownNonAscii.contains("server detail 0x")
+            && ![errWrongPwd, errOutdatedVer, errNoSuchUser, errAsciiCustom, errUnknownNonAscii].contains(genericUnauthMsg)
+            && ![errWrongPwd, errOutdatedVer, errNoSuchUser, errAsciiCustom, errUnknownNonAscii].contains(where: { containsCJKOrFullwidth($0) }),
+        "translateLoginRejectionToEnglish maps GB2312/ASCII restext to specific pure-English diagnostics without generic .unauthorized"
     )
 
     let dyn = RA2HTWireDynamicData(
@@ -396,7 +463,7 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         "NetBagReturn + g2c_LoginReturn preserves negative extra=-1, GB18030 nick, and UTF-8 DynamicData strings"
     )
 
-    // 2.5 .ra2mp custom map encryption/decryption
+    // 2.5 .ra2mp custom map encryption/decryption (both Stored method=0 and DEFLATE method=8)
     let sampleMapData = Data("[Basic]\r\nName=Test RA2MP\r\nMaxPlayer=4\r\n".utf8)
     let packedRA2MP = RA2HTRA2MPArchiveCodec.packArchive(
         mapId: "custom_duel_4p",
@@ -411,6 +478,115 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         packedRA2MP.prefix(6) == Data("RA2MP1".utf8)
             && unpackedRA2MP["custom_duel_4p.map"] == sampleMapData,
         "RA2HTRA2MPArchiveCodec packs and unpacks 159-*3PL XOR-encrypted .ra2mp archives"
+    )
+
+    // 2.5b Live _304RoomList RFC 1950 ZLIB databytes (stored 0x7801, fixed Huffman 0x789c, dynamic Huffman 0x78da) & Adler-32 check
+    let liveRoomList = RA2HTWireRoomList(
+        rooms: [
+            RA2HTWireRoomListItem(
+                roomid: 3001,
+                roomname: "\u{9e3f}\u{56fe}\u{6df7}\u{6218}\u{623f}",
+                mapname: "\u{51b0}\u{5929}\u{96ea}\u{5730} [8]",
+                maptype: 1,
+                gamemode: 0,
+                roomtype: 0,
+                playersNum: 5,
+                maxPlayersNum: 8,
+                oldstyle: 0,
+                fakeroomid: 61234
+            ),
+            RA2HTWireRoomListItem(
+                roomid: 3002,
+                roomname: "YR Classic 2v2",
+                mapname: "Tour of Egypt [6]",
+                maptype: 1,
+                gamemode: 1,
+                roomtype: 0x200,
+                playersNum: 2,
+                maxPlayersNum: 4,
+                oldstyle: 1,
+                fakeroomid: 61235
+            )
+        ],
+        roomsvrid: 0,
+        dtime: 0
+    )
+    let rawRoomListProtobuf = liveRoomList.encode()
+
+    // Construct a valid RFC 1950 ZLIB stream (0x78 0x01 + BFINAL=1,BTYPE=00 + LEN/NLEN + payload + BE Adler-32)
+    var storedZlibRoomList = Data([0x78, 0x01, 0x01])
+    let rlLen16 = UInt16(rawRoomListProtobuf.count)
+    let rlNlen16 = rlLen16 ^ 0xFFFF
+    storedZlibRoomList.append(UInt8(rlLen16 & 0xFF))
+    storedZlibRoomList.append(UInt8(rlLen16 >> 8))
+    storedZlibRoomList.append(UInt8(rlNlen16 & 0xFF))
+    storedZlibRoomList.append(UInt8(rlNlen16 >> 8))
+    storedZlibRoomList.append(rawRoomListProtobuf)
+    let rlAdler = RA2HTZlibDecompressor.adler32(rawRoomListProtobuf)
+    storedZlibRoomList.append(UInt8((rlAdler >> 24) & 0xFF))
+    storedZlibRoomList.append(UInt8((rlAdler >> 16) & 0xFF))
+    storedZlibRoomList.append(UInt8((rlAdler >> 8) & 0xFF))
+    storedZlibRoomList.append(UInt8(rlAdler & 0xFF))
+
+    let liveBag304Zlib = RA2HTWireNetBagReturn(
+        mtype: RA2HTOpcode.r2gRoomList,
+        databytes: storedZlibRoomList
+    )
+    let liveBag304RawDatabytes = RA2HTWireNetBagReturn(
+        mtype: RA2HTOpcode.r2gRoomList,
+        databytes: rawRoomListProtobuf
+    )
+    let liveBag304AnyFallback = RA2HTWireNetBagReturn(
+        mtype: RA2HTOpcode.r2gRoomList,
+        anyTypeName: "r2g_roomlist",
+        anyPayload: rawRoomListProtobuf
+    )
+    // Python-generated RFC 1950 zlib vectors (0x78 0x9C level 6 & 0x78 0xDA level 9)
+    let pyFixedZlib = Data([
+        0x78, 0x9c, 0xf3, 0x08, 0x09, 0xc8, 0x49, 0x2c, 0x49, 0xcb, 0x2f, 0xca, 0x8d, 0xca, 0xc9, 0x4c,
+        0x0a, 0x49, 0x2d, 0x2e, 0x51, 0xf4, 0xc0, 0x14, 0x02, 0x00, 0x19, 0x5e, 0x0e, 0x67
+    ])
+    let inflatedFixedText = String(data: (try? RA2HTZlibDecompressor.inflateZlib(pyFixedZlib)) ?? Data(), encoding: .utf8)
+
+    let pyBestZlib = Data([
+        0x78, 0xda, 0x73, 0xa9, 0xcc, 0x4b, 0xcc, 0xcd, 0x4c, 0xf6, 0x28, 0x4d, 0x4b, 0xcb, 0x4d, 0xcc,
+        0x0b, 0xca, 0xcf, 0xcf, 0xf5, 0xc9, 0x2c, 0x2e, 0x09, 0x4b, 0x4d, 0x2e, 0xc9, 0x2f, 0xd2, 0x75,
+        0x19, 0x95, 0xa4, 0x44, 0x52, 0x41, 0x51, 0x49, 0x59, 0x45, 0x55, 0x4d, 0x5d, 0x43, 0x53, 0x4b,
+        0x5b, 0x47, 0x57, 0x4f, 0xdf, 0xc0, 0xd0, 0xc8, 0xd8, 0xc4, 0xd4, 0xcc, 0xdc, 0xc2, 0xd2, 0xca,
+        0xda, 0xc6, 0xd6, 0xce, 0xde, 0xc1, 0xd1, 0xc9, 0xd9, 0xc5, 0xd5, 0xcd, 0xdd, 0xc3, 0xd3, 0xcb,
+        0xdb, 0xc7, 0xd7, 0xcf, 0x3f, 0x20, 0x30, 0x28, 0x38, 0x24, 0x34, 0x2c, 0x3c, 0x22, 0x32, 0x2a,
+        0x3a, 0x26, 0x36, 0x2e, 0x1e, 0x00, 0x0d, 0xc5, 0x98, 0x85
+    ])
+    var expectedBestBytes = Data()
+    for _ in 0..<12 { expectedBestBytes.append(Data("DynamicHuffmanRoomListVector-".utf8)) }
+    for b in UInt8(32)..<UInt8(96) { expectedBestBytes.append(b) }
+    let inflatedBestBytes = try? RA2HTZlibDecompressor.inflateZlib(pyBestZlib)
+
+    var corruptedAdlerRejected = false
+    var badZlib = storedZlibRoomList
+    badZlib[badZlib.count - 1] ^= 0xFF
+    do {
+        _ = try RA2HTZlibDecompressor.inflateZlib(badZlib)
+    } catch RA2HTWireError.malformedCompressedPayload {
+        corruptedAdlerRejected = true
+    } catch {}
+
+    check(
+        (try? RA2HTWireRoomList.decodeFromBagReturn(liveBag304Zlib)) == liveRoomList
+            && (try? RA2HTWireRoomList.decodeFromBagReturn(liveBag304RawDatabytes)) == liveRoomList
+            && (try? RA2HTWireRoomList.decodeFromBagReturn(liveBag304AnyFallback)) == liveRoomList
+            && inflatedFixedText == "HTPlatformZlibTest!HTPlatformZlibTest!"
+            && inflatedBestBytes == expectedBestBytes
+            && corruptedAdlerRejected,
+        "RA2HTZlibDecompressor & RA2HTWireRoomList.decodeFromBagReturn inflate RFC 1950 ZLIB databytes, verify Adler-32, and preserve Any fallback"
+    )
+
+    let defaultUpd = RA2HTWireUpdateData()
+    let defaultCfg = RA2HTPlatformLobbyAdapter.Configuration(keychainStore: RA2HTInMemoryKeychainStore())
+    check(
+        defaultUpd.version == 50
+            && defaultCfg.mapMirrorBaseURLs.first == "https://mapdown.htplat.com/",
+        "RA2HTWireUpdateData defaults to protocol version 50 and Configuration prepends https://mapdown.htplat.com/"
     )
 
     // 2.6 Perspective-rotated MakeSpawn synthesis (dotted IPv4 [Tunnel] Ip + Ares/GongHui guard)
@@ -567,6 +743,34 @@ private func testRoomDirectoryAntiJitterAndFreezeStore() {
             && unfrozen.pendingBufferedUpdatesCount == 0
             && unfrozen.rooms.map { $0.displayRoomNumber } == [8101, 8201, 8104],
         "setFrozen(false) atomically flushes buffered updates and resets pendingBufferedUpdatesCount to 0"
+    )
+
+    // Live server compatibility: consecutive dtime == 0 packets on roomsvrid == 0 must all be ingested
+    let liveShard0First = RA2HTWireRoomList(
+        rooms: [
+            RA2HTWireRoomListItem(roomid: 501, roomname: "Live Room A", mapname: "Arctic [8]", roomtype: 0, playersNum: 2, maxPlayersNum: 8, fakeroomid: 9501)
+        ],
+        roomsvrid: 0,
+        dtime: 0
+    )
+    let liveShard0Second = RA2HTWireRoomList(
+        rooms: [
+            RA2HTWireRoomListItem(roomid: 501, roomname: "Live Room A", mapname: "Arctic [8]", roomtype: 0, playersNum: 6, maxPlayersNum: 8, fakeroomid: 9501),
+            RA2HTWireRoomListItem(roomid: 502, roomname: "Live Room B", mapname: "Egypt [6]", roomtype: 0, playersNum: 1, maxPlayersNum: 6, fakeroomid: 9502)
+        ],
+        roomsvrid: 0,
+        dtime: 0
+    )
+    let ingestedLive1 = store.ingest(liveShard0First)
+    let ingestedLive2 = store.ingest(liveShard0Second)
+    let liveSnap = store.emitLiveSnapshot()
+    check(
+        ingestedLive1
+            && ingestedLive2
+            && liveSnap.availablePartitions.contains(0)
+            && liveSnap.rooms.contains(where: { $0.displayRoomNumber == 9501 && $0.currentPlayers == 6 })
+            && liveSnap.rooms.contains(where: { $0.displayRoomNumber == 9502 }),
+        "RA2HTRoomDirectoryStore ingests consecutive dtime==0 roomsvrid==0 live server room snapshots"
     )
 }
 
@@ -873,16 +1077,20 @@ private func testCrossProcessIntegrationWithMockServer() {
         cacheDir: alphaCacheDir
     )
 
-    var badPwdFailed = false
+    var badPwdFailedSpecific = false
     newbieAdapter.login(with: RA2HTCredentials(
         username: "commander_alpha",
         password: "wrong-password",
         verificationCode: nil,
         rememberInKeychain: false
     )) { res in
-        if case .failure(.unauthorized) = res { badPwdFailed = true }
+        if case .failure(.invalidConfiguration(let msg)) = res {
+            badPwdFailedSpecific = !msg.isEmpty
+                && msg != RA2LobbyError.unauthorized.localizedDescription
+                && !containsCJKOrFullwidth(msg)
+        }
     }
-    check(waitUntil { badPwdFailed }, "wrong password returns .unauthorized")
+    check(waitUntil { badPwdFailedSpecific }, "loginres==0 wrong password propagates specific English restext instead of generic .unauthorized")
 
     var bannedFailedEnglish = false
     newbieAdapter.login(with: RA2HTCredentials(
