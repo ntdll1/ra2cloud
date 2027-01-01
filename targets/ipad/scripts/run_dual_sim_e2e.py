@@ -56,13 +56,18 @@ class E2EFailure(RuntimeError):
 
 
 def run_cmd(cmd: list[str], timeout: int = 180, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-    )
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if not check:
+            return subprocess.CompletedProcess(cmd, 124, stdout="", stderr=str(exc))
+        raise E2EFailure(f"Command timed out after {timeout}s: {' '.join(cmd)}") from exc
     if check and res.returncode != 0:
         raise E2EFailure(
             f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"
@@ -365,24 +370,19 @@ def main() -> int:
         log(f"Created Host UDID={host_udid}, Guest UDID={guest_udid}")
 
         # Boot simulators SEQUENTIALLY so two cold SpringBoard launches never contend on 3-vCPU CI VMs.
+        # Note: RA2iPad enforces `.light` UI style and full-screen hidden status bar natively in code,
+        # so we skip post-boot `simctl ui appearance` / `status_bar` XPC services that block during SpringBoard warmup.
         for role, udid in (("Host", host_udid), ("Guest", guest_udid)):
             boot_t0 = time.monotonic()
             log(f"Booting {role} Simulator ({udid}) sequentially...")
-            run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=180)
+            run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=240)
             log(f"{role} Simulator booted in {time.monotonic() - boot_t0:.1f}s.")
-            run_cmd(["xcrun", "simctl", "ui", udid, "appearance", "light"], timeout=30, check=False)
-            run_cmd(
-                ["xcrun", "simctl", "status_bar", udid, "override", "--time", "9:41", "--batteryState", "charged", "--batteryLevel", "100"],
-                timeout=30,
-                check=False,
-            )
 
         for role, udid, cport in (("Host", host_udid, HOST_CONTROL_PORT), ("Guest", guest_udid, GUEST_CONTROL_PORT)):
             log(f"Installing RA2iPad.app onto {role} ({udid})...")
-            run_cmd(["xcrun", "simctl", "install", udid, str(app_path)], timeout=120)
-            run_cmd(["xcrun", "simctl", "privacy", udid, "grant", "all", BUNDLE_ID], timeout=30, check=False)
+            run_cmd(["xcrun", "simctl", "install", udid, str(app_path)], timeout=180)
 
-            container_str = run_cmd(["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "data"], timeout=30).stdout.strip()
+            container_str = run_cmd(["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "data"], timeout=60).stdout.strip()
             container_path = Path(container_str)
             injected_n = inject_assets_into_container(container_path, assets_dir, baked_dir)
             log(f"Injected {injected_n} game + baked files into {role} Documents/RA2/")
@@ -395,7 +395,7 @@ def main() -> int:
                 **os.environ,
                 "SIMCTL_CHILD_RA2_SIM_E2E_PORT": str(sim.port),
             }
-            out = run_cmd(["xcrun", "simctl", "launch", sim.udid, BUNDLE_ID], timeout=60, env=launch_env).stdout.strip()
+            out = run_cmd(["xcrun", "simctl", "launch", sim.udid, BUNDLE_ID], timeout=120, env=launch_env).stdout.strip()
             log(f"Launched {sim.role} RA2iPad.app ({out}) on control port {sim.port}")
 
         with tempfile.TemporaryDirectory(prefix="ra2-sim-shots-") as shot_tmp_str:
