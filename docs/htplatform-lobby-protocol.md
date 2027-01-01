@@ -1,6 +1,6 @@
 # HTPlatform Native Lobby Protocol & iPad Frontend Boundary Specification
 
-- **Status**: v1.3 (Live-verified against `HTEsport.Client` `1.1.1.0` NativeAOT disassembly and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411`, covering 100% `UTF-8` wire encoding across all `NetBag` / `NetBagReturn` `bytes` text fields and `MD5(UTF-8(password))`, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData`, RFC 1950 zlib `NetBagReturn.databytes` for `mtype = 304`, `_302RoomInfo` `datatype` (`0..7` single-slot, `20` full, `21` params-only, `22` map-only) incremental state machine, exact `occupied`/`isai`/`side`/`color`/`location` integer tables, and `mtype = 102` `key = 35` Ready / `key = 38` `1..5` Slot Admin / `key = 43` Start Match / `key = 44` Sync Map Limits)
+- **Status**: v1.4 (Live-verified against `HTEsport.Client` `1.1.1.0` NativeAOT disassembly and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411`, covering 100% `UTF-8` wire encoding across all `NetBag` / `NetBagReturn` `bytes` text fields and `MD5(UTF-8(password))`, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData`, RFC 1950 zlib `NetBagReturn.databytes` for `mtype = 304`, `_302RoomInfo` `datatype` (`0..7` single-slot, `20` full, `21` params-only, `22` map-only) incremental state machine, exact `occupied`/`isai`/`side`/`color`/`location` integer tables, and the two-step Start Match handshake `mtype = 102, key = 43` -> `mtype = 303, eventid = 11` -> `mtype = 102, key = 42` -> `mtype = 305` `_305GameStart` for both `1P vs AI` and `2P..8P` HTTP tunnel allocation)
 - **Target Integration Branch**: `feat/ipad-htplatform-lobby`
 - **Module Ownership**:
   - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, UTF-8 wire codec (with GB18030 decode fallback), auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
@@ -502,8 +502,8 @@ Every in-room action sends `c2g_ChangeParam` (`0x52fc80 / 0x52fce8 / 0x52fd90`) 
 | `38` (`0x26`) | `NickMenuSelect` (`0x51a636`) | `valint1 = slotIndex (0..7)`, `valint2 = actionCode (1..5)`: **`1` = Open slot** (also removes AI or kicks human -> `occupied=0`), **`2` = Close slot** (also removes AI or kicks human -> `occupied=2`), **`3` = Add Easy AI (`isai=2`)**, **`4` = Add Normal AI (`isai=1`)**, **`5` = Add Hard AI (`isai=0`)** | **Host** slot management (open/close/AI/kick) |
 | `39` (`0x27`) | `OnParamsCheckEvent` (`0x5195dd`) | `valint1 = paramIndex (0..25)`, `valint2 = 0 or 1` | **Host** toggles boolean/checkbox rule `params[paramIndex]` |
 | `40` (`0x28`) | `OnParamsComboSelect` (`0x51b7c3`) | `valint1 = paramIndex (26..28)`, `valint2 = newValue` | **Host** changes numeric dropdown rule (`UnitCount` / `Credits` / `GameSpeed`) — **NOT Start Match!** |
-| `42` (`0x2A`) | `FlushRoomDisbandCode` (`0x52b754`) | `valstr = verifyCode` | Submit idle-room disband extension code |
-| `43` (`0x2B`) | `Button_StartOrReady` (`0x51bb34`) | `valint1 = isAres (0 on iPad)`, `valint2 = 0` | **Host** triggers **Start Match** -> server broadcasts `mtype = 305` (`r2g_gameStart`)! |
+| `42` (`0x2A`) | `_303RoomEvent` `eventid=11` (`0x562f7c` / `0x52b754`) | `1P vs AI` (`eventint<=1`): `valstr = "0"`, `valint1 = isAres (0)`, `valint2 = 0`; `2P..8P` (`eventint>1`): `valstr = UTF8(trimmedTunnelHttpBody)`, `valint1 = isAres (0)`, `valint2 = tunnelIndex (0=primary, 1=backup)` | **Host** completes **Step 2 of Start Match Handshake** after `mtype = 303, eventid = 11` -> server broadcasts `mtype = 305` (`r2g_gameStart`)! |
+| `43` (`0x2B`) | `Button_StartOrReady` (`0x51bb34`) | `valint1 = isAres (0 on iPad)`, `valint2 = 0` | **Host** initiates **Step 1 of Start Match** -> server replies with `mtype = 303, eventid = 11` pre-launch challenge (or `eventid = 7..10/15/29` rejection)! |
 | `44` (`0x2C`) | `OnMapLoaded` (`0x51f25f`) | `valstr = mapDisplayName`, `valint1 = mapMaxPlayers (2..8)`, `valint2 = hasCustomINI (0/1)`, `valint3 = isAres (0/1)` | **Host** syncs parsed map player limit & flags (server closes slots `>= mapMaxPlayers` to `occupied=2`) |
 | `45` (`0x2D`) | `GameEnd` / `ReturnRoom` (`0x517aba`) | `valint1 = 0`, `valint2 = 0` | Notify server that match process exited and player returned to room |
 | `46` (`0x2E`) | `TextBox_ChatInput_OnEnter` (`0x518277`) | `valstr = chatBytes (UTF-8)` | Send in-room text chat message |
@@ -524,9 +524,33 @@ Every in-room action sends `c2g_ChangeParam` (`0x52fc80 / 0x52fce8 / 0x52fd90`) 
 2. **Custom Encrypted Map Packages (`.ra2mp`)**:
    - Custom maps use `.ra2mp` archives unpacked with static key prefix `159-*3PL` (`GetRa2mpPassword` @ `0x527483`). Note: HTPlatform restricts creating rooms with non-official maps to VIP accounts (`"非官方地图需要赞助会员才可以使用。"`), while guests in the room auto-download missing maps before marking Ready.
 
-### 3.6 Match Launch (`mtype = 305` `r2g_gameStart`), `spawn.ini` & UDP Tunnel Relay
+### 3.6 Two-Step Match Launch Handshake (`key = 43` -> `303 eventid = 11` -> `key = 42` -> `305 r2g_gameStart`), `spawn.ini` & UDP Tunnel Relay
 
-When the host clicks Start (`NetBag(mtype = 102, c2g_ChangeParam(key = 43, valint1 = 0, valint2 = 0))`) and all occupied human slots have `isready == 1` (including **`1P vs 1AI`** skirmish rooms where `PlayerCount == 1 && AIPlayers >= 1`!), the server broadcasts `NetBagReturn(mtype = 305)` unpacking to `r2g_gameStart`:
+Verified instruction-by-instruction in `_303RoomEvent` (`0x52aa50` -> jump table `0x0230abe8` -> `eventid = 11` @ `0x52b48c..0x52b75e`, single-player UI callback @ `0x562f24..0x562f86`, and multiplayer async tunnel allocator @ `0x5124a0 -> 0x561380..0x5618b0`):
+
+1. **Step 1 — Host Requests Start (`mtype = 102, key = 43`)**:
+   - Host sends `NetBag(mtype = 102, c2g_ChangeParam(key = 43, valint1 = 0, valint2 = 0, isPublic = room.isPublic, isStarted = false))`.
+   - If room validation fails, the server replies with `NetBagReturn(mtype = 303)` (`r2g_roomevent`):
+     - `eventid = 7` (`0x52b908`): Duplicate spawn waypoint (`"无法开始，位置重复！"`).
+     - `eventid = 8` (`0x52b87c`): Duplicate player color (`"无法开始，颜色重复！"`).
+     - `eventid = 9` (`0x52b7f0`): Duplicate faction (`"无法开始，国家重复！"`).
+     - `eventid = 10` (`0x52b75e`): At least one human guest has `isready != 1` (`"无法开始，有用户未准备！"`).
+     - `eventid = 15` (`0x52b2fc`): Too many active players for map (`"玩家过多，地图位置不足！"`).
+     - `eventid = 29` (`0x52aab6`): Map is disabled (`"地图被禁用！"`).
+2. **Step 2 — Server Pre-Launch Challenge (`mtype = 303, eventid = 11`) & Host `key = 42` Confirmation**:
+   - When preconditions pass, **the live server does NOT immediately emit `mtype = 305`!** Instead, it sends `NetBagReturn(mtype = 303)` (`r2g_roomevent`) with **`eventid = 11`** and **`eventint` (`tag 3`) = active human player count (`PlayerCount`)**:
+     - **Case A — Single-Player / `1P vs AI` (`eventint <= 1`, `@ 0x52b48f -> 0x562f24`)**:
+       - Windows `HTEsport.Client.exe` shows `MessageBox("是否开始单人游戏？", "游戏开始", YesNo)` and, on confirm, sends **`NetBag(mtype = 102)` (`c2g_ChangeParam`)** with **`key = 42` (`0x2A`)**, **`valint1 = 0` (`isAres`)**, **`valint2 = 0`**, **`valstr = "0"`** (`0x30`, 1-byte UTF-8 `"0"` — mandatory non-empty!), `isPublic = room.isPublic`, `isStarted = false`.
+       - On iPadOS, the adapter MUST automatically send this `key = 42, valstr = "0"` confirmation without blocking on a modal prompt.
+     - **Case B — Multiplayer `2..8` Humans (`eventint > 1`, `@ 0x52b4fe..0x52b75e -> 0x5124a0 -> 0x561380`)**:
+       - The Host allocates UDP relay ports from the CnCNet/HTPlatform tunnel HTTP endpoint before confirming `key = 42`:
+         - Primary tunnel (`tunnelIndex = 0`): `r2g_roomevent.eventtext` (`tag 2`, UTF-8 `"<host>:<httpPort>"`).
+         - Backup tunnel (`tunnelIndex = 1`, tried only if primary fails or returns empty body): `r2g_roomevent.eventint2` (**`tag 5` is `bytes` in `NetBag.proto`!**, UTF-8 `"<host2>:<httpPort2>"`).
+         - HTTP GET URL:
+           `http://<host>:<httpPort>/request?clients=<eventint_tag3>&token=<UTF8(eventtext2_tag4)>&timestamp=<eventlong1_tag8>&uid=<eventint3_tag6>&r=<eventint4_tag7>&u=<UTF8(eventtext3_tag10)>`
+         - Trim whitespace from the HTTP response body; when non-empty, send **`NetBag(mtype = 102)` (`c2g_ChangeParam`)** with **`key = 42` (`0x2A`)**, **`valint1 = 0` (`isAres`)**, **`valint2 = tunnelIndex` (`0` or `1`)**, **`valstr = UTF8(trimmedResponseBody)`**, `isPublic = room.isPublic`, `isStarted = false`.
+3. **Step 3 — Server Broadcasts `mtype = 305` (`r2g_gameStart`)**:
+   - Immediately upon receiving the Host's valid `mtype = 102, key = 42` packet, the server broadcasts `NetBagReturn(mtype = 305)` unpacking to `r2g_gameStart`:
 
 ```protobuf
 message r2g_gameStart {
