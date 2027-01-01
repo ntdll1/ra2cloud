@@ -803,11 +803,10 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             tf.clearButtonMode = .whileEditing
         }
         alert.addTextField { tf in
-            tf.placeholder = "Token (Optional)"
-            tf.isSecureTextEntry = true
-            tf.clearButtonMode = .whileEditing
-            tf.autocapitalizationType = .none
-            tf.autocorrectionType = .no
+            RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                tf,
+                placeholder: "Token (Optional)"
+            )
         }
 
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
@@ -926,12 +925,11 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             tf.autocorrectionType = .no
         }
         alert.addTextField { tf in
-            tf.placeholder = "Token (Optional)"
-            tf.text = RA2Keychain.readToken() ?? ""
-            tf.isSecureTextEntry = true
-            tf.clearButtonMode = .whileEditing
-            tf.autocapitalizationType = .none
-            tf.autocorrectionType = .no
+            RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                tf,
+                placeholder: "Token (Optional)",
+                initialText: RA2Keychain.readToken() ?? ""
+            )
         }
 
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
@@ -1017,12 +1015,11 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             preferredStyle: .alert
         )
         alert.addTextField { tf in
-            tf.placeholder = "Room Token"
-            tf.text = RA2Keychain.readToken() ?? ""
-            tf.isSecureTextEntry = true
-            tf.clearButtonMode = .whileEditing
-            tf.autocapitalizationType = .none
-            tf.autocorrectionType = .no
+            RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                tf,
+                placeholder: "Room Token",
+                initialText: RA2Keychain.readToken() ?? ""
+            )
         }
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
@@ -1178,11 +1175,12 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         guard let profile = ensureHTAuthenticatedOrPresentAccount() else { return }
 
         let defaultRoomName = "\(profile.nickname)'s Room"
+        let roomPromptFooter = "Create a multiplayer room on the active HTPlatform gateway. Leave Password blank for a public room, or set an optional password to create a private room."
         if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
             let form = RA2CompactFormSheetViewController(
                 title: "Create HTPlatform Room",
                 sectionHeader: "ONLINE ROOM SETTINGS",
-                footerMessage: "Create an 8-slot online room on the active HTPlatform gateway.",
+                footerMessage: roomPromptFooter,
                 submitTitle: "Create",
                 fields: [
                     .init(
@@ -1193,8 +1191,9 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
                     ),
                     .init(
                         label: "Password",
-                        placeholder: "Optional",
-                        isSecureTextEntry: true
+                        placeholder: "Optional (Private Room)",
+                        isSecureTextEntry: true,
+                        keyboardType: .asciiCapable
                     )
                 ]
             ) { [weak self] values, sheet in
@@ -1212,7 +1211,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
 
         let alert = UIAlertController(
             title: "Create HTPlatform Room",
-            message: "Create an 8-slot online room on the active HTPlatform gateway.",
+            message: roomPromptFooter,
             preferredStyle: .alert
         )
         alert.addTextField { tf in
@@ -1222,11 +1221,10 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             tf.autocapitalizationType = .words
         }
         alert.addTextField { tf in
-            tf.placeholder = "Room Password (Optional)"
-            tf.isSecureTextEntry = true
-            tf.clearButtonMode = .whileEditing
-            tf.autocapitalizationType = .none
-            tf.autocorrectionType = .no
+            RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                tf,
+                placeholder: "Room Password (Optional, Private Room)"
+            )
         }
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Create", style: .default) { [weak self, weak alert] _ in
@@ -1289,11 +1287,10 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             tf.clearButtonMode = .whileEditing
         }
         alert.addTextField { tf in
-            tf.placeholder = "Password (Optional)"
-            tf.isSecureTextEntry = true
-            tf.clearButtonMode = .whileEditing
-            tf.autocapitalizationType = .none
-            tf.autocorrectionType = .no
+            RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                tf,
+                placeholder: "Password (Optional)"
+            )
         }
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
@@ -1352,9 +1349,10 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
                 preferredStyle: .alert
             )
             alert.addTextField { tf in
-                tf.placeholder = "Room Password"
-                tf.isSecureTextEntry = true
-                tf.clearButtonMode = .whileEditing
+                RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                    tf,
+                    placeholder: "Room Password"
+                )
             }
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
             alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
@@ -1425,8 +1423,10 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
                 preferredStyle: .alert
             )
             pwdAlert.addTextField { tf in
-                tf.placeholder = "Password"
-                tf.isSecureTextEntry = true
+                RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                    tf,
+                    placeholder: "Password"
+                )
             }
             pwdAlert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
             pwdAlert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak pwdAlert] _ in

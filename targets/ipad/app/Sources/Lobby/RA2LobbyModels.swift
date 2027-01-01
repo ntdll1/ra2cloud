@@ -27,6 +27,14 @@ enum RA2LobbyCatalog {
         let usesYesNo: Bool
     }
 
+    static let randomAlliesSideId: Int = 21
+    static let randomSovietSideId: Int = 22
+    static let spectatorSideId: Int = 11
+
+    static let randomColorId: Int = -1
+    static let htWireRandomColorId: Int = 20
+    static let randomColorItem = ColorItem(id: -1, name: "Random", rgbHex: 0x8E8E93)
+
     static let countries: [OptionItem] = [
         .init(id: 0, name: "Random"),
         .init(id: 1, name: "America"),
@@ -41,6 +49,23 @@ enum RA2LobbyCatalog {
         .init(id: 10, name: "Yuri")
     ]
 
+    static let htPlatformCountries: [OptionItem] = [
+        .init(id: 0, name: "Random"),
+        .init(id: randomAlliesSideId, name: "Random Allies"),
+        .init(id: randomSovietSideId, name: "Random Soviet"),
+        .init(id: 1, name: "America"),
+        .init(id: 2, name: "Korea"),
+        .init(id: 3, name: "France"),
+        .init(id: 4, name: "Germany"),
+        .init(id: 5, name: "Great Britain"),
+        .init(id: 6, name: "Libya"),
+        .init(id: 7, name: "Iraq"),
+        .init(id: 8, name: "Russia"),
+        .init(id: 9, name: "Cuba"),
+        .init(id: 10, name: "Yuri"),
+        .init(id: spectatorSideId, name: "Spectator")
+    ]
+
     static let colors: [ColorItem] = [
         .init(id: 0, name: "Yellow", rgbHex: 0xF2CE2B),
         .init(id: 1, name: "Red", rgbHex: 0xE03636),
@@ -51,6 +76,18 @@ enum RA2LobbyCatalog {
         .init(id: 6, name: "Purple", rgbHex: 0x9B4AE2),
         .init(id: 7, name: "Pink", rgbHex: 0xE868B8)
     ]
+
+    static func isRandomSide(_ id: Int) -> Bool {
+        id == 0 || id == 20
+    }
+
+    static func isRandomColor(_ id: Int) -> Bool {
+        id < 0 || id == htWireRandomColorId
+    }
+
+    static func colorMenuOptions(includeRandom: Bool) -> [ColorItem] {
+        includeRandom ? ([randomColorItem] + colors) : colors
+    }
 
     static let aiDifficulties: [OptionItem] = [
         .init(id: 2, name: "Easy AI"),
@@ -97,11 +134,26 @@ enum RA2LobbyCatalog {
     ]
 
     static func countryName(for id: Int) -> String {
-        countries.first(where: { $0.id == id })?.name ?? "Side \(id)"
+        if isRandomSide(id) {
+            return "Random"
+        }
+        switch id {
+        case randomAlliesSideId:
+            return "Random Allies"
+        case randomSovietSideId:
+            return "Random Soviet"
+        case spectatorSideId:
+            return "Spectator"
+        default:
+            return countries.first(where: { $0.id == id })?.name ?? "Side \(id)"
+        }
     }
 
     static func colorItem(for id: Int) -> ColorItem {
-        colors.first(where: { $0.id == id }) ?? colors[0]
+        if isRandomColor(id) {
+            return randomColorItem
+        }
+        return colors.first(where: { $0.id == id }) ?? colors[0]
     }
 
     static func aiDifficultyName(for id: Int) -> String {
@@ -237,8 +289,10 @@ struct RA2LobbyMapItem: Equatable {
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty else { return nil }
         let label = ((dict["label"] as? String) ?? trimmedId).trimmingCharacters(in: .whitespacesAndNewlines)
+        let inferredCap = inferPlayerCapacity(fromMapIdentifierOrLabel: trimmedId)
+            ?? inferPlayerCapacity(fromMapIdentifierOrLabel: label)
         let minP = (dict["min_players"] as? NSNumber)?.intValue ?? 2
-        let maxP = (dict["max_players"] as? NSNumber)?.intValue ?? 8
+        let maxP = (dict["max_players"] as? NSNumber)?.intValue ?? (inferredCap ?? 8)
         let gm = ((dict["game_mode"] as? String) ?? "standard").trimmingCharacters(in: .whitespacesAndNewlines)
         return RA2LobbyMapItem(
             id: trimmedId,
@@ -250,6 +304,37 @@ struct RA2LobbyMapItem: Equatable {
             sourceArchive: nil,
             filePath: nil
         )
+    }
+
+    /// Infers map player capacity (2..8) from official RA2/YR filenames (`XMP08T2.map`, `MP03T4.yrm`)
+    /// or bracketed display prefixes (`(2) The Alamo`, `[4] Tour of Egypt`) when explicit metadata is absent.
+    static func inferPlayerCapacity(fromMapIdentifierOrLabel raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let chars = Array(trimmed)
+        if chars.count >= 3,
+           (chars[0] == "(" && chars[2] == ")") || (chars[0] == "[" && chars[2] == "]"),
+           let n = chars[1].wholeNumberValue,
+           (2...8).contains(n)
+        {
+            return n
+        }
+
+        let fileName = (trimmed as NSString).lastPathComponent
+        let stem = (fileName as NSString).deletingPathExtension
+        let stemBytes = Array(stem.utf8)
+        if stemBytes.count >= 4 {
+            let lastByte = stemBytes[stemBytes.count - 1]
+            let prevByte = stemBytes[stemBytes.count - 2]
+            let beforePrev = stemBytes[stemBytes.count - 3]
+            let isT = (prevByte == 0x54 || prevByte == 0x74)
+            let beforeIsDigit = (beforePrev >= 0x30 && beforePrev <= 0x39)
+            if isT && beforeIsDigit && lastByte >= 0x32 && lastByte <= 0x38 {
+                return Int(lastByte - 0x30)
+            }
+        }
+        return nil
     }
 }
 
@@ -385,6 +470,7 @@ struct RA2RoomMatchSettings: Equatable {
 struct RA2RoomSlot: Equatable {
     enum Kind: String, Equatable {
         case empty = "empty"
+        case closed = "closed"
         case human = "human"
         case ai = "ai"
     }
@@ -412,6 +498,29 @@ struct RA2RoomSlot: Equatable {
         return RA2RoomSlot(
             slot: idx + 1,
             kind: .empty,
+            clientId: nil,
+            playerId: nil,
+            name: nil,
+            platform: nil,
+            isHost: false,
+            ready: false,
+            autoReady: false,
+            online: false,
+            difficulty: nil,
+            side: RA2LobbyCatalog.defaultSlotSides[idx],
+            color: RA2LobbyCatalog.defaultSlotColors[idx],
+            pos: "",
+            team: 0,
+            lanIP: nil,
+            tunnelIPFormat: nil
+        )
+    }
+
+    static func closedSlot(number: Int) -> RA2RoomSlot {
+        let idx = min(max(number - 1, 0), 7)
+        return RA2RoomSlot(
+            slot: idx + 1,
+            kind: .closed,
             clientId: nil,
             playerId: nil,
             name: nil,
@@ -464,7 +573,7 @@ struct RA2RoomSlot: Equatable {
 
     var statusDisplayText: String {
         switch kind {
-        case .empty:
+        case .empty, .closed:
             return "-"
         case .ai:
             return "AI"
@@ -484,7 +593,7 @@ struct RA2RoomSlot: Equatable {
             "team": team
         ]
         switch kind {
-        case .empty:
+        case .empty, .closed:
             break
         case .ai:
             obj["difficulty"] = difficulty ?? 2
@@ -527,6 +636,13 @@ struct RA2RoomSlot: Equatable {
         switch kind {
         case .empty:
             var s = emptySlot(number: idx + 1)
+            s.side = min(max(side, 0), 10)
+            s.color = min(max(color, 0), 7)
+            s.pos = pos
+            s.team = team
+            return s
+        case .closed:
+            var s = closedSlot(number: idx + 1)
             s.side = min(max(side, 0), 10)
             s.color = min(max(color, 0), 7)
             s.pos = pos
@@ -639,6 +755,94 @@ struct RA2RoomStateSnapshot: Equatable {
             return found.label
         }
         return settings.mapName
+    }
+
+    var selectedMapMaxPlayers: Int {
+        if isDirectBridgeMode {
+            return 8
+        }
+        let target = settings.mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let found = maps.first(where: {
+            $0.id.caseInsensitiveCompare(target) == .orderedSame
+                || $0.label.caseInsensitiveCompare(target) == .orderedSame
+        }) {
+            return min(max(found.maxPlayers, 1), 8)
+        }
+        if let inferred = RA2LobbyMapItem.inferPlayerCapacity(fromMapIdentifierOrLabel: target) {
+            return min(max(inferred, 1), 8)
+        }
+        return 8
+    }
+
+    func matchesLocalHumanSlot(
+        _ slot: RA2RoomSlot,
+        localClientId: String,
+        authenticatedHTUid: Int32?
+    ) -> Bool {
+        guard slot.kind == .human else { return false }
+        let cleanLocal = localClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanLocal.isEmpty && slot.clientId == cleanLocal {
+            return true
+        }
+        if let uid = authenticatedHTUid {
+            let uidStr = "\(uid)"
+            if slot.playerId == uidStr || slot.clientId == "ht-\(uidStr)" || slot.clientId == uidStr {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Dynamically resolves whether the local client holds host authority for this snapshot,
+    /// handling live host handoff / incremental room-state updates and room switches cleanly.
+    func resolvesHostAuthority(
+        localClientId: String,
+        authenticatedHTUid: Int32?,
+        adapterIsHosting: Bool,
+        fallbackIsHost: Bool
+    ) -> Bool {
+        if isDirectBridgeMode {
+            return false
+        }
+        var localIdentifiers: Set<String> = []
+        let cleanLocal = localClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanLocal.isEmpty {
+            localIdentifiers.insert(cleanLocal)
+        }
+        if let uid = authenticatedHTUid {
+            localIdentifiers.insert("\(uid)")
+            localIdentifiers.insert("ht-\(uid)")
+        }
+
+        if let hostSlot = slots.first(where: { $0.kind == .human && $0.isHost }) {
+            if matchesLocalHumanSlot(
+                hostSlot,
+                localClientId: localClientId,
+                authenticatedHTUid: authenticatedHTUid
+            ) {
+                return true
+            }
+            if adapterIsHosting {
+                return true
+            }
+            let slotCid = (hostSlot.clientId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let slotPid = (hostSlot.playerId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !localIdentifiers.isEmpty && (!slotCid.isEmpty || !slotPid.isEmpty) {
+                return false
+            }
+        }
+
+        let cleanHostCid = hostClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanHostCid.isEmpty && !localIdentifiers.isEmpty {
+            if localIdentifiers.contains(cleanHostCid) {
+                return true
+            }
+            if !adapterIsHosting {
+                return false
+            }
+        }
+
+        return adapterIsHosting || fallbackIsHost
     }
 
     var joinURLString: String {

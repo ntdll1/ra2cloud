@@ -161,7 +161,7 @@ enum RA2MapPreviewImageRenderer {
         }
 
         var slotColorHexByPosNumber: [Int: UInt32] = [:]
-        for slot in slots where slot.kind != .empty {
+        for slot in slots where slot.kind == .human || slot.kind == .ai {
             let trimmedPos = slot.pos.trimmingCharacters(in: .whitespacesAndNewlines)
             if let zeroIdx = Int(trimmedPos), zeroIdx >= 0 && zeroIdx <= 7 {
                 let posNo = zeroIdx + 1

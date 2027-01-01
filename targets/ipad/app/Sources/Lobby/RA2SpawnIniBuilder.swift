@@ -107,7 +107,7 @@ enum RA2SpawnIniBuilder {
 
         for slot in spec.slots {
             switch slot.kind {
-            case .empty:
+            case .empty, .closed:
                 continue
             case .human:
                 let cid = (slot.clientId ?? "__default__").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -157,8 +157,16 @@ enum RA2SpawnIniBuilder {
         func tf(_ v: Bool) -> String { v ? "True" : "False" }
         func yn(_ v: Bool) -> String { v ? "Yes" : "No" }
 
-        let aiRequestedColors = Set(ais.map { min(max($0.color, 0), 7) })
+        let aiRequestedColors = Set(ais.compactMap { (0...7).contains($0.color) ? $0.color : nil })
         var usedHumanColors: Set<Int> = []
+
+        func normalizeSpawnSide(_ side: Int) -> Int {
+            if RA2LobbyCatalog.isRandomSide(side) { return 0 }
+            if side == RA2LobbyCatalog.randomAlliesSideId { return 1 }
+            if side == RA2LobbyCatalog.randomSovietSideId { return 8 }
+            if side == RA2LobbyCatalog.spectatorSideId { return 1 }
+            return min(max(side, 0), 10)
+        }
 
         var normHumans: [NormalizedHouse] = []
         normHumans.reserveCapacity(nHumans)
@@ -178,9 +186,10 @@ enum RA2SpawnIniBuilder {
 
             // gamemd-spawn.exe Assign_Houses sorts all human houses strictly ascending (<) by Color (0..7)
             // without swapping ties, so human players must carry distinct resolved colors in 0..7.
-            let rawColor = min(max(h.color, 0), 7)
+            let hasExplicitColor = (0...7).contains(h.color)
+            let rawColor = hasExplicitColor ? h.color : 0
             let resolvedColor: Int
-            if !usedHumanColors.contains(rawColor) {
+            if hasExplicitColor && !usedHumanColors.contains(rawColor) {
                 resolvedColor = rawColor
             } else if let freeNonAIColor = (0..<8).first(where: { !usedHumanColors.contains($0) && !aiRequestedColors.contains($0) }) {
                 resolvedColor = freeNonAIColor
@@ -195,7 +204,7 @@ enum RA2SpawnIniBuilder {
                 isHuman: true,
                 clientId: cid,
                 name: sanitizePlayerName(h.name, fallback: "Player\(idx + 1)"),
-                side: min(max(h.side, 0), 10),
+                side: normalizeSpawnSide(h.side),
                 color: resolvedColor,
                 pos: RA2RoomSlot.normalizePos(h.pos),
                 team: min(max(h.team, 0), 4),
@@ -206,15 +215,25 @@ enum RA2SpawnIniBuilder {
             ))
         }
 
+        var usedAIColors = usedHumanColors
         var normAIs: [NormalizedHouse] = []
         normAIs.reserveCapacity(nAIs)
         for a in ais {
+            let resolvedAIColor: Int
+            if (0...7).contains(a.color) {
+                resolvedAIColor = a.color
+            } else if let freeColor = (0..<8).first(where: { !usedAIColors.contains($0) }) {
+                resolvedAIColor = freeColor
+            } else {
+                resolvedAIColor = 0
+            }
+            usedAIColors.insert(resolvedAIColor)
             normAIs.append(NormalizedHouse(
                 isHuman: false,
                 clientId: "",
                 name: "",
-                side: min(max(a.side, 0), 10),
-                color: min(max(a.color, 0), 7),
+                side: normalizeSpawnSide(a.side),
+                color: resolvedAIColor,
                 pos: RA2RoomSlot.normalizePos(a.pos),
                 team: min(max(a.team, 0), 4),
                 port: 0,

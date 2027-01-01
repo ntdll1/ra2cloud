@@ -34,7 +34,8 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     private let adapter: RA2LobbyProtocolAdapter
     private let htEventHub: RA2HTPlatformEventHub?
     private var htListenerToken: UUID?
-    private let isHost: Bool
+    private let initialIsHostHint: Bool
+    private var isHost: Bool
     private var snapshot: RA2RoomStateSnapshot
     private var isSubmittingPrimaryAction = false
     private var isLeavingRoom = false
@@ -69,6 +70,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     ) {
         self.adapter = adapter
         self.snapshot = initialSnapshot
+        self.initialIsHostHint = isHost
         self.isHost = isHost
         if let htService = adapter as? RA2HTPlatformLobbyService {
             let hub = htEventHub ?? RA2HTPlatformEventHub()
@@ -78,6 +80,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             self.htEventHub = htEventHub
         }
         super.init(nibName: nil, bundle: nil)
+        self.refreshDynamicHostAuthority()
     }
 
     required init?(coder: NSCoder) {
@@ -94,6 +97,32 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     private var isHTPlatformRoom: Bool {
         adapter.descriptor.id == "htplatform" || htService != nil
+    }
+
+    private var authenticatedHTUid: Int32? {
+        if let service = htService,
+           case .authenticated(let profile) = service.connectionPhase
+        {
+            return profile.uid
+        }
+        return nil
+    }
+
+    private func isLocalHumanSlot(_ slot: RA2RoomSlot) -> Bool {
+        snapshot.matchesLocalHumanSlot(
+            slot,
+            localClientId: adapter.clientId,
+            authenticatedHTUid: authenticatedHTUid
+        )
+    }
+
+    private func refreshDynamicHostAuthority() {
+        isHost = snapshot.resolvesHostAuthority(
+            localClientId: adapter.clientId,
+            authenticatedHTUid: authenticatedHTUid,
+            adapterIsHosting: adapter.isHosting,
+            fallbackIsHost: initialIsHostHint
+        )
     }
 
     override func viewDidLoad() {
@@ -113,6 +142,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         if let latest = adapter.currentRoomSnapshot {
             snapshot = latest
         }
+        refreshDynamicHostAuthority()
         refreshAllUI()
     }
 
@@ -271,6 +301,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 return
             }
             self.snapshot = snap
+            self.refreshDynamicHostAuthority()
             self.refreshAllUI()
         }
 
@@ -306,10 +337,17 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         if snapshot.isDirectBridgeMode {
             return snapshot.slots.first?.ready ?? false
         }
-        return snapshot.slots.first(where: { $0.kind == .human && $0.clientId == adapter.clientId })?.ready ?? false
+        return snapshot.slots.first(where: { isLocalHumanSlot($0) })?.ready ?? false
     }
 
     private func canEditSlotAttributes(at index: Int) -> Bool {
+        guard index >= 0, index < snapshot.slots.count else {
+            return false
+        }
+        let slot = snapshot.slots[index]
+        guard slot.kind == .human || slot.kind == .ai else {
+            return false
+        }
         if canEditRoomSettings {
             return true
         }
@@ -318,17 +356,15 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
               !snapshot.isDirectBridgeMode,
               snapshot.status == .waiting,
               !isSubmittingPrimaryAction,
-              !currentGuestReadyState,
-              index >= 0,
-              index < snapshot.slots.count
+              !currentGuestReadyState
         else {
             return false
         }
-        let slot = snapshot.slots[index]
-        return slot.kind == .human && slot.clientId == adapter.clientId
+        return isLocalHumanSlot(slot)
     }
 
     private func refreshAllUI() {
+        refreshDynamicHostAuthority()
         if isHTPlatformRoom && !snapshot.roomId.isEmpty {
             title = "#\(snapshot.roomId) · \(snapshot.roomName)"
         } else {
@@ -878,27 +914,34 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 for: indexPath
             ) as! RA2PlayerSlotTableCell
             let slotIndex = indexPath.row
+            let mapMaxPlayers = snapshot.selectedMapMaxPlayers
+            let slotNumber = slotIndex + 1
             let slot = (slotIndex < snapshot.slots.count)
                 ? snapshot.slots[slotIndex]
-                : RA2RoomSlot.emptySlot(number: slotIndex + 1)
+                : RA2RoomSlot.emptySlot(number: slotNumber)
+            let isWithinMapCapacity = (slotNumber <= mapMaxPlayers)
             cell.configure(
                 slot: slot,
                 compactMetrics: isCompactLayoutActive,
-                editableOccupant: canEditRoomSettings,
+                isWithinMapCapacity: isWithinMapCapacity,
+                isHTPlatformRoom: isHTPlatformRoom,
+                editableOccupant: canEditRoomSettings && isWithinMapCapacity,
                 editableAttributes: canEditSlotAttributes(at: slotIndex),
                 isDirectBridgeMode: snapshot.isDirectBridgeMode,
                 onSelectOccupant: { [weak self] action in
                     self?.mutateSlotOccupant(at: slotIndex) { s in
                         switch action {
                         case .open:
-                            s = RA2RoomSlot.emptySlot(number: slotIndex + 1)
+                            s = RA2RoomSlot.emptySlot(number: slotNumber)
+                        case .closed:
+                            s = RA2RoomSlot.closedSlot(number: slotNumber)
                         case .ai(let diff):
                             let prevSide = s.side
                             let prevColor = s.color
                             let prevPos = s.pos
                             let prevTeam = s.team
                             s = RA2RoomSlot.aiSlot(
-                                number: slotIndex + 1,
+                                number: slotNumber,
                                 difficulty: diff,
                                 side: prevSide,
                                 color: prevColor
@@ -1072,9 +1115,12 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
             case 1:
                 if isHTPlatformRoom {
+                    let roomVal = snapshot.requiresToken
+                        ? "#\(snapshot.roomId) (Private)"
+                        : "#\(snapshot.roomId)"
                     return makeReadOnlyRightValueCell(
                         title: "Room Number",
-                        value: "#\(snapshot.roomId)",
+                        value: roomVal,
                         at: indexPath
                     )
                 }
@@ -1277,6 +1323,7 @@ private final class RA2RightMenuTableCell: UITableViewCell {
 private final class RA2PlayerSlotTableCell: UITableViewCell {
     enum OccupantSelection {
         case open
+        case closed
         case ai(Int)
     }
 
@@ -1324,6 +1371,10 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
     private let teamReadOnlyLabel = UILabel()
 
     private let rowStack = UIStackView()
+    private var countryContainerView: UIView?
+    private var colorContainerView: UIView?
+    private var posContainerView: UIView?
+    private var teamContainerView: UIView?
     private var slotNumberWidthConstraint: NSLayoutConstraint?
     private var statusWidthConstraint: NSLayoutConstraint?
     private var countryWidthConstraint: NSLayoutConstraint?
@@ -1358,6 +1409,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         let statusWidth = statusLabel.widthAnchor.constraint(equalToConstant: 68)
+        statusWidth.priority = UILayoutPriority(999)
         statusWidth.isActive = true
         statusWidthConstraint = statusWidth
 
@@ -1366,8 +1418,10 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         let countryContainer = Self.makeSwappableContainer(button: countryButton, label: countryReadOnlyLabel)
         countryContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
         let countryWidth = countryContainer.widthAnchor.constraint(equalToConstant: 96)
+        countryWidth.priority = UILayoutPriority(999)
         countryWidth.isActive = true
         countryWidthConstraint = countryWidth
+        countryContainerView = countryContainer
 
         Self.stylePullDownButton(colorButton)
         colorButton.imageEdgeInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 4)
@@ -1389,24 +1443,30 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         let colorContainer = Self.makeSwappableContainer(button: colorButton, customReadOnly: colorReadOnlyStack)
         colorContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
         let colorWidth = colorContainer.widthAnchor.constraint(equalToConstant: 86)
+        colorWidth.priority = UILayoutPriority(999)
         colorWidth.isActive = true
         colorWidthConstraint = colorWidth
+        colorContainerView = colorContainer
 
         Self.stylePullDownButton(posButton)
         Self.styleReadOnlyLabel(posReadOnlyLabel)
         let posContainer = Self.makeSwappableContainer(button: posButton, label: posReadOnlyLabel)
         posContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
         let posWidth = posContainer.widthAnchor.constraint(equalToConstant: 56)
+        posWidth.priority = UILayoutPriority(999)
         posWidth.isActive = true
         posWidthConstraint = posWidth
+        posContainerView = posContainer
 
         Self.stylePullDownButton(teamButton)
         Self.styleReadOnlyLabel(teamReadOnlyLabel)
         let teamContainer = Self.makeSwappableContainer(button: teamButton, label: teamReadOnlyLabel)
         teamContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
         let teamWidth = teamContainer.widthAnchor.constraint(equalToConstant: 48)
+        teamWidth.priority = UILayoutPriority(999)
         teamWidth.isActive = true
         teamWidthConstraint = teamWidth
+        teamContainerView = teamContainer
 
         for sub in [
             slotNumberLabel,
@@ -1514,9 +1574,18 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         return box
     }
 
+    private func setAttributeColumnsHidden(_ hidden: Bool) {
+        countryContainerView?.isHidden = hidden
+        colorContainerView?.isHidden = hidden
+        posContainerView?.isHidden = hidden
+        teamContainerView?.isHidden = hidden
+    }
+
     func configure(
         slot: RA2RoomSlot,
         compactMetrics: Bool = false,
+        isWithinMapCapacity: Bool = true,
+        isHTPlatformRoom: Bool = false,
         editableOccupant: Bool,
         editableAttributes: Bool,
         isDirectBridgeMode: Bool,
@@ -1530,11 +1599,20 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         let fontSize: CGFloat = compactMetrics ? 12.5 : 13.0
         slotNumberLabel.text = "\(slot.slot)"
 
-        // 1. Occupant (Player / AI / Open)
+        let effectiveKind: RA2RoomSlot.Kind
+        if !isWithinMapCapacity && (slot.kind == .closed || slot.kind == .empty) {
+            effectiveKind = .closed
+        } else {
+            effectiveKind = slot.kind
+        }
+
+        // 1. Occupant (Player / AI / Open / Closed)
         let occupantTitle: String
-        switch slot.kind {
+        switch effectiveKind {
         case .empty:
             occupantTitle = "Open"
+        case .closed:
+            occupantTitle = "Closed"
         case .ai:
             occupantTitle = RA2LobbyCatalog.aiDifficultyName(for: slot.difficulty ?? 2)
         case .human:
@@ -1543,29 +1621,47 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
             occupantTitle = badge.isEmpty ? base : "\(base) \(badge)"
         }
 
-        let canChangeOccupant = editableOccupant && !(slot.kind == .human && slot.isHost)
+        let canChangeOccupant = editableOccupant
+            && isWithinMapCapacity
+            && !(effectiveKind == .human && slot.isHost)
         if canChangeOccupant {
             occupantButton.isHidden = false
             occupantReadOnlyLabel.isHidden = true
             occupantButton.setTitle(occupantTitle, for: .normal)
+            occupantButton.setTitleColor(
+                (effectiveKind == .closed) ? .secondaryLabel : .systemBlue,
+                for: .normal
+            )
 
             var actions: [UIAction] = []
-            if slot.kind == .human {
+            if effectiveKind == .human {
                 actions.append(UIAction(
                     title: "Remove Player (Set Open)",
                     attributes: .destructive
                 ) { _ in
                     onSelectOccupant(.open)
                 })
+                actions.append(UIAction(
+                    title: "Remove Player & Close Slot",
+                    attributes: .destructive
+                ) { _ in
+                    onSelectOccupant(.closed)
+                })
             } else {
                 actions.append(UIAction(
                     title: "Open",
-                    state: (slot.kind == .empty) ? .on : .off
+                    state: (effectiveKind == .empty) ? .on : .off
                 ) { _ in
                     onSelectOccupant(.open)
                 })
+                actions.append(UIAction(
+                    title: "Closed",
+                    state: (effectiveKind == .closed) ? .on : .off
+                ) { _ in
+                    onSelectOccupant(.closed)
+                })
                 for ai in RA2LobbyCatalog.aiDifficulties {
-                    let isSelected = (slot.kind == .ai) && ((slot.difficulty ?? 2) == ai.id)
+                    let isSelected = (effectiveKind == .ai) && ((slot.difficulty ?? 2) == ai.id)
                     actions.append(UIAction(
                         title: ai.name,
                         state: isSelected ? .on : .off
@@ -1581,15 +1677,33 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
             occupantReadOnlyLabel.text = occupantTitle
             occupantReadOnlyLabel.font = .systemFont(
                 ofSize: fontSize,
-                weight: (slot.kind == .human && slot.isHost) ? .semibold : .regular
+                weight: (effectiveKind == .human && slot.isHost) ? .semibold : .regular
             )
-            occupantReadOnlyLabel.textColor = (slot.kind == .empty) ? .tertiaryLabel : .label
+            switch effectiveKind {
+            case .closed:
+                occupantReadOnlyLabel.textColor = .secondaryLabel
+            case .empty:
+                occupantReadOnlyLabel.textColor = .tertiaryLabel
+            case .ai, .human:
+                occupantReadOnlyLabel.textColor = .label
+            }
         }
+
+        // Closed slots render gray "Closed" and hide Country / Color / Position / Team columns completely.
+        if effectiveKind == .closed {
+            statusLabel.isHidden = true
+            statusLabel.text = ""
+            setAttributeColumnsHidden(true)
+            return
+        }
+
+        statusLabel.isHidden = false
+        setAttributeColumnsHidden(false)
 
         // 2. Status (plain text: Host / Ready / Not Ready / AI / -)
         statusLabel.text = slot.statusDisplayText
-        switch slot.kind {
-        case .empty:
+        switch effectiveKind {
+        case .empty, .closed:
             statusLabel.textColor = .tertiaryLabel
         case .ai:
             statusLabel.textColor = .secondaryLabel
@@ -1602,7 +1716,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         }
 
         // Empty slots or Direct Bridge slots show dashes for Country / Color / Pos / Team
-        let showAttributes = (slot.kind != .empty) && !isDirectBridgeMode
+        let showAttributes = (effectiveKind == .human || effectiveKind == .ai) && !isDirectBridgeMode
         guard showAttributes else {
             countryButton.isHidden = true
             countryReadOnlyLabel.isHidden = false
@@ -1636,32 +1750,40 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         let teamDisplay = (teamShort == "None") ? "None" : "Team \(teamShort)"
 
         if editableAttributes {
+            let countryChoices = isHTPlatformRoom
+                ? RA2LobbyCatalog.htPlatformCountries
+                : RA2LobbyCatalog.countries
             countryButton.isHidden = false
             countryReadOnlyLabel.isHidden = true
             countryButton.setTitle(sideText, for: .normal)
             countryButton.menu = UIMenu(
                 title: "Country",
-                children: RA2LobbyCatalog.countries.map { item in
-                    UIAction(
+                children: countryChoices.map { item in
+                    let isSelected = (item.id == 0 && RA2LobbyCatalog.isRandomSide(slot.side))
+                        || (item.id == slot.side)
+                    return UIAction(
                         title: item.name,
-                        state: (item.id == slot.side) ? .on : .off
+                        state: isSelected ? .on : .off
                     ) { _ in
                         onSelectSide(item.id)
                     }
                 }
             )
 
+            let colorChoices = RA2LobbyCatalog.colorMenuOptions(includeRandom: isHTPlatformRoom)
             colorButton.isHidden = false
             colorReadOnlyStack.isHidden = true
             colorButton.setImage(colorCircle, for: .normal)
             colorButton.setTitle(colorItem.name, for: .normal)
             colorButton.menu = UIMenu(
                 title: "Color",
-                children: RA2LobbyCatalog.colors.map { item in
-                    UIAction(
+                children: colorChoices.map { item in
+                    let isSelected = (RA2LobbyCatalog.isRandomColor(item.id) && RA2LobbyCatalog.isRandomColor(slot.color))
+                        || (item.id == slot.color)
+                    return UIAction(
                         title: item.name,
                         image: Self.circleSwatchImage(rgbHex: item.rgbHex),
-                        state: (item.id == slot.color) ? .on : .off
+                        state: isSelected ? .on : .off
                     ) { _ in
                         onSelectColor(item.id)
                     }
@@ -1797,16 +1919,21 @@ extension RA2RoomViewController {
         side: Int?,
         color: Int?,
         pos: String?,
-        team: Int?
+        team: Int?,
+        setClosed: Bool = false
     ) -> Bool {
         let idx = slotNumber - 1
         guard idx >= 0, idx < snapshot.slots.count else { return false }
+        let withinMapCap = (slotNumber <= snapshot.selectedMapMaxPlayers)
         var slotsCopy = snapshot.slots
-        if setOpen {
-            guard canEditRoomSettings else { return false }
+        if setClosed {
+            guard canEditRoomSettings && withinMapCap else { return false }
+            slotsCopy[idx] = RA2RoomSlot.closedSlot(number: slotNumber)
+        } else if setOpen {
+            guard canEditRoomSettings && withinMapCap else { return false }
             slotsCopy[idx] = RA2RoomSlot.emptySlot(number: slotNumber)
         } else if let diff = aiDifficulty {
-            guard canEditRoomSettings else { return false }
+            guard canEditRoomSettings && withinMapCap else { return false }
             let prevSide = side ?? slotsCopy[idx].side
             let prevColor = color ?? slotsCopy[idx].color
             let prevPos = pos ?? slotsCopy[idx].pos
