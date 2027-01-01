@@ -196,6 +196,19 @@ Clears any slot occupied by `client_id` back to `"empty"`, removes/marks offline
 
 Allows updating `room_name`, `network_mode` (`"tunnel"` | `"direct"`), `tunnel_ip`, `settings`, and `slots` (`1..8`), incrementing `rev` and waking all `/api/room/state` listeners.
 
+### 3.7 `GET /api/room/map-preview` (Optional Guest fallback preview for custom / non-local maps)
+
+When a Guest cannot resolve `settings.map_name` from its own local MIX catalog (e.g., Host selected a custom `.map` / `.yrm` or `mp.dat`), the Guest may call `GET /api/room/map-preview` (optional query `?map=<map_name>`).
+Returns `200 OK` JSON (respecting Bearer token auth when configured):
+```json
+{
+  "ok": true,
+  "map_name": "custom_2p.yrm",
+  "preview_ini": "[Header]\r\n...\r\n[Waypoints]\r\n...\r\n[Preview]\r\nSize=0,0,116,59\r\n[PreviewPack]\r\n1=...\r\n"
+}
+```
+ containing only the lightweight INI sections needed to decode the map preview (`[Header]`, `[Basic]`, `[Waypoints]`, `[Preview]`, `[PreviewPack]`), or `404` `{"ok": false, "error": "preview_unavailable"}` if the active map has no embedded preview.
+
 ---
 
 ## 4. `spawn.ini` Parity Requirements (Swift `RA2SpawnIniBuilder` == Python `build_room_spawn_inis`)
