@@ -247,7 +247,7 @@ def wait_until(
 
 def capture_verified_screenshot(
     sim: SimClient,
-    normalizer_script: Path,
+    normalizer_bin: Path,
     out_png: Path,
     tmp_dir: Path,
     min_nonblack: float = 0.05,
@@ -259,11 +259,23 @@ def capture_verified_screenshot(
     ref_png.unlink(missing_ok=True)
 
     has_ref = sim.get_window_thumb(ref_png)
-    run_cmd(["xcrun", "simctl", "io", sim.udid, "screenshot", "--type=png", str(raw_png)], timeout=45)
-    if not raw_png.is_file() or raw_png.stat().st_size < 1024:
-        raise E2EFailure(f"[{sim.role}] simctl screenshot produced empty/missing file for {out_png.name}")
+    last_shot_err = ""
+    for attempt in range(1, 4):
+        raw_png.unlink(missing_ok=True)
+        shot_res = run_cmd(
+            ["xcrun", "simctl", "io", sim.udid, "screenshot", "--type=png", str(raw_png)],
+            timeout=90,
+            check=False,
+        )
+        if shot_res.returncode == 0 and raw_png.is_file() and raw_png.stat().st_size >= 1024:
+            break
+        last_shot_err = f"attempt {attempt}/3 rc={shot_res.returncode} stderr={shot_res.stderr[-300:]}"
+        log(f"[{sim.role}] simctl screenshot retry ({last_shot_err})")
+        time.sleep(1.5)
+    else:
+        raise E2EFailure(f"[{sim.role}] simctl screenshot failed for {out_png.name}: {last_shot_err}")
 
-    cmd = ["swift", str(normalizer_script), "--input", str(raw_png), "--output", str(out_png)]
+    cmd = [str(normalizer_bin), "--input", str(raw_png), "--output", str(out_png)]
     if has_ref:
         cmd += ["--ref", str(ref_png)]
     res = run_cmd(cmd, timeout=60)
@@ -349,6 +361,12 @@ def main() -> int:
 
     shutil.rmtree(artifact_dir, ignore_errors=True)
     artifact_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-compile normalize_sim_screenshot.swift once before simulators boot so we never spawn 8 heavy
+    # swift-frontend JIT compiler processes while two 60-FPS full-AOT games share a 3-vCPU runner.
+    normalizer_bin = Path(tempfile.gettempdir()) / f"ra2_normalize_sim_screenshot_{os.getpid()}"
+    log(f"Pre-compiling screenshot normalizer: {normalizer_bin}")
+    run_cmd(["xcrun", "swiftc", "-O", str(normalizer_script), "-o", str(normalizer_bin)], timeout=120)
 
     # Ad-hoc sign Simulator app bundle (without device-only kernel entitlements) so Apple Silicon AMFI allows execution.
     log(f"Ad-hoc signing simulator app bundle: {app_path}")
@@ -474,7 +492,7 @@ def main() -> int:
             screenshots_meta.append(
                 capture_verified_screenshot(
                     guest_sim,
-                    normalizer_script,
+                    normalizer_bin,
                     artifact_dir / "01_guest_lan_lobby_discovered.png",
                     shot_tmp,
                 )
@@ -541,7 +559,7 @@ def main() -> int:
             screenshots_meta.append(
                 capture_verified_screenshot(
                     host_sim,
-                    normalizer_script,
+                    normalizer_bin,
                     artifact_dir / "02_host_map_picker_thumbnails.png",
                     shot_tmp,
                 )
@@ -610,7 +628,7 @@ def main() -> int:
             screenshots_meta.append(
                 capture_verified_screenshot(
                     host_sim,
-                    normalizer_script,
+                    normalizer_bin,
                     artifact_dir / "03_host_room_synced_ready.png",
                     shot_tmp,
                 )
@@ -618,7 +636,7 @@ def main() -> int:
             screenshots_meta.append(
                 capture_verified_screenshot(
                     guest_sim,
-                    normalizer_script,
+                    normalizer_bin,
                     artifact_dir / "04_guest_room_synced_ready.png",
                     shot_tmp,
                 )
@@ -698,7 +716,7 @@ def main() -> int:
             screenshots_meta.append(
                 capture_verified_screenshot(
                     host_sim,
-                    normalizer_script,
+                    normalizer_bin,
                     artifact_dir / "05_host_ingame_battlefield.png",
                     shot_tmp,
                     min_nonblack=0.18,
@@ -708,7 +726,7 @@ def main() -> int:
             screenshots_meta.append(
                 capture_verified_screenshot(
                     guest_sim,
-                    normalizer_script,
+                    normalizer_bin,
                     artifact_dir / "06_guest_ingame_battlefield.png",
                     shot_tmp,
                     min_nonblack=0.18,
@@ -741,7 +759,7 @@ def main() -> int:
             screenshots_meta.append(
                 capture_verified_screenshot(
                     host_sim,
-                    normalizer_script,
+                    normalizer_bin,
                     artifact_dir / "07_host_ingame_advancing.png",
                     shot_tmp,
                     min_nonblack=0.18,
@@ -751,7 +769,7 @@ def main() -> int:
             screenshots_meta.append(
                 capture_verified_screenshot(
                     guest_sim,
-                    normalizer_script,
+                    normalizer_bin,
                     artifact_dir / "08_guest_ingame_advancing.png",
                     shot_tmp,
                     min_nonblack=0.18,
@@ -903,6 +921,10 @@ def main() -> int:
                     subprocess.run(cleanup_cmd, capture_output=True, timeout=20)
                 except Exception:
                     pass
+        try:
+            normalizer_bin.unlink(missing_ok=True)
+        except Exception:
+            pass
         try:
             subprocess.run(["killall", "Simulator"], capture_output=True, timeout=10)
         except Exception:
