@@ -20,6 +20,8 @@ func bootstrapAndRunLobbyTests() -> Never {
         "app/Sources/Bridge/RA2BridgeSession.swift",
         "app/Sources/Lobby/RA2LobbyModels.swift",
         "app/Sources/Lobby/RA2LobbyAdapter.swift",
+        "app/Sources/Lobby/HTPlatform/RA2HTPlatformModels.swift",
+        "app/Sources/Lobby/RA2HTPlatformViewModel.swift",
         "app/Sources/Lobby/RA2SpawnIniBuilder.swift",
         "app/Sources/Lobby/RA2UDPTunnelRelay.swift",
         "app/Sources/Lobby/RA2MapPreview.swift",
@@ -285,37 +287,44 @@ private func testMultiAdapterRegistryAndJoinParser() {
     ))
     let registry = RA2LobbyAdapterRegistry(primaryBridgeAdapter: bridge)
     let ids = registry.descriptors.map { $0.id }
+    let names = registry.descriptors.map { $0.displayName }
 
     check(
-        ids == ["bridge", "cncnet", "hongtu", "lanbowan", "battlenet", "ipx_udp"],
-        "registry registers bridge primary adapter + 5 reserved platform stubs in order"
+        ids == ["bridge", "htplatform"] && names == ["RA2Cloud Bridge", "HTPlatform"],
+        "registry registers exclusively RA2Cloud Bridge and HTPlatform with all Coming Soon stubs removed"
     )
     check(
-        registry.activeAdapterId == "bridge" && registry.activeAdapter.descriptor.isAvailable,
-        "bridge adapter is active and available by default"
+        registry.activeAdapterId == "bridge" &&
+        registry.descriptors.allSatisfy({ $0.isAvailable && !($0.subtitle.lowercased().contains("coming soon")) }),
+        "both registered protocols are active/available and contain zero Coming Soon subtitles"
     )
 
-    for reservedId in ["cncnet", "hongtu", "lanbowan", "battlenet", "ipx_udp"] {
-        let sel = registry.selectAdapter(id: reservedId)
+    for removedId in ["cncnet", "hongtu", "lanbowan", "battlenet", "ipx_udp"] {
+        let sel = registry.selectAdapter(id: removedId)
         var rejected = false
         if case .failure(.adapterUnavailable) = sel {
             rejected = true
         }
         check(
-            rejected && registry.activeAdapterId == "bridge",
-            "selecting reserved adapter '\(reservedId)' fails gracefully without displacing active bridge"
+            rejected && registry.adapter(forId: removedId) == nil && registry.activeAdapterId == "bridge",
+            "removed legacy placeholder '\(removedId)' is absent from RA2LobbyAdapterRegistry"
         )
     }
 
-    var stubCreateFailed = false
-    registry.adapter(forId: "cncnet")?.createRoom(
-        .init(roomName: "Test", hostNickname: "Cmdr")
-    ) { res in
-        if case .failure(.adapterUnavailable) = res {
-            stubCreateFailed = true
-        }
+    let switchToHT = registry.selectAdapter(id: "htplatform")
+    var switchedHT = false
+    if case .success(let selected) = switchToHT {
+        switchedHT = (selected.descriptor.id == "htplatform") && (registry.activeHTPlatformService != nil)
     }
-    check(stubCreateFailed, "reserved stub createRoom returns .adapterUnavailable")
+    let switchBackBridge = registry.selectAdapter(id: "bridge")
+    var switchedBack = false
+    if case .success(let selected) = switchBackBridge {
+        switchedBack = (selected.descriptor.id == "bridge") && (registry.activeHTPlatformService == nil)
+    }
+    check(
+        switchedHT && switchedBack && registry.activeAdapterId == "bridge",
+        "switching between RA2Cloud Bridge and HTPlatform updates activeAdapter and activeHTPlatformService cleanly"
+    )
 
     let shorthand = RA2BridgeLobbyEndpointHelper.parseJoinEndpoint(
         rawAddress: "192.168.1.25:16080",
@@ -1987,6 +1996,352 @@ private func testMapPreviewDecodingAndEndpointFallback() {
     }
 }
 
+// MARK: - 10. HTPlatform UI Presentation, Scroll-Freeze Anti-Jitter & Social Contract
+
+private func testHTPlatformUIBoundaryAndAntiJitterContracts() {
+    let service = RA2HTPlatformFallbackLobbyService(
+        clientId: "ipad-ht-uitest",
+        enableOfflineSimulation: true
+    )
+    let hub = RA2HTPlatformEventHub()
+    hub.attach(to: service)
+
+    var listenerAPhases: [RA2HTConnectionPhase] = []
+    var listenerBInvites: [RA2HTRoomInvite] = []
+    let tokA = hub.addListener(.init(onConnectionPhaseChanged: { listenerAPhases.append($0) }))
+    let tokB = hub.addListener(.init(onRoomInviteReceived: { listenerBInvites.append($0) }))
+    defer {
+        hub.removeListener(tokA)
+        hub.removeListener(tokB)
+    }
+
+    // 1. Account login -> first-time nickname setup -> validation -> authenticated
+    var firstLoginDone = false
+    service.login(with: RA2HTCredentials(
+        username: "newuser_alpha",
+        password: "test-password",
+        verificationCode: nil,
+        rememberInKeychain: true
+    )) { _ in
+        firstLoginDone = true
+    }
+    check(
+        waitUntil(timeout: 2.0, { firstLoginDone }) &&
+        service.connectionPhase == .nicknameSetupRequired(uid: 90001) &&
+        RA2HTPlatformPresentation.accountStatusSummary(for: service.connectionPhase).requiresNicknameSetup,
+        "first-time HTPlatform account enters .nicknameSetupRequired and surfaces nickname prompt state"
+    )
+
+    if case .success = RA2HTPlatformPresentation.validateInitialNickname("Bad Space") {
+        check(false, "validateInitialNickname rejects whitespace")
+    } else if case .success = RA2HTPlatformPresentation.validateInitialNickname("admin") {
+        check(false, "validateInitialNickname rejects reserved admin keyword")
+    } else {
+        check(
+            RA2HTPlatformPresentation.validateInitialNickname("Cmdr_Eagle") == .success("Cmdr_Eagle"),
+            "validateInitialNickname enforces 2-16 char whitespace-free non-reserved rules"
+        )
+    }
+
+    var nickSavedProfile: RA2HTUserProfile?
+    service.submitInitialNickname("Cmdr_Eagle") { res in
+        if case .success(let p) = res { nickSavedProfile = p }
+    }
+    check(
+        waitUntil(timeout: 2.0, { nickSavedProfile != nil }) &&
+        nickSavedProfile?.nickname == "Cmdr_Eagle" &&
+        RA2HTPlatformPresentation.accountStatusSummary(for: service.connectionPhase).isAuthenticated &&
+        !listenerAPhases.isEmpty,
+        "submitInitialNickname transitions service to .authenticated and broadcasts via RA2HTPlatformEventHub"
+    )
+
+    // 2. Multi-server probing, custom TCP proxy validation, and active-room switch guard
+    service.probeServerLatencies()
+    pumpMainRunLoop(for: 0.03)
+    check(
+        service.serverNodes.count == 3 &&
+        service.serverNodes.allSatisfy({ ($0.latencyMs ?? -1) > 0 }) &&
+        RA2HTPlatformPresentation.latencyText(for: 24) == "24 ms" &&
+        RA2HTPlatformPresentation.latencyText(for: -1) == "Unreachable",
+        "probeServerLatencies populates gateway RTTs and formats English latency labels"
+    )
+
+    let customCheck = RA2HTPlatformPresentation.validateCustomServer(
+        displayName: "Tokyo Relay",
+        host: "203.0.113.15",
+        portText: "17411"
+    )
+    if case .success(let customNode) = customCheck {
+        service.upsertCustomServer(customNode)
+        pumpMainRunLoop(for: 0.02)
+    }
+    var switchedCustom = false
+    service.switchServer(serverId: "custom-proxy") { res in
+        if case .success(let n) = res { switchedCustom = (n.host == "203.0.113.15") }
+    }
+    check(
+        waitUntil(timeout: 2.0, { switchedCustom }) && service.activeServerId == "custom-proxy",
+        "custom TCP relay gateway validates, upserts, and activates cleanly"
+    )
+
+    // 3. Massive high-frequency room directory, anti-jumping sort, and scroll-freeze controller
+    let freezeController = RA2HTPlatformScrollFreezeController(initialSnapshot: service.roomDirectorySnapshot)
+    var latestStrategy: RA2HTPlatformScrollFreezeController.SnapshotUpdateStrategy?
+    let tokDir = hub.addListener(.init(onRoomDirectoryChanged: { snap in
+        latestStrategy = freezeController.receiveSnapshot(snap)
+    }))
+    defer { hub.removeListener(tokDir) }
+
+    let shard1Initial: [RA2HTRoomSummary] = [
+        RA2HTRoomSummary(
+            internalRoomId: 90001, displayRoomNumber: 1001, shardId: 1,
+            roomName: "In Progress Ranked", mapName: "Arctic Snow",
+            variant: .yurisRevenge, category: .pvp,
+            currentPlayers: 8, maxPlayers: 8,
+            isPasswordProtected: false, isStarted: true, isClassic1006Style: false
+        ),
+        RA2HTRoomSummary(
+            internalRoomId: 90002, displayRoomNumber: 2048, shardId: 1,
+            roomName: "Locked Duel", mapName: "Tour of Egypt",
+            variant: .yurisRevenge, category: .pvp,
+            currentPlayers: 1, maxPlayers: 2,
+            isPasswordProtected: true, isStarted: false, isClassic1006Style: true
+        ),
+        RA2HTRoomSummary(
+            internalRoomId: 90003, displayRoomNumber: 2055, shardId: 1,
+            roomName: "Coop Survival", mapName: "The Alamo",
+            variant: .classicRA2, category: .coop,
+            currentPlayers: 2, maxPlayers: 4,
+            isPasswordProtected: false, isStarted: false, isClassic1006Style: false
+        )
+    ]
+    service.ingestRoomShardSnapshot(
+        shardId: 1,
+        dtime: 100,
+        rooms: shard1Initial,
+        passwordsByInternalId: [90002: "secret77"]
+    )
+    service.ingestRoomShardSnapshot(
+        shardId: 2,
+        dtime: 50,
+        rooms: [
+            RA2HTRoomSummary(
+                internalRoomId: 91001, displayRoomNumber: 3099, shardId: 2,
+                roomName: "GongHui Arena", mapName: "GH Battle",
+                variant: .unsupportedMod, category: .casual,
+                currentPlayers: 3, maxPlayers: 8,
+                isPasswordProtected: false, isStarted: false, isClassic1006Style: false
+            )
+        ]
+    )
+    // Out-of-order older dtime for shard 1 must be discarded
+    service.ingestRoomShardSnapshot(shardId: 1, dtime: 99, rooms: [])
+    pumpMainRunLoop(for: 0.03)
+
+    check(
+        service.roomQuery.onlyWaiting == true &&
+        service.roomDirectorySnapshot.totalOnlineRoomsCount == 4 &&
+        service.roomDirectorySnapshot.availablePartitions == [1, 2] &&
+        service.roomDirectorySnapshot.rooms.map({ $0.displayRoomNumber }) == [2048, 2055, 3099],
+        "default Waiting Only filter hides started matches, merges multi-shard rooms, and discards older dtime"
+    )
+
+    // Player count mutation (1/2 -> 2/2 and 2/4 -> 3/4) must NOT reorder rows and must classify as in-place update!
+    var mutatedShard1 = shard1Initial
+    mutatedShard1[2].currentPlayers = 3
+    service.ingestRoomShardSnapshot(
+        shardId: 1,
+        dtime: 101,
+        rooms: mutatedShard1,
+        passwordsByInternalId: [90002: "secret77"]
+    )
+    pumpMainRunLoop(for: 0.03)
+    var wasInPlace = false
+    if case .updateVisibleCellsInPlace(let inPlaceSnap) = latestStrategy {
+        wasInPlace = (inPlaceSnap.rooms.map({ $0.displayRoomNumber }) == [2048, 2055, 3099])
+    }
+    check(
+        wasInPlace,
+        "volatile currentPlayers change preserves exact room row order and classifies as in-place cell update"
+    )
+
+    // Scroll freeze gate: dragging freezes adapter snapshot, buffers live arrivals, then flushes on settle
+    freezeController.beginScrolling(service: service)
+    pumpMainRunLoop(for: 0.02)
+    let shard2Burst: [RA2HTRoomSummary] = [
+        RA2HTRoomSummary(
+            internalRoomId: 91001, displayRoomNumber: 3099, shardId: 2,
+            roomName: "GongHui Arena", mapName: "GH Battle",
+            variant: .unsupportedMod, category: .casual,
+            currentPlayers: 4, maxPlayers: 8,
+            isPasswordProtected: false, isStarted: false, isClassic1006Style: false
+        ),
+        RA2HTRoomSummary(
+            internalRoomId: 91002, displayRoomNumber: 3105, shardId: 2,
+            roomName: "New Egypt Skirmish", mapName: "Tour of Egypt",
+            variant: .yurisRevenge, category: .pvp,
+            currentPlayers: 1, maxPlayers: 4,
+            isPasswordProtected: false, isStarted: false, isClassic1006Style: false
+        )
+    ]
+    service.ingestRoomShardSnapshot(shardId: 2, dtime: 60, rooms: shard2Burst)
+    pumpMainRunLoop(for: 0.03)
+
+    check(
+        service.roomDirectorySnapshot.isFrozen &&
+        service.roomDirectorySnapshot.pendingBufferedUpdatesCount == 1 &&
+        !service.roomDirectorySnapshot.rooms.contains(where: { $0.displayRoomNumber == 3105 }) &&
+        latestStrategy == .deferWhileScrolling,
+        "active scroll freeze blocks mid-scroll table reloads and tracks pendingBufferedUpdatesCount"
+    )
+
+    let settleStrategy = freezeController.endScrolling(service: service)
+    pumpMainRunLoop(for: 0.03)
+    check(
+        settleStrategy != nil &&
+        !service.roomDirectorySnapshot.isFrozen &&
+        service.roomDirectorySnapshot.rooms.map({ $0.displayRoomNumber }) == [2048, 2055, 3099, 3105],
+        "ending scroll unfreezes directory and atomically flushes buffered room additions"
+    )
+
+    // Search freeze: instant 0ms local search against frozen base snapshot
+    freezeController.setSearchEditing(true, service: service)
+    var searchQ = service.roomQuery
+    searchQ.searchText = "Egypt"
+    service.updateRoomQuery(searchQ)
+    pumpMainRunLoop(for: 0.03)
+    check(
+        service.roomDirectorySnapshot.isFrozen &&
+        service.roomDirectorySnapshot.rooms.map({ $0.displayRoomNumber }) == [2048, 3105],
+        "typing in search bar filters frozen base snapshot immediately across room and map names"
+    )
+    searchQ.searchText = ""
+    service.updateRoomQuery(searchQ)
+    freezeController.setSearchEditing(false, service: service)
+    pumpMainRunLoop(for: 0.02)
+
+    // 4. Direct Room-Number Join (fakeroomid -> internalRoomId), password enforcement, and unsupported mod guard
+    var unsupportedRejected = false
+    service.joinRoomByNumber(3099, password: nil) { res in
+        if case .failure(.invalidConfiguration(let msg)) = res {
+            unsupportedRejected = msg.contains("Ares or GongHui")
+        }
+    }
+    var wrongPwdRejected = false
+    service.joinRoomByNumber(2048, password: "wrong") { res in
+        if case .failure(.invalidConfiguration) = res { wrongPwdRejected = true }
+    }
+    var joinedSnap: RA2RoomStateSnapshot?
+    service.joinRoomByNumber(2048, password: "secret77") { res in
+        if case .success(let snap) = res { joinedSnap = snap }
+    }
+    check(
+        waitUntil(timeout: 2.0, { unsupportedRejected && wrongPwdRejected && joinedSnap != nil }) &&
+        joinedSnap?.roomId == "2048" &&
+        service.isInRoom,
+        "joinRoomByNumber guards unsupported mods, validates room password, and resolves fakeroomid 2048"
+    )
+
+    // Cannot switch servers while inside a room
+    var blockedSwitchInRoom = false
+    service.switchServer(serverId: "official-main") { res in
+        if case .failure(.invalidConfiguration) = res { blockedSwitchInRoom = true }
+    }
+    check(waitUntil(timeout: 2.0, { blockedSwitchInRoom }), "switchServer rejects gateway change while inside a room")
+
+    // 5. Friends presence sorting, 1-on-1 private chat unread badges, and room invitations
+    service.seedFriendsForSimulation([
+        RA2HTFriend(
+            uid: 501, nickname: "OfflineVet", remark: "", avatarId: 1,
+            presence: .offline, currentRoomId: nil, lastLoginAt: Date().addingTimeInterval(-3600),
+            unreadMessageCount: 0
+        ),
+        RA2HTFriend(
+            uid: 502, nickname: "TankAce", remark: "Partner", avatarId: 2,
+            presence: .inLobby, currentRoomId: nil, lastLoginAt: nil,
+            unreadMessageCount: 0
+        ),
+        RA2HTFriend(
+            uid: 503, nickname: "RoomPeer", remark: "", avatarId: 3,
+            presence: .inRoom, currentRoomId: 3105, lastLoginAt: nil,
+            unreadMessageCount: 0
+        )
+    ])
+    service.receiveSimulatedPrivateMessage(fromUid: 502, text: "Ready for 2v2 on Egypt?")
+    let invite = RA2HTRoomInvite(
+        id: "inv-3105",
+        senderUid: 503,
+        senderNickname: "RoomPeer",
+        internalRoomId: 91002,
+        displayRoomNumber: 3105,
+        mapName: "Tour of Egypt",
+        modeSummary: "Yuri's Revenge · PvP",
+        receivedAt: Date()
+    )
+    service.receiveSimulatedRoomInvite(invite)
+    pumpMainRunLoop(for: 0.03)
+
+    let partitioned = RA2HTPlatformPresentation.partitionFriends(service.friends)
+    let barTitleBeforeRead = RA2HTPlatformPresentation.socialBarButtonTitle(
+        baseTitle: "Friends",
+        friends: service.friends,
+        pendingInvites: service.pendingInvites
+    )
+    check(
+        partitioned.online.map({ $0.uid }) == [502, 503] &&
+        partitioned.offline.map({ $0.uid }) == [501] &&
+        barTitleBeforeRead == "Friends (2)" &&
+        listenerBInvites.count == 1,
+        "friends partition online before offline, prioritize unread threads, and aggregate unread + invite badge count"
+    )
+
+    var outgoingInviteSent = false
+    service.sendRoomInvite(toFriendUid: 502) { res in
+        if case .success = res { outgoingInviteSent = true }
+    }
+    var sentReply: RA2HTChatMessage?
+    service.sendPrivateMessage(toFriendUid: 502, text: "Joining right after this match!") { res in
+        if case .success(let msg) = res { sentReply = msg }
+    }
+    service.markChatThreadRead(friendUid: 502)
+    pumpMainRunLoop(for: 0.03)
+
+    let barTitleAfterRead = RA2HTPlatformPresentation.socialBarButtonTitle(
+        baseTitle: "Friends",
+        friends: service.friends,
+        pendingInvites: service.pendingInvites
+    )
+    check(
+        outgoingInviteSent &&
+        sentReply?.isOutgoing == true &&
+        service.chatMessages(forFriendUid: 502).count == 2 &&
+        barTitleAfterRead == "Friends (1)",
+        "1-on-1 chat send + markChatThreadRead decrements badge count and sendRoomInvite succeeds while in waiting room"
+    )
+
+    service.leaveOrCloseRoom(completion: nil)
+    var acceptedSnap: RA2RoomStateSnapshot?
+    service.acceptRoomInvite(invite, password: nil) { res in
+        if case .success(let snap) = res { acceptedSnap = snap }
+    }
+    check(
+        waitUntil(timeout: 2.0, { acceptedSnap != nil }) &&
+        acceptedSnap?.roomId == "3105" &&
+        service.pendingInvites.isEmpty,
+        "acceptRoomInvite joins invited room #3105 and clears pending invitation"
+    )
+
+    var loggedOut = false
+    service.logout { loggedOut = true }
+    check(
+        waitUntil(timeout: 2.0, { loggedOut }) &&
+        service.connectionPhase == .disconnected(reason: nil) &&
+        !service.isInRoom &&
+        service.roomDirectorySnapshot.rooms.isEmpty,
+        "logout tears down room/session state and clears room directory cleanly"
+    )
+}
+
 func runAllIPadLobbyTests() -> Int32 {
     testSourceTreeEnglishOnlyAndNativeGroupedTableRules()
     testMultiAdapterRegistryAndJoinParser()
@@ -1997,6 +2352,7 @@ func runAllIPadLobbyTests() -> Int32 {
     testMixArchiveExtractionAndSpawnerXDPAssembly()
     testDirectLegacyBridgeFallbackHTTPAndHTTPS()
     testMapPreviewDecodingAndEndpointFallback()
+    testHTPlatformUIBoundaryAndAntiJitterContracts()
 
     if failureLabels.isEmpty {
         print("ALL \(passCount) IPAD NATIVE LOBBY TESTS PASSED")

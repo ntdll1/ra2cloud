@@ -6,7 +6,8 @@ import UIKit
 ///   - Left (~62%): `PLAYERS (1-8)` + `GAME RULES` (13 standard `UISwitch` rows)
 ///   - Right (~38%): `MATCH SETTINGS` (`Map` -> `RA2MapPickerViewController`, `Starting Units`,
 ///     `Starting Credits`, `Game Speed`) + `NETWORK & STATUS`
-/// Supports Host Mode, Room Guest Mode, and Direct Bridge Guest Mode (`POST /api/room/join -> 404`).
+/// Supports `RA2Cloud Bridge` (Host Mode, Room Guest Mode, Direct Bridge Guest Mode) and `HTPlatform`
+/// (8-slot room mutations, guest own-slot attribute selection, and in-room friend invite sheet).
 final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
     private enum LeftSection: Int, CaseIterable {
         case players = 0
@@ -25,6 +26,8 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     private static let basicCellId = "RA2RoomBasicValueCell"
 
     private let adapter: RA2LobbyProtocolAdapter
+    private let htEventHub: RA2HTPlatformEventHub?
+    private var htListenerToken: UUID?
     private let isHost: Bool
     private var snapshot: RA2RoomStateSnapshot
     private var isSubmittingPrimaryAction = false
@@ -42,16 +45,36 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     init(
         adapter: RA2LobbyProtocolAdapter,
         initialSnapshot: RA2RoomStateSnapshot,
-        isHost: Bool
+        isHost: Bool,
+        htEventHub: RA2HTPlatformEventHub? = nil
     ) {
         self.adapter = adapter
         self.snapshot = initialSnapshot
         self.isHost = isHost
+        if let htService = adapter as? RA2HTPlatformLobbyService {
+            let hub = htEventHub ?? RA2HTPlatformEventHub()
+            hub.attach(to: htService)
+            self.htEventHub = hub
+        } else {
+            self.htEventHub = htEventHub
+        }
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) not supported")
+    }
+
+    deinit {
+        htEventHub?.removeListener(htListenerToken)
+    }
+
+    private var htService: RA2HTPlatformLobbyService? {
+        adapter as? RA2HTPlatformLobbyService
+    }
+
+    private var isHTPlatformRoom: Bool {
+        adapter.descriptor.id == "htplatform" || htService != nil
     }
 
     override func viewDidLoad() {
@@ -142,6 +165,20 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 replaceExistingAlert: false
             )
         }
+
+        if let hub = htEventHub {
+            htListenerToken = hub.addListener(.init(
+                onFriendsChanged: { [weak self] _ in
+                    self?.configureNavigationBarItems()
+                },
+                onChatThreadUpdated: { [weak self] _, _ in
+                    self?.configureNavigationBarItems()
+                },
+                onRoomInviteReceived: { [weak self] _ in
+                    self?.configureNavigationBarItems()
+                }
+            ))
+        }
     }
 
     private var canEditRoomSettings: Bool {
@@ -155,8 +192,31 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         return snapshot.slots.first(where: { $0.kind == .human && $0.clientId == adapter.clientId })?.ready ?? false
     }
 
+    private func canEditSlotAttributes(at index: Int) -> Bool {
+        if canEditRoomSettings {
+            return true
+        }
+        guard isHTPlatformRoom,
+              !isHost,
+              !snapshot.isDirectBridgeMode,
+              snapshot.status == .waiting,
+              !isSubmittingPrimaryAction,
+              !currentGuestReadyState,
+              index >= 0,
+              index < snapshot.slots.count
+        else {
+            return false
+        }
+        let slot = snapshot.slots[index]
+        return slot.kind == .human && slot.clientId == adapter.clientId
+    }
+
     private func refreshAllUI() {
-        title = snapshot.roomName
+        if isHTPlatformRoom && !snapshot.roomId.isEmpty {
+            title = "#\(snapshot.roomId) · \(snapshot.roomName)"
+        } else {
+            title = snapshot.roomName
+        }
         configureNavigationBarItems()
         syncCurrentMapPreviewIfNeeded()
         leftTableView.reloadData()
@@ -242,13 +302,6 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         leaveItem.isEnabled = !isSubmittingPrimaryAction
         navigationItem.leftBarButtonItem = leaveItem
 
-        let copyItem = UIBarButtonItem(
-            title: "Copy URL",
-            style: .plain,
-            target: self,
-            action: #selector(copyURLTapped)
-        )
-
         let primaryItem: UIBarButtonItem
         if isHost {
             let startTitle = isSubmittingPrimaryAction ? "Starting..." : "Start Match"
@@ -258,8 +311,6 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 target: self,
                 action: #selector(primaryActionTapped)
             )
-            // Keep Start Match enabled while waiting so tapping ALWAYS either launches
-            // or surfaces an explicit UIAlertController explaining what is blocking start.
             primaryItem.isEnabled = !isSubmittingPrimaryAction && (snapshot.status == .waiting)
         } else {
             let ready = currentGuestReadyState
@@ -278,7 +329,36 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             primaryItem.isEnabled = !isSubmittingPrimaryAction && (snapshot.status == .waiting)
         }
 
-        navigationItem.rightBarButtonItems = [primaryItem, copyItem]
+        if let service = htService {
+            let inviteTitle = RA2HTPlatformPresentation.socialBarButtonTitle(
+                baseTitle: "Invite",
+                friends: service.friends,
+                pendingInvites: service.pendingInvites
+            )
+            let inviteItem = UIBarButtonItem(
+                title: inviteTitle,
+                style: .plain,
+                target: self,
+                action: #selector(inviteHTFriendsTapped)
+            )
+            inviteItem.isEnabled = !isSubmittingPrimaryAction
+
+            let copyRoomItem = UIBarButtonItem(
+                title: "Copy Room #",
+                style: .plain,
+                target: self,
+                action: #selector(copyRoomNumberTapped)
+            )
+            navigationItem.rightBarButtonItems = [primaryItem, inviteItem, copyRoomItem]
+        } else {
+            let copyItem = UIBarButtonItem(
+                title: "Copy URL",
+                style: .plain,
+                target: self,
+                action: #selector(copyURLTapped)
+            )
+            navigationItem.rightBarButtonItems = [primaryItem, copyItem]
+        }
     }
 
     // MARK: - Navigation & Primary Actions
@@ -299,6 +379,33 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             message: "\(urlText) has been copied to the clipboard.",
             replaceExistingAlert: true
         )
+    }
+
+    @objc private func copyRoomNumberTapped() {
+        let roomTag = "#\(snapshot.roomId)"
+        UIPasteboard.general.string = snapshot.roomId
+        presentErrorAlert(
+            title: "Room Number Copied",
+            message: "HTPlatform Room \(roomTag) has been copied to the clipboard.",
+            replaceExistingAlert: true
+        )
+    }
+
+    @objc private func inviteHTFriendsTapped() {
+        guard let service = htService else { return }
+        let hub = htEventHub ?? RA2HTPlatformEventHub()
+        hub.attach(to: service)
+        let friendsVC = RA2HTFriendsViewController(service: service, eventHub: hub)
+        friendsVC.onJoinedRoom = { [weak self] nextSnapshot in
+            guard let self = self else { return }
+            self.snapshot = nextSnapshot
+            self.bindAdapterCallbacks()
+            self.refreshAllUI()
+        }
+        let nav = UINavigationController(rootViewController: friendsVC)
+        nav.overrideUserInterfaceStyle = .light
+        nav.modalPresentationStyle = .formSheet
+        present(nav, animated: true)
     }
 
     @objc private func primaryActionTapped() {
@@ -345,7 +452,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         }
     }
 
-    // MARK: - Host Room Mutations
+    // MARK: - Room Mutations
 
     private func sendRoomMutation(_ mutation: RA2LobbyRoomUpdateMutation) {
         adapter.updateRoom(mutation) { [weak self] result in
@@ -365,8 +472,15 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         }
     }
 
-    private func mutateSlot(at index: Int, transform: (inout RA2RoomSlot) -> Void) {
+    private func mutateSlotOccupant(at index: Int, transform: (inout RA2RoomSlot) -> Void) {
         guard canEditRoomSettings, index >= 0, index < snapshot.slots.count else { return }
+        var slotsCopy = snapshot.slots
+        transform(&slotsCopy[index])
+        sendRoomMutation(RA2LobbyRoomUpdateMutation(slots: slotsCopy))
+    }
+
+    private func mutateSlotAttribute(at index: Int, transform: (inout RA2RoomSlot) -> Void) {
+        guard canEditSlotAttributes(at: index), index >= 0, index < snapshot.slots.count else { return }
         var slotsCopy = snapshot.slots
         transform(&slotsCopy[index])
         sendRoomMutation(RA2LobbyRoomUpdateMutation(slots: slotsCopy))
@@ -563,6 +677,9 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         guard let sec = RightSection(rawValue: section), sec == .networkAndStatus else {
             return nil
         }
+        if isHTPlatformRoom {
+            return "Share Room #\(snapshot.roomId) or tap Invite in the top bar to invite online HTPlatform friends."
+        }
         if snapshot.isDirectBridgeMode {
             return "Direct Bridge Guest Mode (\(snapshot.joinURLString)). Tap Ready in the top-right bar to poll /api/launch; after the match ends, results are reported to /api/done and you return here automatically."
         }
@@ -584,7 +701,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             case .matchSettings:
                 return 5
             case .networkAndStatus:
-                return snapshot.isDirectBridgeMode ? 3 : 4
+                return (snapshot.isDirectBridgeMode || isHTPlatformRoom) ? 3 : 4
             }
         }
     }
@@ -613,10 +730,11 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 : RA2RoomSlot.emptySlot(number: slotIndex + 1)
             cell.configure(
                 slot: slot,
-                editableByHost: canEditRoomSettings,
+                editableOccupant: canEditRoomSettings,
+                editableAttributes: canEditSlotAttributes(at: slotIndex),
                 isDirectBridgeMode: snapshot.isDirectBridgeMode,
                 onSelectOccupant: { [weak self] action in
-                    self?.mutateSlot(at: slotIndex) { s in
+                    self?.mutateSlotOccupant(at: slotIndex) { s in
                         switch action {
                         case .open:
                             s = RA2RoomSlot.emptySlot(number: slotIndex + 1)
@@ -637,16 +755,16 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                     }
                 },
                 onSelectSide: { [weak self] sideId in
-                    self?.mutateSlot(at: slotIndex) { $0.side = sideId }
+                    self?.mutateSlotAttribute(at: slotIndex) { $0.side = sideId }
                 },
                 onSelectColor: { [weak self] colorId in
-                    self?.mutateSlot(at: slotIndex) { $0.color = colorId }
+                    self?.mutateSlotAttribute(at: slotIndex) { $0.color = colorId }
                 },
                 onSelectPos: { [weak self] posRaw in
-                    self?.mutateSlot(at: slotIndex) { $0.pos = posRaw }
+                    self?.mutateSlotAttribute(at: slotIndex) { $0.pos = posRaw }
                 },
                 onSelectTeam: { [weak self] teamId in
-                    self?.mutateSlot(at: slotIndex) { $0.team = teamId }
+                    self?.mutateSlotAttribute(at: slotIndex) { $0.team = teamId }
                 }
             )
             return cell
@@ -754,6 +872,13 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         case .networkAndStatus:
             switch indexPath.row {
             case 0:
+                if isHTPlatformRoom {
+                    return makeReadOnlyRightValueCell(
+                        title: "Connection Mode",
+                        value: "HTPlatform UDP Relay",
+                        at: indexPath
+                    )
+                }
                 let modeText = snapshot.isDirectBridgeMode
                     ? "Remote Cloud Bridge"
                     : snapshot.networkMode.displayTitle
@@ -768,6 +893,13 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 return makeReadOnlyRightValueCell(title: "Connection Mode", value: modeText, at: indexPath)
 
             case 1:
+                if isHTPlatformRoom {
+                    return makeReadOnlyRightValueCell(
+                        title: "Room Number",
+                        value: "#\(snapshot.roomId)",
+                        at: indexPath
+                    )
+                }
                 let urlText = snapshot.joinURLString
                 if canEditRoomSettings && snapshot.availableLanIPs.count > 1 {
                     let cell = rightTableView.dequeueReusableCell(
@@ -825,7 +957,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 pushMapPicker()
             }
         case .networkAndStatus:
-            if indexPath.row == 3 && !snapshot.isDirectBridgeMode {
+            if indexPath.row == 3 && !snapshot.isDirectBridgeMode && !isHTPlatformRoom {
                 let cmd = "powershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \"\(snapshot.joinURLString)\""
                 UIPasteboard.general.string = cmd
                 presentErrorAlert(
@@ -1107,7 +1239,8 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
 
     func configure(
         slot: RA2RoomSlot,
-        editableByHost: Bool,
+        editableOccupant: Bool,
+        editableAttributes: Bool,
         isDirectBridgeMode: Bool,
         onSelectOccupant: @escaping (OccupantSelection) -> Void,
         onSelectSide: @escaping (Int) -> Void,
@@ -1130,7 +1263,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
             occupantTitle = badge.isEmpty ? base : "\(base) \(badge)"
         }
 
-        let canChangeOccupant = editableByHost && !(slot.kind == .human && slot.isHost)
+        let canChangeOccupant = editableOccupant && !(slot.kind == .human && slot.isHost)
         if canChangeOccupant {
             occupantButton.isHidden = false
             occupantReadOnlyLabel.isHidden = true
@@ -1222,8 +1355,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         let teamShort = RA2LobbyCatalog.teamShortName(for: slot.team)
         let teamDisplay = (teamShort == "None") ? "None" : "Team \(teamShort)"
 
-        if editableByHost {
-            // Country pull-down
+        if editableAttributes {
             countryButton.isHidden = false
             countryReadOnlyLabel.isHidden = true
             countryButton.setTitle(sideText, for: .normal)
@@ -1239,7 +1371,6 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
                 }
             )
 
-            // Color pull-down with vector circle swatch
             colorButton.isHidden = false
             colorReadOnlyStack.isHidden = true
             colorButton.setImage(colorCircle, for: .normal)
@@ -1257,7 +1388,6 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
                 }
             )
 
-            // Position pull-down (Random or 1-8 stored as "" or "0".."7")
             posButton.isHidden = false
             posReadOnlyLabel.isHidden = true
             posButton.setTitle(posDisplay, for: .normal)
@@ -1280,7 +1410,6 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
             }
             posButton.menu = UIMenu(title: "Starting Position", children: posActions)
 
-            // Team pull-down (None or A-D)
             teamButton.isHidden = false
             teamReadOnlyLabel.isHidden = true
             teamButton.setTitle(teamDisplay, for: .normal)
@@ -1329,6 +1458,8 @@ extension RA2RoomViewController {
             rightTableView.layoutIfNeeded()
         }
         return [
+            "adapter_id": adapter.descriptor.id,
+            "is_htplatform": isHTPlatformRoom,
             "is_host": isHost,
             "can_edit": canEditRoomSettings,
             "submitting_primary": isSubmittingPrimaryAction,
