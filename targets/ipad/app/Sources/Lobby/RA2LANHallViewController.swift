@@ -41,9 +41,13 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     private var localIPSummary: String = ""
     private var isSubmittingRoomAction = false
     private weak var activeNicknameField: UITextField?
+    private let hallTitleStack = UIStackView()
     private let hallTitlePrimaryLabel = UILabel()
     private let hallTitleVersionLabel = UILabel()
     private let hallVersionFooterLabel = UILabel()
+    private var keyboardInsetObserver: RA2KeyboardTableInsetObserver?
+    private var lastAppliedCompactPhoneChrome: Bool?
+    private var lastAppliedCompactVerticalBar: Bool?
 
     private lazy var htSearchController: UISearchController = {
         let sc = UISearchController(searchResultsController: nil)
@@ -104,6 +108,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         tableView.keyboardDismissMode = .onDrag
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 54
+        keyboardInsetObserver = RA2KeyboardTableInsetObserver(tableView: tableView)
 
         let rc = UIRefreshControl()
         rc.addTarget(self, action: #selector(pullToRefreshTriggered), for: .valueChanged)
@@ -125,25 +130,72 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
                 tableView.tableFooterView = footer
             }
         }
+        syncResponsiveHallChromeIfNeeded()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        syncResponsiveHallChromeIfNeeded()
+    }
+
+    private func syncResponsiveHallChromeIfNeeded() {
+        let compactPhone = RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self)
+        let compactBar = RA2LobbyResponsiveLayout.usesCompactVerticalBar(for: self)
+        let phoneChanged = (lastAppliedCompactPhoneChrome != compactPhone)
+        let barChanged = (lastAppliedCompactVerticalBar != compactBar)
+        guard phoneChanged || barChanged else { return }
+
+        lastAppliedCompactPhoneChrome = compactPhone
+        lastAppliedCompactVerticalBar = compactBar
+        updateTitleStackStyle(compactVerticalBar: compactBar)
+        if navigationItem.searchController != nil {
+            navigationItem.hidesSearchBarWhenScrolling = compactPhone
+        }
+        configureNavigationItems()
+    }
+
+    private func updateTitleStackStyle(compactVerticalBar: Bool) {
+        if compactVerticalBar {
+            hallTitleStack.axis = .horizontal
+            hallTitleStack.alignment = .firstBaseline
+            hallTitleStack.spacing = 6
+            hallTitlePrimaryLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+            hallTitlePrimaryLabel.adjustsFontSizeToFitWidth = true
+            hallTitlePrimaryLabel.minimumScaleFactor = 0.82
+            hallTitleVersionLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        } else {
+            hallTitleStack.axis = .vertical
+            hallTitleStack.alignment = .center
+            hallTitleStack.spacing = 1
+            hallTitlePrimaryLabel.font = .preferredFont(forTextStyle: .headline)
+            hallTitlePrimaryLabel.adjustsFontSizeToFitWidth = false
+            hallTitlePrimaryLabel.minimumScaleFactor = 1.0
+            hallTitleVersionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        }
+        hallTitlePrimaryLabel.invalidateIntrinsicContentSize()
+        hallTitleVersionLabel.invalidateIntrinsicContentSize()
+        hallTitleStack.invalidateIntrinsicContentSize()
+        hallTitleStack.sizeToFit()
     }
 
     private func configureNativeVersionChrome() {
         let versionBadge = RA2AppVersionInfo.formattedDisplayVersion()
 
-        hallTitlePrimaryLabel.font = .preferredFont(forTextStyle: .headline)
         hallTitlePrimaryLabel.textColor = .label
         hallTitlePrimaryLabel.textAlignment = .center
+        hallTitlePrimaryLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
-        hallTitleVersionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         hallTitleVersionLabel.textColor = .secondaryLabel
         hallTitleVersionLabel.textAlignment = .center
         hallTitleVersionLabel.text = versionBadge
+        hallTitleVersionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let titleStack = UIStackView(arrangedSubviews: [hallTitlePrimaryLabel, hallTitleVersionLabel])
-        titleStack.axis = .vertical
-        titleStack.alignment = .center
-        titleStack.spacing = 1
-        navigationItem.titleView = titleStack
+        hallTitleStack.addArrangedSubview(hallTitlePrimaryLabel)
+        hallTitleStack.addArrangedSubview(hallTitleVersionLabel)
+        let compactBar = RA2LobbyResponsiveLayout.usesCompactVerticalBar(for: self)
+        lastAppliedCompactVerticalBar = compactBar
+        updateTitleStackStyle(compactVerticalBar: compactBar)
+        navigationItem.titleView = hallTitleStack
 
         let footerContainer = UIView(frame: CGRect(x: 0, y: 0, width: tableView.bounds.width, height: 34))
         footerContainer.backgroundColor = .clear
@@ -186,12 +238,14 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     // MARK: - Mode Switching, Navigation Bar & Adapter Bindings
 
     private func applyModeChromeAndBindings() {
+        let compactPhone = RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self)
+        lastAppliedCompactPhoneChrome = compactPhone
         if let service = activeHTService {
             title = "HTPlatform Lobby"
             if navigationItem.searchController !== htSearchController {
                 navigationItem.searchController = htSearchController
-                navigationItem.hidesSearchBarWhenScrolling = false
             }
+            navigationItem.hidesSearchBarWhenScrolling = compactPhone
             if htScrollFreeze == nil {
                 htScrollFreeze = RA2HTPlatformScrollFreezeController(
                     initialSnapshot: service.roomDirectorySnapshot
@@ -218,7 +272,9 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         hallTitlePrimaryLabel.text = title
         hallTitleVersionLabel.text = RA2AppVersionInfo.formattedDisplayVersion()
         hallVersionFooterLabel.text = RA2AppVersionInfo.formattedTableFooterText()
-        navigationItem.titleView?.sizeToFit()
+        let compactBar = RA2LobbyResponsiveLayout.usesCompactVerticalBar(for: self)
+        lastAppliedCompactVerticalBar = compactBar
+        updateTitleStackStyle(compactVerticalBar: compactBar)
         configureNavigationItems()
     }
 
@@ -241,12 +297,28 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     }
 
     private func configureNavigationItems() {
-        let refreshItem = UIBarButtonItem(
-            title: "Refresh",
-            style: .plain,
-            target: self,
-            action: #selector(refreshTapped)
-        )
+        let compactPhone = RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self)
+        let problems = assetProblemsProvider?() ?? []
+
+        let refreshItem: UIBarButtonItem
+        if compactPhone && isHTPlatformMode && !problems.isEmpty,
+           let refreshImage = UIImage(systemName: "arrow.clockwise")
+        {
+            refreshItem = UIBarButtonItem(
+                image: refreshImage,
+                style: .plain,
+                target: self,
+                action: #selector(refreshTapped)
+            )
+            refreshItem.accessibilityLabel = "Refresh"
+        } else {
+            refreshItem = UIBarButtonItem(
+                title: "Refresh",
+                style: .plain,
+                target: self,
+                action: #selector(refreshTapped)
+            )
+        }
         refreshItem.isEnabled = !isSubmittingRoomAction
 
         var leftItems: [UIBarButtonItem] = [refreshItem]
@@ -266,7 +338,6 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             leftItems.append(friendsItem)
         }
 
-        let problems = assetProblemsProvider?() ?? []
         if !problems.isEmpty {
             let missingItem = UIBarButtonItem(
                 title: "Missing Assets",
@@ -279,9 +350,10 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         }
         navigationItem.leftBarButtonItems = leftItems
 
+        let createBaseTitle = compactPhone ? "Create" : "Create Room"
         if isHTPlatformMode {
             let createItem = UIBarButtonItem(
-                title: isSubmittingRoomAction ? "Working..." : "Create Room",
+                title: isSubmittingRoomAction ? "Working..." : createBaseTitle,
                 style: .done,
                 target: self,
                 action: #selector(createHTRoomTapped)
@@ -289,7 +361,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             createItem.isEnabled = !isSubmittingRoomAction
 
             let joinNumberItem = UIBarButtonItem(
-                title: "Join Room #...",
+                title: compactPhone ? "Join #..." : "Join Room #...",
                 style: .plain,
                 target: self,
                 action: #selector(joinHTRoomNumberTapped)
@@ -299,7 +371,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             navigationItem.rightBarButtonItems = [createItem, joinNumberItem]
         } else {
             let createItem = UIBarButtonItem(
-                title: isSubmittingRoomAction ? "Working..." : "Create Room",
+                title: isSubmittingRoomAction ? "Working..." : createBaseTitle,
                 style: .done,
                 target: self,
                 action: #selector(createRoomTapped)
@@ -307,7 +379,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             createItem.isEnabled = !isSubmittingRoomAction
 
             let joinItem = UIBarButtonItem(
-                title: "Join Address...",
+                title: compactPhone ? "Join IP..." : "Join Address...",
                 style: .plain,
                 target: self,
                 action: #selector(joinAddressTapped)
@@ -644,10 +716,78 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         let defaultRoomName = "\(nick)'s Room"
         let savedRoomName = RA2LobbyPreferences.lastRoomName
         let initialRoomName = savedRoomName.isEmpty ? defaultRoomName : savedRoomName
+        let deviceNoun = (traitCollection.userInterfaceIdiom == .phone) ? "iPhone" : "iPad"
+
+        if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
+            let form = RA2CompactFormSheetViewController(
+                title: "Create Room",
+                sectionHeader: "LOCAL HOST & UDP RELAY",
+                footerMessage: "Host a multiplayer room and embedded UDP relay on this \(deviceNoun).",
+                submitTitle: "Create",
+                fields: [
+                    .init(
+                        label: "Room Name",
+                        placeholder: "Room Name",
+                        initialText: initialRoomName,
+                        autocapitalizationType: .words
+                    ),
+                    .init(
+                        label: "HTTP Port",
+                        placeholder: "16080",
+                        initialText: String(RA2LobbyPreferences.lastHostPort),
+                        keyboardType: .numbersAndPunctuation
+                    ),
+                    .init(
+                        label: "Token",
+                        placeholder: "Optional",
+                        isSecureTextEntry: true,
+                        keyboardType: .asciiCapable
+                    )
+                ]
+            ) { [weak self] values, sheet in
+                guard let self = self, values.count >= 3 else { return }
+                let rawRoomName = values[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawPortText = values[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawToken = values[2].trimmingCharacters(in: .whitespacesAndNewlines)
+
+                let portText = rawPortText.isEmpty ? "16080" : rawPortText
+                guard portText.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                      let portVal = Int32(portText),
+                      portVal >= 1 && portVal <= 65535
+                else {
+                    sheet.presentValidationError(
+                        title: "Unable to Create Room",
+                        message: "HTTP port must be an integer between 1 and 65535."
+                    )
+                    return
+                }
+                guard RA2BridgeWireContract.isValidHeaderToken(rawToken) else {
+                    sheet.presentValidationError(
+                        title: "Unable to Create Room",
+                        message: "Room token contains invalid control characters."
+                    )
+                    return
+                }
+
+                let effectiveRoomName = rawRoomName.isEmpty ? defaultRoomName : rawRoomName
+                RA2LobbyPreferences.lastRoomName = effectiveRoomName
+                RA2LobbyPreferences.lastHostPort = portVal
+
+                sheet.completeAndDismiss { [weak self] in
+                    self?.performCreateRoom(
+                        roomName: effectiveRoomName,
+                        httpPort: portVal,
+                        token: rawToken
+                    )
+                }
+            }
+            presentLightFormSheet(root: form)
+            return
+        }
 
         let alert = UIAlertController(
             title: "Create Room",
-            message: "Host a multiplayer room and embedded UDP relay on this iPad.",
+            message: "Host a multiplayer room and embedded UDP relay on this \(deviceNoun).",
             preferredStyle: .alert
         )
         alert.addTextField { tf in
@@ -713,6 +853,65 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         guard !isSubmittingRoomAction else { return }
         commitNicknameIfEditing()
 
+        if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
+            let form = RA2CompactFormSheetViewController(
+                title: "Join by IP or URL",
+                sectionHeader: "SERVER ENDPOINT",
+                footerMessage: "Enter a LAN room IP (e.g. 192.168.1.20:16080) or a root http(s):// Cloud Bridge URL.",
+                submitTitle: "Join",
+                fields: [
+                    .init(
+                        label: "Address / URL",
+                        placeholder: "192.168.1.20:16080 or https://...",
+                        initialText: RA2LobbyPreferences.lastJoinAddress,
+                        keyboardType: .URL
+                    ),
+                    .init(
+                        label: "Token",
+                        placeholder: "Optional",
+                        initialText: RA2Keychain.readToken() ?? "",
+                        isSecureTextEntry: true,
+                        keyboardType: .asciiCapable
+                    )
+                ]
+            ) { [weak self] values, sheet in
+                guard let self = self, values.count >= 2 else { return }
+                let rawAddress = values[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawToken = values[1].trimmingCharacters(in: .whitespacesAndNewlines)
+
+                switch RA2BridgeLobbyEndpointHelper.parseJoinEndpoint(rawAddress: rawAddress, rawPort: "16080") {
+                case .failure(let err):
+                    sheet.presentValidationError(
+                        title: "Unable to Join Room",
+                        message: err.localizedDescription
+                    )
+                case .success(let endpoint):
+                    guard RA2BridgeWireContract.isValidHeaderToken(rawToken) else {
+                        sheet.presentValidationError(
+                            title: "Unable to Join Room",
+                            message: "Token contains invalid control characters."
+                        )
+                        return
+                    }
+                    RA2LobbyPreferences.lastJoinAddress = rawAddress
+                    RA2LobbyPreferences.lastJoinPort = endpoint.port
+                    if !rawToken.isEmpty {
+                        RA2Keychain.writeToken(rawToken)
+                    }
+                    sheet.completeAndDismiss { [weak self] in
+                        self?.performJoinRoom(
+                            host: endpoint.host,
+                            port: endpoint.port,
+                            useHTTPS: endpoint.useHTTPS,
+                            token: rawToken
+                        )
+                    }
+                }
+            }
+            presentLightFormSheet(root: form)
+            return
+        }
+
         let alert = UIAlertController(
             title: "Join by IP Address or URL",
             message: "Enter a LAN room IP (e.g. 192.168.1.20:16080) or a root http(s):// Cloud Bridge URL.",
@@ -772,6 +971,46 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     }
 
     private func promptTokenAndJoinDiscoveredRoom(_ room: RA2DiscoveredRoom) {
+        if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
+            let form = RA2CompactFormSheetViewController(
+                title: "Token Required",
+                sectionHeader: "ROOM AUTHENTICATION",
+                footerMessage: "\"\(room.roomName)\" requires an authentication token.",
+                submitTitle: "Join",
+                fields: [
+                    .init(
+                        label: "Room Token",
+                        placeholder: "Required",
+                        initialText: RA2Keychain.readToken() ?? "",
+                        isSecureTextEntry: true,
+                        keyboardType: .asciiCapable
+                    )
+                ]
+            ) { [weak self] values, sheet in
+                let tok = (values.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard RA2BridgeWireContract.isValidHeaderToken(tok) else {
+                    sheet.presentValidationError(
+                        title: "Invalid Token",
+                        message: "Token contains invalid control characters."
+                    )
+                    return
+                }
+                if !tok.isEmpty {
+                    RA2Keychain.writeToken(tok)
+                }
+                sheet.completeAndDismiss { [weak self] in
+                    self?.performJoinRoom(
+                        host: room.hostAddress,
+                        port: room.httpPort,
+                        useHTTPS: room.useHTTPS,
+                        token: tok
+                    )
+                }
+            }
+            presentLightFormSheet(root: form)
+            return
+        }
+
         let alert = UIAlertController(
             title: "Token Required",
             message: "\"\(room.roomName)\" requires an authentication token.",
@@ -931,10 +1170,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     }
 
     private func presentLightFormSheet(root: UIViewController) {
-        let nav = UINavigationController(rootViewController: root)
-        nav.overrideUserInterfaceStyle = .light
-        nav.modalPresentationStyle = .formSheet
-        present(nav, animated: true)
+        RA2LobbyResponsiveLayout.presentLightModalNavigation(root: root, from: self)
     }
 
     @objc private func createHTRoomTapped() {
@@ -942,6 +1178,38 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         guard let profile = ensureHTAuthenticatedOrPresentAccount() else { return }
 
         let defaultRoomName = "\(profile.nickname)'s Room"
+        if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
+            let form = RA2CompactFormSheetViewController(
+                title: "Create HTPlatform Room",
+                sectionHeader: "ONLINE ROOM SETTINGS",
+                footerMessage: "Create an 8-slot online room on the active HTPlatform gateway.",
+                submitTitle: "Create",
+                fields: [
+                    .init(
+                        label: "Room Name",
+                        placeholder: "Room Name",
+                        initialText: defaultRoomName,
+                        autocapitalizationType: .words
+                    ),
+                    .init(
+                        label: "Password",
+                        placeholder: "Optional",
+                        isSecureTextEntry: true
+                    )
+                ]
+            ) { [weak self] values, sheet in
+                guard let self = self, values.count >= 2 else { return }
+                let rawName = values[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let password = values[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveName = rawName.isEmpty ? defaultRoomName : rawName
+                sheet.completeAndDismiss { [weak self] in
+                    self?.performCreateRoom(roomName: effectiveName, httpPort: 17411, token: password)
+                }
+            }
+            presentLightFormSheet(root: form)
+            return
+        }
+
         let alert = UIAlertController(
             title: "Create HTPlatform Room",
             message: "Create an 8-slot online room on the active HTPlatform gateway.",
@@ -974,6 +1242,41 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     @objc private func joinHTRoomNumberTapped() {
         guard !isSubmittingRoomAction else { return }
         guard ensureHTAuthenticatedOrPresentAccount() != nil else { return }
+
+        if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
+            let form = RA2CompactFormSheetViewController(
+                title: "Join by Room Number",
+                sectionHeader: "HTPLATFORM ROOM NUMBER",
+                footerMessage: "Enter a public or private HTPlatform room number.",
+                submitTitle: "Join",
+                fields: [
+                    .init(
+                        label: "Room Number",
+                        placeholder: "e.g. 1042",
+                        keyboardType: .numbersAndPunctuation
+                    ),
+                    .init(
+                        label: "Password",
+                        placeholder: "Optional",
+                        isSecureTextEntry: true
+                    )
+                ]
+            ) { [weak self] values, sheet in
+                guard let self = self, values.count >= 2 else { return }
+                let rawNumber = values[0]
+                let rawPassword = values[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                switch RA2HTPlatformPresentation.parseRoomNumber(rawNumber) {
+                case .failure(let err):
+                    sheet.presentValidationError(title: "Unable to Join Room", message: err.localizedDescription)
+                case .success(let number):
+                    sheet.completeAndDismiss { [weak self] in
+                        self?.performJoinHTRoomNumber(number, password: rawPassword.isEmpty ? nil : rawPassword)
+                    }
+                }
+            }
+            presentLightFormSheet(root: form)
+            return
+        }
 
         let alert = UIAlertController(
             title: "Join by Room Number",
@@ -1020,6 +1323,29 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         }
 
         if room.isPasswordProtected {
+            if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
+                let form = RA2CompactFormSheetViewController(
+                    title: "Password Required",
+                    sectionHeader: "ROOM #\(room.displayRoomNumber)",
+                    footerMessage: "Enter the password for Room #\(room.displayRoomNumber) (\"\(room.roomName)\").",
+                    submitTitle: "Join",
+                    fields: [
+                        .init(
+                            label: "Password",
+                            placeholder: "Room Password",
+                            isSecureTextEntry: true
+                        )
+                    ]
+                ) { [weak self] values, sheet in
+                    let pwd = values.first ?? ""
+                    sheet.completeAndDismiss { [weak self] in
+                        self?.performJoinHTRoomNumber(room.displayRoomNumber, password: pwd)
+                    }
+                }
+                presentLightFormSheet(root: form)
+                return
+            }
+
             let alert = UIAlertController(
                 title: "Password Required",
                 message: "Enter the password for Room #\(room.displayRoomNumber) (\"\(room.roomName)\").",
@@ -1070,6 +1396,29 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         })
         alert.addAction(UIAlertAction(title: "Join with Password...", style: .default) { [weak self] _ in
             guard let self = self else { return }
+            if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
+                let form = RA2CompactFormSheetViewController(
+                    title: "Room Password",
+                    sectionHeader: "INVITED ROOM #\(invite.displayRoomNumber)",
+                    footerMessage: "Enter the password for Room #\(invite.displayRoomNumber).",
+                    submitTitle: "Join",
+                    fields: [
+                        .init(
+                            label: "Password",
+                            placeholder: "Password",
+                            isSecureTextEntry: true
+                        )
+                    ]
+                ) { [weak self] values, sheet in
+                    let pwd = values.first ?? ""
+                    sheet.completeAndDismiss { [weak self] in
+                        self?.performAcceptHTInvite(invite, password: pwd)
+                    }
+                }
+                self.presentLightFormSheet(root: form)
+                return
+            }
+
             let pwdAlert = UIAlertController(
                 title: "Room Password",
                 message: "Enter the password for Room #\(invite.displayRoomNumber).",
@@ -1250,6 +1599,10 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     }
 
     // MARK: - UITextFieldDelegate
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        keyboardInsetObserver?.scrollRowVisible(for: textField, animated: true)
+    }
 
     @objc private func nicknameEditingChanged(_ sender: UITextField) {
         let text = (sender.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1511,6 +1864,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
                 content.text = "Server Gateway"
                 content.secondaryText = "\(srv.title) · \(srv.detail)"
                 content.secondaryTextProperties.color = .secondaryLabel
+                content.secondaryTextProperties.numberOfLines = 1
                 cell.contentConfiguration = content
                 cell.accessoryView = nil
                 cell.accessoryType = .disclosureIndicator
@@ -1798,6 +2152,7 @@ private final class RA2PlayerNameTableCell: UITableViewCell {
         titleLabel.font = .systemFont(ofSize: 17, weight: .regular)
         titleLabel.textColor = .label
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         textField.translatesAutoresizingMaskIntoConstraints = false
         textField.borderStyle = .none
@@ -1843,10 +2198,12 @@ private final class RA2AccessoryControlTableCell: UITableViewCell {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.font = .systemFont(ofSize: 17, weight: .regular)
         titleLabel.textColor = .label
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         menuButton.translatesAutoresizingMaskIntoConstraints = false
         menuButton.showsMenuAsPrimaryAction = true
         menuButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .regular)
+        menuButton.titleLabel?.lineBreakMode = .byTruncatingTail
         menuButton.contentHorizontalAlignment = .trailing
 
         contentView.addSubview(titleLabel)
@@ -1897,6 +2254,7 @@ private final class RA2HTSegmentedFilterTableCell: UITableViewCell {
         titleLabel.font = .systemFont(ofSize: 17, weight: .regular)
         titleLabel.textColor = .label
         titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         segmentedControl.translatesAutoresizingMaskIntoConstraints = false
         segmentedControl.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
@@ -1954,10 +2312,14 @@ private final class RA2DiscoveredRoomTableCell: UITableViewCell {
         roomTitleLabel.translatesAutoresizingMaskIntoConstraints = false
         roomTitleLabel.font = .systemFont(ofSize: 17, weight: .regular)
         roomTitleLabel.textColor = .label
+        roomTitleLabel.numberOfLines = 1
+        roomTitleLabel.lineBreakMode = .byTruncatingTail
 
         roomSubtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         roomSubtitleLabel.font = .systemFont(ofSize: 13, weight: .regular)
         roomSubtitleLabel.textColor = .secondaryLabel
+        roomSubtitleLabel.numberOfLines = 1
+        roomSubtitleLabel.lineBreakMode = .byTruncatingMiddle
 
         roomDetailLabel.translatesAutoresizingMaskIntoConstraints = false
         roomDetailLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
@@ -1970,6 +2332,7 @@ private final class RA2DiscoveredRoomTableCell: UITableViewCell {
         textStack.translatesAutoresizingMaskIntoConstraints = false
         textStack.axis = .vertical
         textStack.spacing = 2
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         contentView.addSubview(textStack)
         contentView.addSubview(roomDetailLabel)
@@ -2038,6 +2401,7 @@ private final class RA2HTRoomTableCell: UITableViewCell {
         textStack.translatesAutoresizingMaskIntoConstraints = false
         textStack.axis = .vertical
         textStack.spacing = 3
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         contentView.addSubview(textStack)
         contentView.addSubview(roomDetailLabel)
@@ -2244,6 +2608,8 @@ extension RA2LANHallViewController {
                 if fields.count > 2 { fields[2].text = token }
             }
             alert.dismiss(animated: false, completion: submitBlock)
+        } else if let presented = presentedViewController {
+            presented.dismiss(animated: false, completion: submitBlock)
         } else {
             submitBlock()
         }
@@ -2354,6 +2720,8 @@ extension RA2LANHallViewController {
                 pop.sourceView = btn
                 pop.sourceRect = btn.bounds
                 pop.permittedArrowDirections = [.up, .down]
+            } else {
+                sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
             }
             self.present(sheet, animated: false)
         }

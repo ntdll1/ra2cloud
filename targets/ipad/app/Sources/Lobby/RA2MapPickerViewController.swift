@@ -19,6 +19,7 @@ final class RA2MapPickerViewController: UITableViewController, UISearchResultsUp
     private var sections: [MapSection] = []
     private var failedPreviewKeys: Set<String> = []
     private var requestedPreviewKeys: Set<String> = []
+    private var keyboardInsetObserver: RA2KeyboardTableInsetObserver?
 
     init(
         maps: [RA2LobbyMapItem],
@@ -45,17 +46,24 @@ final class RA2MapPickerViewController: UITableViewController, UISearchResultsUp
 
         tableView.register(RA2MapPickerTableCell.self, forCellReuseIdentifier: Self.mapCellReuseId)
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.emptyCellReuseId)
+        tableView.keyboardDismissMode = .onDrag
         tableView.rowHeight = 68
         tableView.estimatedRowHeight = 68
+        keyboardInsetObserver = RA2KeyboardTableInsetObserver(tableView: tableView)
 
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
         searchController.searchBar.placeholder = "Search maps by name, player count, or mode"
         navigationItem.searchController = searchController
-        navigationItem.hidesSearchBarWhenScrolling = false
+        navigationItem.hidesSearchBarWhenScrolling = RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self)
         definesPresentationContext = true
 
         rebuildSections(query: "")
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        navigationItem.hidesSearchBarWhenScrolling = RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self)
     }
 
     func updateSearchResults(for searchController: UISearchController) {
@@ -253,6 +261,7 @@ private final class RA2MapPickerTableCell: UITableViewCell {
         textStack.axis = .vertical
         textStack.spacing = 3
         textStack.alignment = .fill
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         contentView.addSubview(thumbnailImageView)
         contentView.addSubview(textStack)
