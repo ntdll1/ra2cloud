@@ -1,26 +1,57 @@
 import UIKit
 
-/// Level 1 of the unified iPadOS multiplayer interface: pure native Light Grouped Table (`LAN Lobby`).
-/// Supports Bonjour + UDP LAN room discovery, one-step local room creation, and direct IP/URL joining
-/// (seamlessly connecting to both room-capable LAN hosts and launch-only HTTP/HTTPS Cloud Bridges).
-final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate {
+/// Level 1 of the unified iPadOS multiplayer interface: pure native Light Grouped Table Hall.
+/// Supports the two active protocols in `RA2LobbyAdapterRegistry`:
+///   1. `RA2Cloud Bridge` (`id: "bridge"`) — Bonjour + UDP LAN discovery, embedded host relay, and HTTP/HTTPS Cloud Bridges.
+///   2. `HTPlatform` (`id: "htplatform"`) — Account login/nickname/logout, multi-gateway RTT switching,
+///      high-frequency massive room browser with freeze-on-scroll anti-jitter & direct room-number join,
+///      and friends / 1-on-1 private chat / room invitations.
+final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate, UISearchResultsUpdating, UISearchBarDelegate {
     typealias AssetCheckCompletion = ([String]) -> Void
 
-    private enum Section: Int, CaseIterable {
+    private enum BridgeSection: Int, CaseIterable {
         case playerAndNetwork = 0
         case localRooms = 1
+    }
+
+    private enum HTSection {
+        case platformAndAccount
+        case pendingInvites([RA2HTRoomInvite])
+        case roomFilters
+        case onlineRooms
     }
 
     private static let basicCellId = "RA2HallBasicCell"
     private static let playerNameCellId = "RA2HallPlayerNameCell"
     private static let protocolCellId = "RA2HallProtocolCell"
     private static let roomCellId = "RA2HallDiscoveredRoomCell"
+    private static let htRoomCellId = "RA2HallHTRoomCell"
+    private static let htSegmentCellId = "RA2HallHTSegmentCell"
+    private static let htSwitchCellId = "RA2HallHTSwitchCell"
 
     private let registry: RA2LobbyAdapterRegistry
+    private let htEventHub = RA2HTPlatformEventHub()
+    private var htListenerToken: UUID?
+    private var htScrollFreeze: RA2HTPlatformScrollFreezeController?
+    private var htSections: [HTSection] = []
+    private var lastKnownHTPartitions: [Int32] = []
+    private var didAutoPromptNicknameForUid: Int32?
+
     private var discoveredRooms: [RA2DiscoveredRoom] = []
     private var localIPSummary: String = ""
     private var isSubmittingRoomAction = false
     private weak var activeNicknameField: UITextField?
+
+    private lazy var htSearchController: UISearchController = {
+        let sc = UISearchController(searchResultsController: nil)
+        sc.searchResultsUpdater = self
+        sc.obscuresBackgroundDuringPresentation = false
+        sc.searchBar.placeholder = "Search room #, room name, or map"
+        sc.searchBar.delegate = self
+        sc.searchBar.autocapitalizationType = .none
+        sc.searchBar.autocorrectionType = .no
+        return sc
+    }()
 
     var assetProblemsProvider: (() -> [String])?
     var onRequestAssetCheck: ((AssetCheckCompletion?) -> Void)?
@@ -34,34 +65,55 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         fatalError("init(coder:) not supported")
     }
 
+    deinit {
+        htEventHub.removeListener(htListenerToken)
+    }
+
+    private var activeHTService: RA2HTPlatformLobbyService? {
+        guard registry.activeAdapterId == "htplatform" else { return nil }
+        return registry.activeHTPlatformService
+    }
+
+    private var isHTPlatformMode: Bool {
+        activeHTService != nil
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .light
-        title = "LAN Lobby"
         view.backgroundColor = .systemGroupedBackground
+        definesPresentationContext = true
+
+        let savedAdapterId = RA2LobbyPreferences.selectedAdapterId
+        if savedAdapterId != registry.activeAdapterId {
+            if case .failure = registry.selectAdapter(id: savedAdapterId) {
+                RA2LobbyPreferences.selectedAdapterId = registry.activeAdapterId
+            }
+        }
 
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.basicCellId)
         tableView.register(RA2PlayerNameTableCell.self, forCellReuseIdentifier: Self.playerNameCellId)
         tableView.register(RA2AccessoryControlTableCell.self, forCellReuseIdentifier: Self.protocolCellId)
         tableView.register(RA2DiscoveredRoomTableCell.self, forCellReuseIdentifier: Self.roomCellId)
+        tableView.register(RA2HTRoomTableCell.self, forCellReuseIdentifier: Self.htRoomCellId)
+        tableView.register(RA2HTSegmentedFilterTableCell.self, forCellReuseIdentifier: Self.htSegmentCellId)
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.htSwitchCellId)
         tableView.keyboardDismissMode = .onDrag
         tableView.rowHeight = UITableView.automaticDimension
-        tableView.estimatedRowHeight = 52
+        tableView.estimatedRowHeight = 54
 
         let rc = UIRefreshControl()
         rc.addTarget(self, action: #selector(pullToRefreshTriggered), for: .valueChanged)
         refreshControl = rc
 
         refreshLocalIPSummary()
-        configureNavigationItems()
-        bindActiveAdapterCallbacks()
+        applyModeChromeAndBindings()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         refreshLocalIPSummary()
-        configureNavigationItems()
-        bindActiveAdapterCallbacks()
+        applyModeChromeAndBindings()
         registry.activeAdapter.startDiscovery()
         tableView.reloadData()
     }
@@ -69,6 +121,9 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         commitNicknameIfEditing()
+        if let service = activeHTService {
+            htScrollFreeze?.forceUnfreezeForExplicitRefresh(service: service)
+        }
     }
 
     func notifyAssetsUpdated() {
@@ -77,7 +132,58 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         tableView.reloadData()
     }
 
-    // MARK: - Navigation Bar & Discovery Wiring
+    // MARK: - Mode Switching, Navigation Bar & Adapter Bindings
+
+    private func applyModeChromeAndBindings() {
+        if let service = activeHTService {
+            title = "HTPlatform Lobby"
+            if navigationItem.searchController !== htSearchController {
+                navigationItem.searchController = htSearchController
+                navigationItem.hidesSearchBarWhenScrolling = false
+            }
+            if htScrollFreeze == nil {
+                htScrollFreeze = RA2HTPlatformScrollFreezeController(
+                    initialSnapshot: service.roomDirectorySnapshot
+                )
+            } else {
+                htScrollFreeze?.reset(with: service.roomDirectorySnapshot)
+            }
+            lastKnownHTPartitions = service.roomDirectorySnapshot.availablePartitions
+            rebuildHTSections()
+            bindHTServiceCallbacks(service)
+        } else {
+            title = "LAN Lobby"
+            if htSearchController.isActive {
+                htSearchController.isActive = false
+            }
+            if navigationItem.searchController != nil {
+                navigationItem.searchController = nil
+            }
+            htEventHub.removeListener(htListenerToken)
+            htListenerToken = nil
+            htScrollFreeze = nil
+            bindBridgeAdapterCallbacks()
+        }
+        configureNavigationItems()
+    }
+
+    private func rebuildHTSections() {
+        guard let service = activeHTService else {
+            htSections = []
+            return
+        }
+        var built: [HTSection] = [.platformAndAccount]
+        if !service.pendingInvites.isEmpty {
+            built.append(.pendingInvites(service.pendingInvites))
+        }
+        built.append(.roomFilters)
+        built.append(.onlineRooms)
+        htSections = built
+    }
+
+    private func htSectionIndex(matching predicate: (HTSection) -> Bool) -> Int? {
+        htSections.firstIndex(where: predicate)
+    }
 
     private func configureNavigationItems() {
         let refreshItem = UIBarButtonItem(
@@ -89,6 +195,22 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         refreshItem.isEnabled = !isSubmittingRoomAction
 
         var leftItems: [UIBarButtonItem] = [refreshItem]
+        if let service = activeHTService {
+            let friendsTitle = RA2HTPlatformPresentation.socialBarButtonTitle(
+                baseTitle: "Friends",
+                friends: service.friends,
+                pendingInvites: service.pendingInvites
+            )
+            let friendsItem = UIBarButtonItem(
+                title: friendsTitle,
+                style: .plain,
+                target: self,
+                action: #selector(openHTFriendsTapped)
+            )
+            friendsItem.isEnabled = !isSubmittingRoomAction
+            leftItems.append(friendsItem)
+        }
+
         let problems = assetProblemsProvider?() ?? []
         if !problems.isEmpty {
             let missingItem = UIBarButtonItem(
@@ -102,32 +224,197 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         }
         navigationItem.leftBarButtonItems = leftItems
 
-        let createItem = UIBarButtonItem(
-            title: isSubmittingRoomAction ? "Working..." : "Create Room",
-            style: .done,
-            target: self,
-            action: #selector(createRoomTapped)
-        )
-        createItem.isEnabled = !isSubmittingRoomAction
+        if isHTPlatformMode {
+            let createItem = UIBarButtonItem(
+                title: isSubmittingRoomAction ? "Working..." : "Create Room",
+                style: .done,
+                target: self,
+                action: #selector(createHTRoomTapped)
+            )
+            createItem.isEnabled = !isSubmittingRoomAction
 
-        let joinItem = UIBarButtonItem(
-            title: "Join Address...",
-            style: .plain,
-            target: self,
-            action: #selector(joinAddressTapped)
-        )
-        joinItem.isEnabled = !isSubmittingRoomAction
+            let joinNumberItem = UIBarButtonItem(
+                title: "Join Room #...",
+                style: .plain,
+                target: self,
+                action: #selector(joinHTRoomNumberTapped)
+            )
+            joinNumberItem.isEnabled = !isSubmittingRoomAction
 
-        navigationItem.rightBarButtonItems = [createItem, joinItem]
+            navigationItem.rightBarButtonItems = [createItem, joinNumberItem]
+        } else {
+            let createItem = UIBarButtonItem(
+                title: isSubmittingRoomAction ? "Working..." : "Create Room",
+                style: .done,
+                target: self,
+                action: #selector(createRoomTapped)
+            )
+            createItem.isEnabled = !isSubmittingRoomAction
+
+            let joinItem = UIBarButtonItem(
+                title: "Join Address...",
+                style: .plain,
+                target: self,
+                action: #selector(joinAddressTapped)
+            )
+            joinItem.isEnabled = !isSubmittingRoomAction
+
+            navigationItem.rightBarButtonItems = [createItem, joinItem]
+        }
     }
 
-    private func bindActiveAdapterCallbacks() {
+    private func bindBridgeAdapterCallbacks() {
         registry.activeAdapter.onDiscoveredRoomsChanged = { [weak self] rooms in
-            guard let self = self else { return }
+            guard let self = self, !self.isHTPlatformMode else { return }
             self.discoveredRooms = rooms
             if self.isViewLoaded {
-                self.tableView.reloadSections(IndexSet(integer: Section.localRooms.rawValue), with: .none)
+                self.tableView.reloadSections(IndexSet(integer: BridgeSection.localRooms.rawValue), with: .none)
             }
+        }
+    }
+
+    private func bindHTServiceCallbacks(_ service: RA2HTPlatformLobbyService) {
+        htEventHub.removeListener(htListenerToken)
+        htEventHub.attach(to: service)
+
+        htListenerToken = htEventHub.addListener(.init(
+            onConnectionPhaseChanged: { [weak self] phase in
+                guard let self = self, self.isHTPlatformMode else { return }
+                self.configureNavigationItems()
+                if self.isViewLoaded, !self.isTableActivelyScrolling {
+                    self.rebuildHTSections()
+                    self.tableView.reloadData()
+                }
+                if case .nicknameSetupRequired(let uid) = phase,
+                   self.didAutoPromptNicknameForUid != uid,
+                   self.presentedViewController == nil
+                {
+                    self.didAutoPromptNicknameForUid = uid
+                    self.presentHTAccountSheet()
+                } else if case .authenticated = phase {
+                    self.didAutoPromptNicknameForUid = nil
+                }
+            },
+            onServerNodesChanged: { [weak self] _, _ in
+                guard let self = self, self.isHTPlatformMode, self.isViewLoaded, !self.isTableActivelyScrolling else {
+                    return
+                }
+                if let sec = self.htSectionIndex(matching: {
+                    if case .platformAndAccount = $0 { return true }
+                    return false
+                }), self.tableView.numberOfSections > sec {
+                    self.tableView.reloadSections(IndexSet(integer: sec), with: .none)
+                }
+            },
+            onRoomDirectoryChanged: { [weak self] snapshot in
+                guard let self = self, self.isHTPlatformMode, let freeze = self.htScrollFreeze else {
+                    return
+                }
+                let strategy = freeze.receiveSnapshot(snapshot)
+                self.applyHTSnapshotStrategy(strategy)
+            },
+            onFriendsChanged: { [weak self] _ in
+                guard let self = self, self.isHTPlatformMode else { return }
+                self.configureNavigationItems()
+                guard self.isViewLoaded, !self.isTableActivelyScrolling else { return }
+                if let sec = self.htSectionIndex(matching: {
+                    if case .platformAndAccount = $0 { return true }
+                    return false
+                }), self.tableView.numberOfSections > sec {
+                    self.tableView.reloadSections(IndexSet(integer: sec), with: .none)
+                }
+            },
+            onChatThreadUpdated: { [weak self] _, _ in
+                guard let self = self, self.isHTPlatformMode else { return }
+                self.configureNavigationItems()
+                guard self.isViewLoaded, !self.isTableActivelyScrolling else { return }
+                if let sec = self.htSectionIndex(matching: {
+                    if case .platformAndAccount = $0 { return true }
+                    return false
+                }), self.tableView.numberOfSections > sec {
+                    self.tableView.reloadSections(IndexSet(integer: sec), with: .none)
+                }
+            },
+            onRoomInviteReceived: { [weak self] _ in
+                guard let self = self, self.isHTPlatformMode else { return }
+                self.configureNavigationItems()
+                guard self.isViewLoaded, !self.isTableActivelyScrolling else { return }
+                self.rebuildHTSections()
+                self.tableView.reloadData()
+            }
+        ))
+    }
+
+    private var isTableActivelyScrolling: Bool {
+        guard isViewLoaded else { return false }
+        return tableView.isDragging || tableView.isDecelerating || (htScrollFreeze?.isScrolling ?? false)
+    }
+
+    private func applyHTSnapshotStrategy(_ strategy: RA2HTPlatformScrollFreezeController.SnapshotUpdateStrategy) {
+        guard isViewLoaded, isHTPlatformMode else { return }
+        switch strategy {
+        case .deferWhileScrolling:
+            return
+
+        case .updateVisibleCellsInPlace(let snapshot):
+            guard let roomsSec = htSectionIndex(matching: {
+                if case .onlineRooms = $0 { return true }
+                return false
+            }), tableView.numberOfSections > roomsSec else {
+                return
+            }
+            if let header = tableView.headerView(forSection: roomsSec) {
+                header.textLabel?.text = RA2HTPlatformPresentation.roomsSectionHeader(for: snapshot)
+                header.setNeedsLayout()
+            }
+            for indexPath in (tableView.indexPathsForVisibleRows ?? []) where indexPath.section == roomsSec {
+                let roomIdx = indexPath.row - 1
+                if roomIdx >= 0, roomIdx < snapshot.rooms.count,
+                   let cell = tableView.cellForRow(at: indexPath) as? RA2HTRoomTableCell
+                {
+                    cell.configure(with: snapshot.rooms[roomIdx], enabled: !isSubmittingRoomAction)
+                }
+            }
+            updatePartitionsMenuIfChanged(snapshot.availablePartitions)
+
+        case .reloadSection(let snapshot):
+            rebuildHTSections()
+            let partitionsChanged = (snapshot.availablePartitions != lastKnownHTPartitions)
+            lastKnownHTPartitions = snapshot.availablePartitions
+
+            if tableView.numberOfSections != htSections.count {
+                tableView.reloadData()
+                return
+            }
+            var toReload = IndexSet()
+            if let roomsSec = htSectionIndex(matching: {
+                if case .onlineRooms = $0 { return true }
+                return false
+            }) {
+                toReload.insert(roomsSec)
+            }
+            if partitionsChanged,
+               let filterSec = htSectionIndex(matching: {
+                   if case .roomFilters = $0 { return true }
+                   return false
+               })
+            {
+                toReload.insert(filterSec)
+            }
+            if !toReload.isEmpty {
+                tableView.reloadSections(toReload, with: .none)
+            }
+        }
+    }
+
+    private func updatePartitionsMenuIfChanged(_ nextPartitions: [Int32]) {
+        guard nextPartitions != lastKnownHTPartitions else { return }
+        lastKnownHTPartitions = nextPartitions
+        if let filterSec = htSectionIndex(matching: {
+            if case .roomFilters = $0 { return true }
+            return false
+        }), tableView.numberOfSections > filterSec {
+            tableView.reloadSections(IndexSet(integer: filterSec), with: .none)
         }
     }
 
@@ -151,21 +438,110 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         }
     }
 
-    // MARK: - Actions
+    // MARK: - UIScrollViewDelegate & UISearchResultsUpdating (Anti-Jitter Freeze Gate)
+
+    override func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        if isHTPlatformMode {
+            htScrollFreeze?.beginScrolling(service: activeHTService)
+        }
+    }
+
+    override func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if isHTPlatformMode && !decelerate {
+            settleHTScrollFreeze()
+        }
+    }
+
+    override func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if isHTPlatformMode {
+            settleHTScrollFreeze()
+        }
+    }
+
+    override func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        if isHTPlatformMode && !scrollView.isDragging && !scrollView.isDecelerating {
+            settleHTScrollFreeze()
+        }
+    }
+
+    private func settleHTScrollFreeze() {
+        guard let freeze = htScrollFreeze else { return }
+        if let postScrollStrategy = freeze.endScrolling(service: activeHTService) {
+            applyHTSnapshotStrategy(postScrollStrategy)
+        } else {
+            rebuildHTSections()
+            tableView.reloadData()
+        }
+    }
+
+    func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
+        _ = searchBar
+        if isHTPlatformMode {
+            htScrollFreeze?.setSearchEditing(true, service: activeHTService)
+        }
+    }
+
+    func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
+        _ = searchBar
+        if isHTPlatformMode {
+            let stillActive = !(htSearchController.searchBar.text ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            htScrollFreeze?.setSearchEditing(stillActive, service: activeHTService)
+        }
+    }
+
+    func searchBarCancelButtonClicked(_ searchBar: UISearchBar) {
+        _ = searchBar
+        if isHTPlatformMode {
+            htScrollFreeze?.setSearchEditing(false, service: activeHTService)
+        }
+    }
+
+    func updateSearchResults(for searchController: UISearchController) {
+        guard let service = activeHTService else { return }
+        let rawText = searchController.searchBar.text ?? ""
+        if !searchController.isActive && rawText.isEmpty {
+            htScrollFreeze?.setSearchEditing(false, service: service)
+        }
+        var nextQuery = service.roomQuery
+        guard nextQuery.searchText != rawText else { return }
+        nextQuery.searchText = rawText
+        service.updateRoomQuery(nextQuery)
+    }
+
+    // MARK: - Common & Bridge Actions
 
     @objc private func refreshTapped() {
         commitNicknameIfEditing()
         refreshLocalIPSummary()
-        registry.activeAdapter.refreshDiscovery()
-        tableView.reloadSections(IndexSet(integer: Section.playerAndNetwork.rawValue), with: .none)
+        if let service = activeHTService {
+            htScrollFreeze?.forceUnfreezeForExplicitRefresh(service: service)
+            service.probeServerLatencies()
+            service.refreshDiscovery()
+            rebuildHTSections()
+            tableView.reloadData()
+        } else {
+            registry.activeAdapter.refreshDiscovery()
+            tableView.reloadSections(IndexSet(integer: BridgeSection.playerAndNetwork.rawValue), with: .none)
+        }
     }
 
     @objc private func pullToRefreshTriggered() {
         refreshLocalIPSummary()
-        registry.activeAdapter.refreshDiscovery()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-            self?.refreshControl?.endRefreshing()
-            self?.tableView.reloadData()
+        if let service = activeHTService {
+            htScrollFreeze?.forceUnfreezeForExplicitRefresh(service: service)
+            service.probeServerLatencies()
+            service.refreshDiscovery()
+        } else {
+            registry.activeAdapter.refreshDiscovery()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) { [weak self] in
+            guard let self = self else { return }
+            self.refreshControl?.endRefreshing()
+            if self.isHTPlatformMode {
+                self.rebuildHTSections()
+            }
+            self.tableView.reloadData()
         }
     }
 
@@ -374,9 +750,19 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     private func performCreateRoom(roomName: String, httpPort: Int32, token: String) {
         setSubmitting(true)
         let adapter = registry.activeAdapter
+        let hostNick: String
+        if let htService = adapter as? RA2HTPlatformLobbyService,
+           case .authenticated(let profile) = htService.connectionPhase,
+           !profile.nickname.isEmpty
+        {
+            hostNick = profile.nickname
+        } else {
+            hostNick = RA2LobbyPreferences.nickname
+        }
+
         let params = RA2LobbyCreateRoomParams(
             roomName: roomName,
-            hostNickname: RA2LobbyPreferences.nickname,
+            hostNickname: hostNick,
             httpPort: httpPort,
             udpRelayPort: 50000,
             discoveryPort: 16081,
@@ -388,13 +774,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             self.setSubmitting(false)
             switch result {
             case .success(let snapshot):
-                adapter.stopDiscovery()
-                let roomVC = RA2RoomViewController(
-                    adapter: adapter,
-                    initialSnapshot: snapshot,
-                    isHost: true
-                )
-                self.navigationController?.pushViewController(roomVC, animated: true)
+                self.pushRoomScreen(adapter: adapter, snapshot: snapshot, isHost: true)
             case .failure(let err):
                 self.presentSimpleAlert(
                     title: "Unable to Create Room",
@@ -419,13 +799,7 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
             self.setSubmitting(false)
             switch result {
             case .success(let snapshot):
-                adapter.stopDiscovery()
-                let roomVC = RA2RoomViewController(
-                    adapter: adapter,
-                    initialSnapshot: snapshot,
-                    isHost: false
-                )
-                self.navigationController?.pushViewController(roomVC, animated: true)
+                self.pushRoomScreen(adapter: adapter, snapshot: snapshot, isHost: false)
             case .failure(let err):
                 self.presentSimpleAlert(
                     title: "Unable to Join Room",
@@ -435,6 +809,344 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         }
     }
 
+    private func pushRoomScreen(
+        adapter: RA2LobbyProtocolAdapter,
+        snapshot: RA2RoomStateSnapshot,
+        isHost: Bool
+    ) {
+        if htSearchController.isActive {
+            htSearchController.isActive = false
+        }
+        if let htService = adapter as? RA2HTPlatformLobbyService {
+            htScrollFreeze?.forceUnfreezeForExplicitRefresh(service: htService)
+        }
+        adapter.stopDiscovery()
+        let roomVC = RA2RoomViewController(
+            adapter: adapter,
+            initialSnapshot: snapshot,
+            isHost: isHost,
+            htEventHub: htEventHub
+        )
+        navigationController?.pushViewController(roomVC, animated: true)
+    }
+
+    // MARK: - HTPlatform Specific Sheets & Room Actions
+
+    private func ensureHTAuthenticatedOrPresentAccount() -> RA2HTUserProfile? {
+        guard let service = activeHTService else { return nil }
+        if case .authenticated(let profile) = service.connectionPhase,
+           !profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return profile
+        }
+        presentHTAccountSheet()
+        return nil
+    }
+
+    private func presentHTAccountSheet() {
+        guard let service = activeHTService else { return }
+        let accountVC = RA2HTAccountViewController(service: service, eventHub: htEventHub)
+        accountVC.onAuthenticated = { [weak self, weak service] _ in
+            guard let self = self else { return }
+            service?.startDiscovery()
+            self.rebuildHTSections()
+            self.configureNavigationItems()
+            self.tableView.reloadData()
+        }
+        presentLightFormSheet(root: accountVC)
+    }
+
+    private func presentHTServersSheet() {
+        guard let service = activeHTService else { return }
+        let serverVC = RA2HTServerListViewController(service: service, eventHub: htEventHub)
+        presentLightFormSheet(root: serverVC)
+    }
+
+    @objc private func openHTFriendsTapped() {
+        guard let service = activeHTService else { return }
+        if ensureHTAuthenticatedOrPresentAccount() == nil {
+            return
+        }
+        let friendsVC = RA2HTFriendsViewController(service: service, eventHub: htEventHub)
+        friendsVC.onJoinedRoom = { [weak self, weak service] snapshot in
+            guard let self = self, let service = service else { return }
+            self.pushRoomScreen(adapter: service, snapshot: snapshot, isHost: false)
+        }
+        presentLightFormSheet(root: friendsVC)
+    }
+
+    private func presentLightFormSheet(root: UIViewController) {
+        let nav = UINavigationController(rootViewController: root)
+        nav.overrideUserInterfaceStyle = .light
+        nav.modalPresentationStyle = .formSheet
+        present(nav, animated: true)
+    }
+
+    @objc private func createHTRoomTapped() {
+        guard !isSubmittingRoomAction else { return }
+        guard let profile = ensureHTAuthenticatedOrPresentAccount() else { return }
+
+        let defaultRoomName = "\(profile.nickname)'s Room"
+        let alert = UIAlertController(
+            title: "Create HTPlatform Room",
+            message: "Create an 8-slot online room on the active HTPlatform gateway.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "Room Name"
+            tf.text = defaultRoomName
+            tf.clearButtonMode = .whileEditing
+            tf.autocapitalizationType = .words
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "Room Password (Optional)"
+            tf.isSecureTextEntry = true
+            tf.clearButtonMode = .whileEditing
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Create", style: .default) { [weak self, weak alert] _ in
+            guard let self = self, let fields = alert?.textFields, fields.count >= 2 else { return }
+            let rawName = (fields[0].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let password = (fields[1].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveName = rawName.isEmpty ? defaultRoomName : rawName
+            self.performCreateRoom(roomName: effectiveName, httpPort: 17411, token: password)
+        })
+        present(alert, animated: true)
+    }
+
+    @objc private func joinHTRoomNumberTapped() {
+        guard !isSubmittingRoomAction else { return }
+        guard ensureHTAuthenticatedOrPresentAccount() != nil else { return }
+
+        let alert = UIAlertController(
+            title: "Join by Room Number",
+            message: "Enter a public or private HTPlatform room number.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "Room Number (e.g. 1042)"
+            tf.keyboardType = .numberPad
+            tf.clearButtonMode = .whileEditing
+        }
+        alert.addTextField { tf in
+            tf.placeholder = "Password (Optional)"
+            tf.isSecureTextEntry = true
+            tf.clearButtonMode = .whileEditing
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
+            guard let self = self, let fields = alert?.textFields, fields.count >= 2 else { return }
+            let rawNumber = fields[0].text ?? ""
+            let rawPassword = (fields[1].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            switch RA2HTPlatformPresentation.parseRoomNumber(rawNumber) {
+            case .failure(let err):
+                self.presentSimpleAlert(title: "Unable to Join Room", message: err.localizedDescription)
+            case .success(let number):
+                self.performJoinHTRoomNumber(number, password: rawPassword.isEmpty ? nil : rawPassword)
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func handleSelectHTRoom(_ room: RA2HTRoomSummary) {
+        guard !isSubmittingRoomAction else { return }
+        guard ensureHTAuthenticatedOrPresentAccount() != nil else { return }
+
+        if room.variant == .unsupportedMod {
+            presentSimpleAlert(
+                title: "Unsupported Mod Room",
+                message: RA2HTPlatformPresentation.unsupportedModAlertMessage(for: room)
+            )
+            return
+        }
+
+        if room.isPasswordProtected {
+            let alert = UIAlertController(
+                title: "Password Required",
+                message: "Enter the password for Room #\(room.displayRoomNumber) (\"\(room.roomName)\").",
+                preferredStyle: .alert
+            )
+            alert.addTextField { tf in
+                tf.placeholder = "Room Password"
+                tf.isSecureTextEntry = true
+                tf.clearButtonMode = .whileEditing
+            }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
+                let pwd = alert?.textFields?.first?.text ?? ""
+                self?.performJoinHTRoomNumber(room.displayRoomNumber, password: pwd)
+            })
+            present(alert, animated: true)
+        } else {
+            performJoinHTRoomNumber(room.displayRoomNumber, password: nil)
+        }
+    }
+
+    private func performJoinHTRoomNumber(_ roomNumber: Int32, password: String?) {
+        guard let service = activeHTService else { return }
+        setSubmitting(true)
+        service.joinRoomByNumber(roomNumber, password: password) { [weak self, weak service] result in
+            guard let self = self else { return }
+            self.setSubmitting(false)
+            switch result {
+            case .success(let snapshot):
+                if let service = service {
+                    self.pushRoomScreen(adapter: service, snapshot: snapshot, isHost: false)
+                }
+            case .failure(let err):
+                self.presentSimpleAlert(title: "Unable to Join Room", message: err.localizedDescription)
+            }
+        }
+    }
+
+    private func handleSelectHTInvite(_ invite: RA2HTRoomInvite) {
+        guard let service = activeHTService else { return }
+        let alert = UIAlertController(
+            title: "Room Invitation (#\(invite.displayRoomNumber))",
+            message: "From \(invite.senderNickname)\nMap: \(invite.mapName) · \(invite.modeSummary)",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Join Room #\(invite.displayRoomNumber)", style: .default) { [weak self] _ in
+            self?.performAcceptHTInvite(invite, password: nil)
+        })
+        alert.addAction(UIAlertAction(title: "Join with Password...", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let pwdAlert = UIAlertController(
+                title: "Room Password",
+                message: "Enter the password for Room #\(invite.displayRoomNumber).",
+                preferredStyle: .alert
+            )
+            pwdAlert.addTextField { tf in
+                tf.placeholder = "Password"
+                tf.isSecureTextEntry = true
+            }
+            pwdAlert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            pwdAlert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak pwdAlert] _ in
+                let pwd = pwdAlert?.textFields?.first?.text ?? ""
+                self?.performAcceptHTInvite(invite, password: pwd)
+            })
+            self.present(pwdAlert, animated: true)
+        })
+        alert.addAction(UIAlertAction(title: "Dismiss Invite", style: .destructive) { [weak self] _ in
+            service.dismissRoomInvite(id: invite.id)
+            self?.rebuildHTSections()
+            self?.configureNavigationItems()
+            self?.tableView.reloadData()
+        })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func performAcceptHTInvite(_ invite: RA2HTRoomInvite, password: String?) {
+        guard let service = activeHTService, !isSubmittingRoomAction else { return }
+        setSubmitting(true)
+        service.acceptRoomInvite(invite, password: password) { [weak self, weak service] result in
+            guard let self = self else { return }
+            self.setSubmitting(false)
+            self.rebuildHTSections()
+            self.configureNavigationItems()
+            self.tableView.reloadData()
+            switch result {
+            case .success(let snapshot):
+                if let service = service {
+                    self.pushRoomScreen(adapter: service, snapshot: snapshot, isHost: false)
+                }
+            case .failure(let err):
+                self.presentSimpleAlert(title: "Unable to Join Invited Room", message: err.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - HTPlatform Filter Controls
+
+    @objc private func htWaitingOnlySwitchChanged(_ sender: UISwitch) {
+        guard let service = activeHTService else { return }
+        var q = service.roomQuery
+        q.onlyWaiting = sender.isOn
+        service.updateRoomQuery(q)
+    }
+
+    @objc private func htHideUnsupportedSwitchChanged(_ sender: UISwitch) {
+        guard let service = activeHTService else { return }
+        var q = service.roomQuery
+        q.hideUnsupportedMods = sender.isOn
+        service.updateRoomQuery(q)
+    }
+
+    private func buildHTCategoryMenu(service: RA2HTPlatformLobbyService) -> UIMenu {
+        let current = service.roomQuery.category
+        let actions = RA2HTRoomCategory.allCases.map { cat in
+            UIAction(
+                title: RA2HTPlatformPresentation.categoryDisplayTitle(cat),
+                state: (cat == current) ? .on : .off
+            ) { [weak self, weak service] _ in
+                guard let service = service else { return }
+                var q = service.roomQuery
+                q.category = cat
+                service.updateRoomQuery(q)
+                if let self = self,
+                   let sec = self.htSectionIndex(matching: {
+                       if case .roomFilters = $0 { return true }
+                       return false
+                   })
+                {
+                    self.tableView.reloadSections(IndexSet(integer: sec), with: .none)
+                }
+            }
+        }
+        return UIMenu(title: "Room Category", children: actions)
+    }
+
+    private func buildHTPartitionMenu(service: RA2HTPlatformLobbyService) -> UIMenu {
+        let current = service.roomQuery.partitionId
+        let partitions = service.roomDirectorySnapshot.availablePartitions
+        var actions: [UIAction] = [
+            UIAction(
+                title: "All Partitions",
+                state: (current == nil) ? .on : .off
+            ) { [weak self, weak service] _ in
+                guard let service = service else { return }
+                var q = service.roomQuery
+                q.partitionId = nil
+                service.updateRoomQuery(q)
+                if let self = self,
+                   let sec = self.htSectionIndex(matching: {
+                       if case .roomFilters = $0 { return true }
+                       return false
+                   })
+                {
+                    self.tableView.reloadSections(IndexSet(integer: sec), with: .none)
+                }
+            }
+        ]
+        for pid in partitions {
+            actions.append(UIAction(
+                title: "Partition #\(pid)",
+                state: (current == pid) ? .on : .off
+            ) { [weak self, weak service] _ in
+                guard let service = service else { return }
+                var q = service.roomQuery
+                q.partitionId = pid
+                service.updateRoomQuery(q)
+                if let self = self,
+                   let sec = self.htSectionIndex(matching: {
+                       if case .roomFilters = $0 { return true }
+                       return false
+                   })
+                {
+                    self.tableView.reloadSections(IndexSet(integer: sec), with: .none)
+                }
+            })
+        }
+        return UIMenu(title: "Server Partition", children: actions)
+    }
+
+    // MARK: - Protocol Selector Menu & Alert Utility
+
     private func setSubmitting(_ busy: Bool) {
         isSubmittingRoomAction = busy
         configureNavigationItems()
@@ -443,21 +1155,21 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     private func buildProtocolMenu() -> UIMenu {
         let activeId = registry.activeAdapterId
         let actions: [UIAction] = registry.descriptors.map { desc in
-            let menuTitle = desc.isAvailable ? desc.displayName : "\(desc.displayName) (Coming Soon)"
             let state: UIMenuElement.State = (desc.id == activeId) ? .on : .off
-            return UIAction(title: menuTitle, state: state) { [weak self] _ in
+            return UIAction(title: desc.displayName, state: state) { [weak self] _ in
                 guard let self = self else { return }
+                self.commitNicknameIfEditing()
                 let result = self.registry.selectAdapter(id: desc.id)
                 switch result {
                 case .success:
                     RA2LobbyPreferences.selectedAdapterId = desc.id
-                    self.bindActiveAdapterCallbacks()
+                    self.applyModeChromeAndBindings()
                     self.registry.activeAdapter.startDiscovery()
                     self.tableView.reloadData()
                 case .failure(let err):
-                    self.tableView.reloadSections(IndexSet(integer: Section.playerAndNetwork.rawValue), with: .none)
+                    self.tableView.reloadData()
                     self.presentSimpleAlert(
-                        title: "\(desc.displayName) - Coming Soon",
+                        title: "Unable to Switch Protocol",
                         message: err.localizedDescription
                     )
                 }
@@ -505,11 +1217,33 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     // MARK: - UITableViewDataSource & UITableViewDelegate
 
     override func numberOfSections(in tableView: UITableView) -> Int {
-        Section.allCases.count
+        if isHTPlatformMode {
+            return htSections.count
+        }
+        return BridgeSection.allCases.count
     }
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        guard let sec = Section(rawValue: section) else { return nil }
+        if isHTPlatformMode {
+            guard section < htSections.count else { return nil }
+            switch htSections[section] {
+            case .platformAndAccount:
+                return "PLATFORM & ACCOUNT"
+            case .pendingInvites(let list):
+                return "PENDING ROOM INVITES (\(list.count))"
+            case .roomFilters:
+                return "ROOM FILTERS"
+            case .onlineRooms:
+                let snap = htScrollFreeze?.displayedSnapshot
+                    ?? activeHTService?.roomDirectorySnapshot
+                if let snap = snap {
+                    return RA2HTPlatformPresentation.roomsSectionHeader(for: snap)
+                }
+                return "ONLINE ROOMS"
+            }
+        }
+
+        guard let sec = BridgeSection(rawValue: section) else { return nil }
         switch sec {
         case .playerAndNetwork:
             return "PLAYER & NETWORK"
@@ -519,7 +1253,17 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     }
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        guard let sec = Section(rawValue: section) else { return nil }
+        if isHTPlatformMode {
+            guard section < htSections.count else { return nil }
+            switch htSections[section] {
+            case .onlineRooms:
+                return "Live room updates pause automatically while scrolling so rows never jump under your finger. Pull down or tap Refresh to apply queued updates immediately."
+            default:
+                return nil
+            }
+        }
+
+        guard let sec = BridgeSection(rawValue: section) else { return nil }
         switch sec {
         case .playerAndNetwork:
             return nil
@@ -529,18 +1273,43 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        guard let sec = Section(rawValue: section) else { return 0 }
+        if isHTPlatformMode {
+            guard section < htSections.count, let service = activeHTService else { return 0 }
+            switch htSections[section] {
+            case .platformAndAccount:
+                return 4
+            case .pendingInvites(let list):
+                return list.count
+            case .roomFilters:
+                return 5
+            case .onlineRooms:
+                let status = RA2HTPlatformPresentation.accountStatusSummary(for: service.connectionPhase)
+                if !status.isAuthenticated {
+                    return 2 // Join by Room Number... + Sign In prompt row
+                }
+                let rooms = htScrollFreeze?.displayedSnapshot.rooms ?? service.roomDirectorySnapshot.rooms
+                return 1 + max(1, rooms.count)
+            }
+        }
+
+        guard let sec = BridgeSection(rawValue: section) else { return 0 }
         switch sec {
         case .playerAndNetwork:
             return 3
         case .localRooms:
-            // Discovered rooms (or 1 searching placeholder row when empty) + 1 bottom "Join by IP Address or URL..." row
             return max(1, discoveredRooms.count) + 1
         }
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        guard let sec = Section(rawValue: indexPath.section) else {
+        if let service = activeHTService, isHTPlatformMode {
+            return configureHTCell(at: indexPath, service: service)
+        }
+        return configureBridgeCell(at: indexPath)
+    }
+
+    private func configureBridgeCell(at indexPath: IndexPath) -> UITableViewCell {
+        guard let sec = BridgeSection(rawValue: indexPath.section) else {
             return UITableViewCell()
         }
 
@@ -624,10 +1393,290 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         }
     }
 
+    private func configureHTCell(
+        at indexPath: IndexPath,
+        service: RA2HTPlatformLobbyService
+    ) -> UITableViewCell {
+        guard indexPath.section < htSections.count else {
+            return UITableViewCell()
+        }
+
+        switch htSections[indexPath.section] {
+        case .platformAndAccount:
+            switch indexPath.row {
+            case 0:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: Self.protocolCellId,
+                    for: indexPath
+                ) as! RA2AccessoryControlTableCell
+                cell.configure(
+                    title: "Protocol",
+                    buttonTitle: registry.activeAdapter.descriptor.displayName,
+                    menu: buildProtocolMenu(),
+                    enabled: !isSubmittingRoomAction
+                )
+                return cell
+
+            case 1:
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                let acct = RA2HTPlatformPresentation.accountStatusSummary(for: service.connectionPhase)
+                var content = UIListContentConfiguration.valueCell()
+                let titleAttr = NSMutableAttributedString(
+                    string: "Account: \(acct.title)",
+                    attributes: [
+                        .font: UIFont.systemFont(ofSize: 16, weight: .medium),
+                        .foregroundColor: UIColor.label
+                    ]
+                )
+                if let sub = acct.subtitle, !sub.isEmpty {
+                    titleAttr.append(NSAttributedString(
+                        string: "\n" + sub,
+                        attributes: [
+                            .font: UIFont.systemFont(ofSize: 12, weight: .regular),
+                            .foregroundColor: UIColor.secondaryLabel
+                        ]
+                    ))
+                }
+                content.attributedText = titleAttr
+                content.secondaryText = acct.detail
+                content.secondaryTextProperties.color = acct.isAuthenticated ? .secondaryLabel : .systemBlue
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = .disclosureIndicator
+                cell.selectionStyle = isSubmittingRoomAction ? .none : .default
+                return cell
+
+            case 2:
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                let srv = RA2HTPlatformPresentation.activeServerSummary(
+                    nodes: service.serverNodes,
+                    activeId: service.activeServerId
+                )
+                var content = UIListContentConfiguration.valueCell()
+                content.text = "Server Gateway"
+                content.secondaryText = "\(srv.title) · \(srv.detail)"
+                content.secondaryTextProperties.color = .secondaryLabel
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = .disclosureIndicator
+                cell.selectionStyle = isSubmittingRoomAction ? .none : .default
+                return cell
+
+            default:
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                let socialCounts = RA2HTPlatformPresentation.socialCounts(
+                    friends: service.friends,
+                    pendingInvites: service.pendingInvites
+                )
+                var content = UIListContentConfiguration.valueCell()
+                content.text = "Friends & Invites"
+                content.secondaryText = RA2HTPlatformPresentation.socialRowDetail(
+                    friends: service.friends,
+                    pendingInvites: service.pendingInvites
+                )
+                content.secondaryTextProperties.color = socialCounts.badgeTotal > 0 ? .systemBlue : .secondaryLabel
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = .disclosureIndicator
+                cell.selectionStyle = isSubmittingRoomAction ? .none : .default
+                return cell
+            }
+
+        case .pendingInvites(let invites):
+            let invite = invites[indexPath.row]
+            let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+            var content = UIListContentConfiguration.valueCell()
+            let titleAttr = NSMutableAttributedString(
+                string: "Invite from \(invite.senderNickname) · Room #\(invite.displayRoomNumber)",
+                attributes: [
+                    .font: UIFont.systemFont(ofSize: 16, weight: .medium),
+                    .foregroundColor: UIColor.label
+                ]
+            )
+            titleAttr.append(NSAttributedString(
+                string: "\nMap: \(invite.mapName) · \(invite.modeSummary)",
+                attributes: [
+                    .font: UIFont.systemFont(ofSize: 13, weight: .regular),
+                    .foregroundColor: UIColor.secondaryLabel
+                ]
+            ))
+            content.attributedText = titleAttr
+            content.secondaryText = "Join"
+            content.secondaryTextProperties.color = .systemBlue
+            cell.contentConfiguration = content
+            cell.accessoryView = nil
+            cell.accessoryType = .disclosureIndicator
+            cell.selectionStyle = isSubmittingRoomAction ? .none : .default
+            return cell
+
+        case .roomFilters:
+            switch indexPath.row {
+            case 0:
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.htSwitchCellId, for: indexPath)
+                var content = UIListContentConfiguration.cell()
+                content.text = "Waiting Rooms Only"
+                cell.contentConfiguration = content
+                cell.selectionStyle = .none
+                let sw = UISwitch()
+                sw.isOn = service.roomQuery.onlyWaiting
+                sw.addTarget(self, action: #selector(htWaitingOnlySwitchChanged(_:)), for: .valueChanged)
+                cell.accessoryView = sw
+                return cell
+
+            case 1:
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.htSwitchCellId, for: indexPath)
+                var content = UIListContentConfiguration.cell()
+                content.text = "Hide Unsupported Mods (Ares / GongHui)"
+                cell.contentConfiguration = content
+                cell.selectionStyle = .none
+                let sw = UISwitch()
+                sw.isOn = service.roomQuery.hideUnsupportedMods
+                sw.addTarget(self, action: #selector(htHideUnsupportedSwitchChanged(_:)), for: .valueChanged)
+                cell.accessoryView = sw
+                return cell
+
+            case 2:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: Self.htSegmentCellId,
+                    for: indexPath
+                ) as! RA2HTSegmentedFilterTableCell
+                cell.configure(
+                    title: "Game Variant",
+                    selectedVariant: service.roomQuery.variant
+                ) { [weak service] chosen in
+                    guard let service = service else { return }
+                    var q = service.roomQuery
+                    q.variant = chosen
+                    service.updateRoomQuery(q)
+                }
+                return cell
+
+            case 3:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: Self.protocolCellId,
+                    for: indexPath
+                ) as! RA2AccessoryControlTableCell
+                cell.configure(
+                    title: "Category",
+                    buttonTitle: RA2HTPlatformPresentation.categoryDisplayTitle(service.roomQuery.category),
+                    menu: buildHTCategoryMenu(service: service),
+                    enabled: true
+                )
+                return cell
+
+            default:
+                let cell = tableView.dequeueReusableCell(
+                    withIdentifier: Self.protocolCellId,
+                    for: indexPath
+                ) as! RA2AccessoryControlTableCell
+                cell.configure(
+                    title: "Server Partition",
+                    buttonTitle: RA2HTPlatformPresentation.partitionDisplayTitle(service.roomQuery.partitionId),
+                    menu: buildHTPartitionMenu(service: service),
+                    enabled: true
+                )
+                return cell
+            }
+
+        case .onlineRooms:
+            if indexPath.row == 0 {
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.cell()
+                content.text = "Join by Room Number..."
+                content.textProperties.color = isSubmittingRoomAction ? .tertiaryLabel : .systemBlue
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = .none
+                cell.selectionStyle = isSubmittingRoomAction ? .none : .default
+                return cell
+            }
+
+            let status = RA2HTPlatformPresentation.accountStatusSummary(for: service.connectionPhase)
+            if !status.isAuthenticated {
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.subtitleCell()
+                content.text = "Sign In to Browse HTPlatform Rooms"
+                content.textProperties.color = .systemBlue
+                content.secondaryText = "Tap here or tap Account above to sign in and stream active online rooms."
+                content.secondaryTextProperties.color = .secondaryLabel
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = .disclosureIndicator
+                cell.selectionStyle = isSubmittingRoomAction ? .none : .default
+                return cell
+            }
+
+            let rooms = htScrollFreeze?.displayedSnapshot.rooms ?? service.roomDirectorySnapshot.rooms
+            if rooms.isEmpty {
+                let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
+                var content = UIListContentConfiguration.subtitleCell()
+                content.text = "No Matching Rooms"
+                content.textProperties.color = .secondaryLabel
+                content.secondaryText = "Adjust search or room filters above, or pull down to refresh."
+                content.secondaryTextProperties.color = .secondaryLabel
+                cell.contentConfiguration = content
+                cell.accessoryView = nil
+                cell.accessoryType = .none
+                cell.selectionStyle = .none
+                return cell
+            }
+
+            let roomIndex = indexPath.row - 1
+            let room = rooms[roomIndex]
+            let cell = tableView.dequeueReusableCell(
+                withIdentifier: Self.htRoomCellId,
+                for: indexPath
+            ) as! RA2HTRoomTableCell
+            cell.configure(with: room, enabled: !isSubmittingRoomAction)
+            return cell
+        }
+    }
+
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        guard !isSubmittingRoomAction, let sec = Section(rawValue: indexPath.section) else { return }
+        guard !isSubmittingRoomAction else { return }
 
+        if let service = activeHTService, isHTPlatformMode {
+            guard indexPath.section < htSections.count else { return }
+            switch htSections[indexPath.section] {
+            case .platformAndAccount:
+                switch indexPath.row {
+                case 1:
+                    presentHTAccountSheet()
+                case 2:
+                    presentHTServersSheet()
+                case 3:
+                    openHTFriendsTapped()
+                default:
+                    break
+                }
+
+            case .pendingInvites(let invites):
+                guard indexPath.row < invites.count else { return }
+                handleSelectHTInvite(invites[indexPath.row])
+
+            case .roomFilters:
+                break
+
+            case .onlineRooms:
+                if indexPath.row == 0 {
+                    joinHTRoomNumberTapped()
+                    return
+                }
+                let status = RA2HTPlatformPresentation.accountStatusSummary(for: service.connectionPhase)
+                if !status.isAuthenticated {
+                    presentHTAccountSheet()
+                    return
+                }
+                let rooms = htScrollFreeze?.displayedSnapshot.rooms ?? service.roomDirectorySnapshot.rooms
+                let roomIdx = indexPath.row - 1
+                guard roomIdx >= 0 && roomIdx < rooms.count else { return }
+                handleSelectHTRoom(rooms[roomIdx])
+            }
+            return
+        }
+
+        guard let sec = BridgeSection(rawValue: indexPath.section) else { return }
         if sec == .playerAndNetwork {
             if indexPath.row == 0 {
                 activeNicknameField?.becomeFirstResponder()
@@ -654,6 +1703,29 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
                 token: ""
             )
         }
+    }
+
+    override func tableView(
+        _ tableView: UITableView,
+        trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
+    ) -> UISwipeActionsConfiguration? {
+        guard let service = activeHTService,
+              isHTPlatformMode,
+              indexPath.section < htSections.count,
+              case .pendingInvites(let invites) = htSections[indexPath.section],
+              indexPath.row < invites.count
+        else {
+            return nil
+        }
+        let invite = invites[indexPath.row]
+        let dismissAction = UIContextualAction(style: .destructive, title: "Dismiss") { [weak self] _, _, done in
+            service.dismissRoomInvite(id: invite.id)
+            self?.rebuildHTSections()
+            self?.configureNavigationItems()
+            self?.tableView.reloadData()
+            done(true)
+        }
+        return UISwipeActionsConfiguration(actions: [dismissAction])
     }
 }
 
@@ -751,6 +1823,66 @@ private final class RA2AccessoryControlTableCell: UITableViewCell {
     }
 }
 
+private final class RA2HTSegmentedFilterTableCell: UITableViewCell {
+    private let titleLabel = UILabel()
+    private let segmentedControl = UISegmentedControl(
+        items: RA2HTGameVariant.allCases.map { RA2HTPlatformPresentation.variantSegmentTitle($0) }
+    )
+    private var onSelect: ((RA2HTGameVariant) -> Void)?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = .systemFont(ofSize: 17, weight: .regular)
+        titleLabel.textColor = .label
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        segmentedControl.translatesAutoresizingMaskIntoConstraints = false
+        segmentedControl.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
+
+        contentView.addSubview(titleLabel)
+        contentView.addSubview(segmentedControl)
+
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            titleLabel.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+
+            segmentedControl.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 16),
+            segmentedControl.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            segmentedControl.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            segmentedControl.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -8),
+            contentView.heightAnchor.constraint(greaterThanOrEqualToConstant: 46)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(
+        title: String,
+        selectedVariant: RA2HTGameVariant,
+        onSelect: @escaping (RA2HTGameVariant) -> Void
+    ) {
+        titleLabel.text = title
+        self.onSelect = onSelect
+        if let idx = RA2HTGameVariant.allCases.firstIndex(of: selectedVariant) {
+            segmentedControl.selectedSegmentIndex = idx
+        } else {
+            segmentedControl.selectedSegmentIndex = 0
+        }
+    }
+
+    @objc private func segmentChanged() {
+        let idx = segmentedControl.selectedSegmentIndex
+        guard idx >= 0 && idx < RA2HTGameVariant.allCases.count else { return }
+        onSelect?(RA2HTGameVariant.allCases[idx])
+    }
+}
+
 private final class RA2DiscoveredRoomTableCell: UITableViewCell {
     private let roomTitleLabel = UILabel()
     private let roomSubtitleLabel = UILabel()
@@ -769,7 +1901,7 @@ private final class RA2DiscoveredRoomTableCell: UITableViewCell {
         roomSubtitleLabel.textColor = .secondaryLabel
 
         roomDetailLabel.translatesAutoresizingMaskIntoConstraints = false
-        roomDetailLabel.font = .systemFont(ofSize: 15, weight: .regular)
+        roomDetailLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .regular)
         roomDetailLabel.textColor = .secondaryLabel
         roomDetailLabel.textAlignment = .right
         roomDetailLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -815,6 +1947,73 @@ private final class RA2DiscoveredRoomTableCell: UITableViewCell {
     }
 }
 
+private final class RA2HTRoomTableCell: UITableViewCell {
+    private let roomTitleLabel = UILabel()
+    private let roomSubtitleLabel = UILabel()
+    private let roomDetailLabel = UILabel()
+    private(set) var representedRoomId: String = ""
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        accessoryType = .disclosureIndicator
+
+        roomTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        roomTitleLabel.font = .monospacedDigitSystemFont(ofSize: 16, weight: .medium)
+        roomTitleLabel.textColor = .label
+        roomTitleLabel.numberOfLines = 1
+        roomTitleLabel.lineBreakMode = .byTruncatingTail
+
+        roomSubtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        roomSubtitleLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        roomSubtitleLabel.textColor = .secondaryLabel
+        roomSubtitleLabel.numberOfLines = 1
+        roomSubtitleLabel.lineBreakMode = .byTruncatingMiddle
+
+        roomDetailLabel.translatesAutoresizingMaskIntoConstraints = false
+        roomDetailLabel.font = .monospacedDigitSystemFont(ofSize: 14, weight: .regular)
+        roomDetailLabel.textAlignment = .right
+        roomDetailLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        roomDetailLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        let textStack = UIStackView(arrangedSubviews: [roomTitleLabel, roomSubtitleLabel])
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.axis = .vertical
+        textStack.spacing = 3
+
+        contentView.addSubview(textStack)
+        contentView.addSubview(roomDetailLabel)
+
+        let guide = contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            textStack.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            textStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 9),
+            textStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -9),
+
+            roomDetailLabel.leadingAnchor.constraint(greaterThanOrEqualTo: textStack.trailingAnchor, constant: 12),
+            roomDetailLabel.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            roomDetailLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func configure(with room: RA2HTRoomSummary, enabled: Bool) {
+        representedRoomId = room.id
+        roomTitleLabel.text = RA2HTPlatformPresentation.roomRowTitle(for: room)
+        roomTitleLabel.textColor = (room.variant == .unsupportedMod) ? .secondaryLabel : .label
+        roomSubtitleLabel.text = RA2HTPlatformPresentation.roomRowSubtitle(for: room)
+        roomDetailLabel.text = RA2HTPlatformPresentation.roomRowOccupancy(for: room)
+        if room.isStarted || room.currentPlayers >= room.maxPlayers {
+            roomDetailLabel.textColor = .secondaryLabel
+        } else {
+            roomDetailLabel.textColor = .systemGreen
+        }
+        selectionStyle = enabled ? .default : .none
+    }
+}
+
 #if targetEnvironment(simulator)
 extension RA2LANHallViewController {
     func e2eStateSnapshot() -> [String: Any] {
@@ -839,30 +2038,74 @@ extension RA2LANHallViewController {
                 "discovery_source": room.discoverySource
             ]
         }
-        return [
+
+        var payload: [String: Any] = [
+            "active_protocol": registry.activeAdapterId,
+            "available_protocols": registry.descriptors.map { $0.id },
             "player_name": activeNicknameField?.text ?? RA2LobbyPreferences.nickname,
             "saved_nickname": RA2LobbyPreferences.nickname,
             "local_ip": localIPSummary,
             "submitting": isSubmittingRoomAction,
             "discovered_rooms": roomsPayload
         ]
+
+        if let service = activeHTService {
+            let snap = htScrollFreeze?.displayedSnapshot ?? service.roomDirectorySnapshot
+            let acct = RA2HTPlatformPresentation.accountStatusSummary(for: service.connectionPhase)
+            let social = RA2HTPlatformPresentation.socialCounts(
+                friends: service.friends,
+                pendingInvites: service.pendingInvites
+            )
+            payload["htplatform"] = [
+                "authenticated": acct.isAuthenticated,
+                "account_title": acct.title,
+                "active_server_id": service.activeServerId,
+                "waiting_only": service.roomQuery.onlyWaiting,
+                "variant": service.roomQuery.variant.rawValue,
+                "category": service.roomQuery.category.rawValue,
+                "search_text": service.roomQuery.searchText,
+                "is_frozen": snap.isFrozen,
+                "pending_buffered_updates": snap.pendingBufferedUpdatesCount,
+                "shown_rooms_count": snap.rooms.count,
+                "total_online_rooms": snap.totalOnlineRoomsCount,
+                "online_friends": social.onlineFriends,
+                "unread_messages": social.unreadMessages,
+                "pending_invites": social.invites
+            ]
+        }
+
+        return payload
     }
 
     func e2eSetPlayerNameViaUI(_ rawName: String) -> String {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         let effective = trimmed.isEmpty ? "Commander" : String(trimmed.prefix(16))
         RA2LobbyPreferences.nickname = effective
-        if isViewLoaded {
+        if isViewLoaded && !isHTPlatformMode {
             tableView.layoutIfNeeded()
             if let field = activeNicknameField {
                 field.text = effective
                 nicknameEditingChanged(field)
                 field.resignFirstResponder()
             }
-            tableView.reloadSections(IndexSet(integer: Section.playerAndNetwork.rawValue), with: .none)
+            tableView.reloadSections(IndexSet(integer: BridgeSection.playerAndNetwork.rawValue), with: .none)
             tableView.layoutIfNeeded()
         }
         return RA2LobbyPreferences.nickname
+    }
+
+    func e2eSelectProtocolViaUI(_ protocolId: String) -> Bool {
+        guard case .success = registry.selectAdapter(id: protocolId) else {
+            return false
+        }
+        RA2LobbyPreferences.selectedAdapterId = protocolId
+        if isViewLoaded {
+            applyModeChromeAndBindings()
+            registry.activeAdapter.startDiscovery()
+            tableView.reloadData()
+            tableView.layoutIfNeeded()
+        }
+        return true
     }
 
     func e2eRefreshDiscoveryViaUI() {
@@ -871,6 +2114,12 @@ extension RA2LANHallViewController {
 
     func e2eCreateRoomViaUI(roomName: String, httpPort: Int32, token: String) -> Bool {
         guard !isSubmittingRoomAction else { return false }
+        if isHTPlatformMode {
+            let effectiveName = roomName.trimmingCharacters(in: .whitespacesAndNewlines)
+            performCreateRoom(roomName: effectiveName, httpPort: 17411, token: token)
+            return true
+        }
+
         createRoomTapped()
 
         let effectiveName = roomName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -903,7 +2152,7 @@ extension RA2LANHallViewController {
     }
 
     func e2eJoinDiscoveredRoomViaUI(roomName: String?, rowIndex: Int?) -> Bool {
-        guard !isSubmittingRoomAction, !discoveredRooms.isEmpty else { return false }
+        guard !isSubmittingRoomAction, !isHTPlatformMode, !discoveredRooms.isEmpty else { return false }
         let targetIdx: Int
         if let wantedName = roomName?.trimmingCharacters(in: .whitespacesAndNewlines), !wantedName.isEmpty {
             guard let idx = discoveredRooms.firstIndex(where: {
@@ -918,7 +2167,7 @@ extension RA2LANHallViewController {
             targetIdx = idx
         }
 
-        let indexPath = IndexPath(row: targetIdx, section: Section.localRooms.rawValue)
+        let indexPath = IndexPath(row: targetIdx, section: BridgeSection.localRooms.rawValue)
         tableView.scrollToRow(at: indexPath, at: .middle, animated: false)
         tableView.layoutIfNeeded()
         tableView.selectRow(at: indexPath, animated: false, scrollPosition: .none)

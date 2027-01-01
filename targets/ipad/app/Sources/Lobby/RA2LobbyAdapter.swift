@@ -54,7 +54,7 @@ enum RA2LobbyError: LocalizedError, Equatable {
         case .invalidEndpoint(let msg):
             return msg
         case .unauthorized:
-            return "Authentication failed: a valid room or bridge token is required."
+            return "Authentication failed: valid credentials or a session token are required."
         case .roomFull:
             return "The room is full (all 8 player slots are occupied)."
         case .notReady(let msg):
@@ -126,154 +126,24 @@ protocol RA2LobbyProtocolAdapter: AnyObject {
     func leaveOrCloseRoom(completion: (() -> Void)?)
 }
 
-/// Placeholder adapter for reserved third-party RA2 platforms (`cncnet`, `hongtu`, `lanbowan`,
-/// `battlenet`, `ipx_udp`) so future protocol implementations drop in without touching UIKit code.
-final class RA2ReservedLobbyAdapter: RA2LobbyProtocolAdapter {
-    let descriptor: RA2LobbyAdapterDescriptor
-    let clientId: String
-
-    var isHosting: Bool { false }
-    var isInRoom: Bool { false }
-    var currentRoomSnapshot: RA2RoomStateSnapshot? { nil }
-
-    var onDiscoveredRoomsChanged: (([RA2DiscoveredRoom]) -> Void)?
-    var onRoomStateChanged: ((RA2RoomStateSnapshot?) -> Void)?
-    var onRoomError: ((String) -> Void)?
-    var onMatchLaunch: ((RA2LobbyLaunchContext) -> Void)?
-
-    private let unavailableDetail: String
-
-    init(
-        id: String,
-        displayName: String,
-        subtitle: String,
-        unavailableDetail: String,
-        clientId: String = "reserved"
-    ) {
-        self.descriptor = RA2LobbyAdapterDescriptor(
-            id: id,
-            displayName: displayName,
-            subtitle: subtitle,
-            isAvailable: false,
-            supportsHosting: false,
-            supportsDiscovery: false,
-            supportsDirectJoin: false
-        )
-        self.unavailableDetail = unavailableDetail
-        self.clientId = clientId
-    }
-
-    func startDiscovery() {
-        onDiscoveredRoomsChanged?([])
-    }
-
-    func refreshDiscovery() {
-        onDiscoveredRoomsChanged?([])
-    }
-
-    func stopDiscovery() {}
-
-    func createRoom(
-        _ params: RA2LobbyCreateRoomParams,
-        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
-    ) {
-        completion(.failure(.adapterUnavailable(unavailableDetail)))
-    }
-
-    func joinRoom(
-        _ params: RA2LobbyJoinRoomParams,
-        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
-    ) {
-        completion(.failure(.adapterUnavailable(unavailableDetail)))
-    }
-
-    func updateRoom(
-        _ mutation: RA2LobbyRoomUpdateMutation,
-        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
-    ) {
-        completion(.failure(.adapterUnavailable(unavailableDetail)))
-    }
-
-    func setReady(
-        _ ready: Bool,
-        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
-    ) {
-        completion(.failure(.adapterUnavailable(unavailableDetail)))
-    }
-
-    func startMatch(completion: @escaping (Result<Void, RA2LobbyError>) -> Void) {
-        completion(.failure(.adapterUnavailable(unavailableDetail)))
-    }
-
-    func reportMatchDone(jobId: String, exitCode: Int32, completion: @escaping (Bool) -> Void) {
-        completion(false)
-    }
-
-    func loadMapPreview(
-        mapName: String,
-        allowRemoteFallback: Bool,
-        completion: @escaping (RA2DecodedMapPreview?) -> Void
-    ) {
-        _ = mapName
-        _ = allowRemoteFallback
-        DispatchQueue.main.async {
-            completion(nil)
-        }
-    }
-
-    func leaveOrCloseRoom(completion: (() -> Void)?) {
-        completion?()
-    }
-}
-
-/// Registry managing the active `RA2BridgeLobbyAdapter` (`id: "bridge"`) and reserved platform stubs.
+/// Registry managing the two supported multiplayer lobby protocols on iPadOS:
+///   1. `RA2Cloud Bridge` (`id: "bridge"`) — LAN discovery, embedded host relay, and HTTP/HTTPS Cloud Bridges
+///   2. `HTPlatform` (`id: "htplatform"`) — HTPlatform Native Online Lobby
 final class RA2LobbyAdapterRegistry {
     private var orderedIds: [String] = []
     private var adaptersById: [String: RA2LobbyProtocolAdapter] = [:]
     private(set) var activeAdapterId: String
 
-    init(primaryBridgeAdapter: RA2LobbyProtocolAdapter, includeReservedAdapters: Bool = true) {
+    init(
+        primaryBridgeAdapter: RA2LobbyProtocolAdapter,
+        htPlatformAdapter: RA2LobbyProtocolAdapter? = nil
+    ) {
         self.activeAdapterId = primaryBridgeAdapter.descriptor.id
         register(primaryBridgeAdapter)
 
-        if includeReservedAdapters {
-            let cid = primaryBridgeAdapter.clientId
-            register(RA2ReservedLobbyAdapter(
-                id: "cncnet",
-                displayName: "CnCNet",
-                subtitle: "CnCNet YR Spawner / UDP Tunnel Protocol (Coming Soon)",
-                unavailableDetail: "The native CnCNet adapter is reserved for a future release. Use RA2Cloud Bridge for LAN and cross-platform matches.",
-                clientId: cid
-            ))
-            register(RA2ReservedLobbyAdapter(
-                id: "hongtu",
-                displayName: "HongTu Platform",
-                subtitle: "Native HongTu Lobby Adapter (Coming Soon; join Docker Cloud Bridge via URL)",
-                unavailableDetail: "The native HongTu lobby list adapter is reserved. To connect to a HongTu Docker Cloud Bridge, stay on RA2Cloud Bridge and tap Join Address... with your HTTP/HTTPS bridge URL.",
-                clientId: cid
-            ))
-            register(RA2ReservedLobbyAdapter(
-                id: "lanbowan",
-                displayName: "LanBoWan",
-                subtitle: "LanBoWan Platform Adapter (Coming Soon)",
-                unavailableDetail: "The LanBoWan protocol adapter is reserved for a future release.",
-                clientId: cid
-            ))
-            register(RA2ReservedLobbyAdapter(
-                id: "battlenet",
-                displayName: "RA2 Battle.net",
-                subtitle: "Red Alert 2 Battle.net Adapter (Coming Soon)",
-                unavailableDetail: "The RA2 Battle.net protocol adapter is reserved for a future release.",
-                clientId: cid
-            ))
-            register(RA2ReservedLobbyAdapter(
-                id: "ipx_udp",
-                displayName: "Classic IPX/UDP",
-                subtitle: "Westwood Legacy IPX-over-UDP LAN Protocol (Coming Soon)",
-                unavailableDetail: "The legacy IPX-over-UDP LAN adapter is reserved. Use RA2Cloud Bridge for iPad, Windows, and Linux LAN multiplayer.",
-                clientId: cid
-            ))
-        }
+        let htAdapter = htPlatformAdapter
+            ?? RA2HTPlatformFallbackLobbyService(clientId: primaryBridgeAdapter.clientId)
+        register(htAdapter)
     }
 
     func register(_ adapter: RA2LobbyProtocolAdapter) {
@@ -296,8 +166,16 @@ final class RA2LobbyAdapterRegistry {
         adaptersById[id]
     }
 
+    var htPlatformService: RA2HTPlatformLobbyService? {
+        adaptersById["htplatform"] as? RA2HTPlatformLobbyService
+    }
+
     var activeAdapter: RA2LobbyProtocolAdapter {
         adaptersById[activeAdapterId] ?? adapters[0]
+    }
+
+    var activeHTPlatformService: RA2HTPlatformLobbyService? {
+        activeAdapter as? RA2HTPlatformLobbyService
     }
 
     @discardableResult
@@ -306,8 +184,7 @@ final class RA2LobbyAdapterRegistry {
             return .failure(.adapterUnavailable("Protocol adapter not found: \(id)"))
         }
         guard target.descriptor.isAvailable else {
-            return .failure(.adapterUnavailable(target.descriptor.subtitle + "\n\n" +
-                "RA2Cloud Bridge remains active and supports both LAN rooms and HTTP/HTTPS Cloud Bridges."))
+            return .failure(.adapterUnavailable(target.descriptor.subtitle))
         }
         if activeAdapterId != id {
             adaptersById[activeAdapterId]?.stopDiscovery()
