@@ -1,0 +1,869 @@
+# HTPlatform Native Lobby Protocol & iPad Frontend Boundary Specification
+
+- **Status**: v1.0 (Derived from read-only static analysis of official unpacked `HTEsport.Client` `1.1.1.0` assemblies, embedded Protobuf descriptors, `HPSocket4C.dll` framing defaults, and `RA2/INI2` rule packs)
+- **Target Integration Branch**: `feat/ipad-htplatform-lobby`
+- **Module Ownership**:
+  - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, GB2312/UTF-8 transcoding, auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
+  - **Native iPadOS UIKit Layer (`ra2-ui`)**: Pure-English, light-mode system UIKit views (`RA2Cloud Bridge` + `HTPlatform` protocol selector, account login/QR sheet, server switcher, anti-jitter room directory browser with freeze-on-scroll & room-number direct join, friend drawer, private chat, and room invite interaction).
+  - **Host Runtime & Engine (`ra2-hal` / `ra2-aot`)**: `RA2AOT` engine launch (`spawn.ini`, `mp.dat`, `spawner.xdp` / `spawner2.xdp`) and post-match `stats.dmp` lifecycle.
+- **Security & Sanitization Notice**: Zero real user credentials, passwords, session tokens, or private keys appear in this specification. All examples use sanitized placeholders (`<USERNAME>`, `<PASSWORD>`, `<REDACTED_TOKEN>`, `<WECHAT_QR_TICKET>`).
+
+---
+
+## 0. Transport Architecture & `NetBag` Wire Envelope
+
+### 0.1 TCP Framing (`HPSocket` `TcpPackClient`)
+
+Unlike `RA2Cloud Bridge` (which uses stateless HTTP/HTTPS REST + long-polling), native HTPlatform (`HTEsport.Client` `1.1.1.0`) maintains a single stateful duplex TCP connection to the lobby gateway using **HP-Socket `CTcpPackClient`** (`HPSocket4C.dll`):
+
+- **Primary Lobby Gateway**: `svr.htplat.com:17411` (`0x4403`)
+- **Packet Header Format**: **4-byte Little-Endian `uint32` Pack Header** immediately followed by the raw serialized `NetBag` (client-to-server) or `NetBagReturn` (server-to-client) Protobuf payload.
+  - `HTEsport.Client` invokes `Create_HP_TcpPackClient` without overriding `PackHeaderFlag` or `MaxPackSize`, retaining HP-Socket's compiled-in defaults verified in `CTcpPackClientT::CTcpPackClientT`:
+    - `PackHeaderFlag = 0x0000` (top 10 bits `[31:22]` are `0`)
+    - `PACK_LENGTH_MASK = 0x003FFFFF` (low 22 bits `[21:0]` carry exact payload byte length)
+    - `MaxPackSize = 0x00040000` (**262,144 bytes / 256 KiB** maximum single frame)
+  - Consequently, on the raw TCP stream, every frame is simply:
+    ```text
+    +-------------------------------+------------------------------------------+
+    | uint32_le payload_byte_length | protobuf_bytes[payload_byte_length]      |
+    | (0 < len <= 262144, top10=0)  | (NetBag for C->S, NetBagReturn for S->C) |
+    +-------------------------------+------------------------------------------+
+    ```
+- **Transport Encryption / Compression**: None on the outer TCP stream (raw Protobuf binary wire format over TCP `17411`, which is also why `docker/fwd_proxy.py` forwards `svr.htplat.com:17411` as a transparent TCP stream).
+
+### 0.2 Character Encoding Convention in Protobuf `bytes` Fields
+
+A critical quirk of HTPlatform's `.proto` schema is that almost all human-readable text fields (`username`, `roomname`, `nick`, `mapname`, `restext`, `returntext`, `chatdata`, `remark`, `valstr`) are declared as Protobuf **`bytes`** rather than `string`:
+
+- **Encoding of `bytes` text fields**: **GB2312 / CP936 (GBK)** (`Encoding.GetEncoding("GB2312")` in `HTEsport.Client`).
+- **Encoding of `string` fields** (only used in `g2c_DynamicData` fields `1, 4, 5, 9` and `google.protobuf.Any.type_url`): **UTF-8**.
+- **iPad Adapter Requirement**: The Swift HTPlatform adapter MUST decode incoming `bytes` text fields using `CFStringEncodings.GB_18030_2000` (with UTF-8 fallback) and encode outgoing `bytes` text fields using `GB_18030_2000` before constructing `NetBag`, never exposing raw `Data` or GBK bytes to `ra2-ui`.
+
+### 0.3 Reconstructed Wire Envelope (`NetBag.proto` & `Update.proto`)
+
+Extracted verbatim from the embedded `Google.Protobuf` `FileDescriptorProto` metadata inside `HTEsport.Client`:
+
+```protobuf
+syntax = "proto3";
+import "google/protobuf/any.proto";
+
+// Client -> Server outer envelope
+message NetBag {
+  int32 mtype = 1;                // Client opcode (100..110)
+  int32 uid = 2;                  // Authenticated user ID (0 before login)
+  bytes token = 3;                // Session token bytes (empty before login)
+  int64 timestamp = 4;            // Client Unix timestamp in seconds (UTC)
+  google.protobuf.Any data = 5;   // Packed inner message ("type.googleapis.com/<MessageName>")
+  int32 crc = 6;                  // Reserved/0 in MyClient.Send
+  bytes clientver = 7;            // Client version string in GB2312/ASCII, e.g. "1.1.1.0"
+}
+
+// Server -> Client outer envelope
+message NetBagReturn {
+  int32 mtype = 1;                // Server push/response opcode (301..315)
+  google.protobuf.Any data = 2;   // Packed inner g2c_* / r2g_* / UpdateData message
+  bytes databytes = 3;            // Optional raw/compressed payload buffer for bulk transfers
+  int32 extra = 4;                // Auxiliary status / sub-code (-1, 0, 2, etc.)
+}
+```
+
+### 0.4 Master Opcode Directory (`mtype`)
+
+#### Client-to-Server (`NetBag.mtype`: `100..110`)
+
+| `mtype` (Dec / Hex) | Inner `Any` Message Type | Primary Domain & Purpose |
+| --- | --- | --- |
+| `100` (`0x64`) | `c2g_Login` | Account login (username/password or QR-derived credentials) |
+| `101` (`0x65`) | `c2g_CreateRoom` | Create a new 8-slot public or password-protected room |
+| `102` (`0x66`) | `c2g_ChangeParam` | **In-Room Mutations** (side, color, start pos, team, AI, kick, close slot, rules, map, ready, start, room chat) |
+| `103` (`0x67`) | `c2g_JoinRoom` | Join an existing room by `roomID` (with optional password & ping `delay`) |
+| `104` (`0x68`) | `c2g_NotifyMessage` | **Room/List Notifications** (pull/refresh room list, quit/disband current room) |
+| `105` (`0x69`) | `c2g_StatusChanged` | **Presence Sync** (`0=InLobby`, `1=InRoom`, `2=InGame`, `3=Away`, `4=Offline`) |
+| `106` (`0x6A`) | `c2g_ChangeParam` | **Global Lobby & Session Ops** (set nickname `key=1`, hall chat `key=15`, hall room-invite broadcast `key=16`, room-name compliance check `key=17`, **reconnect re-bind `key=21`**, **graceful logout `key=22`**, Ares test flag `key=23`) |
+| `107` (`0x6B`) | `c2g_ChangeParam` | **Map Center & Match Records** (star/unstar map, query custom map metadata, match record queries) |
+| `108` (`0x6C`) | `c2g_ChangeParam` | **Friends, Private Chat & 1-on-1 Invites** (friend room invite, add friend `key=2`, private chat `key=3`, delete friend `key=4`, set remark `key=5`, accept friend `key=6`, blacklist `key=8/9`) |
+| `109` (`0x6D`) | `c2g_ChangeParam` | **Profile, Mail & VIP** (fetch profile/backpack/mail, equip avatar/badge) |
+| `110` (`0x6E`) | `c2g_ChangeParam` | **Pre-Login / Bootstrap** (check nickname availability `key=1`, check client update `UpdateData`) |
+
+#### Server-to-Client (`NetBagReturn.mtype`: `301..315`)
+
+| `mtype` (Dec / Hex) | Handler in Client | Inner `Any` Message Type | Description |
+| --- | --- | --- | --- |
+| `301` (`0x12D`) | `_301LoginReturn` | `g2c_LoginReturn` | Login result, `uid`, session `token`, profile summary, mute/ban status, `DynamicData` |
+| `302` (`0x12E`) | `_302RoomInfo` | `r2g_roominfo` | Authoritative 8-slot room snapshot (full init or incremental slot/setting sync) |
+| `303` (`0x12F`) | `_303RoomEvent` | `r2g_roomevent` | Asynchronous room events (chat, join/leave/kick notices, disband countdown, start errors) |
+| `304` (`0x130`) | `_304RoomList` | `r2g_roomlist` | Massive lobby room list snapshot/shard push (`rooms`, `roomsvrid`, `dtime`) |
+| `305` (`0x131`) | `_305GameStart` | `r2g_gameStart` | Match launch command carrying RNG `Seed`, `Tunnel` IP/port, `params`, and final `Players` |
+| `306` (`0x132`) | `_306UpdateDataRecv` | `UpdateData` | Client/resource auto-updater manifest (`Version`, `DownloadURL`, `MapURL`, `Files`) |
+| `307` (`0x133`) | `_307GenericReturn` | `g2c_genericreturn_class` | Generic RPC response (create-room result, nickname check, compliance check, idle/kick errors) |
+| `308` (`0x134`) | `_308FriendInfo` | `g2c_FriendLists` | Friend list snapshot, online presence deltas, 1-on-1 private chat pushes, and room invites |
+| `309` (`0x135`) | `_309MailInfo` | `g2c_MailLists` | System notifications & user mail list |
+| `310` (`0x136`) | `_310BlackListReturn` | `g2c_BlackLists` | Blocked user list (`BlackUsers`, `MSGType`) |
+| `311` (`0x137`) | `_311MapReturn` | `g2c_MapData` | Map catalog / custom starred map list (`MapLists`: `mapName`, `mapFile`, `rid`) |
+| `312` (`0x138`) | `_312GameRecord` | `g2c_GameRecord` | Recent match history records (`Records`, `counts`) |
+| `313` (`0x139`) | `_313MyInfoReturn` | `g2c_MyInfo` | User profile details, VIP expiry, EXP, unlocked avatars (`HeadImgLists`) & titles |
+| `314` (`0x13A`) | `_314BagsReturn` | *(backpack payload)* | User inventory / items response |
+| `315` (`0x13B`) | `_315DynamicInfo` | `g2c_DynamicData` | Live dynamic config update (CDN URLs, voice config, feature flags, `JSON` payload) |
+
+---
+
+## 1. Account Login, Authentication & Session Keepalive
+
+### 1.1 Pre-Login Bootstrap & Client Version Handshake
+
+1. Client establishes TCP connection to `svr.htplat.com:17411`.
+2. Optional update check sends `NetBag(mtype = 110, uid = 0, token = "", clientver = "1.1.1.0")` with `c2g_ChangeParam(key = 1, valint1 = <build_ver>)`; server replies with `mtype = 306` (`UpdateData`) containing `DownloadURL` (default `http://update.htplat.com/`) and `MapURL` (default `http://nmap.ra2ol.com/`).
+
+### 1.2 Standard Credential Login (`mtype = 100`, `c2g_Login`)
+
+```protobuf
+message c2g_Login {
+  bytes username = 1;         // Account login name (GB2312 bytes, e.g. "<USERNAME>")
+  bytes password = 2;         // Account password bytes (see note below; "<PASSWORD>")
+  bytes verifycode = 3;       // Captcha / secondary verification code when loginres == need_verify (3)
+  bytes machinecode = 4;      // Stable client device fingerprint hash (32-char hex MD5)
+  bytes sku = 5;              // Client SKU identifier string
+  int32 system = 6;           // OS identifier integer
+  bytes systemver = 7;        // OS version description
+  int32 systemmaxmemory = 8;  // Device physical RAM in MiB
+  bytes systemvideo = 9;      // GPU / display adapter label
+}
+```
+
+- **Credential Handling & Local Persistence**:
+  - In `HTEsport.Client`, `OnBtnLoginClick` encodes `username`, `password`, and `machinecode` via GB2312 into `c2g_Login` and dispatches `NetBag(mtype = 100)`.
+  - On iPadOS, **never store plaintext passwords in `UserDefaults` or files**; store credentials or the opaque session token exclusively in the **iOS Keychain** (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+
+### 1.3 WeChat QR Code Scan Login (`wx.htplat.com`)
+
+HTPlatform also supports passwordless WeChat QR scan login (`buttonScanLogin_Click` / `QRCodeReceivedAsync`):
+
+1. Client sends an HTTP `POST` (content-type `application/json`) to `https://wx.htplat.com/api/QR` requesting a login ticket/stream session.
+2. Backend returns a WeChat QR `ticket`; the QR image URL is `https://mp.weixin.qq.com/cgi-bin/showqrcode?ticket=<WECHAT_QR_TICKET>`.
+3. Once the user scans and authorizes on WeChat, the QR callback channel yields the bound account login payload, which completes login over the TCP `mtype = 100` (`c2g_Login`) flow.
+4. **iPad UI Note**: Password login (`Username` + `Password`) is the mandatory primary path for iPadOS v1; QR scan login can be exposed as an optional secondary tab if desired.
+
+### 1.4 Login Response (`mtype = 301`, `g2c_LoginReturn`) & First-Time Nickname Setup
+
+```protobuf
+message g2c_LoginReturn {
+  enum r_loginres {
+    password_error = 0;
+    success = 1;
+    banned = 2;
+    need_verify = 3;
+  }
+  int32 loginres = 1;                 // Maps to r_loginres (0..3)
+  bytes restext = 2;                  // Human-readable error/ban reason (GB2312)
+  bytes token = 3;                    // Session bearer token ("<REDACTED_TOKEN>")
+  int32 uid = 4;                      // Numeric platform user ID (> 0)
+  int64 vipexpire = 5;                // VIP expiration Unix timestamp (seconds)
+  int64 svipexpire = 6;               // SVIP expiration Unix timestamp (seconds)
+  int32 experience = 7;               // Player EXP score
+  bytes nick = 8;                     // Display nickname (empty if new account needs nickname setup!)
+  int32 olduid = 9;                   // Legacy platform UID (0 if none)
+  int32 headimg = 10;                 // Avatar ID (maps to Res/Headata/<id>.png)
+  int32 extratitle = 11;              // Equipped badge/title ID
+  g2c_DynamicData DynamicData = 12;   // Dynamic endpoints & feature flags
+  int32 muteRemainMatch = 13;         // Remaining muted matches count
+  int64 muteRemainTime = 14;          // Mute expiration Unix timestamp
+  bytes inRoomWarningReason = 15;     // Anti-cheat / conduct warning banner shown in rooms
+}
+
+message g2c_DynamicData {
+  string VoiceIP = 1;
+  int32 VoicePort = 2;
+  int32 VoiceVer = 3;
+  string VoiceDownFile = 4;
+  string DownHead = 5;
+  int32 DisableAutoSS = 6;
+  int32 EnableFreeVIP = 7;
+  int32 EnableADVIP = 8;
+  string GHDownFile = 9;
+  bytes JSON = 10;                    // Extensible dynamic JSON config blob
+}
+```
+
+- **Post-Login Token Injection**: Upon `loginres == 1 (success)`, the client caches `uid` and `token`. **Every subsequent `NetBag`** MUST populate `uid`, `token`, `timestamp` (UTC Unix seconds), and `clientver = "1.1.1.0"`.
+- **First-Login Nickname Setup (`WindowEnterNick`)**:
+  - If `loginres == 1` and `nick` is empty (or server signals nickname required via `NetBagReturn.extra == 2`), the user must set a display nickname before entering the hall:
+    - Local validation regex: `^[\u4e00-\u9fa5a-zA-Z0-9_=!+\-*/！—]+$` (no spaces, no reserved admin/platform keywords).
+    - Availability check: `NetBag(mtype = 110)` -> `c2g_ChangeParam(key = 1, valstr = <candidate_nick>)`.
+    - Commit nickname: `NetBag(mtype = 106)` -> `c2g_ChangeParam(key = 1, valstr = <candidate_nick>)`.
+- **Auxiliary Web SSO Endpoints** (used only when opening external web views such as profile/VIP center, not needed for native iPad gameplay):
+  - `https://www.htplat.com/LoginAPI?uid=<UID>&token=<REDACTED_TOKEN>&timestamp=<TS>&hash=<MD5>&gopage=<PAGE>`
+  - `https://www.htplat.com/Client/ClientHello?uid=<UID>&token=<REDACTED_TOKEN>&timestamp=<TS>`
+
+### 1.5 Session Keepalive, Idle/Away, Reconnect Re-Bind & Kick Handling
+
+1. **TCP-Layer Keep-Alive (`HPSocket` Defaults)**:
+   - Verified in `HPSocket4C.dll` (`0x1000b512`): `KeepAliveTime = 60,000 ms` (60s idle), `KeepAliveInterval = 20,000 ms` (20s probe). On iPadOS `NWConnection` / BSD sockets, enable `SO_KEEPALIVE` with `TCP_KEEPALIVE = 60` and `TCP_KEEPINTVL = 20`.
+2. **Application Presence & Idle/Away Timer**:
+   - Immediately after successful login, client sends `NetBag(mtype = 105)` with `c2g_StatusChanged(status = 0, inGaming = false, roomid = 0)` (`InLobby`).
+   - When the user is inactive beyond the away threshold (`StartAwayTimer`), client sends `c2g_StatusChanged(status = 3, inGaming = false, roomid = <cur>)` (`Away`), and restores `status = 0` or `1` upon interaction.
+   - Note: Prolonged server-side inactivity triggers a server disconnect with generic notice `"您长时间处于闲置状态，请重新登录平台！"`.
+3. **Fast Reconnect & Session Re-Bind (`mtype = 106, key = 21`)**:
+   - Verified at `0x51373c` (`Reconnect`): If the TCP connection drops transiently while `uid` and `token` are still valid, the client reconnects TCP `17411` and immediately sends:
+     - `NetBag(mtype = 106)` -> `c2g_ChangeParam(key = 21, valint1 = <uid>, valstr = <token>)`
+   - If accepted, the session resumes seamlessly (`"重新连接成功！"`). If TCP reconnect or re-bind fails, transition auth state to `.disconnected(reason)` and prompt re-login.
+4. **Graceful Logout (`mtype = 106, key = 22`)**:
+   - Verified at `0x5137f8` (`SendClosePacket`): Before closing the app, logging out, or switching accounts/servers, send `NetBag(mtype = 106)` -> `c2g_ChangeParam(key = 22)` and close the TCP socket cleanly.
+
+---
+
+## 2. Multi-Server / Region / Partition Discovery & Switching
+
+HTPlatform separates its network infrastructure into **three distinct layers** that the iPad protocol adapter models cleanly for `ra2-ui`:
+
+### 2.1 Layer 1 — Lobby TCP Gateways & Fallback Proxy Nodes
+
+From binary endpoint inspection (`0x5133a5`, `0x513c00..0x514490`):
+
+1. **Primary Official Gateway**: `svr.htplat.com:17411` (DNS-routed main cluster).
+2. **Direct / Proxy Fallback Nodes**:
+   - `8.140.28.142` (also hosts HTTP fallback mirrors `http://8.140.28.142:90/` for `update.htplat.com` and `http://8.140.28.142:91/` for `nmap.ra2ol.com` when primary CDN reachability checks fail).
+   - `39.107.112.123` (secondary server address).
+   - Custom / overseas SOCKS5 or HTTP CONNECT tunnel or user-configured TCP relay endpoint (matching `docker/fwd_proxy.py` `host:17411` forwarding for non-CN networks).
+
+### 2.2 Layer 2 — Logical Room Partitions (`roomsvrid`) & Gateway Shards (`gatesid`)
+
+- Inside `r2g_roomlist` (`mtype = 304`), field `int32 roomsvrid = 2` identifies the **Room Sub-Server / Partition ID** that emitted the room batch, and `FriendsInfo.gatesid` (`bytes gatesid = 10`) identifies the friend's gateway shard.
+- Multiple room sub-servers can push `r2g_roomlist` batches over the same authenticated gateway connection:
+  - **CRITICAL MERGE RULE**: When `r2g_roomlist` arrives for `roomsvrid = S`, it replaces/updates rooms belonging to shard `S` (or global snapshot when `S == 0`), rather than wiping rooms from another active shard unless switching gateways.
+- The UI can expose both **Gateway / Line Selection** (e.g., `Official Main (svr.htplat.com)`, `Direct Line 1`, `Custom Proxy / Relay...`) and **Region / Partition Filter** (`All Partitions` or specific `roomsvrid` when multiple shards are active).
+
+### 2.3 Layer 3 — Latency Probing & Per-Match UDP Tunnel Relays
+
+1. **Client Latency Probe (`GetPing` / `InternalPing` @ `0x5143b0`)**:
+   - Native client probes `test_bj.ra2ol.com` (200 ms timeout; `-1` on timeout).
+   - On iPadOS (where raw ICMP requires special privileges), the adapter measures **TCP connect / application RTT** to the active gateway (`svr.htplat.com:17411`) plus **UDP echo/handshake RTT** when probing relay nodes, reporting the millisecond RTT in `c2g_CreateRoom.delay` and `c2g_JoinRoom.delay`.
+2. **Per-Match UDP Tunnel Relay (`r2g_gameStart.Tunnel` & `TunnelPort`)**:
+   - Unlike LAN Bridge where the room host runs the UDP relay on `:50000`, HTPlatform's server dynamically allocates a regional **UDP Tunnel Relay IPv4 address and port** (`r2g_gameStart.Tunnel`, e.g. `<RELAY_IPV4>`, and `r2g_gameStart.TunnelPort`, plus each player's virtual slot port `Players[i].Port`) at the moment the match starts (`mtype = 305`).
+
+### 2.4 Server / Line Switching Lifecycle
+
+When the user switches from Server/Line `A` to Server/Line `B` in `ra2-ui`:
+
+1. **Guard**: Cannot switch servers while inside an active room (`isInRoom == true`); adapter leaves the room first (`mtype = 104`) if confirmed by user.
+2. **Teardown `A`**: Send graceful close `NetBag(mtype = 106, c2g_ChangeParam(key = 22))` with a 500 ms drain timeout, then close TCP socket `A` and clear the in-memory room directory buffer.
+3. **Connect `B`**: Establish TCP connection to Server/Line `B` (`host:port`), measure handshake RTT, and authenticate using cached session/credentials (`mtype = 100` `c2g_Login`).
+4. **Hydrate `B`**: Emit `.authenticated` + new active `RA2HTServerNode`, send `c2g_StatusChanged(status = 0)`, and request initial room directory snapshot (`mtype = 104` `c2g_NotifyMessage`).
+
+---
+
+## 3. High-Frequency Massive Room List & Full Room Lifecycle
+
+### 3.1 Massive Room List Synchronization (`mtype = 304` `r2g_roomlist` & `mtype = 104` `c2g_NotifyMessage`)
+
+#### Wire Schema
+
+```protobuf
+message c2g_NotifyMessage {
+  int32 datatype = 1;   // 0 = request/refresh room list; 1 = quit/disband current room (see 3.4)
+  bool isPublic = 2;    // Context flag: current room public state (false when in hall)
+  bool isStarted = 3;   // Context flag: current room started state (false when in hall)
+}
+
+message r2g_roomlist {
+  message r2g_room_info {
+    int32 roomid = 1;         // Authoritative internal room ID used in c2g_JoinRoom.roomID
+    bytes roomname = 2;       // Room title (GB2312)
+    bytes mapname = 3;        // Display map title (GB2312, e.g. "冰天雪地 [8]")
+    int32 maptype = 4;        // Map classification (official / custom / mod)
+    int32 gamemode = 5;       // Game variant / mode index (YR, Classic RA2, GongHui, etc.)
+    int32 roomtype = 6;       // Room category & state bitmask/enum (PvP, Mission/Co-op, Defense, Entertainment; Waiting vs Started)
+    int32 playersNum = 7;     // Current occupied human/AI count (1..8)
+    int32 maxPlayersNum = 8;  // Map / host max player cap (1..8)
+    int32 oldstyle = 9;       // Classic 1.006 balance/style flag (0 = default, 1 = classic 1006)
+    int32 fakeroomid = 10;    // User-facing short room number displayed in UI & searched by players!
+  }
+  repeated r2g_roomlist.r2g_room_info rooms = 1;
+  int32 roomsvrid = 2;        // Source room shard / sub-server ID
+  int64 dtime = 3;            // Server snapshot timestamp (monotonic ordering guard)
+}
+```
+
+#### Critical Protocol & UI Behaviors for Massive High-Frequency Lists
+
+1. **Dual Room Identifiers (`roomid` vs `fakeroomid`)**:
+   - `fakeroomid` (when `> 0`, fallback to `roomid`) is the **visible Room Number** shown in the hall table and typed by users into "Join by Room Number".
+   - `roomid` is the **wire primary key** passed to `c2g_JoinRoom.roomID`.
+   - The adapter maintains a bidirectional index `fakeRoomIdToRealRoomId: [Int32: Int32]`. When a user enters a room number `N`, the adapter resolves `realId = fakeRoomIdToRealRoomId[N] ?? N` and sends `c2g_JoinRoom(roomID: realId)`.
+2. **Pull + Push Cadence & Monotonic Ordering (`dtime`)**:
+   - Server pushes `mtype = 304` (`r2g_roomlist`) upon entering the hall and whenever shard room states turn over; client can also trigger an explicit pull via `NetBag(mtype = 104, c2g_NotifyMessage(datatype = 0, isPublic = false, isStarted = false))`.
+   - Discard any out-of-order `r2g_roomlist` packet for a given `roomsvrid` whose `dtime > 0` is strictly older than the last accepted `dtime` for that `roomsvrid`.
+3. **Filtering Dimensions Supported in Native Client (`PageLobby`)**:
+   - **Waiting vs In-Game**: Default view filters to **Waiting & Joinable (`!isStarted`)** rooms so hundreds of in-progress matches do not push joinable rooms off-screen.
+   - **Game Variant (`filter_YR`, `filter_RA`, `filter_GH`)**: Yuri's Revenge (`YR`), Classic Red Alert 2 (`RA2`), GongHui Mod (`GH`, Note: iPad engine runs standard YR + Classic RA2; GongHui rooms should be badged and guarded if local `MODGH` assets are absent).
+   - **Room Category**: All, PvP (`仅对战`), Co-op/Mission (`仅任务`), Defense (`仅防守`), Casual/Entertainment (`仅娱乐`).
+   - **Search / Direct Lookup**: Instant local substring match across `displayRoomNumber` (`fakeroomid`), `roomName`, and `mapName`, plus direct **"Join Room #..."** action (even for private/unlisted password rooms not broadcast in public `r2g_roomlist`!).
+
+### 3.2 Creating a Room (`mtype = 101` `c2g_CreateRoom`)
+
+1. **Optional Room Name Compliance Pre-Check**:
+   - `NetBag(mtype = 106)` -> `c2g_ChangeParam(key = 17, valstr = <roomname_gb2312>)` -> replies via `mtype = 307` (`g2c_genericreturn_class`).
+2. **Create Room Request (`mtype = 101`)**:
+
+```protobuf
+message c2g_CreateRoom {
+  bytes roomname = 1;         // Room title (GB2312)
+  bytes password = 2;         // Empty for public room; password bytes for private room
+  bytes map = 3;              // 40-char SHA-1 map ID or custom map filename
+  repeated int32 params = 4;  // 29-slot match rule & numeric parameter vector (see Table 3.2.1)
+  int32 gamemode = 5;         // Mode INI index (0=Standard, etc.; see Table 3.2.2)
+  int32 mapmode = 6;          // Variant (0=Yuri's Revenge, 1=Classic RA2 Mode, 2=GongHui)
+  int32 roomtype = 7;         // Room category tag (PvP / Mission / Defense / Casual)
+  bool ispublic = 8;          // true = public hall room, false = private room
+  int32 ares = 9;             // 0 = standard gamemd-spawn.exe, 1 = Ares required
+  int32 sideonly = 10;        // Map faction restriction mask
+  int32 HostVer = 11;         // Client protocol/build integer (must match joiners' myVer)
+  int32 expLimit = 12;        // Minimum player EXP requirement (0 = none)
+  int32 playerOpen = 13;      // Initial open human slot count (2..8)
+  int32 delay = 14;           // Host probe latency in ms
+  int32 oldstyle = 15;        // 1 = classic 1.006 rule style, 0 = standard
+}
+```
+
+3. **Create Room Response**:
+   - Failure: `mtype = 307` (`g2c_genericreturn_class` with `flag = createroomresult (0)`, `returncode != 0`, `returntext` = error message).
+   - Success: Server pushes `mtype = 302` (`r2g_roominfo` with `isInit = true`), transitioning the client into the Room view, and client reports `c2g_StatusChanged(status = 1, inGaming = false, roomid = <new_roomid>)`.
+
+#### Table 3.2.1 — `params` Integer Vector Mapping (`RA2SpawnLoader.LoadParams` & `ParamsGetINI`)
+
+| Index | `spawn.ini` / INI Rule Effect | Values |
+| --- | --- | --- |
+| `params[0]` | `[Settings] ShortGame` | `1` = `Yes`, `0` = `No` |
+| `params[1]` | `[Settings] Crates` | `1` = `Yes`, `0` = `No` |
+| `params[2]` | `[Settings] BuildOffAlly` | `1` = `Yes`, `0` = `No` |
+| `params[3]` | `[Settings] Superweapons` | `1` = `Yes`, `0` = `No` |
+| `params[4]` | Brutal AI patch (`RA2/INI2/Brutal AI.ini`) | `1` = Enabled, `0` = Standard AI |
+| `params[5]` | `[Settings] MCVRedeploy` | `1` = `Yes`, `0` = `No` |
+| `params[6]` | `[Settings] MultiEngineer` | `1` = `Yes` (3 engineers), `0` = `No` (1 engineer) |
+| `params[7]` | `[Settings] BridgeDestroy` | `1` = `Yes`, `0` = `No` |
+| `params[8]` | `[Settings] AlliesAllowed` + `Allies Allowed.ini` | `1` = `Yes`, `0` = `No` |
+| `params[9]` | Hide spawn previews (`No Spawn Previews.ini`) | `1` = Enabled, `0` = Disabled |
+| `params[10]` | Dog/engi rule (`No Dog Engi Eat.ini`) | `1` = Enabled, `0` = Disabled |
+| `params[16]` | Faction/unit ban (`No_France.ini` / `No_Yuri.ini` / `No_Spy.ini` / `No_France_No_Yuri.ini`) | Enum index (`0` = None) |
+| `params[17]` | Bugfix INI (`RepairGameBUG.ini`) | `1` = Enabled, `0` = Disabled |
+| `params[18..24]` | Map-embedded custom checkboxes/combos (`ck1i.txt`, `ck2i.txt`, `i1..iN.ini`) | Map-defined (`0` default) |
+| `params[25]` | `[Settings] ally_repair` (repair at allied service depot) | `1` = `true`, `0` = `false` |
+| `params[26]` | `[Settings] UnitCount` (starting units) | Integer (`0..10`) |
+| `params[27]` | `[Settings] Credits` (starting credits) | Integer (e.g. `10000`) |
+| `params[28]` | `[Settings] GameSpeed` | Integer (`0..6`, YR frame speed index) |
+
+#### Table 3.2.2 — `gamemode` Rule Pack Mapping (`MapModeGetFileName` @ `0x528e28`)
+
+Maps `gamemode` integer to `RA2/INI2/<Mode>.ini` merged into `mp.dat` before launch:
+`Standard.ini`, `Meat Grinder.ini`, `Naval War.ini`, `Land Rush.ini`, `Megawealth.ini`, `Unholy Alliance.ini`, `Team Alliance.ini`, `Cooperative.ini`, `PickBox.ini`, `Weeder.ini`.
+
+### 3.3 Joining a Room (`mtype = 103` `c2g_JoinRoom`)
+
+```protobuf
+message c2g_JoinRoom {
+  int32 roomID = 1;       // Target internal roomid (or direct room number)
+  bytes password = 2;     // Password bytes (empty if public/no password)
+  bool isStarted = 3;     // Current room started hint (false for waiting rooms)
+  bool isPublic = 4;      // true for public rooms, false for private/number-direct join
+  int32 myVer = 5;        // Client version integer (must equal room HostVer)
+  int32 delay = 6;        // Client probe latency in ms
+  int32 mystyle = 7;      // Client style preference flag
+}
+```
+
+- **Join Outcomes**:
+  - Success: `mtype = 302` (`r2g_roominfo` with `isInit = true`), followed by `c2g_StatusChanged(status = 1, inGaming = false, roomid = roomID)`.
+  - Errors (delivered via `mtype = 303` `r2g_roomevent` or `mtype = 307` `g2c_genericreturn_class`): room does not exist (`"房间不存在！"`), room full or already started (`"房间已满，或已经开始！"`), wrong password, EXP below `expLimit`, or client version mismatch (`HostVer != myVer`).
+
+### 3.4 In-Room State (`mtype = 302`), Events (`mtype = 303`) & 8-Slot Mutations (`mtype = 102`)
+
+#### Authoritative 8-Slot Room Snapshot (`r2g_roominfo`)
+
+```protobuf
+message r2g_roominfo {
+  message playerinfo {
+    int32 uid = 1;                  // Player UID (0 for empty/AI slot)
+    bytes nick = 2;                 // Player nickname (GB2312)
+    int32 delay = 3;                // Latency in ms
+    bytes card = 4;                 // Player card / title tag
+    int32 side = 5;                 // Country/faction ID (0=Random, 1=America..10=Yuri, or Spectator)
+    int32 color = 6;                // Player color index (0..7)
+    int32 location = 7;             // Starting spawn waypoint (-1/0=Random or 0..7 / 1..8)
+    int32 team = 8;                 // Alliance team (0=None, 1=A, 2=B, 3=C, 4=D)
+    int32 isready = 9;              // 1 = Ready (or Host), 0 = Not Ready, 2 = In-Game
+    int32 isai = 10;                // 0 = Human/Empty, 1..3 = AI difficulty (Hard/Normal/Easy)
+    int32 occupied = 11;            // Slot state: 0 = Open/Empty, 1 = Occupied, -1/2 = Closed
+    int32 head = 12;                // Avatar ID
+    int32 extratitle = 13;          // Title ID
+    int32 extraint = 14;            // Extra flags (VIP / host marker — slot 0 / host uid)
+    int32 headbadge = 15;           // Badge icon ID
+    bytes warning = 16;             // Conduct warning tag on this player
+    repeated int32 recentGameID = 17; // Recent match IDs (used locally by CheckAlly anti-collusion detector)
+    int32 ip = 18;                  // Peer IP metadata (0 when relayed via Tunnel)
+    int32 ouid = 19;                // Legacy UID
+    bytes acco = 20;                // Account identifier tag
+  }
+  int32 roomid = 1;
+  bytes password = 2;
+  bytes roomname = 3;
+  int32 gamemode = 4;
+  int32 roomtype = 5;
+  bytes map = 6;                    // Map SHA-1 or filename key
+  bytes mapname = 7;                // Human-readable map title (GB2312)
+  int32 maptype = 8;
+  repeated int32 params = 9;        // 29-element rule vector
+  repeated r2g_roominfo.playerinfo players = 10; // Up to 8 slots (indices 0..7)
+  int32 datatype = 11;              // Snapshot update category (full vs partial)
+  bool isInit = 12;                 // true on initial room entry
+  int32 mapmaxplayers = 13;         // Map max slots (2..8)
+  bool isPublic = 14;
+  bool isStarted = 15;
+  bytes announce = 16;              // Host room announcement banner
+  int32 oldstyle = 17;
+  int32 fakeroomid = 18;            // Display room number
+}
+```
+
+#### In-Room Mutation Commands (`NetBag.mtype = 102`, `c2g_ChangeParam`)
+
+Every in-room action sends `c2g_ChangeParam` with `isPublic = room.isPublic` and `isStarted = room.isStarted`, using the following reverse-engineered `key` opcodes (`0x517a85..0x51f360`, `0x54c480..0x54cd10`):
+
+| `key` (Dec / Hex) | Client Handler | Arguments (`valint1`, `valint2`, `valstr`) | Action Description |
+| --- | --- | --- | --- |
+| `31` (`0x1F`) | `SideMenuSelect` | `valint1 = slotIndex`, `valint2 = sideId` | Change player/AI country (or spectator) |
+| `32` (`0x20`) | `ColorMenuSelect` | `valint1 = slotIndex`, `valint2 = colorId` | Change player/AI color (`0..7`) |
+| `33` (`0x21`) | `LocationMenuSelect` | `valint1 = slotIndex`, `valint2 = spawnPos` | Change starting position on map |
+| `34` (`0x22`) | `TeamMenuSelect` | `valint1 = slotIndex`, `valint2 = teamId` | Change team (`0=None`, `1..4=A..D`) |
+| `35` (`0x23`) | `MapModeChangeMenuSelect` | `valint1 = mapMode`, `valint2 = 1` | Switch variant (YR / Classic RA2) |
+| `36` (`0x24`) | `SetMapInfo` / `ChangeMap` | `valint1 = maxPlayers`, `valstr = mapKey`, `valstr2 = mapTitle` | Host changes selected room map |
+| `38` (`0x26`) | `NickMenuSelect` | `valint1 = slotIndex`, `valint2 = actionCode` | Host slot action: add/change AI difficulty, remove AI, open/close slot, or kick player |
+| `39` (`0x27`) | `OnParamsCheckEvent` | `valint1 = paramIndex`, `valint2 = newValue` | Host modifies `params[paramIndex]` (rules, credits, units, speed) |
+| `40` (`0x28`) | `Button_StartOrReady_OnClick` | `valint1 = targetState` | Guest toggles **Ready / Unready**; Host triggers **Start Match** |
+| `42` (`0x2A`) | `FlushRoomDisbandCode` | `valstr = verifyCode` | Submit idle-room disband extension code |
+| `43` (`0x2B`) | `GameModeChangeMenuSelect` | `valint1 = gameModeId` | Host switches game mode (`Standard`, `Meat Grinder`, etc.) |
+| `44` (`0x2C`) | `StarMap` | `valstr = mapKey`, `valstr2 = mapTitle` | Bookmark / unbookmark map in personal map center |
+| `45` (`0x2D`) | `GameEnd` / `ReturnRoom` | `valint1 = 0` | Notify server that local match process exited and player returned to room |
+| `46` (`0x2E`) | `TextBox_ChatInput_OnEnter` | `valstr = chatBytes` | Send in-room text chat message |
+| `47` (`0x2F`) | Room host/slot op | `valint1 = targetSlotOrUid` | Auxiliary slot/host management command |
+| `49` (`0x31`) | Host Announcement | `valstr = announceBytes` | Host updates room announcement text |
+| `50` (`0x32`) | `CloseOtherSlot` | *(no extra args)* | Host closes all currently empty slots in one click |
+| `52` (`0x34`) | `PrivateToPublic` | *(no extra args)* | Host converts a private room into a public hall room |
+
+#### Leaving or Disbanding a Room (`mtype = 104`, `c2g_NotifyMessage`)
+
+- Verified at `0x52fe34` (`SendQuitRoomMsg`): Sends `NetBag(mtype = 104)` with `c2g_NotifyMessage(datatype = 1, isPublic = room.isPublic, isStarted = room.isStarted)`, followed immediately by `NetBag(mtype = 105, c2g_StatusChanged(status = 0, inGaming = false, roomid = 0))`.
+- If the sender is the room host and no successor remains (or host confirms disband), the server disbands the room and notifies peers via `mtype = 303` (`r2g_roomevent`).
+
+### 3.5 Map Resolution, SHA-1 Catalog & Custom `.ra2mp` Download
+
+1. **Official Maps (`40-char SHA-1`)**:
+   - Official HTPlatform maps are indexed by their lowercase 40-hex-character SHA-1 digest in `RA2/INI2/nmap.ini` (`[<sha1>] MaxPlayers=... Description=... GameModes=...`) and stored on disk as `RA2/Map/Official/<sha1>.map`.
+   - On iPadOS, the adapter maps known HTPlatform SHA-1 entries to local MIX-extracted maps (`RA2MixCatalog`) or cached `.map` files in `Library/Caches/RA2/HTMaps/`, falling back to downloading from `http://nmap.ra2ol.com/` (or fallback mirror `http://8.140.28.142:91/` and `https://map.ra2ol.com/Map.aspx?fn=<mapKey>`).
+2. **Custom Encrypted Map Packages (`.ra2mp`)**:
+   - Custom maps use `.ra2mp` archives unpacked with static key prefix `159-*3PL` (`GetRa2mpPassword` @ `0x527483`). Note: HTPlatform restricts creating rooms with non-official maps to VIP accounts (`"非官方地图需要赞助会员才可以使用。"`), while guests in the room auto-download missing maps before marking Ready.
+
+### 3.6 Match Launch (`mtype = 305` `r2g_gameStart`), `spawn.ini` & UDP Tunnel Relay
+
+When the host clicks Start and all occupied human slots are Ready, the server broadcasts `NetBagReturn(mtype = 305)` unpacking to `r2g_gameStart`:
+
+```protobuf
+message r2g_gameStart {
+  message playerinfo {
+    bytes Nick = 1;
+    int32 Side = 2;       // Resolved concrete faction (0..9, or 10/Spectator)
+    int32 Color = 3;      // 0..7
+    int32 Location = 4;   // 0..7
+    int32 Team = 5;       // 0..4
+    int32 isai = 6;       // 0 = Human, >0 = AI difficulty
+    int32 Port = 7;       // Virtual tunnel slot identifier / port assigned to this player!
+    int32 UID = 8;        // Player UID
+    int32 ouid = 9;
+    bytes acco = 10;
+  }
+  bytes map = 1;
+  int32 Seed = 2;                   // Shared deterministic RNG seed across all peers!
+  int32 GameMode = 3;
+  int32 MapMode = 4;                // 0 = YR (spawner.xdp), 1 = Classic RA2 (spawner2.xdp)
+  bytes Tunnel = 5;                 // Allocated UDP Tunnel Relay IPv4 string, e.g. "a.b.c.d"
+  repeated int32 params = 6;        // Authoritative 29-element rule array
+  repeated r2g_gameStart.playerinfo Players = 7;
+  int32 PlayerCount = 8;
+  int32 AIPlayers = 9;
+  int32 TunnelPort = 10;            // Allocated UDP Tunnel Relay destination UDP port!
+  int32 Ares = 11;                  // 0 = standard YR engine (supported on iPad), 1 = Ares mod
+  bool isSinglePlayer = 12;
+  int32 gameID = 13;                // Unique match ID for stats/anti-cheat correlation
+  int32 oldstyle = 14;
+}
+```
+
+#### `RA2SpawnLoader.MakeSpawn` (`0x528f20..0x529b60`) Synthesis Contract for iPadOS
+
+1. **Mod Compatibility Guard**:
+   - If `Ares != 0` or `MapMode == 2` (GongHui `spawner_GH2.xdp`), the iPad adapter MUST abort launch cleanly with an English `RA2LobbyError.invalidConfiguration` alert explaining that Ares / GongHui DLL mods are not supported on the native iPadOS YR 1.001 AOT engine.
+2. **Rules XDP & Scenario `mp.dat` Preparation**:
+   - `MapMode == 0` (`Ra2Mode=No`): write standard `743,207 B` YR 1.001 `spawner.xdp`.
+   - `MapMode == 1` (`Ra2Mode=Yes`): engine loads `spawner2.xdp` (`542,708 B`).
+   - Merge selected map file + active `RA2/INI2/<Mode>.ini` + optional rule INIs (`Allies Allowed.ini`, `Brutal AI.ini`, etc.) into `mp.dat`.
+3. **Perspective-Rotated `spawn.ini` Generation**:
+   - Locate local player entry in `r2g_gameStart.Players` where `UID == currentUser.uid`:
+     - `[Settings]`: `Name=<Nick>`, `Scenario=mp.dat`, `Side=<Side>`, `IsSpectator=<True if Side==10>`, `Color=<Color>`, `PlayerCount=<humanCount>`, `AIPlayers=<AIPlayers>`, `Seed=<Seed>`, `Ra2Mode=<Yes/No>`, `GameMode=1`, `Bases=Yes`, `FogOfWar=No`, `SidebarHack=Yes`, `GameSpeed=<params[28]>`, `Credits=<params[27]>`, `UnitCount=<params[26]>`, `ShortGame..AlliesAllowed` from `params[0..8]`, `Port=<localPlayer.Port>`, `game_version=0`, `ally_repair=<true/false>`.
+     - `[Tunnel]`:
+       - **CRITICAL IP FORMAT DIFFERENCE (`ConvertIpToInt` @ `0x5298c4`)**: Windows `HTEsport.Client` converts `Tunnel` (`"a.b.c.d"`) via `Array.Reverse(GetAddressBytes()) -> BitConverter.ToInt32` into a **big-endian signed 32-bit decimal integer** for Windows `Binkw64.dll`. **On iPadOS**, `aot/runtime` expects **standard dotted-quad IPv4 (`Ip=a.b.c.d`)** and `Port=<TunnelPort>`! Therefore, the iPad native HTPlatform adapter writes `Tunnel` directly as dotted IPv4 (`Ip=a.b.c.d`, `Port=<TunnelPort>`).
+     - `[Other1]..[OtherN]`: All other human entries in `Players` (`Name`, `Side`, `IsSpectator`, `Color`, `Ip=0.0.0.0`, `Port=<peer.Port>`).
+     - `[SpawnLocations]`, `[HouseHandicaps]`, `[HouseCountries]`, `[HouseColors]`, `[Multi1_Alliances]..[Multi8_Alliances]`: Populated deterministically in exact `Players` slot order so all peers share identical `Multi1..Multi8` house indices (0 OOS).
+4. **Presence & Post-Match Reset**:
+   - On game start: send `NetBag(mtype = 105, c2g_StatusChanged(status = 1, inGaming = true, roomid = currentRoomId))`.
+   - On game exit: parse/archive `stats.dmp` if needed, send `NetBag(mtype = 102, c2g_ChangeParam(key = 45 / 0x2D, valint1 = 0))` and `NetBag(mtype = 105, c2g_StatusChanged(status = 1, inGaming = false, roomid = currentRoomId))` to reset room ready state.
+
+---
+
+## 4. Friends, Presence, Private Chat & Room Invites
+
+### 4.1 Incoming Social & Invite Stream (`mtype = 308`, `g2c_FriendLists`)
+
+All friend list snapshots, real-time presence changes, 1-on-1 private chat messages, friend requests, and targeted room invitations arrive through `NetBagReturn(mtype = 308)` unpacking to `g2c_FriendLists`:
+
+```protobuf
+message g2c_FriendLists {
+  message FriendsInfo {
+    int32 uid = 1;                        // Friend user ID
+    bytes nick = 2;                       // Friend nickname (GB2312)
+    bytes remark = 3;                     // User-assigned alias/remark (<= 6 chars, GB2312)
+    int32 headimg = 4;                    // Avatar ID
+    int32 status = 5;                     // Presence enum (see Table 4.1.1)
+    int64 lastlogin = 6;                  // Last login Unix timestamp (seconds)
+    repeated g2c_FriendLists.FriendChat chats = 7; // Chat history or newly pushed message(s)
+    int32 roomid = 8;                     // Current roomID when status == 1 (InRoom) or invite target roomID!
+    int32 ExtraTitle = 9;                 // Badge/title ID
+    bytes gatesid = 10;                   // Friend's gateway shard ID
+  }
+  message FriendChat {
+    int64 senddate = 1;                   // Message Unix timestamp (seconds)
+    bytes chatdata = 2;                   // Chat payload or invite metadata (GB2312)
+  }
+  repeated g2c_FriendLists.FriendsInfo Friends = 1;
+  int32 MSGType = 2;                      // Event discriminator (see Table 4.1.2)
+}
+```
+
+#### Table 4.1.1 — Friend Presence State (`GetFriendStatusText` @ `0x52fa70`)
+
+| `FriendsInfo.status` | Native Label | English iPad UI Label | Semantics |
+| --- | --- | --- | --- |
+| `0` | `大厅中` | `In Lobby` | Online in hall; eligible to receive room invites |
+| `1` | `房间` | `In Room` | Inside room `FriendsInfo.roomid`; supports **"Join / Follow"** |
+| `2` | `游戏中` | `In Game` | Currently playing a match |
+| `3` | `离开` | `Away` | Online but idle |
+| `4` (or `<0` / `>3`) | `离线` | `Offline` | Disconnected (display `lastlogin` relative time) |
+
+#### Table 4.1.2 — `g2c_FriendLists.MSGType` Dispatch (`FriendsFunc` @ `0x50c400..0x50df00`)
+
+| `MSGType`Handler | Event Semantics | Adapter State Mutation & Event Emitted |
+| --- | --- | --- |
+| `Message_SetFriendLists` (Initial snapshot) | Full friend roster + offline/recent `chats` pushed after login | Replaces friend dictionary, sorts online (`0..3`) before offline (`4`), computes unread count |
+| `Message_NewMessageReceived` | Incoming 1-on-1 private chat message (`Friends[0].uid`, `Friends[0].chats`) | Appends message to conversation thread `[uid]`, increments unread badge, emits `.friendMessageReceived` |
+| `Message_AddFriend` | Incoming friend request (`"申请添加您为好友"` / confirmed new friend) | Appends to `pendingFriendRequests` or `friends` roster, emits `.friendRequestReceived` |
+| `Message_RemoveFriend` | Friend removed relationship (`Friends[0].uid`) | Removes `uid` from `friends`, emits `.friendsSnapshotChanged` |
+| `Message_UpdateFriend` | Incremental presence/room/remark update for `Friends[0]` | Updates `status`, `roomid`, `nick`, `remark` in-place, emits `.friendsSnapshotChanged` |
+| `Message_Invited` | **Incoming 1-on-1 Room Invitation** (`Friends[0].uid`, `nick`, `roomid`, map/mode info in `chats`/`remark`) | Emits `.roomInviteReceived(RA2HTRoomInvite)` for non-intrusive banner/inbox prompt |
+
+### 4.2 Outgoing Friend & Private Chat Commands (`mtype = 108`, `c2g_ChangeParam`)
+
+Verified in `FriendsFunc` (`0x50ca00..0x50d490`, `0x52f5c0..0x52fa00`, `0x55f7e0..0x55f870`):
+
+| Action | `mtype` | `c2g_ChangeParam` Fields | Notes & Client Validation |
+| --- | --- | --- | --- |
+| **Send Friend Request** (`Request_SendAddFriend`) | `108` (`0x6C`) | `key = 2`, `valstr = <target_nick_gb2312>` | Reject if `target_nick == currentUser.nick` or already in `friends` |
+| **Accept Friend Request** (`Request_AgreeAddFriend`) | `108` (`0x6C`) | `key = 6`, `valint1 = <requester_uid>` | Adds user to bidirectional friend list |
+| **Send 1-on-1 Private Message** (`Request_SendMessage`) | `108` (`0x6C`) | `key = 3`, `valint1 = <friend_uid>`, `valstr = <message_gb2312>` | Appends optimistically to local thread with local timestamp |
+| **Delete Friend** (`Request_DeleteFriend`) | `108` (`0x6C`) | `key = 4`, `valint1 = <friend_uid>` | Removes `friend_uid` locally upon send |
+| **Set Friend Remark** (`Request_SetRemark`) | `108` (`0x6C`) | `key = 5`, `valint1 = <friend_uid>`, `valstr = <remark_gb2312>` | Remark must be `1..6` characters |
+| **Query Blacklist** (`InitBlackLists`) | `108` (`0x6C`) | `key = 8` | Replies via `mtype = 310` (`g2c_BlackLists`) |
+| **Add / Remove Blacklist** (`Request_AddBlack`) | `108` (`0x6C`) | `key = 9`, `valint1 = <target_uid>`, `valint2 = <1_or_0>` | Blocks chat/invites from `target_uid` |
+
+### 4.3 Room Invitations (Send, Receive & Accept-to-Join)
+
+HTPlatform provides **two distinct room invitation mechanisms**, both of which should be cleanly exposed to `ra2-ui`:
+
+1. **1-on-1 Friend Room Invite (`mtype = 108` @ `0x50cfa0..0x50d0b0`)**:
+   - **Preconditions**: Local player is currently inside a waiting room (`isInRoom && !room.isStarted`); target friend has `status == 0` (`InLobby`).
+   - **Send Wire Packet**: `NetBag(mtype = 108)` -> `c2g_ChangeParam` carrying target friend identifier (`valstr`) and current room/map descriptor (`valstr2` / current room context).
+   - **Receive Wire Packet**: Target friend receives `mtype = 308` (`g2c_FriendLists`, `MSGType = Message_Invited`) containing sender `uid`, `nick`, `roomid`, and map/mode description.
+   - **Accept & Join**: When the recipient taps **Accept / Join** in `ra2-ui` (provided they are in the Hall, or after confirming leaving their current room), the adapter calls `c2g_JoinRoom(roomID: invite.roomId, password: invite.passwordHint, isStarted: false, isPublic: invite.isPublic, myVer: hostVer, delay: currentPingMs)`.
+2. **Public Hall Broadcast Invite (`mtype = 106, key = 16` @ `0x54c64b`)**:
+   - **Preconditions**: Host of a public waiting room clicks **Broadcast Invite to Hall** (subject to server cooldown; `"大厅邀请过于频繁！"` if spammed).
+   - **Send Wire Packet**: `NetBag(mtype = 106)` -> `c2g_ChangeParam(key = 16, valstr = ...)` -> broadcasts an interactive `[Invite] Join Room #...` item in the Hall global feed (`[邀请]一起来玩`), allowing any hall player to tap and invoke `JoinRoomByRoomID`.
+3. **Follow Friend into Room (`OnFriendListMenuSelect` @ `0x50d29c..0x50d3b0`)**:
+   - When a friend has `status == 1` (`InRoom`) and `roomid > 0`, `ra2-ui` can offer **"Join Friend's Room"**, which directly invokes `joinRoomByNumber(friend.roomId)`.
+
+---
+
+## 5. Frontend Data Models & Event Interface Boundary for `ra2-ui`
+
+To keep `targets/ipad/app/Sources/Lobby/` clean, testable, 100% pure-English in UI presentation, and decoupled from HP-Socket/Protobuf/GB2312 wire details, `ra2-lobby` and `ra2-ui` align on the following boundary contracts.
+
+### 5.1 Adapter Registry Simplification (`RA2Cloud Bridge` + `HTPlatform` Only)
+
+In `RA2LobbyAdapterRegistry`:
+- Remove the 5 `Coming Soon` placeholder entries (`cncnet`, `hongtu`, `lanbowan`, `battlenet`, `ipx_udp`).
+- Register **exactly two** selectable protocol descriptors:
+  1. `id: "bridge"` — **`RA2Cloud Bridge`** (`LAN / HTTP(S) Cloud Bridge`)
+  2. `id: "htplatform"` — **`HTPlatform`** (`HTPlatform Native Online Lobby`)
+
+### 5.2 Reuse of Second-Level Room & Match Launch Pipeline
+
+When inside a room or launching a match, **`HTPlatform` reuses the exact existing `RA2LobbyProtocolAdapter` room/launch callbacks** (`onRoomStateChanged: ((RA2RoomStateSnapshot?) -> Void)?`, `onMatchLaunch: ((RA2LobbyLaunchContext) -> Void)?`, `updateRoom`, `setReady`, `startMatch`, `reportMatchDone`, `loadMapPreview`, `leaveOrCloseRoom`):
+
+- `r2g_roominfo` (`mtype = 302`) maps 1:1 into `RA2RoomStateSnapshot` (`slots[0..7]` -> `RA2RoomSlot`, `params[0..28]` -> `RA2RoomMatchSettings` & `RA2RoomRules`, `fakeroomid` -> `roomId` badge).
+- `r2g_gameStart` (`mtype = 305`) synthesizes `spawn.ini` + `mp.dat` + `spawner.xdp` and emits `RA2LobbyLaunchContext`, reusing the exact AOT launch and post-match return flow as `RA2Cloud Bridge`!
+
+### 5.3 Swift-Ready HTPlatform Domain Models (Pure Foundation, Zero Wire Coupling)
+
+```swift
+import Foundation
+
+// MARK: - 1. Authentication & Session State
+
+enum RA2HTConnectionPhase: Equatable {
+    case disconnected(reason: String?)
+    case connecting(serverId: String)
+    case connectedUnauthenticated(serverId: String, pingMs: Int?)
+    case authenticating(serverId: String)
+    case nicknameSetupRequired(uid: Int32)
+    case authenticated(RA2HTUserProfile)
+    case reconnecting(attempt: Int)
+}
+
+struct RA2HTCredentials: Equatable {
+    var username: String
+    var password: String
+    var verificationCode: String?
+    var rememberInKeychain: Bool
+}
+
+struct RA2HTUserProfile: Equatable {
+    let uid: Int32
+    var nickname: String
+    var experience: Int32
+    var vipExpiresAt: Date?
+    var svipExpiresAt: Date?
+    var avatarId: Int32
+    var titleId: Int32
+    var isMuted: Bool
+    var warningBanner: String?
+}
+
+// MARK: - 2. Multi-Server / Gateway Line Selection
+
+struct RA2HTServerNode: Equatable, Identifiable {
+    let id: String                  // e.g. "official-main", "direct-cn-1", "custom-proxy"
+    var displayName: String         // English UI title, e.g. "Official Main Gateway"
+    var host: String                // e.g. "svr.htplat.com"
+    var port: UInt16                // default 17411
+    var latencyMs: Int?             // nil = not probed, <0 = unreachable
+    var isCustom: Bool
+}
+
+// MARK: - 3. Massive Room Directory, Filtering & Anti-Jitter Snapshot
+
+enum RA2HTGameVariant: String, CaseIterable, Equatable {
+    case all = "all"
+    case yurisRevenge = "yr"        // Default supported on iPad
+    case classicRA2 = "ra2"         // Supported on iPad (Ra2Mode=Yes)
+    case unsupportedMod = "mod"     // Ares / GongHui (badged as unsupported on iPad)
+}
+
+enum RA2HTRoomCategory: String, CaseIterable, Equatable {
+    case all = "all"
+    case pvp = "pvp"
+    case coop = "coop"
+    case defense = "defense"
+    case casual = "casual"
+}
+
+struct RA2HTRoomQuery: Equatable {
+    var onlyWaiting: Bool = true            // Default true: hides in-game rooms
+    var hideUnsupportedMods: Bool = false   // Optional toggle to hide Ares/GH rooms
+    var variant: RA2HTGameVariant = .all
+    var category: RA2HTRoomCategory = .all
+    var partitionId: Int32? = nil           // nil = all roomsvrid shards
+    var searchText: String = ""             // Matches roomNumber, roomName, or mapName
+}
+
+struct RA2HTRoomSummary: Equatable, Identifiable {
+    /// Stable composite key "\(shardId):\(internalRoomId)" for UITableViewDiffableDataSource.
+    var id: String { "\(shardId):\(internalRoomId)" }
+    let internalRoomId: Int32               // Wire roomid for c2g_JoinRoom
+    let displayRoomNumber: Int32            // User-facing fakeroomid (>0 ? fakeroomid : internalRoomId)
+    let shardId: Int32                      // roomsvrid
+    var roomName: String
+    var mapName: String
+    var variant: RA2HTGameVariant
+    var category: RA2HTRoomCategory
+    var currentPlayers: Int
+    var maxPlayers: Int
+    var isPasswordProtected: Bool
+    var isStarted: Bool
+    var isClassic1006Style: Bool
+}
+
+struct RA2HTRoomDirectorySnapshot: Equatable {
+    let revision: UInt64
+    let rooms: [RA2HTRoomSummary]           // Filtered & deterministically ordered slice
+    let totalOnlineRoomsCount: Int          // Unfiltered count across active shards
+    let availablePartitions: [Int32]        // Discovered roomsvrid values
+    let isFrozen: Bool                      // True while UI holds scroll/search freeze
+    let pendingBufferedUpdatesCount: Int    // Queued updates while frozen ("12 updates paused")
+    let updatedAt: Date
+}
+
+// MARK: - 4. Friends, Presence, Private Chat & Room Invites
+
+enum RA2HTPresenceState: Int32, Equatable {
+    case inLobby = 0
+    case inRoom = 1
+    case inGame = 2
+    case away = 3
+    case offline = 4
+}
+
+struct RA2HTFriend: Equatable, Identifiable {
+    var id: Int32 { uid }
+    let uid: Int32
+    var nickname: String
+    var remark: String
+    var avatarId: Int32
+    var presence: RA2HTPresenceState
+    var currentRoomId: Int32?               // Non-nil when presence == .inRoom && roomid > 0
+    var lastLoginAt: Date?
+    var unreadMessageCount: Int
+}
+
+struct RA2HTChatMessage: Equatable, Identifiable {
+    let id: String
+    let peerUid: Int32
+    let isOutgoing: Bool
+    let text: String
+    let sentAt: Date
+}
+
+struct RA2HTRoomInvite: Equatable, Identifiable {
+    let id: String
+    let senderUid: Int32
+    let senderNickname: String
+    let internalRoomId: Int32
+    let displayRoomNumber: Int32
+    let mapName: String
+    let modeSummary: String
+    let receivedAt: Date
+}
+```
+
+### 5.4 Anti-Jitter & Scroll-Stability Contract for High-Frequency Room Updates
+
+Because HTPlatform can broadcast hundreds of room creations, player-count changes, and match-starts every second, **`ra2-lobby` implements the coalescing buffer inside the adapter** so `ra2-ui` never receives chaotic per-packet table reloads:
+
+1. **Background Shard Store & Monotonic Merge**:
+   - `_304RoomList` packets merge into a background dictionary keyed by `(roomsvrid, roomid)` guarded by `dtime`.
+2. **Deterministic Anti-Jumping Sort Order**:
+   - Changing `currentPlayers` from `3/8` to `4/8` MUST NOT reorder rows!
+   - Default sort order uses **(`!isStarted` descending, `firstSeenSequence` or `displayRoomNumber` ascending)** — never sorting by volatile fields (`currentPlayers` or `lastModifiedTimestamp`) unless explicitly requested by the user.
+3. **500 ms Throttled Coalescing + Explicit UI Freeze Gate**:
+   - Background mutations are coalesced into at most **1 UI snapshot emission per `500 ms`** on the main queue.
+   - When the user is actively dragging/decelerating the room `UITableView` or editing the search bar, `ra2-ui` calls **`setRoomDirectoryFrozen(true)`**:
+     - While frozen, the adapter **never mutates `snapshot.rooms`** (except when `updateRoomQuery(_:)` is called locally by typing in the search bar, which filters the frozen base snapshot immediately with 0 ms lag!).
+     - Live network arrivals continue updating the background store and increment `pendingBufferedUpdatesCount` so `ra2-ui` can optionally display a subtle non-jumping `"Live updates paused while scrolling · Tap Refresh"` status header.
+   - When scrolling settles (or user pulls-to-refresh / taps unfreeze), `ra2-ui` calls **`setRoomDirectoryFrozen(false)`** (or `refreshDiscovery()`), atomically applying the latest diff snapshot via `id`-stable `UITableView` diffing.
+
+### 5.5 Clean Service Protocol Extension for `ra2-ui` (`RA2HTPlatformLobbyService`)
+
+`RA2HTPlatformLobbyAdapter` conforms to `RA2LobbyProtocolAdapter` **and** `RA2HTPlatformLobbyService`, allowing `ra2-ui` to build and test the entire UIKit frontend against a deterministic mock or live adapter with zero wire dependencies:
+
+```swift
+protocol RA2HTPlatformLobbyService: RA2LobbyProtocolAdapter {
+    // Live observable state
+    var connectionPhase: RA2HTConnectionPhase { get }
+    var serverNodes: [RA2HTServerNode] { get }
+    var activeServerId: String { get }
+    var roomQuery: RA2HTRoomQuery { get }
+    var roomDirectorySnapshot: RA2HTRoomDirectorySnapshot { get }
+    var friends: [RA2HTFriend] { get }
+    var pendingInvites: [RA2HTRoomInvite] { get }
+
+    // Event callbacks (always delivered on DispatchQueue.main)
+    var onConnectionPhaseChanged: ((RA2HTConnectionPhase) -> Void)? { get set }
+    var onServerNodesChanged: (([RA2HTServerNode], String) -> Void)? { get set }
+    var onRoomDirectoryChanged: ((RA2HTRoomDirectorySnapshot) -> Void)? { get set }
+    var onFriendsChanged: (([RA2HTFriend]) -> Void)? { get set }
+    var onChatThreadUpdated: ((Int32, [RA2HTChatMessage]) -> Void)? { get set }
+    var onRoomInviteReceived: ((RA2HTRoomInvite) -> Void)? { get set }
+
+    // 1. Account & Session
+    func login(
+        with credentials: RA2HTCredentials,
+        completion: @escaping (Result<RA2HTUserProfile, RA2LobbyError>) -> Void
+    )
+    func submitInitialNickname(
+        _ nickname: String,
+        completion: @escaping (Result<RA2HTUserProfile, RA2LobbyError>) -> Void
+    )
+    func logout(completion: (() -> Void)?)
+
+    // 2. Multi-Server Discovery & Switching
+    func probeServerLatencies()
+    func switchServer(
+        serverId: String,
+        completion: @escaping (Result<RA2HTServerNode, RA2LobbyError>) -> Void
+    )
+    func upsertCustomServer(_ node: RA2HTServerNode)
+
+    // 3. Massive Room Directory & Direct Room-Number Join
+    func updateRoomQuery(_ query: RA2HTRoomQuery)
+    func setRoomDirectoryFrozen(_ frozen: Bool)
+    func joinRoomByNumber(
+        _ roomNumber: Int32,
+        password: String?,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    )
+
+    // 4. Friends, Private Chat & Room Invites
+    func chatMessages(forFriendUid uid: Int32) -> [RA2HTChatMessage]
+    func markChatThreadRead(friendUid: Int32)
+    func sendPrivateMessage(
+        toFriendUid uid: Int32,
+        text: String,
+        completion: @escaping (Result<RA2HTChatMessage, RA2LobbyError>) -> Void
+    )
+    func sendFriendRequest(
+        nickname: String,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    )
+    func respondToFriendRequest(
+        requesterUid: Int32,
+        accept: Bool,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    )
+    func deleteFriend(uid: Int32, completion: @escaping (Result<Void, RA2LobbyError>) -> Void)
+    func sendRoomInvite(
+        toFriendUid uid: Int32,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    )
+    func acceptRoomInvite(
+        _ invite: RA2HTRoomInvite,
+        password: String?,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    )
+    func dismissRoomInvite(id: String)
+}
+```
+
+### 5.6 Cross-Module Responsibility Matrix (`ra2-lobby` vs `ra2-ui`)
+
+| Capability | `ra2-lobby` (Protocol & Adapter Layer) | `ra2-ui` (UIKit Presentation Layer) |
+| --- | --- | --- |
+| **Wire Framing & Encoding** | HP-Socket 4-byte LE TCP framing, Protobuf `NetBag` pack/unpack, GB2312 <-> UTF-8 transcoding | Consumes pure UTF-8 Swift structs; zero Protobuf/GB2312 imports |
+| **Credentials & Security** | Keychain token/credential storage, auto-reconnect `key=21` re-bind, `key=22` logout | Native light-mode Login / Account sheet, Keychain remember toggle, `UIAlertController` errors |
+| **Multi-Server Switching** | TCP RTT probing, graceful teardown -> reconnect -> re-auth state machine | Server selector section/sheet showing latency badges (`ms`) and custom proxy entry |
+| **Massive Room Browser** | Background shard dictionary, `dtime` ordering, stable sort, `500 ms` coalescer, `fakeroomid -> roomid` index, freeze buffer | Segmented/filter controls (`Waiting Only` default), `UISearchController`, `Join Room #...` alert, `setRoomDirectoryFrozen(true/false)` on `UIScrollViewDelegate` |
+| **8-Slot Room & Launch** | `r2g_roominfo` -> `RA2RoomStateSnapshot`, `c2g_ChangeParam` (`0x1F..0x34`), SHA-1/`.ra2mp` map download, `MakeSpawn` + dotted-IPv4 `[Tunnel]` | Reuses unified 2-column `RA2RoomViewController` + map download progress / invite button |
+| **Friends, Chat & Invites** | `g2c_FriendLists` (`mtype=308`) state reducer, unread counters, `mtype=108` chat/invite dispatch | Friend drawer/split sheet with online badges, 1-on-1 message list, non-intrusive invite banner with `Join` / `Dismiss` |
