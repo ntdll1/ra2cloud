@@ -1,4 +1,4 @@
-name: iPadOS Dual-Simulator E2E (RA2iPad)
+name: iPadOS Simulator Full-AOT E2E (RA2iPad)
 
 on:
   push:
@@ -18,13 +18,21 @@ on:
           - macos-15
           - macos-14
           - macos-latest
+      e2e_mode:
+        description: "Simulator E2E mode ('single' 1P+AI default for 3-vCPU runners, 'dual' 2-iPad LAN lockstep)"
+        required: true
+        default: "single"
+        type: choice
+        options:
+          - single
+          - dual
       target_map:
         description: "Official MIX map ID to select in Map Picker during E2E"
         required: true
         default: "XMP03T4.map"
         type: string
       min_logic_frames:
-        description: "Minimum in-game logic frames both Host and Guest iPad simulators must advance"
+        description: "Minimum in-game logic frames the iPad simulator match must advance"
         required: true
         default: "220"
         type: string
@@ -296,10 +304,11 @@ jobs:
           path: ${{ runner.temp }}/ipad-assets
           key: ${{ steps.assets-cache.outputs.cache-primary-key }}
 
-      - name: Run dual iPadOS Simulator full-AOT multiplayer E2E & capture screenshots
+      - name: Run iPadOS Simulator full-AOT E2E & capture screenshots
         run: |
           set -euo pipefail
           python3 targets/ipad/scripts/run_dual_sim_e2e.py \
+            --mode "${{ inputs.e2e_mode || 'single' }}" \
             --app "$RUNNER_TEMP/dd-sim/Build/Products/Release-iphonesimulator/RA2iPad.app" \
             --assets-dir "$RA2_IPAD_ASSETS_DIR" \
             --baked-dir "$RA2_BAKED_DIR" \

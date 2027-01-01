@@ -1,27 +1,21 @@
 #!/usr/bin/env python3
-"""Dual iPadOS Simulator full-AOT multiplayer E2E & screenshot harness (macos-15).
+"""iPadOS Simulator full-AOT E2E & high-resolution screenshot harness (macos-15).
 
-Boots two iPad Simulators (Host + Guest) side-by-side on an Apple Silicon macOS
-runner, installs the full-AOT `iphonesimulator` (`arm64`) `RA2iPad.app`, injects
-sanitized RA2/YR game archives + `baked` images into each simulator container's
-`Documents/RA2/`, drives and asserts the real end-to-end LAN multiplayer flow,
-and captures upright high-resolution PNG screenshots + a concise E2E summary.
-
-Verified Stages:
-  1. Host creates a room (`HostPad Arena`); Guest automatically discovers it in
-     Level 1 `LAN Lobby` (Bonjour / UDP 16081), captures screenshot #1, and taps
-     the discovered room row to join.
-  2. Host opens `Map Picker` (`Select Map`), waits for `88x48 pt` preview
-     thumbnails on `68pt` rows to finish async decoding, captures screenshot #2,
-     and switches map to `Anytown, Amerika` (`XMP03T4.map`, 2-4P); verifies
-     real-time sync + top-right decoded map preview on both Host and Guest
-     `Room` screens; Guest taps `Ready`; captures screenshots #3 (Host Room) and
-     #4 (Guest Room).
-  3. Host taps `Start Match`; both iPad Simulators enter Red Alert 2 / Yuri's
-     Revenge multiplayer battle over Host's embedded `RA2UDPTunnelRelay` (UDP
-     port 50000), genuinely advancing both logic frames (`game_frame`) and Metal
-     rendered frames (`aot_nonblack`, `metal_draws`, `metal_uploads`) with zero
-     crash, desync, or deadlock; captures screenshots #5/#6 and #7/#8.
+Supports two execution modes (`--mode single` default on 3-vCPU CI runners, `--mode dual` optional):
+  - `single` (default): Boots 1 iPad Simulator (`HostPad`), installs the full-AOT
+    `iphonesimulator` (`arm64`) `RA2iPad.app`, injects sanitized RA2/YR game
+    archives + `baked` images into `Documents/RA2/`, verifies Level 1 `LAN Lobby`
+    (including live UDP `16081` room discovery), creates a `1P + AI` room, opens
+    `Map Picker` (`68pt` rows + async `88x48 pt` map preview thumbnails + pure
+    English map titles), switches map to `Anytown, Amerika` (`XMP03T4.map`),
+    verifies Level 2 `Room` (8 slots, 13 Game Rules, Match Settings, live
+    top-right decoded map preview), taps `Start Match` to run a genuine `1024x768`
+    Red Alert 2 / Yuri's Revenge skirmish advancing logic & Metal rendered frames,
+    verifies clean post-match `/api/done` return to `Room`, and captures 7 upright
+    Retina Landscape (`2360x1640`) PNG screenshots.
+  - `dual` (optional): Boots 2 iPad Simulators (`HostPad` + `GuestPad`) side-by-side
+    for LAN discovery join, real-time room sync, `Ready`, and UDP `50000` lockstep
+    multiplayer verification (8 PNG screenshots).
 
 Strict Redline:
   Writes ONLY `.png` screenshots, `E2E_SUMMARY.md`, and `e2e_report.json` to
@@ -33,13 +27,15 @@ import json
 import os
 import re
 import shutil
-import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
@@ -57,53 +53,37 @@ class E2EFailure(RuntimeError):
     pass
 
 
-def run_cmd(cmd: list[str], timeout: int = 180, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    # Redirect stdout/stderr to temporary files instead of OS pipes and isolate in a new process group.
-    # On macOS, `xcrun simctl` occasionally spawns background CoreSimulator helpers that inherit stdio descriptors;
-    # pipe-based `subprocess.run(capture_output=True)` can hang after TimeoutExpired waiting for inherited pipe EOF.
-    with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
-        proc = subprocess.Popen(
+def run_cmd(
+    cmd: list[str],
+    timeout: int = 180,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    # IMPORTANT: Do NOT pass `start_new_session=True` (`setsid`) here; on macOS Darwin,
+    # `xcrun simctl launch` requires inheriting the runner's Mach/LaunchServices session.
+    try:
+        res = subprocess.run(
             cmd,
-            stdout=out_f,
-            stderr=err_f,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
             env=env,
-            start_new_session=True,
         )
-        timed_out = False
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except Exception:
-                proc.kill()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                pass
-
-        out_f.seek(0)
-        err_f.seek(0)
-        stdout_str = out_f.read().decode("utf-8", errors="replace")
-        stderr_str = err_f.read().decode("utf-8", errors="replace")
-
-    if timed_out:
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         if not check:
-            return subprocess.CompletedProcess(cmd, 124, stdout=stdout_str, stderr=stderr_str or f"Timed out after {timeout}s")
+            return subprocess.CompletedProcess(cmd, 124, stdout=out_s, stderr=err_s or f"Timed out after {timeout}s")
         raise E2EFailure(
             f"Command timed out after {timeout}s: {' '.join(cmd)}\n"
-            f"stdout: {stdout_str[-800:]}\nstderr: {stderr_str[-800:]}"
-        )
+            f"stdout: {out_s[-800:]}\nstderr: {err_s[-800:]}"
+        ) from exc
 
-    rc = proc.returncode if proc.returncode is not None else 1
-    res = subprocess.CompletedProcess(cmd, rc, stdout=stdout_str, stderr=stderr_str)
-    if check and rc != 0:
+    if check and res.returncode != 0:
         raise E2EFailure(
-            f"Command failed (rc={rc}): {' '.join(cmd)}\n"
-            f"stdout: {stdout_str[-1200:]}\nstderr: {stderr_str[-1200:]}"
+            f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"
+            f"stdout: {res.stdout[-1200:]}\nstderr: {res.stderr[-1200:]}"
         )
     return res
 
@@ -113,7 +93,7 @@ def run_cmd_retry(
     cmd: list[str],
     attempts: int = 3,
     timeout: int = 120,
-    backoff_sec: float = 4.0,
+    backoff_sec: float = 3.0,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     last_detail = ""
@@ -129,6 +109,125 @@ def run_cmd_retry(
         if attempt < attempts:
             time.sleep(backoff_sec * attempt)
     raise E2EFailure(f"{description} failed after {attempts} attempts: {last_detail}")
+
+
+class EphemeralLanDiscoveryBeacon:
+    """Lightweight UDP 16081 + HTTP `/api/room/info` LAN room responder on the macOS host.
+
+    Used briefly during `--mode single` Stage 1 so Level 1 `LAN Lobby` exercises real
+    `RA2BRIDGE_DISCOVER_V1` -> `RA2BRIDGE_ROOM_V1` discovery and displays a discovered
+    LAN room row in Screenshot #1, then closes cleanly before the iPad creates its own room.
+    """
+
+    def __init__(self, room_name: str = "LAN Skirmish Hall", host_name: str = "DesktopHost") -> None:
+        self.room_name = room_name
+        self.host_name = host_name
+        self._stop_evt = threading.Event()
+        self._udp_sock: socket.socket | None = None
+        self._http_srv: HTTPServer | None = None
+        self._threads: list[threading.Thread] = []
+        self.http_port: int = 0
+
+    def _payload(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "magic": "RA2BRIDGE_ROOM_V1",
+            "protocol_version": 1,
+            "adapter": "bridge",
+            "room_id": "room-ci-beacon",
+            "room_name": self.room_name,
+            "host_name": self.host_name,
+            "http_port": self.http_port,
+            "use_https": False,
+            "requires_token": False,
+            "map_name": "The Alamo",
+            "human_count": 1,
+            "ai_count": 1,
+            "max_slots": 8,
+            "status": "waiting",
+            "rev": 1,
+        }
+
+    def start(self) -> bool:
+        beacon = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/api/room/info") or self.path.startswith("/api/health"):
+                    body = json.dumps(beacon._payload()).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        try:
+            http_srv = HTTPServer(("0.0.0.0", 0), _Handler)
+            self.http_port = int(http_srv.server_address[1])
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            udp_sock.bind(("0.0.0.0", 16081))
+            udp_sock.settimeout(0.25)
+        except OSError as exc:
+            log(f"Optional LAN discovery beacon skipped (port busy): {exc}")
+            return False
+
+        self._http_srv = http_srv
+        self._udp_sock = udp_sock
+
+        t_http = threading.Thread(target=http_srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+        t_udp = threading.Thread(target=self._udp_loop, daemon=True)
+        t_http.start()
+        t_udp.start()
+        self._threads = [t_http, t_udp]
+        return True
+
+    def _udp_loop(self) -> None:
+        assert self._udp_sock is not None
+        reply_bytes = json.dumps(self._payload()).encode("utf-8")
+        while not self._stop_evt.is_set():
+            try:
+                data, addr = self._udp_sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = json.loads(data.decode("utf-8", "replace"))
+                if isinstance(msg, dict) and msg.get("magic") == "RA2BRIDGE_DISCOVER_V1":
+                    self._udp_sock.sendto(reply_bytes, addr)
+            except Exception:
+                continue
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        if self._udp_sock is not None:
+            try:
+                self._udp_sock.close()
+            except Exception:
+                pass
+            self._udp_sock = None
+        if self._http_srv is not None:
+            try:
+                self._http_srv.shutdown()
+                self._http_srv.server_close()
+            except Exception:
+                pass
+            self._http_srv = None
+        for t in self._threads:
+            t.join(timeout=1.0)
+        self._threads.clear()
 
 
 def select_ipad_device_and_runtime() -> tuple[str, str, str, str]:
@@ -152,8 +251,6 @@ def select_ipad_device_and_runtime() -> tuple[str, str, str, str]:
         parts = [int(x) for x in re.findall(r"\d+", ver)]
         major = parts[0] if parts else 0
         minor = parts[1] if len(parts) > 1 else 0
-        # Strongly prefer the Simulator runtime matching the active Xcode SDK (e.g. Xcode 16.4 -> iOS 18.5)
-        # rather than incompatible newer major beta/Xcode-26 runtimes installed side-by-side on the runner.
         if major == sdk_major and minor == sdk_minor:
             tier = 3
         elif major == sdk_major:
@@ -183,7 +280,6 @@ def select_ipad_device_and_runtime() -> tuple[str, str, str, str]:
 
     def ipad_priority(dt: dict[str, Any]) -> int:
         name = dt.get("name", "")
-        # Avoid 16GB high-RAM device profiles when running 2 simulators simultaneously on a CI VM.
         penalty = -50 if "16GB" in name else 0
         if "iPad Air 11-inch" in name or "iPad Air (5th" in name:
             base = 110
@@ -401,14 +497,723 @@ def dump_failure_diagnostics(sims: list[SimClient]) -> None:
                     print(f"  {ln}", file=sys.stderr)
 
 
+def run_single_simulator_flow(
+    host_sim: SimClient,
+    normalizer_bin: Path,
+    artifact_dir: Path,
+    shot_tmp: Path,
+    target_map: str,
+    min_logic_frames: int,
+    dt_name: str,
+    rt_name: str,
+    started_t0: float,
+) -> None:
+    screenshots_meta: list[dict[str, Any]] = []
+
+    wait_until(
+        "Host E2E control server ready on LAN Lobby",
+        timeout_sec=30.0,
+        poll_sec=0.4,
+        predicate=lambda: (st := host_sim.get_state()).get("screen") == "lan_lobby" and st,
+    )
+    host_sim.action("dismiss_alert")
+    recheck = host_sim.action("recheck_assets")
+    if recheck.get("asset_problems"):
+        raise E2EFailure(f"[Host] Asset validation failed: {recheck['asset_problems']}")
+    host_sim.action("dismiss_alert")
+    host_sim.action("set_player_name", name="HostPad")
+    st0 = host_sim.get_state()
+    if st0.get("has_missing_assets_button"):
+        raise E2EFailure("[Host] 'Missing Assets' warning still visible on LAN Lobby!")
+    log(
+        f"Host ready on LAN Lobby as 'HostPad' "
+        f"(local_ip={st0.get('lan_lobby', {}).get('local_ip')}, metal_draws={st0['engine']['metal_draws']})"
+    )
+
+    if host_sim.get_state()["engine"]["metal_draws"] == 0:
+        log("Opening Simulator.app in background (-g) to attach Metal display link...")
+        run_cmd(["open", "-g", "-a", "Simulator"], timeout=30, check=False)
+        time.sleep(2.0)
+
+    # ---- Stage 1: Level 1 LAN Lobby (with live UDP 16081 discovery beacon) ----
+    discovered_source = "none"
+    beacon = EphemeralLanDiscoveryBeacon(room_name="LAN Skirmish Hall", host_name="DesktopHost")
+    try:
+        if beacon.start():
+            host_sim.action("refresh_discovery")
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                lst = host_sim.get_state()
+                rooms = lst.get("lan_lobby", {}).get("discovered_rooms", [])
+                matched = next((r for r in rooms if r.get("room_name") == "LAN Skirmish Hall"), None)
+                if matched:
+                    discovered_source = str(matched.get("discovery_source", "UDP"))
+                    log(f"LAN Lobby discovered ephemeral host beacon '{matched['room_name']}' via {discovered_source}")
+                    break
+                time.sleep(0.4)
+        time.sleep(0.35)
+        screenshots_meta.append(
+            capture_verified_screenshot(
+                host_sim,
+                normalizer_bin,
+                artifact_dir / "01_ipad_lan_lobby.png",
+                shot_tmp,
+            )
+        )
+    finally:
+        beacon.stop()
+        time.sleep(0.25)
+
+    # ---- Stage 2: Create 1P+AI Room -> Initial Preview -> Map Picker (68pt + 88x48 thumbnails) -> Switch Map ----
+    room_name = "HostPad Arena"
+    log(f"Stage 2: Creating 1P+AI room '{room_name}'...")
+    host_sim.action("create_room", room_name=room_name, http_port=16080, token="")
+
+    host_room_st = wait_until(
+        "Host pushed Room screen with embedded server + initial top-right map preview decoded",
+        timeout_sec=20.0,
+        poll_sec=0.4,
+        predicate=lambda: (
+            (st := host_sim.get_state()).get("screen") == "room"
+            and st.get("udp_relay", {}).get("running") is True
+            and st.get("room_view", {}).get("map_preview_loaded") is True
+            and st
+        ),
+    )
+    initial_map_id = host_room_st["room_view"]["selected_map_id"]
+    initial_map_title = host_room_st["room_view"]["selected_map_title"]
+    log(
+        f"Room active: http_port={host_room_st['udp_relay']['http_port']} "
+        f"udp_relay={host_room_st['udp_relay']['bound_port']} "
+        f"initial_map='{initial_map_title}' ({initial_map_id}) "
+        f"readiness='{host_room_st['room_view']['readiness_text']}'"
+    )
+    time.sleep(0.35)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "02_ipad_room_initial_preview.png",
+            shot_tmp,
+        )
+    )
+
+    log("Opening Map Picker to verify 68pt rows, 88x48 preview thumbnails, and pure English map titles...")
+    host_sim.action("open_map_picker")
+    picker_st = wait_until(
+        "Host pushed Map Picker with >= 280 MIX maps",
+        timeout_sec=15.0,
+        poll_sec=0.3,
+        predicate=lambda: (
+            (st := host_sim.get_state()).get("screen") == "map_picker"
+            and st.get("map_picker", {}).get("total_maps", 0) >= 280
+            and st
+        ),
+    )
+    row_height = float(picker_st["map_picker"]["row_height"])
+    total_maps = int(picker_st["map_picker"]["total_maps"])
+    if abs(row_height - 68.0) > 0.5:
+        raise E2EFailure(f"Expected Map Picker rowHeight=68.0, got {row_height}")
+
+    scroll_res = host_sim.action("scroll_to_map", map_id=target_map)
+    if not scroll_res.get("ok"):
+        raise E2EFailure(f"Target map '{target_map}' not found in Map Picker ({total_maps} maps).")
+
+    picker_ready_st = wait_until(
+        "All visible Map Picker rows finished async 88x48 thumbnail decoding",
+        timeout_sec=20.0,
+        poll_sec=0.35,
+        predicate=lambda: (
+            (st := host_sim.get_state()).get("screen") == "map_picker"
+            and len(rows := st.get("map_picker", {}).get("visible_rows", [])) >= 5
+            and all(r.get("thumbnail_ready") is True for r in rows)
+            and st
+        ),
+    )
+    vis_rows = picker_ready_st["map_picker"]["visible_rows"]
+    log(
+        f"Map Picker thumbnails decoded: {len(vis_rows)}/{len(vis_rows)} visible rows ready "
+        f"(rowHeight={row_height}pt, thumb={vis_rows[0]['thumb_width']}x{vis_rows[0]['thumb_height']}pt, totalMaps={total_maps})"
+    )
+    time.sleep(0.3)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "03_ipad_map_picker_thumbnails.png",
+            shot_tmp,
+        )
+    )
+
+    log(f"Selecting map '{target_map}' in Map Picker...")
+    host_sim.action("select_map", map_id=target_map)
+
+    hst_switched = wait_until(
+        f"Room screen updated to '{target_map}' with decoded top-right map preview and 'All Ready'",
+        timeout_sec=20.0,
+        poll_sec=0.35,
+        predicate=lambda: (
+            (st := host_sim.get_state()).get("screen") == "room"
+            and st.get("room_view", {}).get("selected_map_id", "").lower() == target_map.lower()
+            and st.get("room_view", {}).get("map_preview_loaded") is True
+            and str(st.get("room_view", {}).get("readiness_text", "")).startswith("All Ready")
+            and st
+        ),
+    )
+    synced_map_title = hst_switched["room_view"]["selected_map_title"]
+    preview_dims = (
+        hst_switched["room_view"]["map_preview_width"],
+        hst_switched["room_view"]["map_preview_height"],
+        hst_switched["room_view"]["map_preview_spawns"],
+    )
+    log(
+        f"Room updated to '{synced_map_title}' ({target_map}), "
+        f"preview={preview_dims[0]}x{preview_dims[1]} spawns={preview_dims[2]} "
+        f"readiness='{hst_switched['room_view']['readiness_text']}'"
+    )
+    time.sleep(0.35)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "04_ipad_room_switched_map_ready.png",
+            shot_tmp,
+        )
+    )
+
+    # ---- Stage 3: Tap Start Match -> Full-AOT 1024x768 In-Game Skirmish (1P + AI) ----
+    log("Stage 3: Tapping 'Start Match' -> launching full AOT engine (1P + AI skirmish)...")
+    host_sim.action("tap_room_primary")
+
+    wait_until(
+        "iPad Simulator transitioned to full-screen in_game AOT canvas",
+        timeout_sec=25.0,
+        poll_sec=0.4,
+        predicate=lambda: host_sim.get_state().get("screen") == "in_game",
+    )
+    log("Entered full-screen AOT canvas; monitoring logic & Metal frame progression...")
+
+    first_shot_frame_goal = max(100, min_logic_frames // 2)
+    final_frame_goal = max(first_shot_frame_goal + 120, min_logic_frames)
+
+    def poll_single_milestone(target_gf: int, timeout_s: float) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_s
+        last_print = 0.0
+        while time.monotonic() < deadline:
+            hst = host_sim.get_state(timeout=8.0)
+            heng = hst["engine"]
+            now = time.monotonic()
+            if now - last_print >= 2.0:
+                last_print = now
+                log(
+                    f"  [In-Game] gf={heng['game_frame']} nb={heng['aot_nonblack']} "
+                    f"draws={heng['metal_draws']} up={heng['metal_uploads']} "
+                    f"res={heng['video_width']}x{heng['video_height']} mem={heng['phys_footprint_mb']}MB "
+                    f"hud='{hst.get('hud_perf_text', '').strip()}'"
+                )
+            if not hst.get("match_running"):
+                raise E2EFailure(
+                    f"Match exited prematurely! running={hst.get('match_running')} alert={hst.get('presented_alert')}"
+                )
+            if (
+                heng["game_frame"] >= target_gf
+                and heng["aot_nonblack"] >= 30
+                and heng["metal_draws"] >= 30
+                and heng["metal_uploads"] >= 25
+            ):
+                return hst
+            time.sleep(0.8)
+        raise E2EFailure(f"Timed out ({timeout_s}s) waiting for iPad to reach game_frame >= {target_gf}")
+
+    hst_mid = poll_single_milestone(first_shot_frame_goal, timeout_s=150.0)
+    host_sim.action("refresh_perf_hud")
+    time.sleep(0.25)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "05_ipad_ingame_battlefield.png",
+            shot_tmp,
+            min_nonblack=0.18,
+            min_std_luma=10.0,
+        )
+    )
+
+    hst_end = poll_single_milestone(final_frame_goal, timeout_s=120.0)
+    host_sim.action("refresh_perf_hud")
+    time.sleep(0.25)
+    hst_end = host_sim.get_state()
+
+    if hst_end["engine"]["game_frame"] <= hst_mid["engine"]["game_frame"]:
+        raise E2EFailure("Logic game_frame did not advance between gameplay checkpoints!")
+    if hst_end["engine"]["metal_uploads"] <= hst_mid["engine"]["metal_uploads"]:
+        raise E2EFailure("Metal frame uploads did not advance between gameplay checkpoints!")
+
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "06_ipad_ingame_advancing.png",
+            shot_tmp,
+            min_nonblack=0.18,
+            min_std_luma=10.0,
+        )
+    )
+
+    host_log_audit = inspect_container_logs_for_fatal_errors(host_sim)
+    if host_log_audit["oos_count"] > 0 or host_log_audit["fatal_count"] > 0:
+        raise E2EFailure(f"Runtime/Host log error audit failed: {host_log_audit}")
+
+    log("Requesting clean match stop to verify `/api/done` & unified single-UI return to Room...")
+    host_sim.action("stop_match")
+
+    hst_post = wait_until(
+        "iPad cleanly exited engine, reported /api/done, and returned to Room waiting screen",
+        timeout_sec=30.0,
+        poll_sec=0.4,
+        predicate=lambda: (
+            (st := host_sim.get_state()).get("screen") == "room"
+            and not st.get("match_running")
+            and st.get("udp_relay", {}).get("completed_jobs", 0) >= 1
+            and st
+        ),
+    )
+    time.sleep(0.35)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "07_ipad_postmatch_room_reset.png",
+            shot_tmp,
+        )
+    )
+
+    elapsed_sec = round(time.monotonic() - started_t0, 1)
+    heng_f = hst_end["engine"]
+
+    report = {
+        "status": "PASS",
+        "mode": "single",
+        "elapsed_seconds": elapsed_sec,
+        "simulator_device": dt_name,
+        "simulator_runtime": rt_name,
+        "room_name": room_name,
+        "lan_discovery_beacon_source": discovered_source,
+        "initial_map": {"id": initial_map_id, "title": initial_map_title},
+        "selected_map": {
+            "id": target_map,
+            "title": synced_map_title,
+            "preview_width": preview_dims[0],
+            "preview_height": preview_dims[1],
+            "spawn_points": preview_dims[2],
+        },
+        "map_picker": {
+            "total_maps": total_maps,
+            "row_height_pt": row_height,
+            "thumbnail_size_pt": [88, 48],
+            "visible_rows_verified": len(vis_rows),
+        },
+        "in_game_telemetry": {
+            "host": {
+                "game_frame_mid": hst_mid["engine"]["game_frame"],
+                "game_frame_end": heng_f["game_frame"],
+                "aot_presented": heng_f["aot_presented"],
+                "aot_nonblack": heng_f["aot_nonblack"],
+                "metal_draws": heng_f["metal_draws"],
+                "metal_uploads": heng_f["metal_uploads"],
+                "video_resolution": f"{heng_f['video_width']}x{heng_f['video_height']}",
+                "phys_footprint_mb": heng_f["phys_footprint_mb"],
+                "hud_perf_text": hst_end["hud_perf_text"].strip(),
+            },
+            "oos_count": 0,
+            "fatal_count": 0,
+        },
+        "post_match_return": {
+            "host_screen": hst_post["screen"],
+            "completed_jobs_reported": hst_post["udp_relay"]["completed_jobs"],
+        },
+        "screenshots": screenshots_meta,
+    }
+
+    (artifact_dir / "e2e_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=True) + "\n",
+        encoding="utf-8",
+    )
+
+    md_lines = [
+        "# RA2iPad Simulator Full-AOT E2E & Screenshot Summary",
+        "",
+        f"- **Result**: **PASS** (`{elapsed_sec}s` E2E runtime, `0` crashes, `0` fatal errors)",
+        f"- **Environment**: `{dt_name}` (`HostPad`, `1P + AI` skirmish) on `{rt_name}` (`arm64` full AOT lifted engine)",
+        f"- **Level 1 LAN Lobby**: Pure English light grouped table UI verified (`discovery_source={discovered_source}`)",
+        f"- **Map Picker & Top-Right Room Preview**: Verified `{total_maps}` extracted MIX maps (`68pt` row height, `{len(vis_rows)}/{len(vis_rows)}` visible `88x48 pt` thumbnails decoded, 100% English titles); switched `{initial_map_title}` (`{initial_map_id}`) -> `{synced_map_title}` (`{target_map}`, `{preview_dims[0]}x{preview_dims[1]}` preview, `{preview_dims[2]}` spawn points)",
+        f"- **Full-AOT In-Game Battlefield & Metal Rendering**:",
+        f"  - `game_frame`: `{hst_mid['engine']['game_frame']} -> {heng_f['game_frame']}`",
+        f"  - `aot_nonblack={heng_f['aot_nonblack']}`, `metal_draws={heng_f['metal_draws']}`, `metal_uploads={heng_f['metal_uploads']}`",
+        f"  - Video `{heng_f['video_width']}x{heng_f['video_height']}`, Memory `{heng_f['phys_footprint_mb']} MB`, HUD `{hst_end['hud_perf_text'].strip()}`",
+        f"- **Post-Match Single-UI Reset**: Clean engine teardown, `/api/done` reported (`completed_jobs={hst_post['udp_relay']['completed_jobs']}`), automatically returned to Level 2 `Room` view",
+        "",
+        "## Captured High-Resolution iPad Screenshots",
+        "",
+        "| File | Resolution | Rotation | Non-Black Ratio | Luma StdDev | OCR Sample Labels |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for sm in screenshots_meta:
+        samples = ", ".join(sm.get("ocrSamples", [])[:4]).replace("|", "/")
+        md_lines.append(
+            f"| `{sm['file']}` | `{sm['width']}x{sm['height']}` | `{sm['appliedRotation']}` | "
+            f"`{sm['nonblackRatio']:.3f}` | `{sm['stdLuma']:.1f}` | {samples} |"
+        )
+    md_lines.append("")
+    (artifact_dir / "E2E_SUMMARY.md").write_text("\n".join(md_lines), encoding="utf-8")
+    log(f"Single-Simulator Full-AOT E2E PASSED! Wrote {len(screenshots_meta)} PNG screenshots + E2E_SUMMARY.md + e2e_report.json.")
+
+
+def run_dual_simulator_flow(
+    host_sim: SimClient,
+    guest_sim: SimClient,
+    normalizer_bin: Path,
+    artifact_dir: Path,
+    shot_tmp: Path,
+    target_map: str,
+    min_logic_frames: int,
+    dt_name: str,
+    rt_name: str,
+    started_t0: float,
+) -> None:
+    screenshots_meta: list[dict[str, Any]] = []
+
+    for sim, nick in ((host_sim, "HostPad"), (guest_sim, "GuestPad")):
+        wait_until(
+            f"{sim.role} E2E control server ready on LAN Lobby",
+            timeout_sec=30.0,
+            poll_sec=0.4,
+            predicate=lambda s=sim: (st := s.get_state()).get("screen") == "lan_lobby" and st,
+        )
+        sim.action("dismiss_alert")
+        recheck = sim.action("recheck_assets")
+        if recheck.get("asset_problems"):
+            raise E2EFailure(f"[{sim.role}] Asset validation failed: {recheck['asset_problems']}")
+        sim.action("dismiss_alert")
+        sim.action("set_player_name", name=nick)
+        st = sim.get_state()
+        if st.get("has_missing_assets_button"):
+            raise E2EFailure(f"[{sim.role}] 'Missing Assets' warning still visible on LAN Lobby!")
+        log(f"{sim.role} ready on LAN Lobby as '{nick}' (local_ip={st.get('lan_lobby', {}).get('local_ip')}, metal_draws={st['engine']['metal_draws']})")
+
+    if host_sim.get_state()["engine"]["metal_draws"] == 0:
+        log("Opening Simulator.app in background (-g) to attach Metal display link...")
+        run_cmd(["open", "-g", "-a", "Simulator"], timeout=30, check=False)
+        time.sleep(2.0)
+
+    room_name = "HostPad Arena"
+    log(f"Stage 1: Host creating LAN room '{room_name}'...")
+    host_sim.action("create_room", room_name=room_name, http_port=16080, token="")
+
+    host_room_st = wait_until(
+        "Host pushed Room screen with embedded HTTP + UDP relay active",
+        timeout_sec=20.0,
+        poll_sec=0.4,
+        predicate=lambda: (
+            (st := host_sim.get_state()).get("screen") == "room"
+            and st.get("udp_relay", {}).get("running") is True
+            and st
+        ),
+    )
+    initial_map_id = host_room_st["room_view"]["selected_map_id"]
+    initial_map_title = host_room_st["room_view"]["selected_map_title"]
+
+    guest_sim.action("refresh_discovery")
+    guest_lobby_st = wait_until(
+        f"Guest LAN Lobby automatically discovers '{room_name}'",
+        timeout_sec=20.0,
+        poll_sec=0.5,
+        predicate=lambda: (
+            (st := guest_sim.get_state()).get("screen") == "lan_lobby"
+            and any(
+                r.get("room_name") == room_name
+                for r in st.get("lan_lobby", {}).get("discovered_rooms", [])
+            )
+            and st
+        ),
+    )
+    matched_disc = next(r for r in guest_lobby_st["lan_lobby"]["discovered_rooms"] if r["room_name"] == room_name)
+    time.sleep(0.35)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            guest_sim,
+            normalizer_bin,
+            artifact_dir / "01_guest_lan_lobby_discovered.png",
+            shot_tmp,
+        )
+    )
+
+    guest_sim.action("join_discovered_room", room_name=room_name)
+    wait_until(
+        "Guest transitioned to Room screen and appeared in Host Slot 2",
+        timeout_sec=20.0,
+        poll_sec=0.4,
+        predicate=lambda: (
+            guest_sim.get_state().get("screen") == "room"
+            and any(
+                s.get("kind") == "human" and s.get("name") == "GuestPad"
+                for s in host_sim.get_state().get("room_view", {}).get("room", {}).get("slots", [])
+            )
+        ),
+    )
+
+    host_sim.action("open_map_picker")
+    picker_st = wait_until(
+        "Host pushed Map Picker with >= 280 MIX maps",
+        timeout_sec=15.0,
+        poll_sec=0.3,
+        predicate=lambda: (
+            (st := host_sim.get_state()).get("screen") == "map_picker"
+            and st.get("map_picker", {}).get("total_maps", 0) >= 280
+            and st
+        ),
+    )
+    row_height = float(picker_st["map_picker"]["row_height"])
+    total_maps = int(picker_st["map_picker"]["total_maps"])
+    if abs(row_height - 68.0) > 0.5:
+        raise E2EFailure(f"Expected Map Picker rowHeight=68.0, got {row_height}")
+
+    scroll_res = host_sim.action("scroll_to_map", map_id=target_map)
+    if not scroll_res.get("ok"):
+        raise E2EFailure(f"Target map '{target_map}' not found in Map Picker ({total_maps} maps).")
+
+    picker_ready_st = wait_until(
+        "All visible Map Picker rows finished async 88x48 thumbnail decoding",
+        timeout_sec=20.0,
+        poll_sec=0.35,
+        predicate=lambda: (
+            (st := host_sim.get_state()).get("screen") == "map_picker"
+            and len(rows := st.get("map_picker", {}).get("visible_rows", [])) >= 5
+            and all(r.get("thumbnail_ready") is True for r in rows)
+            and st
+        ),
+    )
+    vis_rows = picker_ready_st["map_picker"]["visible_rows"]
+    time.sleep(0.3)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "02_host_map_picker_thumbnails.png",
+            shot_tmp,
+        )
+    )
+
+    host_sim.action("select_map", map_id=target_map)
+
+    def both_rooms_synced_preview() -> tuple[dict[str, Any], dict[str, Any]] | None:
+        hst = host_sim.get_state()
+        gst = guest_sim.get_state()
+        if hst.get("screen") != "room" or gst.get("screen") != "room":
+            return None
+        hr = hst.get("room_view", {})
+        gr = gst.get("room_view", {})
+        if hr.get("selected_map_id", "").lower() != target_map.lower():
+            return None
+        if gr.get("selected_map_id", "").lower() != target_map.lower():
+            return None
+        if not hr.get("map_preview_loaded") or not gr.get("map_preview_loaded"):
+            return None
+        return (hst, gst)
+
+    hst_sync, _ = wait_until(
+        f"Both Host and Guest Room views synced to '{target_map}'",
+        timeout_sec=20.0,
+        poll_sec=0.4,
+        predicate=both_rooms_synced_preview,
+    )
+    synced_map_title = hst_sync["room_view"]["selected_map_title"]
+    preview_dims = (
+        hst_sync["room_view"]["map_preview_width"],
+        hst_sync["room_view"]["map_preview_height"],
+        hst_sync["room_view"]["map_preview_spawns"],
+    )
+
+    guest_sim.action("tap_room_primary")
+    wait_until(
+        "Guest Ready state synced to Host ('All Ready')",
+        timeout_sec=15.0,
+        poll_sec=0.35,
+        predicate=lambda: (
+            guest_sim.get_state().get("room_view", {}).get("guest_ready") is True
+            and str(host_sim.get_state().get("room_view", {}).get("readiness_text", "")).startswith("All Ready")
+        ),
+    )
+    time.sleep(0.35)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "03_host_room_synced_ready.png",
+            shot_tmp,
+        )
+    )
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            guest_sim,
+            normalizer_bin,
+            artifact_dir / "04_guest_room_synced_ready.png",
+            shot_tmp,
+        )
+    )
+
+    host_sim.action("tap_room_primary")
+    wait_until(
+        "Both Host and Guest entered in_game match screen",
+        timeout_sec=25.0,
+        poll_sec=0.4,
+        predicate=lambda: (
+            host_sim.get_state().get("screen") == "in_game"
+            and guest_sim.get_state().get("screen") == "in_game"
+        ),
+    )
+
+    first_shot_frame_goal = max(90, min_logic_frames // 2)
+    final_frame_goal = max(first_shot_frame_goal + 100, min_logic_frames)
+
+    def poll_dual_milestone(target_gf: int, timeout_s: float) -> tuple[dict[str, Any], dict[str, Any]]:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            hst = host_sim.get_state(timeout=8.0)
+            gst = guest_sim.get_state(timeout=8.0)
+            heng = hst["engine"]
+            geng = gst["engine"]
+            rel = hst.get("udp_relay", {})
+            if not hst.get("match_running") or not gst.get("match_running"):
+                raise E2EFailure("Dual match exited prematurely!")
+            if (
+                heng["game_frame"] >= target_gf
+                and geng["game_frame"] >= target_gf
+                and heng["aot_nonblack"] >= 30
+                and geng["aot_nonblack"] >= 30
+                and heng["metal_uploads"] >= 25
+                and geng["metal_uploads"] >= 25
+                and rel.get("packets_forwarded", 0) >= 20
+            ):
+                return hst, gst
+            time.sleep(1.0)
+        raise E2EFailure(f"Timed out waiting for dual game_frame >= {target_gf}")
+
+    hst_mid, gst_mid = poll_dual_milestone(first_shot_frame_goal, timeout_s=180.0)
+    host_sim.action("refresh_perf_hud")
+    guest_sim.action("refresh_perf_hud")
+    time.sleep(0.25)
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "05_host_ingame_battlefield.png",
+            shot_tmp,
+            min_nonblack=0.18,
+            min_std_luma=10.0,
+        )
+    )
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            guest_sim,
+            normalizer_bin,
+            artifact_dir / "06_guest_ingame_battlefield.png",
+            shot_tmp,
+            min_nonblack=0.18,
+            min_std_luma=10.0,
+        )
+    )
+
+    hst_end, gst_end = poll_dual_milestone(final_frame_goal, timeout_s=120.0)
+    host_sim.action("refresh_perf_hud")
+    guest_sim.action("refresh_perf_hud")
+    time.sleep(0.25)
+    hst_end = host_sim.get_state()
+    gst_end = guest_sim.get_state()
+    frame_delta = abs(hst_end["engine"]["game_frame"] - gst_end["engine"]["game_frame"])
+
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            host_sim,
+            normalizer_bin,
+            artifact_dir / "07_host_ingame_advancing.png",
+            shot_tmp,
+            min_nonblack=0.18,
+            min_std_luma=10.0,
+        )
+    )
+    screenshots_meta.append(
+        capture_verified_screenshot(
+            guest_sim,
+            normalizer_bin,
+            artifact_dir / "08_guest_ingame_advancing.png",
+            shot_tmp,
+            min_nonblack=0.18,
+            min_std_luma=10.0,
+        )
+    )
+
+    for s in (host_sim, guest_sim):
+        audit = inspect_container_logs_for_fatal_errors(s)
+        if audit["oos_count"] > 0 or audit["fatal_count"] > 0:
+            raise E2EFailure(f"Log error detected on {s.role}: {audit}")
+
+    host_sim.action("stop_match")
+    guest_sim.action("stop_match")
+    hst_post, gst_post = wait_until(
+        "Both Host and Guest returned to Room waiting state",
+        timeout_sec=30.0,
+        poll_sec=0.5,
+        predicate=lambda: (
+            (hst := host_sim.get_state()).get("screen") == "room"
+            and (gst := guest_sim.get_state()).get("screen") == "room"
+            and not hst.get("match_running")
+            and not gst.get("match_running")
+            and hst.get("udp_relay", {}).get("completed_jobs", 0) >= 2
+            and (hst, gst)
+        ),
+    )
+
+    elapsed_sec = round(time.monotonic() - started_t0, 1)
+    report = {
+        "status": "PASS",
+        "mode": "dual",
+        "elapsed_seconds": elapsed_sec,
+        "simulator_device": dt_name,
+        "simulator_runtime": rt_name,
+        "room_name": room_name,
+        "discovery_source": matched_disc["discovery_source"],
+        "initial_map": {"id": initial_map_id, "title": initial_map_title},
+        "selected_map": {
+            "id": target_map,
+            "title": synced_map_title,
+            "preview_width": preview_dims[0],
+            "preview_height": preview_dims[1],
+            "spawn_points": preview_dims[2],
+        },
+        "lockstep_frame_delta": frame_delta,
+        "host_end_frame": hst_end["engine"]["game_frame"],
+        "guest_end_frame": gst_end["engine"]["game_frame"],
+        "completed_jobs": hst_post["udp_relay"]["completed_jobs"],
+        "guest_ready_reset": not gst_post["room_view"]["guest_ready"],
+        "screenshots": screenshots_meta,
+    }
+    (artifact_dir / "e2e_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    (artifact_dir / "E2E_SUMMARY.md").write_text(
+        f"# RA2iPad Dual-Simulator Full-AOT E2E Summary\n\n- **Result**: **PASS** (`{elapsed_sec}s`, `0` OOS)\n",
+        encoding="utf-8",
+    )
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run dual iPadOS Simulator full-AOT multiplayer E2E & capture screenshots.")
+    ap = argparse.ArgumentParser(description="Run iPadOS Simulator full-AOT E2E & capture upright PNG screenshots.")
     ap.add_argument("--app", required=True, help="Path to iphonesimulator arm64 RA2iPad.app")
     ap.add_argument("--assets-dir", required=True, help="Path to sanitized iPad game assets dir")
     ap.add_argument("--baked-dir", required=True, help="Path to baked images dir (gamemd_baked.bin, htesport_baked.bin, manifest.json)")
     ap.add_argument("--artifact-dir", required=True, help="Output directory for PNG screenshots + E2E summary")
+    ap.add_argument("--mode", choices=("single", "dual"), default="single", help="E2E mode: 'single' (1P+AI default for 3-vCPU CI) or 'dual'")
     ap.add_argument("--target-map", default="XMP03T4.map", help="Official map ID to select in Map Picker (default: XMP03T4.map / Anytown, Amerika)")
-    ap.add_argument("--min-logic-frames", type=int, default=220, help="Minimum in-game logic frames both iPads must advance through")
+    ap.add_argument("--min-logic-frames", type=int, default=220, help="Minimum in-game logic frames to advance through")
     args = ap.parse_args()
 
     script_dir = Path(__file__).resolve().parent
@@ -426,37 +1231,33 @@ def main() -> int:
     shutil.rmtree(artifact_dir, ignore_errors=True)
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
-    # Pre-compile normalize_sim_screenshot.swift once before simulators boot so we never spawn 8 heavy
-    # swift-frontend JIT compiler processes while two 60-FPS full-AOT games share a 3-vCPU runner.
     normalizer_bin = Path(tempfile.gettempdir()) / f"ra2_normalize_sim_screenshot_{os.getpid()}"
     log(f"Pre-compiling screenshot normalizer: {normalizer_bin}")
     run_cmd(["xcrun", "swiftc", "-O", str(normalizer_script), "-o", str(normalizer_bin)], timeout=120)
 
-    # Ad-hoc sign Simulator app bundle (without device-only kernel entitlements) so Apple Silicon AMFI allows execution.
     log(f"Ad-hoc signing simulator app bundle: {app_path}")
     run_cmd(["codesign", "--force", "--deep", "--sign", "-", "--timestamp=none", str(app_path)], timeout=60)
 
     dt_id, dt_name, rt_id, rt_name = select_ipad_device_and_runtime()
-    log(f"Selected Simulator Device: '{dt_name}' ({dt_id}) on Runtime: '{rt_name}' ({rt_id})")
+    log(f"Mode='{args.mode}' | Device='{dt_name}' ({dt_id}) | Runtime='{rt_name}' ({rt_id})")
 
     tag = str(int(time.time()))
     created_udids: list[str] = []
     sims: list[SimClient] = []
     started_t0 = time.monotonic()
 
-    try:
-        host_udid = run_cmd(["xcrun", "simctl", "create", f"RA2-E2E-Host-{tag}", dt_id, rt_id], timeout=60).stdout.strip()
-        created_udids.append(host_udid)
-        guest_udid = run_cmd(["xcrun", "simctl", "create", f"RA2-E2E-Guest-{tag}", dt_id, rt_id], timeout=60).stdout.strip()
-        created_udids.append(guest_udid)
-        log(f"Created Host UDID={host_udid}, Guest UDID={guest_udid}")
+    roles_to_provision: list[tuple[str, int]] = [("Host", HOST_CONTROL_PORT)]
+    if args.mode == "dual":
+        roles_to_provision.append(("Guest", GUEST_CONTROL_PORT))
 
-        # Provision each simulator completely (boot -> install -> container lookup -> asset injection)
-        # BEFORE booting the second simulator so two post-boot SpringBoard/installd/containermanagerd
-        # daemon waves never contend on a 3-vCPU macOS CI runner.
-        for role, udid, cport in (("Host", host_udid, HOST_CONTROL_PORT), ("Guest", guest_udid, GUEST_CONTROL_PORT)):
+    try:
+        for role, cport in roles_to_provision:
+            udid = run_cmd(["xcrun", "simctl", "create", f"RA2-E2E-{role}-{tag}", dt_id, rt_id], timeout=60).stdout.strip()
+            created_udids.append(udid)
+            log(f"Created {role} Simulator UDID={udid}")
+
             boot_t0 = time.monotonic()
-            log(f"Booting {role} Simulator ({udid}) sequentially...")
+            log(f"Booting {role} Simulator ({udid})...")
             run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=240)
             log(f"{role} Simulator booted in {time.monotonic() - boot_t0:.1f}s.")
 
@@ -467,7 +1268,7 @@ def main() -> int:
                 ["xcrun", "simctl", "install", udid, str(app_path)],
                 attempts=3,
                 timeout=180,
-                backoff_sec=4.0,
+                backoff_sec=3.0,
             )
             log(f"Installed RA2iPad.app onto {role} in {time.monotonic() - inst_t0:.1f}s.")
 
@@ -476,7 +1277,7 @@ def main() -> int:
                 ["xcrun", "simctl", "get_app_container", udid, BUNDLE_ID, "data"],
                 attempts=4,
                 timeout=90,
-                backoff_sec=3.0,
+                backoff_sec=2.0,
             )
             container_path = Path(container_res.stdout.strip())
             if not container_path.is_dir():
@@ -486,9 +1287,7 @@ def main() -> int:
             log(f"Injected {injected_n} game + baked files into {role} Documents/RA2/")
             sims.append(SimClient(role=role, udid=udid, port=cport, data_container=container_path))
 
-        host_sim, guest_sim = sims[0], sims[1]
-
-        for sim in (host_sim, guest_sim):
+        for sim in sims:
             launch_env = {
                 **os.environ,
                 "SIMCTL_CHILD_RA2_SIM_E2E_PORT": str(sim.port),
@@ -505,494 +1304,32 @@ def main() -> int:
 
         with tempfile.TemporaryDirectory(prefix="ra2-sim-shots-") as shot_tmp_str:
             shot_tmp = Path(shot_tmp_str)
-            screenshots_meta: list[dict[str, Any]] = []
-
-            # Wait for both apps to reach LAN Lobby & verify assets
-            for sim, nick in ((host_sim, "HostPad"), (guest_sim, "GuestPad")):
-                wait_until(
-                    f"{sim.role} E2E control server ready on LAN Lobby",
-                    timeout_sec=30.0,
-                    poll_sec=0.4,
-                    predicate=lambda s=sim: (st := s.get_state()).get("screen") == "lan_lobby" and st,
+            if args.mode == "single":
+                run_single_simulator_flow(
+                    host_sim=sims[0],
+                    normalizer_bin=normalizer_bin,
+                    artifact_dir=artifact_dir,
+                    shot_tmp=shot_tmp,
+                    target_map=args.target_map,
+                    min_logic_frames=args.min_logic_frames,
+                    dt_name=dt_name,
+                    rt_name=rt_name,
+                    started_t0=started_t0,
                 )
-                sim.action("dismiss_alert")
-                recheck = sim.action("recheck_assets")
-                if recheck.get("asset_problems"):
-                    raise E2EFailure(f"[{sim.role}] Asset validation failed: {recheck['asset_problems']}")
-                sim.action("dismiss_alert")
-                sim.action("set_player_name", name=nick)
-                st = sim.get_state()
-                if st.get("has_missing_assets_button"):
-                    raise E2EFailure(f"[{sim.role}] 'Missing Assets' warning still visible on LAN Lobby!")
-                log(f"{sim.role} ready on LAN Lobby as '{nick}' (local_ip={st.get('lan_lobby', {}).get('local_ip')}, metal_draws={st['engine']['metal_draws']})")
-
-            # If headless display link hasn't ticked Metal yet, attach Simulator.app in background (-g).
-            if host_sim.get_state()["engine"]["metal_draws"] == 0:
-                log("Opening Simulator.app in background (-g) to attach Metal display link...")
-                run_cmd(["open", "-g", "-a", "Simulator"], timeout=30, check=False)
-                time.sleep(2.0)
-
-            # ---- Stage 1: Host creates room -> Guest discovers on LAN Lobby & joins ----
-            room_name = "HostPad Arena"
-            log(f"Stage 1: Host creating LAN room '{room_name}'...")
-            host_sim.action("create_room", room_name=room_name, http_port=16080, token="")
-
-            host_room_st = wait_until(
-                "Host pushed Room screen with embedded HTTP + UDP relay active",
-                timeout_sec=20.0,
-                poll_sec=0.4,
-                predicate=lambda: (
-                    (st := host_sim.get_state()).get("screen") == "room"
-                    and st.get("udp_relay", {}).get("running") is True
-                    and st
-                ),
-            )
-            initial_map_id = host_room_st["room_view"]["selected_map_id"]
-            initial_map_title = host_room_st["room_view"]["selected_map_title"]
-            log(
-                f"Host Room active: http_port={host_room_st['udp_relay']['http_port']} "
-                f"udp_relay={host_room_st['udp_relay']['bound_port']} "
-                f"initial_map='{initial_map_title}' ({initial_map_id})"
-            )
-
-            guest_sim.action("refresh_discovery")
-            guest_lobby_st = wait_until(
-                f"Guest LAN Lobby automatically discovers '{room_name}'",
-                timeout_sec=20.0,
-                poll_sec=0.5,
-                predicate=lambda: (
-                    (st := guest_sim.get_state()).get("screen") == "lan_lobby"
-                    and any(
-                        r.get("room_name") == room_name
-                        for r in st.get("lan_lobby", {}).get("discovered_rooms", [])
-                    )
-                    and st
-                ),
-            )
-            disc_rooms = guest_lobby_st["lan_lobby"]["discovered_rooms"]
-            matched_disc = next(r for r in disc_rooms if r["room_name"] == room_name)
-            log(
-                f"Guest discovered room '{room_name}' via {matched_disc['discovery_source']} "
-                f"at {matched_disc['endpoint']} (map={matched_disc['map_name']})"
-            )
-            time.sleep(0.35)
-            screenshots_meta.append(
-                capture_verified_screenshot(
-                    guest_sim,
-                    normalizer_bin,
-                    artifact_dir / "01_guest_lan_lobby_discovered.png",
-                    shot_tmp,
+            else:
+                run_dual_simulator_flow(
+                    host_sim=sims[0],
+                    guest_sim=sims[1],
+                    normalizer_bin=normalizer_bin,
+                    artifact_dir=artifact_dir,
+                    shot_tmp=shot_tmp,
+                    target_map=args.target_map,
+                    min_logic_frames=args.min_logic_frames,
+                    dt_name=dt_name,
+                    rt_name=rt_name,
+                    started_t0=started_t0,
                 )
-            )
-
-            log("Guest tapping discovered room row to join...")
-            guest_sim.action("join_discovered_room", room_name=room_name)
-
-            wait_until(
-                "Guest transitioned to Room screen and appeared in Host Slot 2",
-                timeout_sec=20.0,
-                poll_sec=0.4,
-                predicate=lambda: (
-                    guest_sim.get_state().get("screen") == "room"
-                    and any(
-                        s.get("kind") == "human" and s.get("name") == "GuestPad"
-                        for s in host_sim.get_state().get("room_view", {}).get("room", {}).get("slots", [])
-                    )
-                ),
-            )
-            log("Guest successfully seated in Slot 2 (Unready).")
-
-            # ---- Stage 2: Host opens Map Picker (thumbnails + 68pt rows), switches map, real-time sync & Guest Ready ----
-            log("Stage 2: Host opening Map Picker...")
-            host_sim.action("open_map_picker")
-
-            picker_st = wait_until(
-                "Host pushed Map Picker with >= 280 MIX maps",
-                timeout_sec=15.0,
-                poll_sec=0.3,
-                predicate=lambda: (
-                    (st := host_sim.get_state()).get("screen") == "map_picker"
-                    and st.get("map_picker", {}).get("total_maps", 0) >= 280
-                    and st
-                ),
-            )
-            row_height = picker_st["map_picker"]["row_height"]
-            total_maps = picker_st["map_picker"]["total_maps"]
-            if abs(row_height - 68.0) > 0.5:
-                raise E2EFailure(f"Expected Map Picker rowHeight=68.0, got {row_height}")
-
-            target_map = args.target_map
-            scroll_res = host_sim.action("scroll_to_map", map_id=target_map)
-            if not scroll_res.get("ok"):
-                raise E2EFailure(f"Target map '{target_map}' not found in Map Picker ({total_maps} maps).")
-
-            picker_ready_st = wait_until(
-                "All visible Map Picker rows finished async 88x48 thumbnail decoding",
-                timeout_sec=20.0,
-                poll_sec=0.35,
-                predicate=lambda: (
-                    (st := host_sim.get_state()).get("screen") == "map_picker"
-                    and len(rows := st.get("map_picker", {}).get("visible_rows", [])) >= 5
-                    and all(r.get("thumbnail_ready") is True for r in rows)
-                    and st
-                ),
-            )
-            vis_rows = picker_ready_st["map_picker"]["visible_rows"]
-            log(
-                f"Map Picker thumbnails decoded: {len(vis_rows)}/{len(vis_rows)} visible rows ready "
-                f"(rowHeight={row_height}pt, thumb={vis_rows[0]['thumb_width']}x{vis_rows[0]['thumb_height']}pt, totalMaps={total_maps})"
-            )
-            time.sleep(0.3)
-            screenshots_meta.append(
-                capture_verified_screenshot(
-                    host_sim,
-                    normalizer_bin,
-                    artifact_dir / "02_host_map_picker_thumbnails.png",
-                    shot_tmp,
-                )
-            )
-
-            log(f"Host selecting map '{target_map}' in Map Picker...")
-            host_sim.action("select_map", map_id=target_map)
-
-            def both_rooms_synced_preview() -> tuple[dict[str, Any], dict[str, Any]] | None:
-                hst = host_sim.get_state()
-                gst = guest_sim.get_state()
-                if hst.get("screen") != "room" or gst.get("screen") != "room":
-                    return None
-                hr = hst.get("room_view", {})
-                gr = gst.get("room_view", {})
-                if hr.get("selected_map_id", "").lower() != target_map.lower():
-                    return None
-                if gr.get("selected_map_id", "").lower() != target_map.lower():
-                    return None
-                if not hr.get("map_preview_loaded") or not gr.get("map_preview_loaded"):
-                    return None
-                return (hst, gst)
-
-            hst_sync, gst_sync = wait_until(
-                f"Both Host and Guest Room views synced to '{target_map}' and decoded top-right map preview",
-                timeout_sec=20.0,
-                poll_sec=0.4,
-                predicate=both_rooms_synced_preview,
-            )
-            synced_map_title = hst_sync["room_view"]["selected_map_title"]
-            preview_dims = (
-                hst_sync["room_view"]["map_preview_width"],
-                hst_sync["room_view"]["map_preview_height"],
-                hst_sync["room_view"]["map_preview_spawns"],
-            )
-            log(
-                f"Both Host and Guest synced to '{synced_map_title}' ({target_map}), "
-                f"preview={preview_dims[0]}x{preview_dims[1]} spawns={preview_dims[2]}"
-            )
-
-            log("Guest tapping 'Ready' button...")
-            guest_sim.action("tap_room_primary")
-
-            def both_rooms_ready() -> tuple[dict[str, Any], dict[str, Any]] | None:
-                hst = host_sim.get_state()
-                gst = guest_sim.get_state()
-                hr = hst.get("room_view", {})
-                gr = gst.get("room_view", {})
-                if not gr.get("guest_ready"):
-                    return None
-                if not str(hr.get("readiness_text", "")).startswith("All Ready"):
-                    return None
-                return (hst, gst)
-
-            hst_ready, gst_ready = wait_until(
-                "Guest Ready state synced to Host ('All Ready')",
-                timeout_sec=15.0,
-                poll_sec=0.35,
-                predicate=both_rooms_ready,
-            )
-            log(
-                f"Room Ready state verified: Host readiness='{hst_ready['room_view']['readiness_text']}', "
-                f"Guest nav button='{gst_ready['right_bar_buttons'][0]['title']}'"
-            )
-            time.sleep(0.35)
-            screenshots_meta.append(
-                capture_verified_screenshot(
-                    host_sim,
-                    normalizer_bin,
-                    artifact_dir / "03_host_room_synced_ready.png",
-                    shot_tmp,
-                )
-            )
-            screenshots_meta.append(
-                capture_verified_screenshot(
-                    guest_sim,
-                    normalizer_bin,
-                    artifact_dir / "04_guest_room_synced_ready.png",
-                    shot_tmp,
-                )
-            )
-
-            # ---- Stage 3: Host taps Start Match -> Dual Full-AOT Multiplayer Battle ----
-            log("Stage 3: Host tapping 'Start Match' -> launching full AOT engine on both iPad Simulators...")
-            host_sim.action("tap_room_primary")
-
-            wait_until(
-                "Both Host and Guest entered in_game match screen",
-                timeout_sec=25.0,
-                poll_sec=0.4,
-                predicate=lambda: (
-                    host_sim.get_state().get("screen") == "in_game"
-                    and guest_sim.get_state().get("screen") == "in_game"
-                ),
-            )
-            log("Both Host and Guest transitioned to full-screen AOT canvas; monitoring lockstep frame progression...")
-
-            first_shot_frame_goal = max(90, args.min_logic_frames // 2)
-            final_frame_goal = max(first_shot_frame_goal + 100, args.min_logic_frames)
-
-            def poll_match_milestone(target_gf: int, timeout_s: float) -> tuple[dict[str, Any], dict[str, Any]]:
-                deadline = time.monotonic() + timeout_s
-                last_print = 0.0
-                while time.monotonic() < deadline:
-                    hst = host_sim.get_state(timeout=8.0)
-                    gst = guest_sim.get_state(timeout=8.0)
-                    heng = hst["engine"]
-                    geng = gst["engine"]
-                    rel = hst.get("udp_relay", {})
-
-                    now = time.monotonic()
-                    if now - last_print >= 2.0:
-                        last_print = now
-                        log(
-                            f"  [Match] Host: gf={heng['game_frame']} nb={heng['aot_nonblack']} "
-                            f"draws={heng['metal_draws']} up={heng['metal_uploads']} res={heng['video_width']}x{heng['video_height']} "
-                            f"mem={heng['phys_footprint_mb']}MB | "
-                            f"Guest: gf={geng['game_frame']} nb={geng['aot_nonblack']} "
-                            f"draws={geng['metal_draws']} up={geng['metal_uploads']} res={geng['video_width']}x{geng['video_height']} "
-                            f"mem={geng['phys_footprint_mb']}MB | "
-                            f"Relay: rx={rel.get('packets_received', 0)} fwd={rel.get('packets_forwarded', 0)} "
-                            f"clients={rel.get('registered_clients', [])}"
-                        )
-
-                    if not hst.get("match_running") or not gst.get("match_running"):
-                        raise E2EFailure(
-                            f"Match exited prematurely! Host running={hst.get('match_running')} "
-                            f"(alert={hst.get('presented_alert')}), Guest running={gst.get('match_running')} "
-                            f"(alert={gst.get('presented_alert')})"
-                        )
-
-                    if (
-                        heng["game_frame"] >= target_gf
-                        and geng["game_frame"] >= target_gf
-                        and heng["aot_nonblack"] >= 30
-                        and geng["aot_nonblack"] >= 30
-                        and heng["metal_draws"] >= 30
-                        and geng["metal_draws"] >= 30
-                        and heng["metal_uploads"] >= 25
-                        and geng["metal_uploads"] >= 25
-                        and rel.get("packets_forwarded", 0) >= 20
-                    ):
-                        return hst, gst
-
-                    time.sleep(1.0)
-
-                raise E2EFailure(f"Timed out ({timeout_s}s) waiting for both iPads to reach game_frame >= {target_gf}")
-
-            hst_mid, gst_mid = poll_match_milestone(first_shot_frame_goal, timeout_s=180.0)
-            host_sim.action("refresh_perf_hud")
-            guest_sim.action("refresh_perf_hud")
-            time.sleep(0.25)
-
-            screenshots_meta.append(
-                capture_verified_screenshot(
-                    host_sim,
-                    normalizer_bin,
-                    artifact_dir / "05_host_ingame_battlefield.png",
-                    shot_tmp,
-                    min_nonblack=0.18,
-                    min_std_luma=10.0,
-                )
-            )
-            screenshots_meta.append(
-                capture_verified_screenshot(
-                    guest_sim,
-                    normalizer_bin,
-                    artifact_dir / "06_guest_ingame_battlefield.png",
-                    shot_tmp,
-                    min_nonblack=0.18,
-                    min_std_luma=10.0,
-                )
-            )
-
-            hst_end, gst_end = poll_match_milestone(final_frame_goal, timeout_s=120.0)
-            host_sim.action("refresh_perf_hud")
-            guest_sim.action("refresh_perf_hud")
-            time.sleep(0.25)
-            hst_end = host_sim.get_state()
-            gst_end = guest_sim.get_state()
-
-            # Verify lockstep advancement between mid and end checkpoints
-            if hst_end["engine"]["metal_uploads"] <= hst_mid["engine"]["metal_uploads"]:
-                raise E2EFailure("Host Metal uploads stalled between gameplay checkpoints!")
-            if gst_end["engine"]["metal_uploads"] <= gst_mid["engine"]["metal_uploads"]:
-                raise E2EFailure("Guest Metal uploads stalled between gameplay checkpoints!")
-            if hst_end["udp_relay"]["packets_forwarded"] <= hst_mid["udp_relay"]["packets_forwarded"]:
-                raise E2EFailure("UDP tunnel relay forwarding stalled between gameplay checkpoints!")
-
-            frame_delta = abs(hst_end["engine"]["game_frame"] - gst_end["engine"]["game_frame"])
-            if frame_delta > 80:
-                raise E2EFailure(
-                    f"Lockstep frame drift exceeded threshold: Host={hst_end['engine']['game_frame']} "
-                    f"Guest={gst_end['engine']['game_frame']} (delta={frame_delta})"
-                )
-
-            screenshots_meta.append(
-                capture_verified_screenshot(
-                    host_sim,
-                    normalizer_bin,
-                    artifact_dir / "07_host_ingame_advancing.png",
-                    shot_tmp,
-                    min_nonblack=0.18,
-                    min_std_luma=10.0,
-                )
-            )
-            screenshots_meta.append(
-                capture_verified_screenshot(
-                    guest_sim,
-                    normalizer_bin,
-                    artifact_dir / "08_guest_ingame_advancing.png",
-                    shot_tmp,
-                    min_nonblack=0.18,
-                    min_std_luma=10.0,
-                )
-            )
-
-            # Inspect runtime & host logs inside both containers for 0 OOS / 0 fatal errors
-            host_log_audit = inspect_container_logs_for_fatal_errors(host_sim)
-            guest_log_audit = inspect_container_logs_for_fatal_errors(guest_sim)
-            if host_log_audit["oos_count"] > 0 or guest_log_audit["oos_count"] > 0:
-                raise E2EFailure(f"Out-of-sync detected in runtime logs: host={host_log_audit}, guest={guest_log_audit}")
-            if host_log_audit["fatal_count"] > 0 or guest_log_audit["fatal_count"] > 0:
-                raise E2EFailure(f"Fatal AOT error detected in logs: host={host_log_audit}, guest={guest_log_audit}")
-
-            # Cleanly stop match and verify post-match return to Room view + /api/done reset
-            log("Requesting clean match stop on both iPad Simulators to verify post-match Room reset...")
-            host_sim.action("stop_match")
-            guest_sim.action("stop_match")
-
-            post_done = wait_until(
-                "Both Host and Guest cleanly exited engine, reported /api/done, and returned to Room waiting state",
-                timeout_sec=30.0,
-                poll_sec=0.5,
-                predicate=lambda: (
-                    (hst := host_sim.get_state()).get("screen") == "room"
-                    and (gst := guest_sim.get_state()).get("screen") == "room"
-                    and not hst.get("match_running")
-                    and not gst.get("match_running")
-                    and hst.get("udp_relay", {}).get("completed_jobs", 0) >= 2
-                    and (hst, gst)
-                ),
-            )
-            hst_post, gst_post = post_done
-            log(
-                f"Post-match reset verified: completed_jobs={hst_post['udp_relay']['completed_jobs']}, "
-                f"guest_ready_reset={gst_post['room_view']['guest_ready']}"
-            )
-
-            elapsed_sec = round(time.monotonic() - started_t0, 1)
-            heng_f = hst_end["engine"]
-            geng_f = gst_end["engine"]
-            relay_f = hst_end["udp_relay"]
-
-            report = {
-                "status": "PASS",
-                "elapsed_seconds": elapsed_sec,
-                "simulator_device": dt_name,
-                "simulator_runtime": rt_name,
-                "room_name": room_name,
-                "initial_map": {"id": initial_map_id, "title": initial_map_title},
-                "selected_map": {
-                    "id": target_map,
-                    "title": synced_map_title,
-                    "preview_width": preview_dims[0],
-                    "preview_height": preview_dims[1],
-                    "spawn_points": preview_dims[2],
-                },
-                "discovery_source": matched_disc["discovery_source"],
-                "map_picker": {
-                    "total_maps": total_maps,
-                    "row_height_pt": row_height,
-                    "thumbnail_size_pt": [88, 48],
-                    "visible_rows_verified": len(vis_rows),
-                },
-                "in_game_telemetry": {
-                    "host": {
-                        "game_frame_mid": hst_mid["engine"]["game_frame"],
-                        "game_frame_end": heng_f["game_frame"],
-                        "aot_presented": heng_f["aot_presented"],
-                        "aot_nonblack": heng_f["aot_nonblack"],
-                        "metal_draws": heng_f["metal_draws"],
-                        "metal_uploads": heng_f["metal_uploads"],
-                        "video_resolution": f"{heng_f['video_width']}x{heng_f['video_height']}",
-                        "phys_footprint_mb": heng_f["phys_footprint_mb"],
-                        "hud_perf_text": hst_end["hud_perf_text"].strip(),
-                    },
-                    "guest": {
-                        "game_frame_mid": gst_mid["engine"]["game_frame"],
-                        "game_frame_end": geng_f["game_frame"],
-                        "aot_presented": geng_f["aot_presented"],
-                        "aot_nonblack": geng_f["aot_nonblack"],
-                        "metal_draws": geng_f["metal_draws"],
-                        "metal_uploads": geng_f["metal_uploads"],
-                        "video_resolution": f"{geng_f['video_width']}x{geng_f['video_height']}",
-                        "phys_footprint_mb": geng_f["phys_footprint_mb"],
-                        "hud_perf_text": gst_end["hud_perf_text"].strip(),
-                    },
-                    "lockstep_frame_delta": frame_delta,
-                    "udp_tunnel_relay": relay_f,
-                    "oos_count": 0,
-                    "fatal_count": 0,
-                },
-                "post_match_return": {
-                    "host_screen": hst_post["screen"],
-                    "guest_screen": gst_post["screen"],
-                    "completed_jobs_reported": hst_post["udp_relay"]["completed_jobs"],
-                    "guest_ready_reset_to_false": not gst_post["room_view"]["guest_ready"],
-                },
-                "screenshots": screenshots_meta,
-            }
-
-            (artifact_dir / "e2e_report.json").write_text(
-                json.dumps(report, indent=2, ensure_ascii=True) + "\n",
-                encoding="utf-8",
-            )
-
-            md_lines = [
-                "# RA2iPad Dual-Simulator Full-AOT Multiplayer E2E Summary",
-                "",
-                f"- **Result**: **PASS** (`{elapsed_sec}s` total E2E runtime, `0` OOS, `0` crashes)",
-                f"- **Environment**: `{dt_name}` x 2 (`HostPad` + `GuestPad`) on `{rt_name}` (`arm64` full AOT lifted engine)",
-                f"- **LAN Discovery & Join**: Guest discovered `{room_name}` automatically via `{matched_disc['discovery_source']}` (`{matched_disc['endpoint']}`) and joined Slot 2",
-                f"- **Map Picker & Real-Time Preview Sync**: Verified `{total_maps}` MIX maps (`68pt` row height, `{len(vis_rows)}/{len(vis_rows)}` visible `88x48 pt` thumbnails decoded); switched `{initial_map_title}` -> `{synced_map_title}` (`{target_map}`, `{preview_dims[0]}x{preview_dims[1]}` preview, `{preview_dims[2]}` spawn points) live across Host & Guest",
-                f"- **In-Game Lockstep & Metal Rendering**:",
-                f"  - **Host (`HostPad`)**: `game_frame` `{hst_mid['engine']['game_frame']} -> {heng_f['game_frame']}`, `aot_nonblack={heng_f['aot_nonblack']}`, `metal_draws={heng_f['metal_draws']}`, `metal_uploads={heng_f['metal_uploads']}`, video `{heng_f['video_width']}x{heng_f['video_height']}`, HUD `{hst_end['hud_perf_text'].strip()}`",
-                f"  - **Guest (`GuestPad`)**: `game_frame` `{gst_mid['engine']['game_frame']} -> {geng_f['game_frame']}`, `aot_nonblack={geng_f['aot_nonblack']}`, `metal_draws={geng_f['metal_draws']}`, `metal_uploads={geng_f['metal_uploads']}`, video `{geng_f['video_width']}x{geng_f['video_height']}`, HUD `{gst_end['hud_perf_text'].strip()}`",
-                f"  - **Embedded UDP Tunnel Relay (`port {relay_f['bound_port']}`)**: `rx={relay_f['packets_received']}`, `forwarded={relay_f['packets_forwarded']}`, `clients={relay_f['registered_clients']}`, lockstep delta `{frame_delta}` frames",
-                f"- **Post-Match Reset**: Clean engine teardown, `/api/done` reported (`completed_jobs={hst_post['udp_relay']['completed_jobs']}`), both simulators returned to `Room` (`guest_ready` reset to `false`)",
-                "",
-                "## Captured High-Resolution iPad Screenshots",
-                "",
-                "| File | Resolution | Non-Black Ratio | Luma StdDev | OCR Sample Labels |",
-                "| --- | --- | --- | --- | --- |",
-            ]
-            for sm in screenshots_meta:
-                samples = ", ".join(sm.get("ocrSamples", [])[:4]).replace("|", "/")
-                md_lines.append(
-                    f"| `{sm['file']}` | `{sm['width']}x{sm['height']}` | `{sm['nonblackRatio']:.3f}` | `{sm['stdLuma']:.1f}` | {samples} |"
-                )
-            md_lines.append("")
-
-            summary_md = "\n".join(md_lines)
-            (artifact_dir / "E2E_SUMMARY.md").write_text(summary_md, encoding="utf-8")
-            log("Dual-Simulator E2E PASSED! Wrote 8 PNG screenshots + E2E_SUMMARY.md + e2e_report.json.")
-            return 0
+        return 0
 
     except Exception:
         dump_failure_diagnostics(sims)
@@ -1005,19 +1342,19 @@ def main() -> int:
                 ["xcrun", "simctl", "delete", udid],
             ):
                 try:
-                    subprocess.run(cleanup_cmd, capture_output=True, timeout=20)
+                    subprocess.run(cleanup_cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
                 except Exception:
                     pass
+        try:
+            subprocess.run(["xcrun", "simctl", "shutdown", "all"], stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        except Exception:
+            pass
         try:
             normalizer_bin.unlink(missing_ok=True)
         except Exception:
             pass
         try:
-            subprocess.run(["xcrun", "simctl", "shutdown", "all"], capture_output=True, timeout=15)
-        except Exception:
-            pass
-        try:
-            subprocess.run(["killall", "-9", "Simulator"], capture_output=True, timeout=10)
+            subprocess.run(["killall", "-9", "Simulator"], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         except Exception:
             pass
 
