@@ -72,6 +72,11 @@ def run_cmd(cmd: list[str], timeout: int = 180, check: bool = True, env: dict[st
 
 
 def select_ipad_device_and_runtime() -> tuple[str, str, str, str]:
+    sdk_ver = run_cmd(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], timeout=30).stdout.strip()
+    sdk_nums = [int(x) for x in re.findall(r"\d+", sdk_ver)]
+    sdk_major = sdk_nums[0] if sdk_nums else 18
+    sdk_minor = sdk_nums[1] if len(sdk_nums) > 1 else 0
+
     raw = run_cmd(["xcrun", "simctl", "list", "-j"], timeout=60).stdout
     info = json.loads(raw)
 
@@ -82,10 +87,22 @@ def select_ipad_device_and_runtime() -> tuple[str, str, str, str]:
     if not runtimes:
         raise E2EFailure("No available iOS Simulator runtime found in `xcrun simctl list -j`.")
 
-    def runtime_sort_key(rt: dict[str, Any]) -> tuple[int, ...]:
+    def runtime_sort_key(rt: dict[str, Any]) -> tuple[int, int, int]:
         ver = str(rt.get("version", "0"))
         parts = [int(x) for x in re.findall(r"\d+", ver)]
-        return tuple(parts)
+        major = parts[0] if parts else 0
+        minor = parts[1] if len(parts) > 1 else 0
+        # Strongly prefer the Simulator runtime matching the active Xcode SDK (e.g. Xcode 16.4 -> iOS 18.5)
+        # rather than incompatible newer major beta/Xcode-26 runtimes installed side-by-side on the runner.
+        if major == sdk_major and minor == sdk_minor:
+            tier = 3
+        elif major == sdk_major:
+            tier = 2
+        elif major < sdk_major:
+            tier = 1
+        else:
+            tier = 0
+        return (tier, major, minor)
 
     runtimes.sort(key=runtime_sort_key, reverse=True)
     chosen_rt = runtimes[0]
@@ -106,15 +123,21 @@ def select_ipad_device_and_runtime() -> tuple[str, str, str, str]:
 
     def ipad_priority(dt: dict[str, Any]) -> int:
         name = dt.get("name", "")
-        if "iPad Pro 11-inch" in name or "iPad Pro (11-inch)" in name:
-            return 100
-        if "iPad Air 11-inch" in name or "iPad Air" in name:
-            return 90
-        if "iPad Pro" in name:
-            return 80
-        if "iPad mini" in name:
-            return 60
-        return 70
+        # Avoid 16GB high-RAM device profiles when running 2 simulators simultaneously on a CI VM.
+        penalty = -50 if "16GB" in name else 0
+        if "iPad Air 11-inch" in name or "iPad Air (5th" in name:
+            base = 110
+        elif "iPad Pro 11-inch" in name or "iPad Pro (11-inch)" in name:
+            base = 105
+        elif "iPad (10th" in name or "iPad (A16)" in name:
+            base = 95
+        elif "iPad mini" in name:
+            base = 85
+        elif "iPad Pro" in name:
+            base = 75
+        else:
+            base = 80
+        return base + penalty
 
     ipad_types.sort(key=ipad_priority, reverse=True)
     chosen_dt = ipad_types[0]
@@ -341,13 +364,12 @@ def main() -> int:
         created_udids.append(guest_udid)
         log(f"Created Host UDID={host_udid}, Guest UDID={guest_udid}")
 
+        # Boot simulators SEQUENTIALLY so two cold SpringBoard launches never contend on 3-vCPU CI VMs.
         for role, udid in (("Host", host_udid), ("Guest", guest_udid)):
-            log(f"Booting {role} Simulator ({udid})...")
-            run_cmd(["xcrun", "simctl", "boot", udid], timeout=120)
-
-        for role, udid in (("Host", host_udid), ("Guest", guest_udid)):
-            log(f"Waiting for {role} Simulator bootstatus...")
-            run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=240)
+            boot_t0 = time.monotonic()
+            log(f"Booting {role} Simulator ({udid}) sequentially...")
+            run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=180)
+            log(f"{role} Simulator booted in {time.monotonic() - boot_t0:.1f}s.")
             run_cmd(["xcrun", "simctl", "ui", udid, "appearance", "light"], timeout=30, check=False)
             run_cmd(
                 ["xcrun", "simctl", "status_bar", udid, "override", "--time", "9:41", "--batteryState", "charged", "--batteryLevel", "100"],
@@ -872,8 +894,19 @@ def main() -> int:
         raise
     finally:
         for udid in created_udids:
-            subprocess.run(["xcrun", "simctl", "shutdown", udid], capture_output=True, timeout=45)
-            subprocess.run(["xcrun", "simctl", "delete", udid], capture_output=True, timeout=45)
+            for cleanup_cmd in (
+                ["xcrun", "simctl", "terminate", udid, BUNDLE_ID],
+                ["xcrun", "simctl", "shutdown", udid],
+                ["xcrun", "simctl", "delete", udid],
+            ):
+                try:
+                    subprocess.run(cleanup_cmd, capture_output=True, timeout=20)
+                except Exception:
+                    pass
+        try:
+            subprocess.run(["killall", "Simulator"], capture_output=True, timeout=10)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
