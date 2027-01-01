@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -44,6 +45,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
+import zlib
 
 # ---------------------------------------------------------------------------
 # 0. Constants & Protocol Enumerations
@@ -54,6 +56,11 @@ HP_PACK_LENGTH_MASK = 0x003FFFFF
 HP_MAX_PACK_SIZE = 0x00040000  # 262,144 bytes (256 KiB)
 
 TYPE_URL_PREFIX = "type.googleapis.com/"
+
+DEFAULT_PROTOCOL_VERSION_INT = 50
+DEFAULT_CLIENT_VER = str(DEFAULT_PROTOCOL_VERSION_INT)
+LOWER_MD5_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+CLIENTVER_INT_RE = re.compile(r"^[0-9]+$")
 
 # Client -> Server mtypes
 MTYPE_C2G_LOGIN = 100
@@ -239,6 +246,45 @@ def decode_gb(raw: bytes | str | None) -> str:
         return raw.decode("gb18030")
     except UnicodeDecodeError:
         return raw.decode("utf-8", errors="replace")
+
+
+def md5_password_hex(password: str | bytes) -> str:
+    """Hash GB18030 password bytes into a 32-char lowercase MD5 hex string (@ 0x52e080)."""
+    return hashlib.md5(encode_gb(password)).hexdigest().lower()
+
+
+def is_zlib_wrapped(raw: bytes) -> bool:
+    """Return True when raw starts with a valid RFC 1950 zlib header (e.g. 0x78 0x9C)."""
+    if len(raw) < 6:
+        return False
+    cmf = raw[0]
+    flg = raw[1]
+    if (cmf & 0x0F) != 8 or (cmf >> 4) > 7:
+        return False
+    return (((cmf << 8) | flg) % 31) == 0
+
+
+def compress_roomlist_databytes(raw_roomlist: bytes) -> bytes:
+    """Compress serialized r2g_roomlist bytes with RFC 1950 zlib for NetBagReturn.databytes."""
+    return zlib.compress(raw_roomlist)
+
+
+def decompress_databytes_if_zlib(raw: bytes) -> bytes:
+    """Decompress RFC 1950 zlib-wrapped databytes (@ 0x522c98); pass through raw bytes."""
+    if is_zlib_wrapped(raw):
+        try:
+            return zlib.decompress(raw)
+        except zlib.error:
+            return raw
+    return raw
+
+
+def extract_roomlist_payload(netbag_return: dict) -> bytes:
+    """Extract and decompress r2g_roomlist bytes from NetBagReturn (databytes or Any fallback)."""
+    databytes = netbag_return.get("databytes", b"")
+    if databytes:
+        return decompress_databytes_if_zlib(databytes)
+    return netbag_return.get("any_bytes", b"")
 
 
 def pack_hpsocket_frame(payload: bytes) -> bytes:
@@ -505,7 +551,7 @@ def encode_netbag(
     token: bytes | str = b"",
     timestamp: int | None = None,
     crc: int = 0,
-    clientver: str = "1.1.1.0",
+    clientver: str = DEFAULT_CLIENT_VER,
 ) -> bytes:
     ts = int(time.time()) if timestamp is None else int(timestamp)
     tok_bytes = encode_gb(token) if isinstance(token, str) else token
@@ -574,15 +620,21 @@ def encode_c2g_login(
     *,
     verifycode: str = "",
     machinecode: str = "0123456789abcdef0123456789abcdef",
-    sku: str = "iPadOS-AOT",
-    system: int = 10,
-    systemver: str = "iPadOS 18.5",
-    systemmaxmemory: int = 8192,
-    systemvideo: str = "Apple Metal GPU",
+    sku: str = "",
+    system: int = 0,
+    systemver: str = "",
+    systemmaxmemory: int = 0,
+    systemvideo: str = "",
+    hash_password: bool = True,
 ) -> bytes:
+    wire_pw = (
+        password
+        if (not hash_password or LOWER_MD5_HEX_RE.match(password))
+        else md5_password_hex(password)
+    )
     return b"".join([
         pb_field_bytes(1, encode_gb(username)),
-        pb_field_bytes(2, encode_gb(password)),
+        pb_field_bytes(2, encode_gb(wire_pw)),
         pb_field_bytes(3, encode_gb(verifycode)),
         pb_field_bytes(4, encode_gb(machinecode)),
         pb_field_bytes(5, encode_gb(sku)),
@@ -620,7 +672,7 @@ def encode_c2g_create_room(
     ispublic: bool = True,
     ares: int = 0,
     sideonly: int = 0,
-    host_ver: int = 1110,
+    host_ver: int = DEFAULT_PROTOCOL_VERSION_INT,
     exp_limit: int = 0,
     player_open: int = 8,
     delay: int = 12,
@@ -715,7 +767,7 @@ def encode_c2g_join_room(
     password: str = "",
     is_started: bool = False,
     is_public: bool = True,
-    my_ver: int = 1110,
+    my_ver: int = DEFAULT_PROTOCOL_VERSION_INT,
     delay: int = 15,
     mystyle: int = 0,
 ) -> bytes:
@@ -900,8 +952,8 @@ def encode_update_data(d: dict) -> bytes:
         ])
         files_bytes.append(pb_field_bytes(5, fb, emit_default=True))
     return b"".join([
-        pb_field_varint(1, int(d.get("Version", 1110))),
-        pb_field_bytes(2, encode_gb(d.get("VerText", "1.1.1.0"))),
+        pb_field_varint(1, int(d.get("Version", DEFAULT_PROTOCOL_VERSION_INT))),
+        pb_field_bytes(2, encode_gb(d.get("VerText", "1"))),
         pb_field_bytes(3, encode_gb(d.get("DownloadURL", ""))),
         pb_field_bytes(4, encode_gb(d.get("MapURL", ""))),
         *files_bytes,
@@ -952,6 +1004,7 @@ def encode_r2g_roomlist(rooms: list[dict], roomsvrid: int = 1, dtime: int = 0) -
 
 
 def decode_r2g_roomlist(raw: bytes) -> dict:
+    raw = decompress_databytes_if_zlib(raw)
     f = pb_parse_fields(raw)
     rooms = []
     for rb in _get_repeated_bytes(f, 1):
@@ -1700,6 +1753,12 @@ class MockUDPTunnelRelay:
         self._thread = threading.Thread(target=self._loop, name="MockUDPTunnel", daemon=True)
         self._thread.start()
 
+    def send_roomlist_databytes(self, raw_roomlist: bytes) -> None:
+        self.send_return(
+            MTYPE_R2G_ROOM_LIST,
+            databytes=compress_roomlist_databytes(raw_roomlist),
+        )
+
     def close(self) -> None:
         self._running = False
         try:
@@ -1877,6 +1936,12 @@ class _GatewayClientConn:
             except OSError:
                 self.closed = True
 
+    def send_roomlist_databytes(self, raw_roomlist: bytes) -> None:
+        self.send_return(
+            MTYPE_R2G_ROOM_LIST,
+            databytes=compress_roomlist_databytes(raw_roomlist),
+        )
+
     def close(self) -> None:
         self.closed = True
         try:
@@ -1922,6 +1987,12 @@ class MockTCPGateway:
         )
         self._accept_thread.start()
 
+    def send_roomlist_databytes(self, raw_roomlist: bytes) -> None:
+        self.send_return(
+            MTYPE_R2G_ROOM_LIST,
+            databytes=compress_roomlist_databytes(raw_roomlist),
+        )
+
     def close(self) -> None:
         self._running = False
         try:
@@ -1954,6 +2025,7 @@ class MockTCPGateway:
         if self.simulated_rtt_ms > 0:
             time.sleep(self.simulated_rtt_ms / 1000.0)
         try:
+            self.cluster.send_update_data_greeting(conn)
             while self._running and not conn.closed:
                 chunk = conn.sock.recv(16384)
                 if not chunk:
@@ -2073,6 +2145,12 @@ class HTPlatformMockCluster:
                 for k, m in self.maps_catalog.items()
             ],
         }
+
+    def send_roomlist_databytes(self, raw_roomlist: bytes) -> None:
+        self.send_return(
+            MTYPE_R2G_ROOM_LIST,
+            databytes=compress_roomlist_databytes(raw_roomlist),
+        )
 
     def close(self) -> None:
         for gw in self.gateways:
@@ -2214,7 +2292,7 @@ class HTPlatformMockCluster:
                 is_started=is_started,
                 ares=0,
                 sideonly=0,
-                host_ver=1110,
+                host_ver=DEFAULT_PROTOCOL_VERSION_INT,
                 exp_limit=1000 if (i % 11 == 10) else 0,
                 oldstyle=1 if (i % 5 == 0) else 0,
                 mapmaxplayers=m_info["max_players"],
@@ -2284,7 +2362,7 @@ class HTPlatformMockCluster:
                 )
                 conns = list(self.active_conns_by_uid.values())
             for c in conns:
-                c.send_return(MTYPE_R2G_ROOM_LIST, "r2g_roomlist", payload)
+                c.send_roomlist_databytes(payload)
             emitted += 1
             if interval_ms > 0 and step + 1 < ticks:
                 time.sleep(interval_ms / 1000.0)
@@ -2296,7 +2374,7 @@ class HTPlatformMockCluster:
         if not conn:
             return False
         payload = encode_r2g_roomlist(rooms, roomsvrid=shard_id, dtime=dtime)
-        conn.send_return(MTYPE_R2G_ROOM_LIST, "r2g_roomlist", payload)
+        conn.send_roomlist_databytes(payload)
         return True
 
     # --- Connection Lifecycle & NetBag Dispatch ---
@@ -2315,7 +2393,11 @@ class HTPlatformMockCluster:
             self._handle_prelogin_op(conn, decode_c2g_change_param(any_bytes))
             return
         if mtype == MTYPE_C2G_LOGIN:
-            self._handle_login(conn, decode_c2g_login(any_bytes))
+            self._handle_login(
+                conn,
+                decode_c2g_login(any_bytes),
+                clientver=bag.get("clientver", ""),
+            )
             return
         if mtype == MTYPE_C2G_GLOBAL_OP:
             cp = decode_c2g_change_param(any_bytes)
@@ -2365,6 +2447,28 @@ class HTPlatformMockCluster:
                 return acc
             return None
 
+    def _build_update_data_payload(self) -> bytes:
+        return encode_update_data({
+            "Version": DEFAULT_PROTOCOL_VERSION_INT,
+            "VerText": "1",
+            "DownloadURL": f"{self.http_base_url}/update/",
+            "MapURL": f"{self.http_base_url}/maps/",
+            "Files": [],
+            "MainexeDown": f"{DEFAULT_PROTOCOL_VERSION_INT}/HTEsport.Client17.7z",
+        })
+
+    def send_update_data_greeting(self, conn: _GatewayClientConn) -> None:
+        conn.send_return(MTYPE_G2C_UPDATE_DATA, "UpdateData", self._build_update_data_payload())
+
+    @staticmethod
+    def _validate_clientver(clientver: str) -> str | None:
+        raw_ver = (clientver or "").strip()
+        if not CLIENTVER_INT_RE.match(raw_ver):
+            return "Invalid clientver format: expected integer string >= 50"
+        if int(raw_ver) < DEFAULT_PROTOCOL_VERSION_INT:
+            return f"Outdated clientver {raw_ver}: expected >= {DEFAULT_PROTOCOL_VERSION_INT}"
+        return None
+
     def _handle_prelogin_op(self, conn: _GatewayClientConn, cp: dict) -> None:
         # If valstr is non-empty, client is checking nickname availability (mtype=110, key=1)
         if cp["key"] == 1 and cp["valstr"]:
@@ -2384,19 +2488,44 @@ class HTPlatformMockCluster:
             )
             return
 
-        upd = encode_update_data({
-            "Version": 1110,
-            "VerText": "1.1.1.0",
-            "DownloadURL": f"{self.http_base_url}/update/",
-            "MapURL": f"{self.http_base_url}/maps/",
-            "Files": [],
-        })
-        conn.send_return(MTYPE_G2C_UPDATE_DATA, "UpdateData", upd)
+        self.send_update_data_greeting(conn)
 
-    def _handle_login(self, conn: _GatewayClientConn, req: dict) -> None:
+    def _handle_login(
+        self,
+        conn: _GatewayClientConn,
+        req: dict,
+        *,
+        clientver: str = DEFAULT_CLIENT_VER,
+    ) -> None:
+        ver_err = self._validate_clientver(clientver)
+        if ver_err is not None:
+            payload = encode_g2c_login_return({
+                "loginres": LOGIN_RES_PASSWORD_ERROR,
+                "restext": ver_err,
+            })
+            conn.send_return(MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", payload)
+            return
+
         username = req["username"].strip()
         password = req["password"]
         verify = req["verifycode"].strip()
+        machinecode = req["machinecode"].strip()
+
+        if not machinecode:
+            payload = encode_g2c_login_return({
+                "loginres": LOGIN_RES_PASSWORD_ERROR,
+                "restext": "Missing machinecode in c2g_Login",
+            })
+            conn.send_return(MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", payload)
+            return
+
+        if not LOWER_MD5_HEX_RE.match(password):
+            payload = encode_g2c_login_return({
+                "loginres": LOGIN_RES_PASSWORD_ERROR,
+                "restext": "Invalid password format: expected 32-char lowercase MD5 hex",
+            })
+            conn.send_return(MTYPE_G2C_LOGIN_RETURN, "g2c_LoginReturn", payload)
+            return
 
         with self.lock:
             acc = self.accounts_by_username.get(username)
@@ -2413,7 +2542,12 @@ class HTPlatformMockCluster:
                 self.accounts_by_uid[uid] = acc
                 self.accounts_by_username[username] = acc
 
-            if acc is None or acc.password != password:
+            expected_md5 = (
+                acc.password
+                if (acc is not None and LOWER_MD5_HEX_RE.match(acc.password))
+                else (md5_password_hex(acc.password) if acc is not None else "")
+            )
+            if acc is None or expected_md5 != password:
                 payload = encode_g2c_login_return({
                     "loginres": LOGIN_RES_PASSWORD_ERROR,
                     "restext": "Invalid username or password",
@@ -2610,7 +2744,7 @@ class HTPlatformMockCluster:
                 for sid, rlist in sorted(shards.items())
             ]
         for pkt in packets:
-            conn.send_return(MTYPE_R2G_ROOM_LIST, "r2g_roomlist", pkt)
+            conn.send_roomlist_databytes(pkt)
 
     def _broadcast_shard_roomlist(self, shard_id: int) -> None:
         with self.lock:
@@ -2625,7 +2759,7 @@ class HTPlatformMockCluster:
                 if self.accounts_by_uid[uid].current_room_id == 0
             ]
         for c in conns:
-            c.send_return(MTYPE_R2G_ROOM_LIST, "r2g_roomlist", pkt)
+            c.send_roomlist_databytes(pkt)
 
     def _handle_notify_message(
         self, conn: _GatewayClientConn, acc: MockAccount, msg: dict
@@ -2713,7 +2847,7 @@ class HTPlatformMockCluster:
                 is_started=False,
                 ares=req["ares"],
                 sideonly=req["sideonly"],
-                host_ver=req["HostVer"] or 1110,
+                host_ver=req["HostVer"] or DEFAULT_PROTOCOL_VERSION_INT,
                 exp_limit=req["expLimit"],
                 oldstyle=req["oldstyle"],
                 mapmaxplayers=max_p,

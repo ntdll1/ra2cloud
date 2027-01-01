@@ -1,6 +1,6 @@
 # HTPlatform Native Lobby Protocol & iPad Frontend Boundary Specification
 
-- **Status**: v1.0 (Derived from read-only static analysis of official unpacked `HTEsport.Client` `1.1.1.0` assemblies, embedded Protobuf descriptors, `HPSocket4C.dll` framing defaults, and `RA2/INI2` rule packs)
+- **Status**: v1.1 (Live-verified against `HTEsport.Client` `1.1.1.0` NativeAOT disassembly and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411`, including 32-char lowercase MD5 password digest, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData` greeting, and RFC 1950 zlib-compressed `NetBagReturn.databytes` for `mtype = 304` `_304RoomList`)
 - **Target Integration Branch**: `feat/ipad-htplatform-lobby`
 - **Module Ownership**:
   - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, GB2312/UTF-8 transcoding, auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
@@ -54,18 +54,43 @@ message NetBag {
   bytes token = 3;                // Session token bytes (empty before login)
   int64 timestamp = 4;            // Client Unix timestamp in seconds (UTC)
   google.protobuf.Any data = 5;   // Packed inner message ("type.googleapis.com/<MessageName>")
-  int32 crc = 6;                  // Reserved/0 in MyClient.Send
-  bytes clientver = 7;            // Client version string in GB2312/ASCII, e.g. "1.1.1.0"
+  int32 crc = 6;                  // Always 0 in MyClient.Send (omitted on wire in proto3)
+  bytes clientver = 7;            // Integer protocol version string in ASCII/GB2312: "50" (NOT "1.1.1.0"!)
 }
 
 // Server -> Client outer envelope
 message NetBagReturn {
   int32 mtype = 1;                // Server push/response opcode (301..315)
-  google.protobuf.Any data = 2;   // Packed inner g2c_* / r2g_* / UpdateData message
-  bytes databytes = 3;            // Optional raw/compressed payload buffer for bulk transfers
+  google.protobuf.Any data = 2;   // Packed inner g2c_* / r2g_* / UpdateData message (used by mtype != 304)
+  bytes databytes = 3;            // Exclusively for mtype = 304: RFC 1950 zlib-compressed r2g_roomlist bytes!
   int32 extra = 4;                // Auxiliary status / sub-code (-1, 0, 2, etc.)
 }
+
+// Server -> Client unsolicited connect greeting & mtype = 306 payload (Update.proto)
+message UpdateFile {
+  bytes Path = 1;                 // Relative asset path (e.g. "\\RA2\\Res\\Import.dat")
+  uint32 CRC = 2;                 // CRC32 checksum
+  bytes Down = 3;                 // Relative archive URL under DownloadURL (e.g. "5/Import79.7z")
+  bool IfExistThenUpdate = 4;
+}
+
+message UpdateData {
+  int32 Version = 1;              // Authoritative integer protocol version (live = 50 -> NetBag.clientver = "50")
+  bytes VerText = 2;              // Update channel / flag bytes (live = "1")
+  bytes DownloadURL = 3;          // Client patch CDN base URL (live = "http://update.htplat.com/")
+  bytes MapURL = 4;               // Custom map CDN base URL (live = "https://mapdown.htplat.com/")
+  repeated UpdateFile Files = 5;  // Incremental patch manifest entries
+  bytes MainexeDown = 6;          // Full client archive path (live = "50/HTEsport.Client17.7z")
+}
 ```
+
+- **CRITICAL LIVE WIRE RULE — `NetBag.clientver` Is an Integer String (`"50"`), Never `"1.1.1.0"`**:
+  - Verified in `.cctor` (`0x5154e2`) and `MyClient.Send` (`0x52a268..0x52a2c2`): `[0x2a69118]` holds `int32` `0x32` (`50`), which `MyClient.Send` formats via `Int32.ToString()` into `NetBag.clientver = "50"` (while `"1.1.1.0"` at `[edi+0x34]` is strictly a UI display label). Sending dotted `"1.1.1.0"` causes the live server to reject login (`loginres = 0`). If an incoming `mtype = 306` `UpdateData` frame carries `Version > 0`, update the active protocol version integer dynamically.
+- **CRITICAL LIVE WIRE RULE — `mtype = 304` (`_304RoomList`) Uses RFC 1950 Zlib in `NetBagReturn.databytes` (Field 3)**:
+  - Verified in `NetClient_OnReceive` (`0x56194d..0x561a20`) and `DecompressHelper` (`0x522c98..0x522d4f`) and confirmed against the live gateway (`0x78 0x9C` header, e.g. `621 B -> 856 B`):
+    - When `NetBagReturn.mtype == 304`, `NetBagReturn.data` (field 2 `Any`) is **empty** (`0` bytes) and `NetBagReturn.databytes` (field 3) holds the serialized `r2g_roomlist` message compressed with **RFC 1950 zlib** (`0x78 0x9C` / `0x78 0xDA` / `0x78 0x01` / `0x78 0x5E` 2-byte zlib header + raw RFC 1951 DEFLATE stream + 4-byte Adler-32 trailer).
+    - If `databytes` does not begin with a valid zlib header, parse `databytes` directly as uncompressed `r2g_roomlist` (and fall back to `NetBagReturn.data` `Any` only when `databytes` is empty).
+    - **iPadOS / Apple Compression Note**: Apple's `NSData.decompressed(using: .zlib)` / `COMPRESSION_ZLIB` expects **raw RFC 1951 DEFLATE** without the 2-byte RFC 1950 zlib header (or 6-byte header if `FDICT` bit `0x20` is set in byte 1) and without the trailing 4-byte Adler-32 checksum. The Swift codec MUST strip those wrapper bytes before inflating.
 
 ### 0.4 Master Opcode Directory (`mtype`)
 
@@ -77,7 +102,7 @@ message NetBagReturn {
 | `101` (`0x65`) | `c2g_CreateRoom` | Create a new 8-slot public or password-protected room |
 | `102` (`0x66`) | `c2g_ChangeParam` | **In-Room Mutations** (side, color, start pos, team, AI, kick, close slot, rules, map, ready, start, room chat) |
 | `103` (`0x67`) | `c2g_JoinRoom` | Join an existing room by `roomID` (with optional password & ping `delay`) |
-| `104` (`0x68`) | `c2g_NotifyMessage` | **Room/List Notifications** (pull/refresh room list, quit/disband current room) |
+| `104` (`0x68`) | `c2g_NotifyMessage` | **Room Exit Notification** (`datatype = 1` quit/disband current room @ `0x52fe34`; do NOT send `datatype = 1` in hall) |
 | `105` (`0x69`) | `c2g_StatusChanged` | **Presence Sync** (`0=InLobby`, `1=InRoom`, `2=InGame`, `3=Away`, `4=Offline`) |
 | `106` (`0x6A`) | `c2g_ChangeParam` | **Global Lobby & Session Ops** (set nickname `key=1`, hall chat `key=15`, hall room-invite broadcast `key=16`, room-name compliance check `key=17`, **reconnect re-bind `key=21`**, **graceful logout `key=22`**, Ares test flag `key=23`) |
 | `107` (`0x6B`) | `c2g_ChangeParam` | **Map Center & Match Records** (star/unstar map, query custom map metadata, match record queries) |
@@ -109,30 +134,34 @@ message NetBagReturn {
 
 ## 1. Account Login, Authentication & Session Keepalive
 
-### 1.1 Pre-Login Bootstrap & Client Version Handshake
+### 1.1 Pre-Login Bootstrap & Unsolicited `mtype = 306` Connect Greeting
 
-1. Client establishes TCP connection to `svr.htplat.com:17411`.
-2. Optional update check sends `NetBag(mtype = 110, uid = 0, token = "", clientver = "1.1.1.0")` with `c2g_ChangeParam(key = 1, valint1 = <build_ver>)`; server replies with `mtype = 306` (`UpdateData`) containing `DownloadURL` (default `http://update.htplat.com/`) and `MapURL` (default `http://nmap.ra2ol.com/`).
+1. Client establishes TCP connection to `svr.htplat.com:17411` (or direct gateway `39.107.112.123:17411`).
+2. **Unsolicited Server Greeting (`mtype = 306` `UpdateData`)**: Immediately upon TCP `accept()`, the live server pushes an unsolicited `NetBagReturn(mtype = 306)` carrying `UpdateData` (`Version = 50`, `VerText = "1"`, `DownloadURL = "http://update.htplat.com/"`, `MapURL = "https://mapdown.htplat.com/"`, `Files`, `MainexeDown = "50/HTEsport.Client17.7z"`).
+3. No pre-login HTTP request or `mtype = 110` packet is required before sending `mtype = 100` (`c2g_Login`). If `UpdateData.Version > 0` arrives before login, the client uses `String(UpdateData.Version)` (default `"50"`) for `NetBag.clientver`, `c2g_CreateRoom.HostVer`, and `c2g_JoinRoom.myVer`.
 
 ### 1.2 Standard Credential Login (`mtype = 100`, `c2g_Login`)
 
+Verified in `c2g_Login.WriteTo` (`0x501980..0x501ad1`) and `Login` (`0x521400..0x5216cb`):
+
 ```protobuf
 message c2g_Login {
-  bytes username = 1;         // Account login name (GB2312 bytes, e.g. "<USERNAME>")
-  bytes password = 2;         // Account password bytes (see note below; "<PASSWORD>")
-  bytes verifycode = 3;       // Captcha / secondary verification code when loginres == need_verify (3)
-  bytes machinecode = 4;      // Stable client device fingerprint hash (32-char hex MD5)
-  bytes sku = 5;              // Client SKU identifier string
-  int32 system = 6;           // OS identifier integer
-  bytes systemver = 7;        // OS version description
-  int32 systemmaxmemory = 8;  // Device physical RAM in MiB
-  bytes systemvideo = 9;      // GPU / display adapter label
+  bytes username = 1;           // Account login name (GB2312/GB18030 bytes, non-CJK, e.g. "<USERNAME>")
+  bytes password = 2;           // 32-char LOWERCASE ASCII MD5 hex of GB2312/GB18030 password bytes!
+  bytes verifycode = 3;         // Optional secondary verification code when loginres == need_verify (3)
+  bytes machinecode = 4;        // Stable client device fingerprint hash (32-char lowercase hex MD5)
+  bytes systemname = 5;         // Left empty (omitted on wire) by HTEsport.Client.Login
+  int32 systemtype = 6;         // Left 0 (omitted on wire) by HTEsport.Client.Login
+  bytes systemversion = 7;      // Left empty (omitted on wire) by HTEsport.Client.Login
+  int32 systemarchitecture = 8; // Left 0 (omitted on wire) by HTEsport.Client.Login
+  bytes sku = 9;                // Left empty (omitted on wire) by HTEsport.Client.Login
 }
 ```
 
-- **Credential Handling & Local Persistence**:
-  - In `HTEsport.Client`, `OnBtnLoginClick` encodes `username`, `password`, and `machinecode` via GB2312 into `c2g_Login` and dispatches `NetBag(mtype = 100)`.
-  - On iPadOS, **never store plaintext passwords in `UserDefaults` or files**; store credentials or the opaque session token exclusively in the **iOS Keychain** (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+- **CRITICAL PASSWORD HASHING & WIRE FIELD RULES (`0x52148d -> 0x52e080`)**:
+  1. **32-Character Lowercase MD5 Hex Digest**: If the user's input `password` length is not already 32 characters, `HTEsport.Client` encodes `password` with `Encoding.GetEncoding("GB2312")` (`GB18030`), computes its 16-byte MD5 digest, formats it as a **32-character lowercase hexadecimal ASCII string** (`[0-9a-f]{32}` via `ToString("X").PadLeft(2, '0')` followed by `ToLower()`), and writes those 32 ASCII bytes into `c2g_Login.password` (field 2). Sending raw plaintext or uppercase hex causes the live server to reject authentication with `loginres = 0`!
+  2. **Minimal Populated Fields**: `HTEsport.Client.Login` (`0x5215f6..0x5216b8`) ONLY populates **field 1 (`username`)**, **field 2 (`password` 32-char lowercase MD5 hex)**, optional **field 3 (`verifycode`)**, and **field 4 (`machinecode`)**, leaving fields `5..9` empty/`0` and `NetBag.clientver = "50"`, `NetBag.crc = 0`, `Any.type_url = "type.googleapis.com/c2g_Login"`. (Note: an unused `JObject` constructed at `0x5214cd..0x5215f1` in `HTEsport.Client` is dead legacy C# code immediately overwritten by `new c2g_Login()`; there is zero pre-login HTTP call.)
+  3. **iPadOS Keychain Persistence**: **Never store plaintext passwords in `UserDefaults` or files**; store credentials or the 32-char MD5 / opaque session token exclusively in the **iOS Keychain** (`kSecClassGenericPassword`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
 
 ### 1.3 WeChat QR Code Scan Login (`wx.htplat.com`)
 
@@ -184,7 +213,10 @@ message g2c_DynamicData {
 }
 ```
 
-- **Post-Login Token Injection**: Upon `loginres == 1 (success)`, the client caches `uid` and `token`. **Every subsequent `NetBag`** MUST populate `uid`, `token`, `timestamp` (UTC Unix seconds), and `clientver = "1.1.1.0"`.
+- **Post-Login Token Injection**: Upon `loginres == 1 (success)`, the client caches `uid` and `token` (32 ASCII bytes on live server). **Every subsequent `NetBag`** MUST populate `uid`, `token`, `timestamp` (UTC Unix seconds), and `clientver = "50"` (or latest `String(UpdateData.Version)`).
+- **Mandatory `restext` Error Propagation (`loginres != 1`)**:
+  - Verified at `_301LoginReturn` (`0x52a820..0x52a875`): Whenever `loginres == 0` (or `2` / `3`), the server provides the exact failure reason in GB18030 `restext` (e.g., wrong username/password, client version outdated, server maintenance, account suspended, or verification code required).
+  - The iPad adapter MUST decode `restext` from GB18030 and translate/propagate the concrete reason in clean pure-English (e.g., via `.invalidConfiguration(englishReason)` or `.notReady(englishReason)` when `restext` indicates version/ban/maintenance/verification, or specific credential error details), **never** masking non-empty server `restext` behind a generic `"valid credentials or a session token are required"` message.
 - **First-Login Nickname Setup (`WindowEnterNick`)**:
   - If `loginres == 1` and `nick` is empty (or server signals nickname required via `NetBagReturn.extra == 2`), the user must set a display nickname before entering the hall:
     - Local validation regex: `^[\u4e00-\u9fa5a-zA-Z0-9_=!+\-*/！—]+$` (no spaces, no reserved admin/platform keywords).
@@ -219,11 +251,11 @@ HTPlatform separates its network infrastructure into **three distinct layers** t
 
 From binary endpoint inspection (`0x5133a5`, `0x513c00..0x514490`):
 
-1. **Primary Official Gateway**: `svr.htplat.com:17411` (DNS-routed main cluster).
+1. **Primary Official Gateway**: `svr.htplat.com:17411` (DNS-routed main CN cluster; note overseas networks may experience TCP SYN drops on the main DNS IP).
 2. **Direct / Proxy Fallback Nodes**:
-   - `8.140.28.142` (also hosts HTTP fallback mirrors `http://8.140.28.142:90/` for `update.htplat.com` and `http://8.140.28.142:91/` for `nmap.ra2ol.com` when primary CDN reachability checks fail).
-   - `39.107.112.123` (secondary server address).
-   - Custom / overseas SOCKS5 or HTTP CONNECT tunnel or user-configured TCP relay endpoint (matching `docker/fwd_proxy.py` `host:17411` forwarding for non-CN networks).
+   - `39.107.112.123:17411` (**Live-verified Aliyun Beijing official direct gateway** sharing the same account & room cluster, directly reachable even from overseas test hosts).
+   - `8.140.28.142` (hosts HTTP fallback mirrors `http://8.140.28.142:90/` for `update.htplat.com` and `http://8.140.28.142:91/` for `nmap.ra2ol.com`; port `17411` may be closed when inactive).
+   - Custom / overseas SOCKS5 or HTTP CONNECT tunnel or user-configured TCP relay endpoint (matching `docker/fwd_proxy.py` `host:17411` forwarding).
 
 ### 2.2 Layer 2 — Logical Room Partitions (`roomsvrid`) & Gateway Shards (`gatesid`)
 
@@ -289,9 +321,9 @@ message r2g_roomlist {
    - `fakeroomid` (when `> 0`, fallback to `roomid`) is the **visible Room Number** shown in the hall table and typed by users into "Join by Room Number".
    - `roomid` is the **wire primary key** passed to `c2g_JoinRoom.roomID`.
    - The adapter maintains a bidirectional index `fakeRoomIdToRealRoomId: [Int32: Int32]`. When a user enters a room number `N`, the adapter resolves `realId = fakeRoomIdToRealRoomId[N] ?? N` and sends `c2g_JoinRoom(roomID: realId)`.
-2. **Pull + Push Cadence & Monotonic Ordering (`dtime`)**:
-   - Server pushes `mtype = 304` (`r2g_roomlist`) upon entering the hall and whenever shard room states turn over; client can also trigger an explicit pull via `NetBag(mtype = 104, c2g_NotifyMessage(datatype = 0, isPublic = false, isStarted = false))`.
-   - Discard any out-of-order `r2g_roomlist` packet for a given `roomsvrid` whose `dtime > 0` is strictly older than the last accepted `dtime` for that `roomsvrid`.
+2. **Automatic Server Push Cadence, `databytes` Zlib Framing & `dtime == 0` Ordering Guard**:
+   - Upon `loginres == 1`, the live server automatically pushes `mtype = 308` (`g2c_FriendLists`) and `mtype = 304` (`r2g_roomlist` inside `NetBagReturn.databytes` compressed with RFC 1950 `0x78 0x9C` zlib), and continues streaming `mtype = 304` batches whenever shard room states change. The client sends `NetBag(mtype = 105, c2g_StatusChanged(status = 0))` upon entering the hall (and MUST NOT send `mtype = 104, datatype = 1`, which is strictly Quit Room @ `0x52fe34`).
+   - **CRITICAL `dtime == 0` LIVE BEHAVIOR**: Live server shards frequently emit `dtime == 0` on every `r2g_roomlist` push! The coalescer MUST only discard a packet as stale when **`dtime > 0 && lastAcceptedDtime > 0 && dtime < lastAcceptedDtime`** (never `dtime <= lastAcceptedDtime`, which would drop all subsequent `dtime == 0` updates).
 3. **Filtering Dimensions Supported in Native Client (`PageLobby`)**:
    - **Waiting vs In-Game**: Default view filters to **Waiting & Joinable (`!isStarted`)** rooms so hundreds of in-progress matches do not push joinable rooms off-screen.
    - **Game Variant (`filter_YR`, `filter_RA`, `filter_GH`)**: Yuri's Revenge (`YR`), Classic Red Alert 2 (`RA2`), GongHui Mod (`GH`, Note: iPad engine runs standard YR + Classic RA2; GongHui rooms should be badged and guarded if local `MODGH` assets are absent).
@@ -457,7 +489,7 @@ Every in-room action sends `c2g_ChangeParam` with `isPublic = room.isPublic` and
 
 1. **Official Maps (`40-char SHA-1`)**:
    - Official HTPlatform maps are indexed by their lowercase 40-hex-character SHA-1 digest in `RA2/INI2/nmap.ini` (`[<sha1>] MaxPlayers=... Description=... GameModes=...`) and stored on disk as `RA2/Map/Official/<sha1>.map`.
-   - On iPadOS, the adapter maps known HTPlatform SHA-1 entries to local MIX-extracted maps (`RA2MixCatalog`) or cached `.map` files in `Library/Caches/RA2/HTMaps/`, falling back to downloading from `http://nmap.ra2ol.com/` (or fallback mirror `http://8.140.28.142:91/` and `https://map.ra2ol.com/Map.aspx?fn=<mapKey>`).
+   - On iPadOS, the adapter maps known HTPlatform SHA-1 entries to local MIX-extracted maps (`RA2MixCatalog`) or cached `.map` files in `Library/Caches/RA2/HTMaps/`, falling back to downloading from `UpdateData.MapURL` (**field 4**, live `https://mapdown.htplat.com/`), `http://nmap.ra2ol.com/`, `http://8.140.28.142:91/`, and `https://map.ra2ol.com/Map.aspx?fn=<mapKey>`.
 2. **Custom Encrypted Map Packages (`.ra2mp`)**:
    - Custom maps use `.ra2mp` archives unpacked with static key prefix `159-*3PL` (`GetRa2mpPassword` @ `0x527483`). Note: HTPlatform restricts creating rooms with non-official maps to VIP accounts (`"非官方地图需要赞助会员才可以使用。"`), while guests in the room auto-download missing maps before marking Ready.
 

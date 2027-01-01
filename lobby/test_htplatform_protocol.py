@@ -77,13 +77,21 @@ class MockHTWireClient:
         finally:
             self._inbox.put(None)
 
-    def send_bag(self, mtype: int, any_type: str, any_payload: bytes) -> None:
+    def send_bag(
+        self,
+        mtype: int,
+        any_type: str,
+        any_payload: bytes,
+        *,
+        clientver: str = ht.DEFAULT_CLIENT_VER,
+    ) -> None:
         raw = ht.encode_netbag(
             mtype,
             any_type,
             any_payload,
             uid=self.uid,
             token=self.token,
+            clientver=clientver,
         )
         self.sock.sendall(ht.pack_hpsocket_frame(raw))
 
@@ -283,11 +291,22 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         cluster = self._make_cluster(seed_massive_rooms=10)
         cli = self._connect(cluster.host, cluster.primary_tcp_port)
 
-        # 1. Pre-login update manifest (mtype=110 -> 306)
-        cli.send_bag(ht.MTYPE_C2G_PRELOGIN_OP, "c2g_ChangeParam", ht.encode_c2g_change_param(1, valint1=1110))
+        # 1. Unsolicited connect greeting UpdateData (mtype=306) + explicit mtype=110 query
+        greet_pkt = cli.wait_for(ht.MTYPE_G2C_UPDATE_DATA)
+        greet_upd = ht.decode_update_data(greet_pkt["any_bytes"])
+        self.assertEqual(greet_upd["Version"], ht.DEFAULT_PROTOCOL_VERSION_INT)
+        self.assertEqual(greet_upd["VerText"], "1")
+        self.assertTrue(greet_upd["DownloadURL"].startswith(cluster.http_base_url))
+        self.assertTrue(greet_upd["MapURL"].startswith(cluster.http_base_url))
+
+        cli.send_bag(
+            ht.MTYPE_C2G_PRELOGIN_OP,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(1, valint1=ht.DEFAULT_PROTOCOL_VERSION_INT),
+        )
         upd_pkt = cli.wait_for(ht.MTYPE_G2C_UPDATE_DATA)
         upd = ht.decode_update_data(upd_pkt["any_bytes"])
-        self.assertEqual(upd["Version"], 1110)
+        self.assertEqual(upd["Version"], ht.DEFAULT_PROTOCOL_VERSION_INT)
         self.assertTrue(upd["MapURL"].startswith(cluster.http_base_url))
 
         # 2. Wrong password, banned account, and verifycode challenge
@@ -406,6 +425,94 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         time.sleep(0.05)
         self.assertEqual(cluster.accounts_by_uid[saved_uid].status, ht.PRESENCE_OFFLINE)
 
+    def test_live_wire_contract_strict_login_md5_clientver_connect_306_and_304_zlib_databytes(self):
+        """Enforces live svr.htplat.com wire rules: MD5 lower32 password, clientver='50', 306, and 304 zlib databytes."""
+        cluster = self._make_cluster(seed_massive_rooms=10, auto_register_unknown_users=False)
+        cli = self._connect(cluster.host, cluster.primary_tcp_port)
+
+        # Unsolicited mtype=306 UpdateData arrives immediately on TCP accept
+        greet = ht.decode_update_data(cli.wait_for(ht.MTYPE_G2C_UPDATE_DATA)["any_bytes"])
+        self.assertEqual(greet["Version"], 50)
+        self.assertEqual(greet["MainexeDown"], "50/HTEsport.Client17.7z")
+
+        # 1. Dotted clientver='1.1.1.0' and outdated clientver='49' MUST be rejected with restext
+        for bad_ver in ("1.1.1.0", "49", ""):
+            cli.send_bag(
+                ht.MTYPE_C2G_LOGIN,
+                "c2g_Login",
+                ht.encode_c2g_login("commander_alpha", "mock-alpha-password"),
+                clientver=bad_ver,
+            )
+            ver_rej = ht.decode_g2c_login_return(
+                cli.wait_for(ht.MTYPE_G2C_LOGIN_RETURN)["any_bytes"]
+            )
+            self.assertEqual(ver_rej["loginres"], ht.LOGIN_RES_PASSWORD_ERROR)
+            self.assertIn("clientver", ver_rej["restext"])
+
+        # 2. Raw plaintext password, uppercase 32-char MD5 hex, and empty machinecode MUST be rejected
+        cli.send_bag(
+            ht.MTYPE_C2G_LOGIN,
+            "c2g_Login",
+            ht.encode_c2g_login("commander_alpha", "mock-alpha-password", hash_password=False),
+        )
+        plain_rej = ht.decode_g2c_login_return(cli.wait_for(ht.MTYPE_G2C_LOGIN_RETURN)["any_bytes"])
+        self.assertEqual(plain_rej["loginres"], ht.LOGIN_RES_PASSWORD_ERROR)
+        self.assertIn("32-char lowercase MD5", plain_rej["restext"])
+
+        upper_md5 = ht.md5_password_hex("mock-alpha-password").upper()
+        cli.send_bag(
+            ht.MTYPE_C2G_LOGIN,
+            "c2g_Login",
+            ht.encode_c2g_login("commander_alpha", upper_md5, hash_password=False),
+        )
+        upper_rej = ht.decode_g2c_login_return(cli.wait_for(ht.MTYPE_G2C_LOGIN_RETURN)["any_bytes"])
+        self.assertEqual(upper_rej["loginres"], ht.LOGIN_RES_PASSWORD_ERROR)
+        self.assertIn("32-char lowercase MD5", upper_rej["restext"])
+
+        cli.send_bag(
+            ht.MTYPE_C2G_LOGIN,
+            "c2g_Login",
+            ht.encode_c2g_login("commander_alpha", "mock-alpha-password", machinecode=""),
+        )
+        mc_rej = ht.decode_g2c_login_return(cli.wait_for(ht.MTYPE_G2C_LOGIN_RETURN)["any_bytes"])
+        self.assertEqual(mc_rej["loginres"], ht.LOGIN_RES_PASSWORD_ERROR)
+        self.assertIn("machinecode", mc_rej["restext"])
+
+        # 3. Authentic c2g_Login (only fields 1, 2, 4 emitted on wire) + clientver='50' succeeds
+        authentic_login_bytes = ht.encode_c2g_login("commander_alpha", "mock-alpha-password")
+        parsed_login_fields = ht.pb_parse_fields(authentic_login_bytes)
+        self.assertEqual(sorted(parsed_login_fields.keys()), [1, 2, 4])
+
+        _, ok_lr = cli.login("commander_alpha", "mock-alpha-password")
+        self.assertEqual(ok_lr["loginres"], ht.LOGIN_RES_SUCCESS)
+
+        # 4. mtype=304 RoomList uses empty Any (field 2) + RFC 1950 zlib-compressed databytes (field 3)
+        rl_outer = cli.wait_for(ht.MTYPE_R2G_ROOM_LIST)
+        self.assertEqual(rl_outer["any_type"], "")
+        self.assertEqual(rl_outer["any_bytes"], b"")
+        self.assertTrue(ht.is_zlib_wrapped(rl_outer["databytes"]))
+        self.assertEqual(rl_outer["databytes"][0], 0x78)
+        rl_decoded = ht.decode_r2g_roomlist(ht.extract_roomlist_payload(rl_outer))
+        self.assertGreater(len(rl_decoded["rooms"]), 0)
+
+        # 5. Live server dtime == 0 consecutive snapshots MUST NOT be dropped by coalescer
+        coalescer = ht.HTRoomDirectoryCoalescer(coalesce_interval_sec=0.0)
+        self.assertTrue(
+            coalescer.ingest_roomlist_packet({
+                "roomsvrid": 0,
+                "dtime": 0,
+                "rooms": [{"roomid": 101, "fakeroomid": 8801, "roomname": "R1", "mapname": "M1", "playersNum": 1, "maxPlayersNum": 8}],
+            })
+        )
+        self.assertTrue(
+            coalescer.ingest_roomlist_packet({
+                "roomsvrid": 0,
+                "dtime": 0,
+                "rooms": [{"roomid": 101, "fakeroomid": 8801, "roomname": "R1", "mapname": "M1", "playersNum": 4, "maxPlayersNum": 8}],
+            })
+        )
+        self.assertEqual(coalescer.visible_snapshot["rooms"][0]["currentPlayers"], 4)
+
     def test_multi_gateway_rtt_probing_and_cross_gateway_session_switch(self):
         """3-sample RTT probing ranks multi-gateway nodes and supports seamless gateway switching."""
         cluster = self._make_cluster(secondary_rtts_ms=(35, 85), seed_massive_rooms=12)
@@ -419,11 +526,6 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
                 t0 = time.monotonic()
                 c = MockHTWireClient(gw["host"], gw["port"])
                 try:
-                    c.send_bag(
-                        ht.MTYPE_C2G_PRELOGIN_OP,
-                        "c2g_ChangeParam",
-                        ht.encode_c2g_change_param(1, valint1=1110),
-                    )
                     c.wait_for(ht.MTYPE_G2C_UPDATE_DATA)
                     samples.append((time.monotonic() - t0) * 1000.0)
                 finally:
@@ -467,10 +569,10 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             coalesce_interval_sec=0.5, clock=lambda: fake_clock[0]
         )
 
-        # Ingest initial multi-shard roomlist packets (roomsvrid 1 and 2)
+        # Ingest initial multi-shard roomlist packets (roomsvrid 1 and 2, delivered via zlib databytes)
         init_pkts = [
-            ht.decode_r2g_roomlist(cli.wait_for(ht.MTYPE_R2G_ROOM_LIST)["any_bytes"]),
-            ht.decode_r2g_roomlist(cli.wait_for(ht.MTYPE_R2G_ROOM_LIST)["any_bytes"]),
+            ht.decode_r2g_roomlist(ht.extract_roomlist_payload(cli.wait_for(ht.MTYPE_R2G_ROOM_LIST))),
+            ht.decode_r2g_roomlist(ht.extract_roomlist_payload(cli.wait_for(ht.MTYPE_R2G_ROOM_LIST))),
         ]
         for idx, p in enumerate(init_pkts):
             fake_clock[0] += 0.6 * idx
@@ -503,7 +605,7 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         burst_pkts = []
         while len(burst_pkts) < 8:
             burst_pkts.append(
-                ht.decode_r2g_roomlist(cli.wait_for(ht.MTYPE_R2G_ROOM_LIST)["any_bytes"])
+                ht.decode_r2g_roomlist(ht.extract_roomlist_payload(cli.wait_for(ht.MTYPE_R2G_ROOM_LIST)))
             )
 
         # Advance clock by only 20ms per packet (< 500ms window): only at most 1 emit after >500ms!
@@ -523,7 +625,7 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         frozen_ids = [r["id"] for r in coalescer.visible_snapshot["rooms"]]
         cluster.trigger_roomlist_burst(ticks=3, interval_ms=0, shard_id=1)
         for _ in range(3):
-            p = ht.decode_r2g_roomlist(cli.wait_for(ht.MTYPE_R2G_ROOM_LIST)["any_bytes"])
+            p = ht.decode_r2g_roomlist(ht.extract_roomlist_payload(cli.wait_for(ht.MTYPE_R2G_ROOM_LIST)))
             coalescer.ingest_roomlist_packet(p)
         self.assertTrue(coalescer.visible_snapshot["isFrozen"])
         self.assertEqual(coalescer.visible_snapshot["pendingBufferedUpdatesCount"], 3)
