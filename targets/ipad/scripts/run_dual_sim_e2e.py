@@ -1937,7 +1937,7 @@ def run_htplatform_simulator_flow(
             predicate=lambda p: ht.decode_g2c_friend_lists(p["any_bytes"])["MSGType"] == ht.FRIEND_MSG_NEW_CHAT,
         )
         rx_chat_decoded = ht.decode_g2c_friend_lists(rx_chat_pkt["any_bytes"])
-        if rx_chat_decoded["friends"][0]["chats"][0]["chatdata"] != outgoing_chat:
+        if rx_chat_decoded["Friends"][0]["chats"][0]["chatdata"] != outgoing_chat:
             raise E2EFailure(f"PeerFalcon received unexpected chat text: {rx_chat_decoded}")
 
         peer_falcon.send_bag(
@@ -2143,7 +2143,7 @@ def run_htplatform_simulator_flow(
             predicate=lambda p: ht.decode_g2c_friend_lists(p["any_bytes"])["MSGType"] == ht.FRIEND_MSG_INVITED,
         )
         inv_decoded = ht.decode_g2c_friend_lists(inv_pkt["any_bytes"])
-        inv_meta = json.loads(inv_decoded["friends"][0]["chats"][0]["chatdata"])
+        inv_meta = json.loads(inv_decoded["Friends"][0]["chats"][0]["chatdata"])
         if int(inv_meta["displayRoomNumber"]) != created_room_no:
             raise E2EFailure(f"Expected room invite for #{created_room_no}, got {inv_meta}")
         log(f"Verified in-room invite delivered over TCP to PeerFalcon: {inv_meta}")
