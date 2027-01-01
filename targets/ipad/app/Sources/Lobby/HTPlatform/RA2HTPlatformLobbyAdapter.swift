@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -288,8 +291,10 @@ enum RA2HTRA2MPArchiveCodec {
                     result[entryName] = Data()
                 } else {
                     do {
-                        let inflated = try (compSlice as NSData).decompressed(using: .zlib)
-                        result[entryName] = Data(referencing: inflated)
+                        result[entryName] = try RA2HTZlibDecompressor.inflateRawDeflate(
+                            compSlice,
+                            maxOutputBytes: 64 * 1024 * 1024
+                        )
                     } catch {
                         throw RA2LobbyError.assetsUnavailable("Failed to decompress DEFLATE entry in .ra2mp package.")
                     }
@@ -1040,7 +1045,11 @@ final class RA2HTTCPConnection {
 
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
+        #if canImport(Darwin)
         hints.ai_socktype = SOCK_STREAM
+        #else
+        hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
+        #endif
         hints.ai_protocol = Int32(IPPROTO_TCP)
 
         var resPtr: UnsafeMutablePointer<addrinfo>?
@@ -1141,6 +1150,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             userDirectoryProvider: @escaping () -> URL = RA2HTPlatformLobbyAdapter.defaultUserDirectory,
             mapCacheDirectoryProvider: @escaping () -> URL = RA2HTPlatformLobbyAdapter.defaultMapCacheDirectory,
             mapMirrorBaseURLs: [String] = [
+                "https://mapdown.htplat.com/",
                 "http://nmap.ra2ol.com/",
                 "http://8.140.28.142:91/",
                 "https://map.ra2ol.com/"
@@ -1224,6 +1234,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private var activeUserProfile: RA2HTUserProfile?
     private var cachedLoginCredentials: RA2HTCredentials?
     private var dynamicMapBaseURL: String?
+    private var activeProtocolVersionInt: Int32 = RA2HTProtocolDefaults.clientProtocolVersion
+    private var activeClientVersionString: String = RA2HTProtocolDefaults.clientVersionString
 
     private let roomDirectoryStore = RA2HTRoomDirectoryStore()
     private var lastRoomDirectoryEmitUptime: TimeInterval = -1_000_000
@@ -1436,24 +1448,21 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     self.pendingLoginCompletion = completion
                     self.updateConnectionPhaseOnQueue(.authenticating(serverId: targetNode.id))
 
-                    let machineHash = String(RA2HTCrypto.sha256Hex(Data(self.clientId.utf8)).prefix(32))
+                    let machineHash = RA2HTCrypto.md5Hex(Data(self.clientId.utf8))
+                    let passwordDigestHex = RA2HTCrypto.passwordWireMD5Hex(password)
                     let req = RA2HTWireLoginRequest(
                         username: username,
-                        password: password,
+                        password: passwordDigestHex,
                         verifycode: credentials.verificationCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-                        machinecode: machineHash,
-                        sku: "iPadOS-AOT",
-                        system: 10,
-                        systemver: "iPadOS",
-                        systemmaxmemory: 8192,
-                        systemvideo: "Apple Metal GPU"
+                        machinecode: machineHash
                     )
                     let bag = RA2HTWireNetBag(
                         mtype: RA2HTOpcode.c2gLogin,
                         uid: 0,
                         token: Data(),
                         anyTypeName: "c2g_Login",
-                        anyPayload: req.encode()
+                        anyPayload: req.encode(),
+                        clientVersion: self.activeClientVersionString
                     )
                     if !conn.sendBag(bag) {
                         self.pendingLoginCompletion = nil
@@ -1801,15 +1810,6 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 let snap = self.roomDirectoryStore.emitLiveSnapshot()
                 self.publishRoomDirectorySnapshotOnQueue(snap)
             }
-            if let conn = self.activeConnection, self.sessionUid > 0 {
-                let pull = RA2HTWireNotifyMessage(datatype: 0, isPublic: false, isStarted: false)
-                _ = self.sendAuthenticatedBagOnQueue(
-                    conn: conn,
-                    mtype: RA2HTOpcode.c2gNotifyMessage,
-                    anyType: "c2g_NotifyMessage",
-                    payload: pull.encode()
-                )
-            }
         }
     }
 
@@ -1903,7 +1903,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 password: pwd,
                 isStarted: known?.isStarted ?? false,
                 isPublic: isPublicHint,
-                myVer: RA2HTProtocolDefaults.clientProtocolVersion,
+                myVer: self.activeProtocolVersionInt,
                 delay: delayMs,
                 mystyle: 0
             )
@@ -1954,7 +1954,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 ispublic: true,
                 ares: 0,
                 sideonly: 0,
-                hostVer: RA2HTProtocolDefaults.clientProtocolVersion,
+                hostVer: self.activeProtocolVersionInt,
                 expLimit: 0,
                 playerOpen: 8,
                 delay: delayMs,
@@ -2630,7 +2630,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 password: effectivePwd,
                 isStarted: false,
                 isPublic: isPublic,
-                myVer: RA2HTProtocolDefaults.clientProtocolVersion,
+                myVer: self.activeProtocolVersionInt,
                 delay: delayMs,
                 mystyle: 0
             )
@@ -2680,7 +2680,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 handleRoomEventOnQueue(roomEvt)
 
             case RA2HTOpcode.r2gRoomList:
-                let roomList = try RA2HTWireRoomList.decode(bagRet.anyPayload)
+                let roomList = try RA2HTWireRoomList.decodeFromBagReturn(bagRet)
                 handleRoomListOnQueue(roomList)
 
             case RA2HTOpcode.r2gGameStart:
@@ -2689,6 +2689,10 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
             case RA2HTOpcode.g2cUpdateData:
                 let upd = try RA2HTWireUpdateData.decode(bagRet.anyPayload)
+                if upd.version > 0 {
+                    activeProtocolVersionInt = upd.version
+                    activeClientVersionString = String(upd.version)
+                }
                 let mapURL = upd.mapURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !mapURL.isEmpty {
                     dynamicMapBaseURL = mapURL
@@ -2786,17 +2790,23 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             let serverId = activeServerId
             let ping = currentActiveServerNodeOnQueue()?.latencyMs
             updateConnectionPhaseOnQueue(.connectedUnauthenticated(serverId: serverId, pingMs: ping))
+            let detail = Self.translateLoginRejectionToEnglish(
+                code: ret.loginres,
+                rawRestext: ret.restext,
+                fallback: "Sign-in failed: incorrect HTPlatform username or password."
+            )
             deliverMain {
-                cb?(.failure(.unauthorized))
+                cb?(.failure(.invalidConfiguration(detail)))
             }
 
         case RA2HTWireLoginReturn.resultBanned:
             let serverId = activeServerId
             let ping = currentActiveServerNodeOnQueue()?.latencyMs
             updateConnectionPhaseOnQueue(.connectedUnauthenticated(serverId: serverId, pingMs: ping))
-            let detail = Self.sanitizeServerNoticeToEnglish(
-                ret.restext,
-                fallback: "This account has been suspended by HTPlatform."
+            let detail = Self.translateLoginRejectionToEnglish(
+                code: ret.loginres,
+                rawRestext: ret.restext,
+                fallback: "Sign-in rejected: this HTPlatform account has been suspended."
             )
             deliverMain {
                 cb?(.failure(.invalidConfiguration(detail)))
@@ -2806,14 +2816,24 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             let serverId = activeServerId
             let ping = currentActiveServerNodeOnQueue()?.latencyMs
             updateConnectionPhaseOnQueue(.connectedUnauthenticated(serverId: serverId, pingMs: ping))
+            let detail = Self.translateLoginRejectionToEnglish(
+                code: ret.loginres,
+                rawRestext: ret.restext,
+                fallback: "Secondary verification code is required to sign in."
+            )
             deliverMain {
-                cb?(.failure(.notReady("Secondary verification code is required to sign in.")))
+                cb?(.failure(.notReady(detail)))
             }
 
         default:
-            updateConnectionPhaseOnQueue(.disconnected(reason: "Sign-in failed."))
+            let detail = Self.translateLoginRejectionToEnglish(
+                code: ret.loginres,
+                rawRestext: ret.restext,
+                fallback: "Sign-in rejected by HTPlatform (code \(ret.loginres))."
+            )
+            updateConnectionPhaseOnQueue(.disconnected(reason: detail))
             deliverMain {
-                cb?(.failure(.invalidConfiguration("Sign-in rejected by HTPlatform (code \(ret.loginres)).")))
+                cb?(.failure(.invalidConfiguration(detail)))
             }
         }
     }
@@ -2827,13 +2847,6 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             mtype: RA2HTOpcode.c2gStatusChanged,
             anyType: "c2g_StatusChanged",
             payload: statusMsg.encode()
-        )
-        let pullList = RA2HTWireNotifyMessage(datatype: 0, isPublic: false, isStarted: false)
-        _ = sendAuthenticatedBagOnQueue(
-            conn: conn,
-            mtype: RA2HTOpcode.c2gNotifyMessage,
-            anyType: "c2g_NotifyMessage",
-            payload: pullList.encode()
         )
     }
 
@@ -3562,15 +3575,6 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                                 anyType: "c2g_StatusChanged",
                                 payload: st.encode()
                             )
-                            if curRoomId == 0 {
-                                let pull = RA2HTWireNotifyMessage(datatype: 0, isPublic: false, isStarted: false)
-                                _ = self.sendAuthenticatedBagOnQueue(
-                                    conn: conn,
-                                    mtype: RA2HTOpcode.c2gNotifyMessage,
-                                    anyType: "c2g_NotifyMessage",
-                                    payload: pull.encode()
-                                )
-                            }
                         } else {
                             self.teardownActiveConnectionOnQueue()
                             self.attemptFastReconnectOnQueue(attempt: attempt + 1)
@@ -3620,7 +3624,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             uid: sessionUid,
             token: sessionTokenBytes,
             anyTypeName: anyType,
-            anyPayload: payload
+            anyPayload: payload,
+            clientVersion: activeClientVersionString
         )
         return conn.sendBag(bag)
     }
@@ -4526,6 +4531,74 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
         }
         return urls
+    }
+
+    /// Translates `g2c_LoginReturn.restext` (`mtype = 301`) into specific, actionable English
+    /// diagnostics without ever hiding server failure reasons behind generic `.unauthorized` text
+    /// or leaking raw CJK characters into the pure-English iPadOS UI.
+    static func translateLoginRejectionToEnglish(
+        code: Int32,
+        rawRestext: String,
+        fallback: String
+    ) -> String {
+        let trimmed = rawRestext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallback }
+
+        let isASCII = trimmed.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E }
+        if isASCII {
+            let low = trimmed.lowercased()
+            if low.hasPrefix("sign-in") || low.hasPrefix("authentication") || low.hasPrefix("account") || low.hasPrefix("htplatform") {
+                return trimmed
+            }
+            return "Sign-in failed: \(trimmed)"
+        }
+
+        if trimmed.contains("\u{7248}\u{672c}")
+            || trimmed.contains("\u{66f4}\u{65b0}")
+            || trimmed.contains("\u{5347}\u{7ea7}")
+            || trimmed.contains("\u{8fc7}\u{4f4e}")
+        {
+            return "Sign-in rejected by HTPlatform: client protocol version is outdated (update required)."
+        }
+        if trimmed.contains("\u{4e0d}\u{5b58}\u{5728}")
+            || trimmed.contains("\u{672a}\u{6ce8}\u{518c}")
+        {
+            return "Sign-in failed: this HTPlatform account does not exist."
+        }
+        if trimmed.contains("\u{9a8c}\u{8bc1}\u{7801}") {
+            return "Sign-in failed: invalid or missing verification code."
+        }
+        if trimmed.contains("\u{5c01}")
+            || trimmed.contains("\u{51bb}\u{7ed3}")
+            || trimmed.contains("\u{7981}\u{7528}")
+            || trimmed.contains("\u{505c}\u{7528}")
+        {
+            return "Sign-in rejected: this HTPlatform account has been suspended or frozen."
+        }
+        if trimmed.contains("\u{9891}\u{7e41}")
+            || trimmed.contains("\u{7a0d}\u{540e}")
+            || trimmed.contains("\u{8fc7}\u{591a}")
+        {
+            return "Sign-in rate-limited by HTPlatform: too many attempts, please wait and try again."
+        }
+        if trimmed.contains("\u{7ef4}\u{62a4}") {
+            return "Sign-in unavailable: HTPlatform server is currently under maintenance."
+        }
+        if trimmed.contains("\u{5df2}\u{767b}\u{5f55}")
+            || trimmed.contains("\u{5176}\u{4ed6}\u{5730}\u{65b9}")
+            || trimmed.contains("\u{5f02}\u{5730}")
+        {
+            return "Sign-in rejected: this account is already active in another session."
+        }
+        if trimmed.contains("\u{673a}\u{5668}") || trimmed.contains("\u{8bbe}\u{5907}") {
+            return "Sign-in rejected by HTPlatform device security policy."
+        }
+        if trimmed.contains("\u{5bc6}\u{7801}") || trimmed.contains("\u{8d26}\u{53f7}") {
+            return "Sign-in failed: incorrect HTPlatform username or password."
+        }
+
+        let hexPreview = RA2HTCrypto.hexString(Data(trimmed.utf8.prefix(24)))
+        return "Sign-in rejected by HTPlatform (code \(code), server detail 0x\(hexPreview))."
     }
 
     private static func sanitizeServerNoticeToEnglish(_ raw: String, fallback: String) -> String {
