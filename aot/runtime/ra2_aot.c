@@ -231,12 +231,15 @@ int ra2_aot_run(const ra2_aot_config_t *cfg) {
         if (load_bin(arena, path_exe, 0x00400000u) != 0 ||
             load_bin(arena, path_dll, 0x10000000u) != 0) {
             ra2_aot_debug_cpu = NULL;
-            ra2_aot_debug_cpu = NULL;
-    munmap(arena, (size_t)1ULL << 32);
+            munmap(arena, (size_t)1ULL << 32);
             atomic_store_explicit(&g_in_use, 0, memory_order_release);
             return RA2_AOT_ERR_BAKED;
         }
     }
+
+    /* Populate main-thread static TLS array (fs:[0x2c] = 0x7FF01000) from the
+     * mapped PE .tls directory (HTEsport.dll _tls_index=0) before CRT init. */
+    ra2_tls_init_thread_static(&cpu, cpu.fs_base);
 
     ra2_dispatch_init();
     ra2_iat_populate_memory(&cpu);

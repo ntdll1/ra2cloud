@@ -34,4 +34,8 @@ void ra2_halt_set_cpu(CPU *c);
 extern CPU *ra2_aot_debug_cpu;
 int  ra2_dispatch_has(uint32_t va);
 
+/* Initialize per-thread static TLS pointer array at TEB+0x2C (teb_va+0x1000)
+ * from mapped PE IMAGE_DIRECTORY_ENTRY_TLS templates (e.g. HTEsport.dll). */
+void ra2_tls_init_thread_static(CPU *c, uint32_t teb_va);
+
 #endif
