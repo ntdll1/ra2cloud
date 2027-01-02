@@ -215,6 +215,31 @@ enum RA2HTCrypto {
         hexString(sha256(data))
     }
 
+    static func hmacSHA256(key: Data, message: Data) -> Data {
+        let blockSize = 64
+        var normalizedKey: [UInt8]
+        if key.count > blockSize {
+            normalizedKey = Array(sha256(key))
+        } else {
+            normalizedKey = Array(key)
+        }
+        if normalizedKey.count < blockSize {
+            normalizedKey.append(contentsOf: repeatElement(0, count: blockSize - normalizedKey.count))
+        }
+        var oKeyPad = [UInt8](repeating: 0x5C, count: blockSize)
+        var iKeyPad = [UInt8](repeating: 0x36, count: blockSize)
+        for i in 0..<blockSize {
+            oKeyPad[i] ^= normalizedKey[i]
+            iKeyPad[i] ^= normalizedKey[i]
+        }
+        var inner = Data(iKeyPad)
+        inner.append(message)
+        let innerHash = sha256(inner)
+        var outer = Data(oKeyPad)
+        outer.append(innerHash)
+        return sha256(outer)
+    }
+
     private static let md5S: [UInt32] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
         5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
@@ -334,6 +359,303 @@ enum RA2HTCrypto {
         }
         return md5Hex(Data(rawPassword.utf8))
     }
+
+    private static let crc32Table: [UInt32] = {
+        (0..<256).map { i -> UInt32 in
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+            }
+            return c
+        }
+    }()
+
+    static func crc32(_ bytes: [UInt8], offset: Int = 0, count: Int? = nil, seed: UInt32 = 0) -> UInt32 {
+        let len = count ?? (bytes.count - offset)
+        guard len > 0, offset >= 0, offset + len <= bytes.count else { return seed }
+        var crc: UInt32 = seed ^ 0xFFFF_FFFF
+        let end = offset + len
+        var idx = offset
+        while idx < end {
+            let lutIdx = Int((crc ^ UInt32(bytes[idx])) & 0xFF)
+            crc = crc32Table[lutIdx] ^ (crc >> 8)
+            idx += 1
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    static func crc32(_ data: Data, seed: UInt32 = 0) -> UInt32 {
+        crc32([UInt8](data), seed: seed)
+    }
+
+    /// Replicates `gamemd-spawn.exe` (`0x00b7ba6c..0x00b7bb8f`) CnCNet `[Tunnel]` payload XOR key:
+    /// `crc1 = CRC32_IEEE(0, mp.dat)`, `crc2 = CRC32_IEEE(crc1, SPAWNER.XDP)`,
+    /// `xorKey = (crc2 + ((GameID >> 16) & 0xFFFF)) & 0xFFFFFFFF`.
+    static func cncnetTunnelXorKey(mpDat: Data, spawnerXdp: Data, gameID: Int32) -> UInt32 {
+        let crc1 = crc32(mpDat, seed: 0)
+        let crc2 = crc32(spawnerXdp, seed: crc1)
+        let high16 = (UInt32(bitPattern: gameID) >> 16) & 0xFFFF
+        return crc2 &+ high16
+    }
+
+    @inline(__always)
+    static func bitReverse8(_ b: UInt8) -> UInt8 {
+        var x = b
+        x = ((x & 0xF0) >> 4) | ((x & 0x0F) << 4)
+        x = ((x & 0xCC) >> 2) | ((x & 0x33) << 2)
+        x = ((x & 0xAA) >> 1) | ((x & 0x55) << 1)
+        return x
+    }
+
+    /// Replicates `HTEsport.Client.exe` `.ra2mp` `1.txt` DES key derivation (`0x522a20 -> 0x522860`):
+    /// 1. XOR-folds the low byte of each UTF-16 code unit into `acc[i % 8]`.
+    /// 2. Reverses the 8 bits of each byte (`0x522860`).
+    /// For `"Ra2mpMAP!"`, yields `[0xCE, 0x86, 0x4C, 0xB6, 0x0E, 0xB2, 0x82, 0x0A]`.
+    static func deriveRa2mpDESKey(password: String = RA2HTProtocolDefaults.ra2mpInnerDecryptPassword) -> [UInt8] {
+        var acc = [UInt8](repeating: 0, count: 8)
+        for (idx, codeUnit) in password.utf16.enumerated() {
+            acc[idx & 7] ^= UInt8(truncatingIfNeeded: codeUnit)
+        }
+        return acc.map { bitReverse8($0) }
+    }
+
+    // MARK: - Pure-Swift FIPS 46-3 DES-ECB (CipherMode.ECB = 2, PaddingMode.Zeros = 3)
+
+    private static let desIP: [Int] = [
+        58, 50, 42, 34, 26, 18, 10, 2,
+        60, 52, 44, 36, 28, 20, 12, 4,
+        62, 54, 46, 38, 30, 22, 14, 6,
+        64, 56, 48, 40, 32, 24, 16, 8,
+        57, 49, 41, 33, 25, 17,  9, 1,
+        59, 51, 43, 35, 27, 19, 11, 3,
+        61, 53, 45, 37, 29, 21, 13, 5,
+        63, 55, 47, 39, 31, 23, 15, 7
+    ]
+
+    private static let desFP: [Int] = [
+        40, 8, 48, 16, 56, 24, 64, 32,
+        39, 7, 47, 15, 55, 23, 63, 31,
+        38, 6, 46, 14, 54, 22, 62, 30,
+        37, 5, 45, 13, 53, 21, 61, 29,
+        36, 4, 44, 12, 52, 20, 60, 28,
+        35, 3, 43, 11, 51, 19, 59, 27,
+        34, 2, 42, 10, 50, 18, 58, 26,
+        33, 1, 41,  9, 49, 17, 57, 25
+    ]
+
+    private static let desE: [Int] = [
+        32,  1,  2,  3,  4,  5,
+         4,  5,  6,  7,  8,  9,
+         8,  9, 10, 11, 12, 13,
+        12, 13, 14, 15, 16, 17,
+        16, 17, 18, 19, 20, 21,
+        20, 21, 22, 23, 24, 25,
+        24, 25, 26, 27, 28, 29,
+        28, 29, 30, 31, 32,  1
+    ]
+
+    private static let desP: [Int] = [
+        16,  7, 20, 21, 29, 12, 28, 17,
+         1, 15, 23, 26,  5, 18, 31, 10,
+         2,  8, 24, 14, 32, 27,  3,  9,
+        19, 13, 30,  6, 22, 11,  4, 25
+    ]
+
+    private static let desPC1: [Int] = [
+        57, 49, 41, 33, 25, 17,  9,
+         1, 58, 50, 42, 34, 26, 18,
+        10,  2, 59, 51, 43, 35, 27,
+        19, 11,  3, 60, 52, 44, 36,
+        63, 55, 47, 39, 31, 23, 15,
+         7, 62, 54, 46, 38, 30, 22,
+        14,  6, 61, 53, 45, 37, 29,
+        21, 13,  5, 28, 20, 12,  4
+    ]
+
+    private static let desPC2: [Int] = [
+        14, 17, 11, 24,  1,  5,
+         3, 28, 15,  6, 21, 10,
+        23, 19, 12,  4, 26,  8,
+        16,  7, 27, 20, 13,  2,
+        41, 52, 31, 37, 47, 55,
+        30, 40, 51, 45, 33, 48,
+        44, 49, 39, 56, 34, 53,
+        46, 42, 50, 36, 29, 32
+    ]
+
+    private static let desShifts: [Int] = [
+        1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1
+    ]
+
+    private static let desSBoxes: [[UInt32]] = [
+        [
+            14,  4, 13,  1,  2, 15, 11,  8,  3, 10,  6, 12,  5,  9,  0,  7,
+             0, 15,  7,  4, 14,  2, 13,  1, 10,  6, 12, 11,  9,  5,  3,  8,
+             4,  1, 14,  8, 13,  6,  2, 11, 15, 12,  9,  7,  3, 10,  5,  0,
+            15, 12,  8,  2,  4,  9,  1,  7,  5, 11,  3, 14, 10,  0,  6, 13
+        ],
+        [
+            15,  1,  8, 14,  6, 11,  3,  4,  9,  7,  2, 13, 12,  0,  5, 10,
+             3, 13,  4,  7, 15,  2,  8, 14, 12,  0,  1, 10,  6,  9, 11,  5,
+             0, 14,  7, 11, 10,  4, 13,  1,  5,  8, 12,  6,  9,  3,  2, 15,
+            13,  8, 10,  1,  3, 15,  4,  2, 11,  6,  7, 12,  0,  5, 14,  9
+        ],
+        [
+            10,  0,  9, 14,  6,  3, 15,  5,  1, 13, 12,  7, 11,  4,  2,  8,
+            13,  7,  0,  9,  3,  4,  6, 10,  2,  8,  5, 14, 12, 11, 15,  1,
+            13,  6,  4,  9,  8, 15,  3,  0, 11,  1,  2, 12,  5, 10, 14,  7,
+             1, 10, 13,  0,  6,  9,  8,  7,  4, 15, 14,  3, 11,  5,  2, 12
+        ],
+        [
+             7, 13, 14,  3,  0,  6,  9, 10,  1,  2,  8,  5, 11, 12,  4, 15,
+            13,  8, 11,  5,  6, 15,  0,  3,  4,  7,  2, 12,  1, 10, 14,  9,
+            10,  6,  9,  0, 12, 11,  7, 13, 15,  1,  3, 14,  5,  2,  8,  4,
+             3, 15,  0,  6, 10,  1, 13,  8,  9,  4,  5, 11, 12,  7,  2, 14
+        ],
+        [
+             2, 12,  4,  1,  7, 10, 11,  6,  8,  5,  3, 15, 13,  0, 14,  9,
+            14, 11,  2, 12,  4,  7, 13,  1,  5,  0, 15, 10,  3,  9,  8,  6,
+             4,  2,  1, 11, 10, 13,  7,  8, 15,  9, 12,  5,  6,  3,  0, 14,
+            11,  8, 12,  7,  1, 14,  2, 13,  6, 15,  0,  9, 10,  4,  5,  3
+        ],
+        [
+            12,  1, 10, 15,  9,  2,  6,  8,  0, 13,  3,  4, 14,  7,  5, 11,
+            10, 15,  4,  2,  7, 12,  9,  5,  6,  1, 13, 14,  0, 11,  3,  8,
+             9, 14, 15,  5,  2,  8, 12,  3,  7,  0,  4, 10,  1, 13, 11,  6,
+             4,  3,  2, 12,  9,  5, 15, 10, 11, 14,  1,  7,  6,  0,  8, 13
+        ],
+        [
+             4, 11,  2, 14, 15,  0,  8, 13,  3, 12,  9,  7,  5, 10,  6,  1,
+            13,  0, 11,  7,  4,  9,  1, 10, 14,  3,  5, 12,  2, 15,  8,  6,
+             1,  4, 11, 13, 12,  3,  7, 14, 10, 15,  6,  8,  0,  5,  9,  2,
+             6, 11, 13,  8,  1,  4, 10,  7,  9,  5,  0, 15, 14,  2,  3, 12
+        ],
+        [
+            13,  2,  8,  4,  6, 15, 11,  1, 10,  9,  3, 14,  5,  0, 12,  7,
+             1, 15, 13,  8, 10,  3,  7,  4, 12,  5,  6, 11,  0, 14,  9,  2,
+             7, 11,  4,  1,  9, 12, 14,  2,  0,  6, 10, 13, 15,  3,  5,  8,
+             2,  1, 14,  7,  4, 10,  8, 13, 15, 12,  9,  0,  3,  5,  6, 11
+        ]
+    ]
+
+    private static func desSubkeys(for key: [UInt8]) -> [UInt64] {
+        var key64: UInt64 = 0
+        for i in 0..<8 {
+            key64 = (key64 << 8) | UInt64(key[i])
+        }
+
+        var pc1: UInt64 = 0
+        for bitPos in desPC1 {
+            pc1 = (pc1 << 1) | ((key64 >> UInt64(64 - bitPos)) & 1)
+        }
+
+        var c = UInt32((pc1 >> 28) & 0x0FFF_FFFF)
+        var d = UInt32(pc1 & 0x0FFF_FFFF)
+        var subkeys = [UInt64](repeating: 0, count: 16)
+
+        for round in 0..<16 {
+            let s = UInt32(desShifts[round])
+            c = ((c << s) | (c >> (28 - s))) & 0x0FFF_FFFF
+            d = ((d << s) | (d >> (28 - s))) & 0x0FFF_FFFF
+            let cd = (UInt64(c) << 28) | UInt64(d)
+
+            var k48: UInt64 = 0
+            for bitPos in desPC2 {
+                k48 = (k48 << 1) | ((cd >> UInt64(56 - bitPos)) & 1)
+            }
+            subkeys[round] = k48
+        }
+        return subkeys
+    }
+
+    @inline(__always)
+    private static func desCryptBlock(_ block: UInt64, subkeys: [UInt64]) -> UInt64 {
+        var ip: UInt64 = 0
+        for bitPos in desIP {
+            ip = (ip << 1) | ((block >> UInt64(64 - bitPos)) & 1)
+        }
+
+        var l = UInt32((ip >> 32) & 0xFFFF_FFFF)
+        var r = UInt32(ip & 0xFFFF_FFFF)
+
+        for round in 0..<16 {
+            var er: UInt64 = 0
+            for bitPos in desE {
+                er = (er << 1) | UInt64((r >> UInt32(32 - bitPos)) & 1)
+            }
+            let x = er ^ subkeys[round]
+
+            var sOut: UInt32 = 0
+            for box in 0..<8 {
+                let six = Int((x >> UInt64(42 - box * 6)) & 0x3F)
+                let row = ((six & 0x20) >> 4) | (six & 0x01)
+                let col = (six >> 1) & 0x0F
+                sOut = (sOut << 4) | desSBoxes[box][row * 16 + col]
+            }
+
+            var fOut: UInt32 = 0
+            for bitPos in desP {
+                fOut = (fOut << 1) | ((sOut >> UInt32(32 - bitPos)) & 1)
+            }
+
+            let nextR = l ^ fOut
+            l = r
+            r = nextR
+        }
+
+        let rl = (UInt64(r) << 32) | UInt64(l)
+        var fp: UInt64 = 0
+        for bitPos in desFP {
+            fp = (fp << 1) | ((rl >> UInt64(64 - bitPos)) & 1)
+        }
+        return fp
+    }
+
+    static func desECBDecrypt(_ cipher: Data, key: [UInt8]) -> Data? {
+        guard key.count == 8, !cipher.isEmpty, (cipher.count % 8) == 0 else { return nil }
+        let decKeys = Array(desSubkeys(for: key).reversed())
+        let inBytes = [UInt8](cipher)
+        var out = [UInt8](repeating: 0, count: inBytes.count)
+
+        var off = 0
+        while off < inBytes.count {
+            var blk: UInt64 = 0
+            for i in 0..<8 {
+                blk = (blk << 8) | UInt64(inBytes[off + i])
+            }
+            let plainBlk = desCryptBlock(blk, subkeys: decKeys)
+            for i in 0..<8 {
+                out[off + i] = UInt8((plainBlk >> UInt64(56 - i * 8)) & 0xFF)
+            }
+            off += 8
+        }
+        return Data(out)
+    }
+
+    static func desECBEncrypt(_ plain: Data, key: [UInt8]) -> Data? {
+        guard key.count == 8, !plain.isEmpty else { return nil }
+        let encKeys = desSubkeys(for: key)
+        var inBytes = [UInt8](plain)
+        let rem = inBytes.count % 8
+        if rem != 0 {
+            inBytes.append(contentsOf: repeatElement(UInt8(0), count: 8 - rem))
+        }
+        var out = [UInt8](repeating: 0, count: inBytes.count)
+
+        var off = 0
+        while off < inBytes.count {
+            var blk: UInt64 = 0
+            for i in 0..<8 {
+                blk = (blk << 8) | UInt64(inBytes[off + i])
+            }
+            let encBlk = desCryptBlock(blk, subkeys: encKeys)
+            for i in 0..<8 {
+                out[off + i] = UInt8((encBlk >> UInt64(56 - i * 8)) & 0xFF)
+            }
+            off += 8
+        }
+        return Data(out)
+    }
 }
 
 // MARK: - 1. UTF-8 Primary Wire Text Codec with GB18030 / GB2312 Legacy Fallback
@@ -423,12 +745,35 @@ enum RA2HTGB18030Codec {
         return String.Encoding(rawValue: nsEnc)
     }()
 
+    static let cp936Encoding: String.Encoding = {
+        let cfEnc = CFStringConvertWindowsCodepageToEncoding(936)
+        if cfEnc != kCFStringEncodingInvalidId {
+            return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+        }
+        return gb18030Encoding
+    }()
+
     static func encode(_ text: String) -> Data {
         guard !text.isEmpty else { return Data() }
         if let gbData = text.data(using: gb18030Encoding) {
             return gbData
         }
         return Data(text.utf8)
+    }
+
+    static func encodeCP936(_ text: String) -> Data {
+        guard !text.isEmpty else { return Data() }
+        let utf8Data = Data(text.utf8)
+        if utf8Data.allSatisfy({ $0 < 0x80 }) {
+            return utf8Data
+        }
+        if let cpData = text.data(using: cp936Encoding) {
+            return cpData
+        }
+        if let gbData = text.data(using: gb18030Encoding) {
+            return gbData
+        }
+        return utf8Data
     }
 
     static func decode(_ data: Data) -> String {
@@ -440,6 +785,24 @@ enum RA2HTGB18030Codec {
             return gbStr
         }
         return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Strict CP936/GB2312 decode (without opportunistic UTF-8 sniffing) matching `.NET Encoding.GetEncoding("GB2312")`
+    /// in `HTEsport.Client.exe` `IniFile` (`0x5ed820` / `0x528d40`).
+    static func decodeCP936(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        if data.allSatisfy({ $0 < 0x80 }) {
+            return String(decoding: data, as: UTF8.self)
+        }
+        if let cpStr = String(data: data, encoding: cp936Encoding) {
+            return cpStr
+        }
+        if let gbStr = String(data: data, encoding: gb18030Encoding) {
+            return gbStr
+        }
+        return decodeCP936LineTolerant(data) { chunk in
+            String(data: chunk, encoding: cp936Encoding) ?? String(data: chunk, encoding: gb18030Encoding)
+        }
     }
     #elseif canImport(Glibc)
     private static func transcodeIconv(_ input: Data, fromEncoding: String, toEncoding: String) -> Data? {
@@ -494,6 +857,21 @@ enum RA2HTGB18030Codec {
         return utf8Data
     }
 
+    static func encodeCP936(_ text: String) -> Data {
+        guard !text.isEmpty else { return Data() }
+        let utf8Data = Data(text.utf8)
+        if utf8Data.allSatisfy({ $0 < 0x80 }) {
+            return utf8Data
+        }
+        if let cp = transcodeIconv(utf8Data, fromEncoding: "UTF-8", toEncoding: "CP936") {
+            return cp
+        }
+        if let gb = transcodeIconv(utf8Data, fromEncoding: "UTF-8", toEncoding: "GB18030") {
+            return gb
+        }
+        return utf8Data
+    }
+
     static func decode(_ data: Data) -> String {
         guard !data.isEmpty else { return "" }
         if isValidUTF8(data), let utf8Str = String(data: data, encoding: .utf8) {
@@ -506,7 +884,54 @@ enum RA2HTGB18030Codec {
         }
         return String(decoding: data, as: UTF8.self)
     }
+
+    static func decodeCP936(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        if data.allSatisfy({ $0 < 0x80 }) {
+            return String(decoding: data, as: UTF8.self)
+        }
+        if let utf8Out = transcodeIconv(data, fromEncoding: "CP936", toEncoding: "UTF-8")
+            ?? transcodeIconv(data, fromEncoding: "GB18030", toEncoding: "UTF-8"),
+           let str = String(data: utf8Out, encoding: .utf8)
+        {
+            return str
+        }
+        return decodeCP936LineTolerant(data) { chunk in
+            if let out = transcodeIconv(chunk, fromEncoding: "CP936", toEncoding: "UTF-8")
+                ?? transcodeIconv(chunk, fromEncoding: "GB18030", toEncoding: "UTF-8")
+            {
+                return String(data: out, encoding: .utf8)
+            }
+            return nil
+        }
+    }
     #endif
+
+    private static func decodeCP936LineTolerant(_ data: Data, decodeChunk: (Data) -> String?) -> String {
+        let bytes = [UInt8](data)
+        var result = ""
+        result.reserveCapacity(bytes.count)
+        var start = 0
+        var idx = 0
+        while idx <= bytes.count {
+            if idx == bytes.count || bytes[idx] == 0x0A {
+                let end = (idx < bytes.count) ? (idx + 1) : idx
+                if end > start {
+                    let slice = Data(bytes[start..<end])
+                    if slice.allSatisfy({ $0 < 0x80 }) {
+                        result.append(String(decoding: slice, as: UTF8.self))
+                    } else if let decoded = decodeChunk(slice) {
+                        result.append(decoded)
+                    } else {
+                        result.append(String(decoding: slice, as: UTF8.self))
+                    }
+                }
+                start = end
+            }
+            idx += 1
+        }
+        return result
+    }
 }
 
 // MARK: - 2. HP-Socket CTcpPackClient 4-Byte Little-Endian Pack Framing
@@ -657,6 +1082,57 @@ enum RA2HTZlibDecompressor {
             maxOutputBytes: maxOutputBytes
         )
         return Data(inflatedBytes)
+    }
+
+    /// Inflates a 2-byte `0x78 0x9C` / `0x78 0xDA` ZLIB stream, falling back to raw DEFLATE after
+    /// the 2-byte header when produced by `.NET DeflateStream` without a trailing 4-byte Adler-32.
+    static func inflateZlibOrHeaderPrefixedDeflate(_ data: Data, maxOutputBytes: Int = 64 * 1024 * 1024) throws -> Data {
+        if isRFC1950ZlibHeader(data), let strict = try? inflateZlib(data, maxOutputBytes: maxOutputBytes) {
+            return strict
+        }
+        guard data.count >= 2 else {
+            throw RA2HTWireError.malformedCompressedPayload("Truncated ZLIB/DEFLATE stream.")
+        }
+        let b0 = data[data.startIndex]
+        let b1 = data[data.index(after: data.startIndex)]
+        if b0 == 0x78 && (b1 == 0x9C || b1 == 0xDA || b1 == 0x01 || b1 == 0x5E) {
+            return try inflateRawDeflate(Data(data.dropFirst(2)), maxOutputBytes: maxOutputBytes)
+        }
+        return try inflateRawDeflate(data, maxOutputBytes: maxOutputBytes)
+    }
+
+    /// Encodes `data` into a standards-compliant RFC 1950 ZLIB stream (`0x78 0x9C` + stored DEFLATE blocks + Adler-32).
+    static func compressZlibStored(_ data: Data) -> Data {
+        let bytes = [UInt8](data)
+        var out = Data(capacity: bytes.count + (bytes.count / 65535 + 1) * 5 + 6)
+        out.append(0x78)
+        out.append(0x9C)
+
+        if bytes.isEmpty {
+            out.append(contentsOf: [0x01, 0x00, 0x00, 0xFF, 0xFF])
+        } else {
+            var pos = 0
+            while pos < bytes.count {
+                let chunkLen = min(65_535, bytes.count - pos)
+                let isFinal: UInt8 = (pos + chunkLen >= bytes.count) ? 0x01 : 0x00
+                let len16 = UInt16(chunkLen)
+                let nlen16 = len16 ^ 0xFFFF
+                out.append(isFinal)
+                out.append(UInt8(len16 & 0xFF))
+                out.append(UInt8((len16 >> 8) & 0xFF))
+                out.append(UInt8(nlen16 & 0xFF))
+                out.append(UInt8((nlen16 >> 8) & 0xFF))
+                out.append(contentsOf: bytes[pos..<(pos + chunkLen)])
+                pos += chunkLen
+            }
+        }
+
+        let adler = adler32(bytes)
+        out.append(UInt8((adler >> 24) & 0xFF))
+        out.append(UInt8((adler >> 16) & 0xFF))
+        out.append(UInt8((adler >> 8) & 0xFF))
+        out.append(UInt8(adler & 0xFF))
+        return out
     }
 
     private static func inflateDeflateStream(
@@ -903,6 +1379,1197 @@ enum RA2HTZlibDecompressor {
             }
         }
         return HuffmanTable(maxBits: maxBits, mask: tableSize - 1, entries: table)
+    }
+}
+
+// MARK: - 2C. Pure-Swift 7-Zip (.7z Copy / LZMA1 / LZMA2) Archive Extractor & RA2 Map INI Validator
+
+enum RA2HTSevenZipExtractor {
+    static let signatureMagic: [UInt8] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]
+
+    static func isSevenZipArchive(_ data: Data) -> Bool {
+        guard data.count >= 32 else { return false }
+        let s = data.startIndex
+        for i in 0..<6 where data[data.index(s, offsetBy: i)] != signatureMagic[i] {
+            return false
+        }
+        return true
+    }
+
+    private final class LZMAState {
+        var lc: Int = 3
+        var lp: Int = 0
+        var pb: Int = 2
+        var state: Int = 0
+        var rep0: Int = 0
+        var rep1: Int = 0
+        var rep2: Int = 0
+        var rep3: Int = 0
+
+        var isMatch = [UInt16](repeating: 1024, count: 12 * 16)
+        var isRep = [UInt16](repeating: 1024, count: 12)
+        var isRepG0 = [UInt16](repeating: 1024, count: 12)
+        var isRepG1 = [UInt16](repeating: 1024, count: 12)
+        var isRepG2 = [UInt16](repeating: 1024, count: 12)
+        var isRep0Long = [UInt16](repeating: 1024, count: 12 * 16)
+        var posSlot = [UInt16](repeating: 1024, count: 4 * 64)
+        var posDecoders = [UInt16](repeating: 1024, count: 115)
+        var align = [UInt16](repeating: 1024, count: 16)
+
+        var lenChoice: UInt16 = 1024
+        var lenChoice2: UInt16 = 1024
+        var lenLow = [UInt16](repeating: 1024, count: 16 * 8)
+        var lenMid = [UInt16](repeating: 1024, count: 16 * 8)
+        var lenHigh = [UInt16](repeating: 1024, count: 256)
+
+        var repLenChoice: UInt16 = 1024
+        var repLenChoice2: UInt16 = 1024
+        var repLenLow = [UInt16](repeating: 1024, count: 16 * 8)
+        var repLenMid = [UInt16](repeating: 1024, count: 16 * 8)
+        var repLenHigh = [UInt16](repeating: 1024, count: 256)
+
+        var literal = [UInt16](repeating: 1024, count: 0x300 << 3)
+
+        func setProps(_ propByte: UInt8) throws {
+            guard propByte < 225 else {
+                throw RA2HTWireError.malformedCompressedPayload("Invalid LZMA properties byte \(propByte).")
+            }
+            lc = Int(propByte % 9)
+            let rem = Int(propByte / 9)
+            lp = rem % 5
+            pb = rem / 5
+            let litCount = 0x300 << (lc + lp)
+            if literal.count != litCount {
+                literal = [UInt16](repeating: 1024, count: litCount)
+            }
+        }
+
+        func resetStateAndProbs() {
+            state = 0
+            rep0 = 0
+            rep1 = 0
+            rep2 = 0
+            rep3 = 0
+            for i in 0..<isMatch.count { isMatch[i] = 1024 }
+            for i in 0..<isRep.count { isRep[i] = 1024; isRepG0[i] = 1024; isRepG1[i] = 1024; isRepG2[i] = 1024 }
+            for i in 0..<isRep0Long.count { isRep0Long[i] = 1024 }
+            for i in 0..<posSlot.count { posSlot[i] = 1024 }
+            for i in 0..<posDecoders.count { posDecoders[i] = 1024 }
+            for i in 0..<align.count { align[i] = 1024 }
+            lenChoice = 1024
+            lenChoice2 = 1024
+            repLenChoice = 1024
+            repLenChoice2 = 1024
+            for i in 0..<lenLow.count {
+                lenLow[i] = 1024
+                lenMid[i] = 1024
+                repLenLow[i] = 1024
+                repLenMid[i] = 1024
+            }
+            for i in 0..<256 {
+                lenHigh[i] = 1024
+                repLenHigh[i] = 1024
+            }
+            for i in 0..<literal.count {
+                literal[i] = 1024
+            }
+        }
+    }
+
+    private static func decodeLZMAChunk(
+        lz: LZMAState,
+        src: [UInt8],
+        srcStart: Int,
+        srcEnd: Int,
+        out: inout [UInt8],
+        dictResetOffset: Int,
+        targetOutCount: Int
+    ) throws {
+        guard srcStart + 5 <= srcEnd else {
+            throw RA2HTWireError.malformedCompressedPayload("Truncated LZMA range coder header.")
+        }
+        var srcPos = srcStart + 5
+        var range: UInt32 = 0xFFFF_FFFF
+        var code: UInt32 = (UInt32(src[srcStart + 1]) << 24)
+            | (UInt32(src[srcStart + 2]) << 16)
+            | (UInt32(src[srcStart + 3]) << 8)
+            | UInt32(src[srcStart + 4])
+
+        @inline(__always)
+        func normalize() {
+            if range < 0x0100_0000 {
+                range <<= 8
+                let b: UInt8 = srcPos < srcEnd ? src[srcPos] : 0
+                if srcPos < srcEnd { srcPos += 1 }
+                code = (code << 8) | UInt32(b)
+            }
+        }
+
+        @inline(__always)
+        func decodeBit(_ probs: inout [UInt16], _ idx: Int) -> Int {
+            normalize()
+            let ttt = UInt32(probs[idx])
+            let bound = (range >> 11) &* ttt
+            if code < bound {
+                range = bound
+                probs[idx] = UInt16(ttt + ((2048 - ttt) >> 5))
+                return 0
+            } else {
+                range &-= bound
+                code &-= bound
+                probs[idx] = UInt16(ttt - (ttt >> 5))
+                return 1
+            }
+        }
+
+        @inline(__always)
+        func decodeSingleBit(_ prob: inout UInt16) -> Int {
+            normalize()
+            let ttt = UInt32(prob)
+            let bound = (range >> 11) &* ttt
+            if code < bound {
+                range = bound
+                prob = UInt16(ttt + ((2048 - ttt) >> 5))
+                return 0
+            } else {
+                range &-= bound
+                code &-= bound
+                prob = UInt16(ttt - (ttt >> 5))
+                return 1
+            }
+        }
+
+        @inline(__always)
+        func decodeTree(_ probs: inout [UInt16], baseOffset: Int, numBits: Int) -> Int {
+            var m = 1
+            for _ in 0..<numBits {
+                m = (m << 1) | decodeBit(&probs, baseOffset + m)
+            }
+            return m - (1 << numBits)
+        }
+
+        @inline(__always)
+        func decodeReverseTree(_ probs: inout [UInt16], baseOffset: Int, numBits: Int) -> Int {
+            var m = 1
+            var symbol = 0
+            for i in 0..<numBits {
+                let bit = decodeBit(&probs, baseOffset + m)
+                m = (m << 1) | bit
+                symbol |= (bit << i)
+            }
+            return symbol
+        }
+
+        @inline(__always)
+        func decodeDirectBits(_ count: Int) -> Int {
+            var res = 0
+            for _ in 0..<count {
+                normalize()
+                range >>= 1
+                code = code &- range
+                let t = 0 &- (code >> 31)
+                code = code &+ (range & t)
+                res = (res << 1) | Int(1 &- (t & 1))
+            }
+            return res
+        }
+
+        @inline(__always)
+        func decodeLength(isRepLen: Bool, posState: Int) -> Int {
+            if isRepLen {
+                if decodeSingleBit(&lz.repLenChoice) == 0 {
+                    return 2 + decodeTree(&lz.repLenLow, baseOffset: posState << 3, numBits: 3)
+                }
+                if decodeSingleBit(&lz.repLenChoice2) == 0 {
+                    return 10 + decodeTree(&lz.repLenMid, baseOffset: posState << 3, numBits: 3)
+                }
+                return 18 + decodeTree(&lz.repLenHigh, baseOffset: 0, numBits: 8)
+            } else {
+                if decodeSingleBit(&lz.lenChoice) == 0 {
+                    return 2 + decodeTree(&lz.lenLow, baseOffset: posState << 3, numBits: 3)
+                }
+                if decodeSingleBit(&lz.lenChoice2) == 0 {
+                    return 10 + decodeTree(&lz.lenMid, baseOffset: posState << 3, numBits: 3)
+                }
+                return 18 + decodeTree(&lz.lenHigh, baseOffset: 0, numBits: 8)
+            }
+        }
+
+        let pbMask = (1 << lz.pb) - 1
+        let lpMask = (1 << lz.lp) - 1
+
+        while out.count < targetOutCount {
+            let dictPos = out.count - dictResetOffset
+            let posState = dictPos & pbMask
+            let statePosIdx = (lz.state << 4) + posState
+
+            if decodeBit(&lz.isMatch, statePosIdx) == 0 {
+                let prevByte: Int = (dictPos > 0) ? Int(out[out.count - 1]) : 0
+                let litState = ((dictPos & lpMask) << lz.lc) + (prevByte >> (8 - lz.lc))
+                let litBase = 0x300 * litState
+                var symbol = 1
+                if lz.state >= 7 {
+                    guard lz.rep0 < dictPos else {
+                        throw RA2HTWireError.malformedCompressedPayload("LZMA literal match byte out of dictionary bounds.")
+                    }
+                    var matchByte = Int(out[out.count - lz.rep0 - 1])
+                    repeat {
+                        matchByte <<= 1
+                        let matchBit = (matchByte >> 8) & 1
+                        let bit = decodeBit(&lz.literal, litBase + ((1 + matchBit) << 8) + symbol)
+                        symbol = (symbol << 1) | bit
+                        if matchBit != bit {
+                            break
+                        }
+                    } while symbol < 0x100
+                }
+                while symbol < 0x100 {
+                    symbol = (symbol << 1) | decodeBit(&lz.literal, litBase + symbol)
+                }
+                out.append(UInt8(symbol & 0xFF))
+                if lz.state < 4 {
+                    lz.state = 0
+                } else if lz.state < 10 {
+                    lz.state -= 3
+                } else {
+                    lz.state -= 6
+                }
+            } else {
+                var len: Int
+                if decodeBit(&lz.isRep, lz.state) == 1 {
+                    if decodeBit(&lz.isRepG0, lz.state) == 0 {
+                        if decodeBit(&lz.isRep0Long, statePosIdx) == 0 {
+                            guard dictPos > 0 && lz.rep0 < dictPos else {
+                                throw RA2HTWireError.malformedCompressedPayload("LZMA short-rep distance out of bounds.")
+                            }
+                            out.append(out[out.count - lz.rep0 - 1])
+                            lz.state = (lz.state < 7) ? 9 : 11
+                            continue
+                        }
+                    } else {
+                        let dist: Int
+                        if decodeBit(&lz.isRepG1, lz.state) == 0 {
+                            dist = lz.rep1
+                        } else {
+                            if decodeBit(&lz.isRepG2, lz.state) == 0 {
+                                dist = lz.rep2
+                            } else {
+                                dist = lz.rep3
+                                lz.rep3 = lz.rep2
+                            }
+                            lz.rep2 = lz.rep1
+                        }
+                        lz.rep1 = lz.rep0
+                        lz.rep0 = dist
+                    }
+                    len = decodeLength(isRepLen: true, posState: posState)
+                    lz.state = (lz.state < 7) ? 8 : 11
+                } else {
+                    lz.rep3 = lz.rep2
+                    lz.rep2 = lz.rep1
+                    lz.rep1 = lz.rep0
+                    len = decodeLength(isRepLen: false, posState: posState)
+                    lz.state = (lz.state < 7) ? 7 : 10
+
+                    let lenToPos = min(len - 2, 3)
+                    let slot = decodeTree(&lz.posSlot, baseOffset: lenToPos << 6, numBits: 6)
+                    if slot >= 4 {
+                        let numDirectBits = (slot >> 1) - 1
+                        var dist = (2 | (slot & 1)) << numDirectBits
+                        if slot < 14 {
+                            dist += decodeReverseTree(
+                                &lz.posDecoders,
+                                baseOffset: dist - slot,
+                                numBits: numDirectBits
+                            )
+                        } else {
+                            let hi = decodeDirectBits(numDirectBits - 4)
+                            let lo = decodeReverseTree(&lz.align, baseOffset: 0, numBits: 4)
+                            dist += (hi << 4) + lo
+                            if dist < 0 {
+                                // End-of-stream marker (0xFFFFFFFF in 32-bit unsigned)
+                                break
+                            }
+                        }
+                        lz.rep0 = dist
+                    } else {
+                        lz.rep0 = slot
+                    }
+                }
+
+                let curDictPos = out.count - dictResetOffset
+                guard lz.rep0 >= 0 && lz.rep0 < curDictPos else {
+                    throw RA2HTWireError.malformedCompressedPayload("LZMA match distance \(lz.rep0) exceeds dictionary \(curDictPos).")
+                }
+                let copyCount = min(len, targetOutCount - out.count)
+                for _ in 0..<copyCount {
+                    let b = out[out.count - lz.rep0 - 1]
+                    out.append(b)
+                }
+            }
+        }
+    }
+
+    static func decodeLZMA1(
+        properties: [UInt8],
+        compressed: [UInt8],
+        startOffset: Int,
+        packSize: Int,
+        unpackSize: Int,
+        maxOutputBytes: Int
+    ) throws -> [UInt8] {
+        guard !properties.isEmpty, unpackSize >= 0, unpackSize <= maxOutputBytes else {
+            throw RA2HTWireError.malformedCompressedPayload("Invalid LZMA1 properties or unpack size.")
+        }
+        if unpackSize == 0 { return [] }
+        guard startOffset >= 0, packSize >= 5, startOffset + packSize <= compressed.count else {
+            throw RA2HTWireError.malformedCompressedPayload("Truncated LZMA1 packed stream.")
+        }
+        let lz = LZMAState()
+        try lz.setProps(properties[0])
+        lz.resetStateAndProbs()
+        var out: [UInt8] = []
+        out.reserveCapacity(unpackSize)
+        try decodeLZMAChunk(
+            lz: lz,
+            src: compressed,
+            srcStart: startOffset,
+            srcEnd: startOffset + packSize,
+            out: &out,
+            dictResetOffset: 0,
+            targetOutCount: unpackSize
+        )
+        guard out.count == unpackSize else {
+            throw RA2HTWireError.malformedCompressedPayload("LZMA1 output length mismatch.")
+        }
+        return out
+    }
+
+    static func decodeLZMA2(
+        properties: [UInt8],
+        compressed: [UInt8],
+        startOffset: Int,
+        packSize: Int,
+        unpackSize: Int,
+        maxOutputBytes: Int
+    ) throws -> [UInt8] {
+        guard unpackSize >= 0, unpackSize <= maxOutputBytes else {
+            throw RA2HTWireError.malformedCompressedPayload("LZMA2 unpack size exceeds safety limit.")
+        }
+        if unpackSize == 0 { return [] }
+        if !properties.isEmpty && (properties[0] & 0x3F) > 40 {
+            throw RA2HTWireError.malformedCompressedPayload("Invalid LZMA2 dictionary property.")
+        }
+        guard startOffset >= 0, packSize >= 1, startOffset + packSize <= compressed.count else {
+            throw RA2HTWireError.malformedCompressedPayload("Truncated LZMA2 packed stream.")
+        }
+
+        let lz = LZMAState()
+        var hasProps = false
+        var dictResetOffset = 0
+        var out: [UInt8] = []
+        out.reserveCapacity(unpackSize)
+
+        var pos = startOffset
+        let end = startOffset + packSize
+        while pos < end && out.count < unpackSize {
+            let ctrl = compressed[pos]
+            pos += 1
+            if ctrl == 0x00 {
+                break
+            } else if ctrl == 0x01 || ctrl == 0x02 {
+                guard pos + 2 <= end else {
+                    throw RA2HTWireError.malformedCompressedPayload("Truncated LZMA2 uncompressed chunk header.")
+                }
+                if ctrl == 0x01 {
+                    dictResetOffset = out.count
+                }
+                let chunkLen = ((Int(compressed[pos]) << 8) | Int(compressed[pos + 1])) + 1
+                pos += 2
+                guard pos + chunkLen <= end, out.count + chunkLen <= maxOutputBytes else {
+                    throw RA2HTWireError.malformedCompressedPayload("Truncated LZMA2 uncompressed chunk payload.")
+                }
+                let copyLen = min(chunkLen, unpackSize - out.count)
+                out.append(contentsOf: compressed[pos..<(pos + copyLen)])
+                pos += chunkLen
+            } else if ctrl >= 0x80 {
+                guard pos + 4 <= end else {
+                    throw RA2HTWireError.malformedCompressedPayload("Truncated LZMA2 compressed chunk header.")
+                }
+                let resetMode = (ctrl >> 5) & 0x03
+                let unpChunk = (((Int(ctrl) & 0x1F) << 16) | (Int(compressed[pos]) << 8) | Int(compressed[pos + 1])) + 1
+                let packChunk = ((Int(compressed[pos + 2]) << 8) | Int(compressed[pos + 3])) + 1
+                pos += 4
+
+                if resetMode >= 2 {
+                    guard pos < end else {
+                        throw RA2HTWireError.malformedCompressedPayload("Missing LZMA2 properties byte.")
+                    }
+                    let propByte = compressed[pos]
+                    pos += 1
+                    try lz.setProps(propByte)
+                    hasProps = true
+                }
+                guard hasProps else {
+                    throw RA2HTWireError.malformedCompressedPayload("LZMA2 chunk encountered before properties initialization.")
+                }
+                if resetMode == 3 {
+                    dictResetOffset = out.count
+                }
+                if resetMode >= 1 {
+                    lz.resetStateAndProbs()
+                }
+                guard pos + packChunk <= end, out.count + unpChunk <= maxOutputBytes else {
+                    throw RA2HTWireError.malformedCompressedPayload("LZMA2 compressed chunk overflows bounds.")
+                }
+                let targetCount = min(unpackSize, out.count + unpChunk)
+                try decodeLZMAChunk(
+                    lz: lz,
+                    src: compressed,
+                    srcStart: pos,
+                    srcEnd: pos + packChunk,
+                    out: &out,
+                    dictResetOffset: dictResetOffset,
+                    targetOutCount: targetCount
+                )
+                pos += packChunk
+            } else {
+                throw RA2HTWireError.malformedCompressedPayload(String(format: "Unsupported LZMA2 control byte 0x%02X.", ctrl))
+            }
+        }
+
+        guard out.count == unpackSize else {
+            throw RA2HTWireError.malformedCompressedPayload("LZMA2 output size \(out.count) != expected \(unpackSize).")
+        }
+        return out
+    }
+
+    private struct ByteCursor {
+        let bytes: [UInt8]
+        var pos: Int
+        let end: Int
+
+        mutating func readByte() throws -> UInt8 {
+            guard pos < end else {
+                throw RA2HTWireError.malformedCompressedPayload("Unexpected end of 7z header.")
+            }
+            let b = bytes[pos]
+            pos += 1
+            return b
+        }
+
+        mutating func readBytes(_ count: Int) throws -> [UInt8] {
+            guard count >= 0, pos + count <= end else {
+                throw RA2HTWireError.malformedCompressedPayload("Truncated byte slice in 7z header.")
+            }
+            let slice = Array(bytes[pos..<(pos + count)])
+            pos += count
+            return slice
+        }
+
+        mutating func readUInt32LE() throws -> UInt32 {
+            guard pos + 4 <= end else {
+                throw RA2HTWireError.malformedCompressedPayload("Truncated UInt32 in 7z header.")
+            }
+            let v = UInt32(bytes[pos])
+                | (UInt32(bytes[pos + 1]) << 8)
+                | (UInt32(bytes[pos + 2]) << 16)
+                | (UInt32(bytes[pos + 3]) << 24)
+            pos += 4
+            return v
+        }
+
+        mutating func read7zUInt64() throws -> UInt64 {
+            let first = try readByte()
+            var mask: UInt8 = 0x80
+            var value: UInt64 = 0
+            for i in 0..<8 {
+                if (first & mask) == 0 {
+                    let highPart = UInt64(first & (mask - 1))
+                    return value | (highPart << UInt64(i * 8))
+                }
+                let nextB = try readByte()
+                value |= UInt64(nextB) << UInt64(i * 8)
+                mask >>= 1
+            }
+            return value
+        }
+
+        mutating func readBoolVector(count: Int, allDefinedFlag: Bool) throws -> [Bool] {
+            guard count >= 0 else { return [] }
+            if allDefinedFlag {
+                let allDef = try readByte()
+                if allDef != 0 {
+                    return [Bool](repeating: true, count: count)
+                }
+            }
+            var result = [Bool](repeating: false, count: count)
+            var mask: UInt8 = 0
+            var cur: UInt8 = 0
+            for i in 0..<count {
+                if mask == 0 {
+                    cur = try readByte()
+                    mask = 0x80
+                }
+                result[i] = (cur & mask) != 0
+                mask >>= 1
+            }
+            return result
+        }
+    }
+
+    private struct FolderSpec {
+        var methodId: [UInt8]
+        var properties: [UInt8]
+        var unpackSize: Int
+        var unpackCRC: UInt32?
+    }
+
+    private struct StreamsSpec {
+        var packPos: Int
+        var packSizes: [Int]
+        var folders: [FolderSpec]
+        var substreamSizesPerFolder: [[Int]]
+        var substreamCRCs: [UInt32?]
+    }
+
+    private static func parseStreamsInfo(_ cur: inout ByteCursor, maxOutputBytes: Int) throws -> StreamsSpec {
+        var packPos = 0
+        var packSizes: [Int] = []
+        var folders: [FolderSpec] = []
+        var substreamSizes: [[Int]] = []
+        var substreamCRCs: [UInt32?] = []
+
+        while true {
+            let nid = try cur.readByte()
+            if nid == 0x00 { // kEnd
+                break
+            } else if nid == 0x06 { // kPackInfo
+                packPos = Int(try cur.read7zUInt64())
+                let numPackStreams = Int(try cur.read7zUInt64())
+                while true {
+                    let pid = try cur.readByte()
+                    if pid == 0x00 {
+                        break
+                    } else if pid == 0x09 { // kSize
+                        packSizes.removeAll(keepingCapacity: true)
+                        for _ in 0..<numPackStreams {
+                            packSizes.append(Int(try cur.read7zUInt64()))
+                        }
+                    } else if pid == 0x0A { // kCRC
+                        let defined = try cur.readBoolVector(count: numPackStreams, allDefinedFlag: true)
+                        for d in defined where d { _ = try cur.readUInt32LE() }
+                    } else {
+                        let skipLen = Int(try cur.read7zUInt64())
+                        _ = try cur.readBytes(skipLen)
+                    }
+                }
+            } else if nid == 0x07 { // kUnpackInfo
+                let fid = try cur.readByte()
+                guard fid == 0x0B else { // kFolder
+                    throw RA2HTWireError.malformedCompressedPayload("Expected kFolder in 7z UnpackInfo.")
+                }
+                let numFolders = Int(try cur.read7zUInt64())
+                let external = try cur.readByte()
+                guard external == 0 else {
+                    throw RA2HTWireError.malformedCompressedPayload("Unsupported external folder table in 7z.")
+                }
+
+                struct TempFolder {
+                    var methods: [([UInt8], [UInt8])]
+                    var totalOutStreams: Int
+                    var mainOutIdx: Int
+                }
+                var tempFolders: [TempFolder] = []
+                tempFolders.reserveCapacity(numFolders)
+
+                for _ in 0..<numFolders {
+                    let numCoders = Int(try cur.read7zUInt64())
+                    var methods: [([UInt8], [UInt8])] = []
+                    var totalIn = 0
+                    var totalOut = 0
+                    for _ in 0..<numCoders {
+                        let mainByte = try cur.readByte()
+                        let idSize = Int(mainByte & 0x0F)
+                        let isComplex = (mainByte & 0x10) != 0
+                        let hasAttrs = (mainByte & 0x20) != 0
+                        let methodId = try cur.readBytes(idSize)
+                        if isComplex {
+                            totalIn += Int(try cur.read7zUInt64())
+                            totalOut += Int(try cur.read7zUInt64())
+                        } else {
+                            totalIn += 1
+                            totalOut += 1
+                        }
+                        var props: [UInt8] = []
+                        if hasAttrs {
+                            let propLen = Int(try cur.read7zUInt64())
+                            props = try cur.readBytes(propLen)
+                        }
+                        methods.append((methodId, props))
+                    }
+                    let numBindPairs = max(0, totalOut - 1)
+                    var boundOutIndices = Set<Int>()
+                    for _ in 0..<numBindPairs {
+                        _ = try cur.read7zUInt64()
+                        boundOutIndices.insert(Int(try cur.read7zUInt64()))
+                    }
+                    let numPacked = totalIn - numBindPairs
+                    if numPacked > 1 {
+                        for _ in 0..<numPacked { _ = try cur.read7zUInt64() }
+                    }
+                    guard methods.count == 1 else {
+                        throw RA2HTWireError.malformedCompressedPayload("Unsupported multi-coder filter chain in 7z archive.")
+                    }
+                    let mainOut = (0..<totalOut).first(where: { !boundOutIndices.contains($0) }) ?? 0
+                    tempFolders.append(TempFolder(methods: methods, totalOutStreams: totalOut, mainOutIdx: mainOut))
+                }
+
+                var folderUnpackSizes = [Int](repeating: 0, count: numFolders)
+                var folderCRCs = [UInt32?](repeating: nil, count: numFolders)
+                while true {
+                    let uid = try cur.readByte()
+                    if uid == 0x00 {
+                        break
+                    } else if uid == 0x0C { // kCodersUnpackSize
+                        for (fIdx, tf) in tempFolders.enumerated() {
+                            for outIdx in 0..<tf.totalOutStreams {
+                                let sz = Int(try cur.read7zUInt64())
+                                if outIdx == tf.mainOutIdx {
+                                    guard sz >= 0 && sz <= maxOutputBytes else {
+                                        throw RA2HTWireError.malformedCompressedPayload("7z folder unpack size exceeds safety limit.")
+                                    }
+                                    folderUnpackSizes[fIdx] = sz
+                                }
+                            }
+                        }
+                    } else if uid == 0x0A { // kCRC
+                        let defined = try cur.readBoolVector(count: numFolders, allDefinedFlag: true)
+                        for (fIdx, d) in defined.enumerated() where d {
+                            folderCRCs[fIdx] = try cur.readUInt32LE()
+                        }
+                    } else {
+                        let skipLen = Int(try cur.read7zUInt64())
+                        _ = try cur.readBytes(skipLen)
+                    }
+                }
+
+                folders = (0..<numFolders).map { idx in
+                    FolderSpec(
+                        methodId: tempFolders[idx].methods[0].0,
+                        properties: tempFolders[idx].methods[0].1,
+                        unpackSize: folderUnpackSizes[idx],
+                        unpackCRC: folderCRCs[idx]
+                    )
+                }
+            } else if nid == 0x08 { // kSubStreamsInfo
+                var numUnpackStreams = [Int](repeating: 1, count: folders.count)
+                var explicitSubSizes: [[Int]] = []
+                while true {
+                    let sid = try cur.readByte()
+                    if sid == 0x00 {
+                        break
+                    } else if sid == 0x0D { // kNumUnpackStream
+                        for fIdx in 0..<folders.count {
+                            numUnpackStreams[fIdx] = Int(try cur.read7zUInt64())
+                        }
+                    } else if sid == 0x09 { // kSize
+                        explicitSubSizes.removeAll(keepingCapacity: true)
+                        for (fIdx, count) in numUnpackStreams.enumerated() {
+                            if count == 0 {
+                                explicitSubSizes.append([])
+                            } else {
+                                var sizes: [Int] = []
+                                var sum = 0
+                                for _ in 0..<(count - 1) {
+                                    let s = Int(try cur.read7zUInt64())
+                                    sizes.append(s)
+                                    sum += s
+                                }
+                                let rem = max(0, folders[fIdx].unpackSize - sum)
+                                sizes.append(rem)
+                                explicitSubSizes.append(sizes)
+                            }
+                        }
+                    } else if sid == 0x0A { // kCRC
+                        var unknownCRCCount = 0
+                        for (fIdx, count) in numUnpackStreams.enumerated() {
+                            if count != 1 || folders[fIdx].unpackCRC == nil {
+                                unknownCRCCount += count
+                            }
+                        }
+                        let defined = try cur.readBoolVector(count: unknownCRCCount, allDefinedFlag: true)
+                        var parsedCRCs: [UInt32?] = []
+                        for d in defined {
+                            parsedCRCs.append(d ? (try cur.readUInt32LE()) : nil)
+                        }
+                        var pIdx = 0
+                        substreamCRCs.removeAll(keepingCapacity: true)
+                        for (fIdx, count) in numUnpackStreams.enumerated() {
+                            if count == 1, let fCRC = folders[fIdx].unpackCRC {
+                                substreamCRCs.append(fCRC)
+                            } else {
+                                for _ in 0..<count {
+                                    substreamCRCs.append(pIdx < parsedCRCs.count ? parsedCRCs[pIdx] : nil)
+                                    pIdx += 1
+                                }
+                            }
+                        }
+                    } else {
+                        let skipLen = Int(try cur.read7zUInt64())
+                        _ = try cur.readBytes(skipLen)
+                    }
+                }
+                if !explicitSubSizes.isEmpty {
+                    substreamSizes = explicitSubSizes
+                } else {
+                    substreamSizes = (0..<folders.count).map { fIdx in
+                        let c = numUnpackStreams[fIdx]
+                        return c == 1 ? [folders[fIdx].unpackSize] : [Int](repeating: 0, count: c)
+                    }
+                }
+            } else {
+                let skipLen = Int(try cur.read7zUInt64())
+                _ = try cur.readBytes(skipLen)
+            }
+        }
+
+        if substreamSizes.isEmpty {
+            substreamSizes = folders.map { [$0.unpackSize] }
+        }
+        if substreamCRCs.isEmpty {
+            for (fIdx, subs) in substreamSizes.enumerated() {
+                if subs.count == 1 {
+                    substreamCRCs.append(folders[fIdx].unpackCRC)
+                } else {
+                    substreamCRCs.append(contentsOf: repeatElement(nil, count: subs.count))
+                }
+            }
+        }
+
+        return StreamsSpec(
+            packPos: packPos,
+            packSizes: packSizes,
+            folders: folders,
+            substreamSizesPerFolder: substreamSizes,
+            substreamCRCs: substreamCRCs
+        )
+    }
+
+    private static func unpackFolders(
+        archiveBytes: [UInt8],
+        streams: StreamsSpec,
+        maxTotalOutputBytes: Int
+    ) throws -> [[UInt8]] {
+        var unpackedFolders: [[UInt8]] = []
+        unpackedFolders.reserveCapacity(streams.folders.count)
+        var currentPackOffset = 32 + streams.packPos
+        var totalOut = 0
+
+        for (fIdx, folder) in streams.folders.enumerated() {
+            guard fIdx < streams.packSizes.count else {
+                throw RA2HTWireError.malformedCompressedPayload("Missing packed stream size for 7z folder \(fIdx).")
+            }
+            let packSize = streams.packSizes[fIdx]
+            guard currentPackOffset >= 32, packSize >= 0, currentPackOffset + packSize <= archiveBytes.count else {
+                throw RA2HTWireError.malformedCompressedPayload("7z packed stream out of bounds.")
+            }
+            totalOut += folder.unpackSize
+            guard totalOut <= maxTotalOutputBytes else {
+                throw RA2HTWireError.malformedCompressedPayload("7z total unpacked output exceeds safety limit.")
+            }
+
+            let folderBytes: [UInt8]
+            if folder.methodId == [0x00] { // Copy
+                guard packSize >= folder.unpackSize else {
+                    throw RA2HTWireError.malformedCompressedPayload("Truncated 7z Copy stream.")
+                }
+                folderBytes = Array(archiveBytes[currentPackOffset..<(currentPackOffset + folder.unpackSize)])
+            } else if folder.methodId == [0x03, 0x01, 0x01] { // LZMA1
+                folderBytes = try decodeLZMA1(
+                    properties: folder.properties,
+                    compressed: archiveBytes,
+                    startOffset: currentPackOffset,
+                    packSize: packSize,
+                    unpackSize: folder.unpackSize,
+                    maxOutputBytes: maxTotalOutputBytes
+                )
+            } else if folder.methodId == [0x21] { // LZMA2
+                folderBytes = try decodeLZMA2(
+                    properties: folder.properties,
+                    compressed: archiveBytes,
+                    startOffset: currentPackOffset,
+                    packSize: packSize,
+                    unpackSize: folder.unpackSize,
+                    maxOutputBytes: maxTotalOutputBytes
+                )
+            } else {
+                let hexMethod = RA2HTCrypto.hexString(Data(folder.methodId))
+                throw RA2HTWireError.malformedCompressedPayload("Unsupported 7z codec 0x\(hexMethod).")
+            }
+
+            if let expectedCRC = folder.unpackCRC {
+                let actualCRC = RA2HTCrypto.crc32(folderBytes)
+                guard actualCRC == expectedCRC else {
+                    throw RA2HTWireError.malformedCompressedPayload("7z folder CRC-32 mismatch.")
+                }
+            }
+            unpackedFolders.append(folderBytes)
+            currentPackOffset += packSize
+        }
+        return unpackedFolders
+    }
+
+    static func extractEntries(_ data: Data, maxTotalOutputBytes: Int = 64 * 1024 * 1024) throws -> [String: Data] {
+        guard isSevenZipArchive(data) else {
+            throw RA2HTWireError.malformedCompressedPayload("Not a valid 7-Zip archive.")
+        }
+        let bytes = [UInt8](data)
+
+        func u32LE(_ off: Int) -> UInt32 {
+            UInt32(bytes[off])
+                | (UInt32(bytes[off + 1]) << 8)
+                | (UInt32(bytes[off + 2]) << 16)
+                | (UInt32(bytes[off + 3]) << 24)
+        }
+        func u64LE(_ off: Int) -> UInt64 {
+            UInt64(u32LE(off)) | (UInt64(u32LE(off + 4)) << 32)
+        }
+
+        let startHeaderCRC = u32LE(8)
+        guard RA2HTCrypto.crc32(bytes, offset: 12, count: 20) == startHeaderCRC else {
+            throw RA2HTWireError.malformedCompressedPayload("7z StartHeader CRC-32 mismatch.")
+        }
+        let nextHeaderOffset = Int(u64LE(12))
+        let nextHeaderSize = Int(u64LE(20))
+        let nextHeaderCRC = u32LE(28)
+        let absNextHeader = 32 + nextHeaderOffset
+        guard nextHeaderOffset >= 0, nextHeaderSize > 0, absNextHeader + nextHeaderSize <= bytes.count else {
+            throw RA2HTWireError.malformedCompressedPayload("7z NextHeader out of bounds.")
+        }
+        guard RA2HTCrypto.crc32(bytes, offset: absNextHeader, count: nextHeaderSize) == nextHeaderCRC else {
+            throw RA2HTWireError.malformedCompressedPayload("7z NextHeader CRC-32 mismatch.")
+        }
+
+        var headerBytes = Array(bytes[absNextHeader..<(absNextHeader + nextHeaderSize)])
+        var cur = ByteCursor(bytes: headerBytes, pos: 0, end: headerBytes.count)
+        var topId = try cur.readByte()
+
+        if topId == 0x17 { // kEncodedHeader
+            let encStreams = try parseStreamsInfo(&cur, maxOutputBytes: 16 * 1024 * 1024)
+            let decFolders = try unpackFolders(
+                archiveBytes: bytes,
+                streams: encStreams,
+                maxTotalOutputBytes: 16 * 1024 * 1024
+            )
+            guard let firstFolder = decFolders.first else {
+                throw RA2HTWireError.malformedCompressedPayload("Empty 7z kEncodedHeader.")
+            }
+            headerBytes = firstFolder
+            cur = ByteCursor(bytes: headerBytes, pos: 0, end: headerBytes.count)
+            topId = try cur.readByte()
+        }
+
+        guard topId == 0x01 else { // kHeader
+            throw RA2HTWireError.malformedCompressedPayload(String(format: "Unexpected 7z root header ID 0x%02X.", topId))
+        }
+
+        var mainStreams: StreamsSpec?
+        var fileNames: [String] = []
+        var isEmptyStream: [Bool] = []
+        var isEmptyFileByEmptyIdx: [Bool] = []
+        var numFiles = 0
+
+        while true {
+            let hid = try cur.readByte()
+            if hid == 0x00 { // kEnd
+                break
+            } else if hid == 0x04 { // kMainStreamsInfo
+                mainStreams = try parseStreamsInfo(&cur, maxOutputBytes: maxTotalOutputBytes)
+            } else if hid == 0x05 { // kFilesInfo
+                numFiles = Int(try cur.read7zUInt64())
+                isEmptyStream = [Bool](repeating: false, count: numFiles)
+                while true {
+                    let propType = try cur.readByte()
+                    if propType == 0x00 {
+                        break
+                    }
+                    let propSize = Int(try cur.read7zUInt64())
+                    let propBytes = try cur.readBytes(propSize)
+                    var pCur = ByteCursor(bytes: propBytes, pos: 0, end: propBytes.count)
+                    if propType == 0x0E { // kEmptyStream
+                        isEmptyStream = try pCur.readBoolVector(count: numFiles, allDefinedFlag: false)
+                    } else if propType == 0x0F { // kEmptyFile
+                        let emptyCount = isEmptyStream.filter { $0 }.count
+                        isEmptyFileByEmptyIdx = try pCur.readBoolVector(count: emptyCount, allDefinedFlag: false)
+                    } else if propType == 0x11 { // kName
+                        let ext = try pCur.readByte()
+                        guard ext == 0 else { continue }
+                        fileNames.removeAll(keepingCapacity: true)
+                        var u16Units: [UInt16] = []
+                        while pCur.pos + 2 <= pCur.end {
+                            let lo = UInt16(pCur.bytes[pCur.pos])
+                            let hi = UInt16(pCur.bytes[pCur.pos + 1]) << 8
+                            pCur.pos += 2
+                            let ch = lo | hi
+                            if ch == 0 {
+                                fileNames.append(String(decoding: u16Units, as: UTF16.self))
+                                u16Units.removeAll(keepingCapacity: true)
+                            } else {
+                                u16Units.append(ch)
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Skip kArchiveProperties / kAdditionalStreamsInfo
+                while try cur.readByte() != 0x00 {
+                    let sz = Int(try cur.read7zUInt64())
+                    _ = try cur.readBytes(sz)
+                }
+            }
+        }
+
+        let unpackedFolders: [[UInt8]]
+        let flatSlices: [(data: Data, crc: UInt32?)]
+        if let streams = mainStreams {
+            unpackedFolders = try unpackFolders(
+                archiveBytes: bytes,
+                streams: streams,
+                maxTotalOutputBytes: maxTotalOutputBytes
+            )
+            var slices: [(Data, UInt32?)] = []
+            var crcIdx = 0
+            for (fIdx, folderBytes) in unpackedFolders.enumerated() {
+                let sizes = fIdx < streams.substreamSizesPerFolder.count
+                    ? streams.substreamSizesPerFolder[fIdx]
+                    : [folderBytes.count]
+                var off = 0
+                for sz in sizes {
+                    guard off + sz <= folderBytes.count else {
+                        throw RA2HTWireError.malformedCompressedPayload("7z substream overflows folder buffer.")
+                    }
+                    let sliceBytes = Array(folderBytes[off..<(off + sz)])
+                    let expCRC: UInt32? = (crcIdx < streams.substreamCRCs.count) ? streams.substreamCRCs[crcIdx] : nil
+                    crcIdx += 1
+                    if let exp = expCRC {
+                        guard RA2HTCrypto.crc32(sliceBytes) == exp else {
+                            throw RA2HTWireError.malformedCompressedPayload("7z file substream CRC-32 mismatch.")
+                        }
+                    }
+                    slices.append((Data(sliceBytes), expCRC))
+                    off += sz
+                }
+            }
+            flatSlices = slices
+        } else {
+            flatSlices = []
+        }
+
+        var entries: [String: Data] = [:]
+        var streamCursor = 0
+        var emptyCursor = 0
+
+        for idx in 0..<numFiles {
+            let rawName = (idx < fileNames.count) ? fileNames[idx] : "file_\(idx)"
+            let normName = rawName.replacingOccurrences(of: "\\", with: "/")
+            if idx < isEmptyStream.count && isEmptyStream[idx] {
+                let isEmptyFile = (emptyCursor < isEmptyFileByEmptyIdx.count) ? isEmptyFileByEmptyIdx[emptyCursor] : false
+                emptyCursor += 1
+                if isEmptyFile && !normName.hasSuffix("/") {
+                    entries[normName] = Data()
+                }
+            } else {
+                guard streamCursor < flatSlices.count else {
+                    throw RA2HTWireError.malformedCompressedPayload("7z file entry references missing substream.")
+                }
+                entries[normName] = flatSlices[streamCursor].data
+                streamCursor += 1
+            }
+        }
+        return entries
+    }
+}
+
+enum RA2HTMapValidator {
+    /// Replicates `HTEsport.Client.exe` `0x5273b6..0x5273de` + `0x527620`:
+    /// `.ra2mp` `V2`/`V3` `1.txt` streams often carry a 2-byte `0xFF 0xFE` anti-editor fake BOM
+    /// prepended to single-byte GB2312/CP936 INI text; strips `;...\n` comments at byte level
+    /// (preserving `0x0A`) and drops the 2-byte `0xFF 0xFE` prefix.
+    static func stripRa2mpFakeFFFEAndComments(_ raw: Data) -> Data {
+        guard raw.count > 2 else { return raw }
+        let bytes = [UInt8](raw)
+        guard bytes[0] == 0xFF && bytes[1] == 0xFE else { return raw }
+        var out = [UInt8]()
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            if bytes[i] == 0x3B { // ';'
+                while i < n && bytes[i] != 0x0A {
+                    i += 1
+                }
+                if i < n && bytes[i] == 0x0A {
+                    out.append(0x0A)
+                    i += 1
+                }
+            } else {
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return out.count >= 2 ? Data(out.dropFirst(2)) : Data()
+    }
+
+    /// Normalizes BOM prefixes (`0xEF 0xBB 0xBF` UTF-8 BOM, true UTF-16LE `0xFF 0xFE`,
+    /// and `.ra2mp` anti-editor fake `0xFF 0xFE` marker @ `0x5273b6`)
+    /// into single-byte-compatible Red Alert 2 INI text bytes.
+    static func normalizeMapData(_ raw: Data) -> Data {
+        guard raw.count >= 2 else { return raw }
+        let bytes = [UInt8](raw)
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            return Data(bytes.dropFirst(3))
+        }
+        if bytes[0] == 0xFF && bytes[1] == 0xFE {
+            let body = Array(bytes.dropFirst(2))
+            if body.count >= 4 && (body.count % 2) == 0 {
+                let samplePairs = min(64, body.count / 2)
+                var zeroHighCount = 0
+                for i in 0..<samplePairs where body[i * 2 + 1] == 0x00 {
+                    zeroHighCount += 1
+                }
+                if zeroHighCount * 4 >= samplePairs {
+                    var u16: [UInt16] = []
+                    u16.reserveCapacity(body.count / 2)
+                    var idx = 0
+                    while idx + 1 < body.count {
+                        u16.append(UInt16(body[idx]) | (UInt16(body[idx + 1]) << 8))
+                        idx += 2
+                    }
+                    let decoded = String(decoding: u16, as: UTF16.self)
+                    return Data(decoded.utf8)
+                }
+            }
+            return stripRa2mpFakeFFFEAndComments(raw)
+        }
+        return raw
+    }
+
+    /// Strict Red Alert 2 / Yuri's Revenge scenario INI validator:
+    /// - Rejects truncated/empty buffers, NUL-containing binary payloads, unextracted `.zip`/`.7z`/`.ra2mp`/ZLIB streams,
+    ///   and HTML/XML/JSON error pages (such as `3,647 B` `Map.aspx` error responses).
+    /// - Requires line-anchored INI section headers `[Map]` + `[IsoMapPack5]` (or `[Basic]` + `[Waypoints]`).
+    static func isValidRA2MapINI(_ rawData: Data) -> Bool {
+        let data = normalizeMapData(rawData)
+        guard data.count >= 64 else { return false }
+        let bytes = [UInt8](data)
+
+        // Reject NUL bytes (valid Westwood CCINIClass text maps never contain 0x00).
+        if bytes.contains(0x00) {
+            return false
+        }
+
+        // Reject known archive / compressed / executable binary magics.
+        if bytes.count >= 4 {
+            if bytes[0] == 0x50 && bytes[1] == 0x4B && (bytes[2] == 0x03 || bytes[2] == 0x05) { return false } // PKZIP
+            if bytes.count >= 6 && Array(bytes[0..<6]) == RA2HTSevenZipExtractor.signatureMagic { return false } // 7z
+            if bytes[0] == 0x52 && bytes[1] == 0x61 && bytes[2] == 0x72 && bytes[3] == 0x21 { return false } // RAR
+            if bytes[0] == 0x1F && bytes[1] == 0x8B { return false } // GZIP
+            if bytes[0] == 0x7F && bytes[1] == 0x45 && bytes[2] == 0x4C && bytes[3] == 0x46 { return false } // ELF
+            if bytes[0] == 0x4D && bytes[1] == 0x5A { return false } // MZ PE
+            if bytes.count >= 6 && Array(bytes[0..<6]) == Array("RA2MP1".utf8) { return false }
+            if RA2HTZlibDecompressor.isRFC1950ZlibHeader(data) { return false }
+        }
+
+        // Reject HTML / XML / JSON responses after leading whitespace.
+        var firstNonWS = 0
+        while firstNonWS < bytes.count {
+            let b = bytes[firstNonWS]
+            if b != 0x20 && b != 0x09 && b != 0x0D && b != 0x0A {
+                break
+            }
+            firstNonWS += 1
+        }
+        guard firstNonWS < bytes.count else { return false }
+        if bytes[firstNonWS] == 0x3C || bytes[firstNonWS] == 0x7B { // '<' or '{'
+            let headSlice = bytes[firstNonWS..<min(bytes.count, firstNonWS + 32)]
+            let headLower = String(decoding: headSlice, as: UTF8.self).lowercased()
+            if headLower.hasPrefix("<!doctype")
+                || headLower.hasPrefix("<html")
+                || headLower.hasPrefix("<head")
+                || headLower.hasPrefix("<body")
+                || headLower.hasPrefix("<?xml")
+                || headLower.hasPrefix("<error")
+                || bytes[firstNonWS] == 0x7B
+            {
+                return false
+            }
+        }
+
+        // Scan line-anchored INI section headers `[SectionName]`.
+        var foundSections = Set<String>()
+        var idx = 0
+        let n = bytes.count
+        while idx < n {
+            var lineStart = idx
+            while idx < n && bytes[idx] != 0x0A && bytes[idx] != 0x0D {
+                idx += 1
+            }
+            let lineEnd = idx
+            while idx < n && (bytes[idx] == 0x0A || bytes[idx] == 0x0D) {
+                idx += 1
+            }
+
+            while lineStart < lineEnd && (bytes[lineStart] == 0x20 || bytes[lineStart] == 0x09) {
+                lineStart += 1
+            }
+            guard lineStart + 2 < lineEnd, bytes[lineStart] == 0x5B else { // '['
+                continue
+            }
+            var closeBracket = lineStart + 1
+            while closeBracket < lineEnd && bytes[closeBracket] != 0x5D { // ']'
+                closeBracket += 1
+            }
+            guard closeBracket > lineStart + 1, closeBracket < lineEnd else {
+                continue
+            }
+            // Trailing characters after ']' may only be whitespace or ';' comment.
+            var tail = closeBracket + 1
+            while tail < lineEnd && (bytes[tail] == 0x20 || bytes[tail] == 0x09) {
+                tail += 1
+            }
+            if tail < lineEnd && bytes[tail] != 0x3B { // ';'
+                continue
+            }
+            let secLen = closeBracket - (lineStart + 1)
+            if secLen >= 2 && secLen <= 40 {
+                var secLower: [UInt8] = []
+                secLower.reserveCapacity(secLen)
+                var validASCII = true
+                for p in (lineStart + 1)..<closeBracket {
+                    let c = bytes[p]
+                    if c >= 0x41 && c <= 0x5A {
+                        secLower.append(c + 32)
+                    } else if (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F || c == 0x2D {
+                        secLower.append(c)
+                    } else {
+                        validASCII = false
+                        break
+                    }
+                }
+                if validASCII {
+                    foundSections.insert(String(decoding: secLower, as: UTF8.self))
+                    if (foundSections.contains("map") && foundSections.contains("isomappack5"))
+                        || (foundSections.contains("basic") && foundSections.contains("waypoints"))
+                    {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return (foundSections.contains("map") && foundSections.contains("isomappack5"))
+            || (foundSections.contains("basic") && foundSections.contains("waypoints"))
     }
 }
 
@@ -1522,6 +3189,8 @@ enum RA2HTProtocolDefaults {
     static let clientVersionString = "50"
     static let clientProtocolVersion: Int32 = 50
     static let ra2mpKeyPrefix = "159-*3PL"
+    /// Authoritative `.ra2mp` inner `1.txt` DES-ECB password (`0x522810 -> "Ra2mpMAP!"` -> DES key `CE 86 4C B6 0E B2 82 0A`).
+    static let ra2mpInnerDecryptPassword = "Ra2mpMAP!"
 
     static let defaultParams29: [Int32] = [
         1,     // [0] ShortGame = Yes

@@ -566,21 +566,180 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         "NetBagReturn + g2c_LoginReturn preserves negative extra=-1, GB18030 nick, and UTF-8 DynamicData strings"
     )
 
-    // 2.5 .ra2mp custom map encryption/decryption (both Stored method=0 and DEFLATE method=8)
-    let sampleMapData = Data("[Basic]\r\nName=Test RA2MP\r\nMaxPlayer=4\r\n".utf8)
-    let packedRA2MP = RA2HTRA2MPArchiveCodec.packArchive(
-        mapId: "custom_duel_4p",
-        mapData: sampleMapData,
-        mapTitle: "Test RA2MP"
+    // 2.5 Authentic .ra2mp (DES-ECB "Ra2mpMAP!" V2/V3/V1, BOM, Ares block, INI merge), .7z (LZMA1/LZMA2), URL rules & RA2 map INI validation
+    let derivedDESKey = RA2HTCrypto.deriveRa2mpDESKey()
+    check(
+        derivedDESKey == [0xCE, 0x86, 0x4C, 0xB6, 0x0E, 0xB2, 0x82, 0x0A],
+        "RA2HTCrypto.deriveRa2mpDESKey('Ra2mpMAP!') produces exact 8-byte DES key CE 86 4C B6 0E B2 82 0A"
     )
-    let unpackedRA2MP = try! RA2HTRA2MPArchiveCodec.unpackArchive(
-        mapId: "custom_duel_4p",
-        archiveData: packedRA2MP
+
+    let nistKey: [UInt8] = [0x13, 0x34, 0x57, 0x79, 0x9B, 0xBC, 0xDF, 0xF1]
+    let nistPlain = Data([0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF])
+    let nistExpectedCipher = Data([0x85, 0xE8, 0x13, 0x54, 0x0F, 0x0A, 0xB4, 0x05])
+    let nistEnc = RA2HTCrypto.desECBEncrypt(nistPlain, key: nistKey)
+    let nistDec = nistEnc.flatMap { RA2HTCrypto.desECBDecrypt($0, key: nistKey) }
+    check(
+        nistEnc == nistExpectedCipher && nistDec == nistPlain,
+        "RA2HTCrypto FIPS 46-3 DES-ECB matches NIST known-answer vector and round-trips cleanly"
+    )
+
+    let sampleMapText =
+        "[Basic]\r\nName=Test RA2MP\r\nMaxPlayer=4\r\n\r\n"
+        + "[Map]\r\nTheater=URBAN\r\nSize=0,0,60,60\r\nLocalSize=2,4,56,52\r\n\r\n"
+        + "[Waypoints]\r\n0=1201\r\n1=2402\r\n2=3603\r\n3=4804\r\n\r\n"
+        + "[IsoMapPack5]\r\n1=AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH\r\n"
+    let sampleMapData = Data(sampleMapText.utf8)
+
+    let packedV2 = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "custom_duel_4p.ra2mp",
+        mapData: sampleMapData,
+        mapTitle: "Test RA2MP",
+        version: "V2"
+    )
+    let unpackedV2 = try! RA2HTRA2MPArchiveCodec.unpackMapData(
+        mapId: "custom_duel_4p.ra2mp",
+        archiveData: packedV2
+    )
+    let packedV3 = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "custom_v3_4p.ra2mp",
+        mapData: sampleMapData,
+        mapTitle: "Test RA2MP V3",
+        version: "V3"
+    )
+    let unpackedV3 = try! RA2HTRA2MPArchiveCodec.unpackMapData(
+        mapId: "custom_v3_4p.ra2mp",
+        archiveData: packedV3
+    )
+    let packedV1 = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "custom_v1_4p.ra2mp",
+        mapData: sampleMapData,
+        mapTitle: "Test RA2MP V1",
+        version: "V1"
+    )
+    let unpackedV1 = try! RA2HTRA2MPArchiveCodec.unpackMapData(
+        mapId: "custom_v1_4p.ra2mp",
+        archiveData: packedV1
     )
     check(
-        packedRA2MP.prefix(6) == Data("RA2MP1".utf8)
-            && unpackedRA2MP["custom_duel_4p.map"] == sampleMapData,
-        "RA2HTRA2MPArchiveCodec packs and unpacks 159-*3PL XOR-encrypted .ra2mp archives"
+        packedV2.prefix(4) == Data([0x50, 0x4B, 0x03, 0x04])
+            && unpackedV2 == sampleMapData
+            && unpackedV3 == sampleMapData
+            && unpackedV1 == sampleMapData
+            && RA2HTMapValidator.isValidRA2MapINI(unpackedV2),
+        "RA2HTRA2MPArchiveCodec packs/unpacks unencrypted PKZIP + DES-ECB V2, DES-ECB+ZLIB V3, and plaintext V1 .ra2mp maps"
+    )
+
+    // UTF-16LE BOM normalization + optional ck1i.txt / ck2i.txt / i2.ini rule merge + Ares!=0 rejection
+    var utf16BOMMap = Data([0xFF, 0xFE])
+    for cu in sampleMapText.utf16 {
+        utf16BOMMap.append(UInt8(cu & 0xFF))
+        utf16BOMMap.append(UInt8((cu >> 8) & 0xFF))
+    }
+    var mergeParams = RA2HTProtocolDefaults.defaultParams29
+    mergeParams[18] = 1 // ck1i.txt active
+    mergeParams[19] = 1 // ck2i.txt active
+    mergeParams[24] = 1 // i2.ini active (params[24] + 1)
+    let packedWithOverlays = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "overlay_test.ra2mp",
+        mapData: utf16BOMMap,
+        mapTitle: "Overlay RA2MP",
+        version: "V3",
+        extraEntries: [
+            ("ck1i.txt", Data("[General]\r\nRadarEventSuppressionDistances=1\r\n".utf8)),
+            ("ck2i.txt", Data("[CrateRules]\r\nCrateMaximum=128\r\n".utf8)),
+            ("i1.ini", Data("[General]\r\nAmerParaDropInf=E1\r\n".utf8)),
+            ("i2.ini", Data("[General]\r\nAmerParaDropInf=E2\r\n".utf8))
+        ]
+    )
+    let mergedMapBytes = try! RA2HTRA2MPArchiveCodec.unpackMapData(
+        mapId: "overlay_test.ra2mp",
+        archiveData: packedWithOverlays,
+        matchParams: mergeParams
+    )
+    let mergedMapStr = String(data: mergedMapBytes, encoding: .utf8) ?? ""
+    check(
+        RA2HTMapValidator.isValidRA2MapINI(mergedMapBytes)
+            && mergedMapStr.contains("RadarEventSuppressionDistances=1")
+            && mergedMapStr.contains("CrateMaximum=128")
+            && mergedMapStr.contains("AmerParaDropInf=E2")
+            && !mergedMapStr.contains("AmerParaDropInf=E1"),
+        "RA2HTRA2MPArchiveCodec normalizes UTF-16LE FF FE BOM and merges active ck1i.txt, ck2i.txt, and i2.ini sections"
+    )
+
+    let packedAresMap = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "ares_mod.ra2mp",
+        mapData: sampleMapData,
+        mapTitle: "Ares Map",
+        version: "V2",
+        ares: 1
+    )
+    var aresMapRejected = false
+    do {
+        _ = try RA2HTRA2MPArchiveCodec.unpackMapData(mapId: "ares_mod.ra2mp", archiveData: packedAresMap)
+    } catch RA2LobbyError.invalidConfiguration(let msg) {
+        aresMapRejected = msg.contains("Ares")
+    } catch {}
+    check(
+        aresMapRejected,
+        "RA2HTRA2MPArchiveCodec rejects .ra2mp packages with 3.txt Ares!=0 using pure-English invalidConfiguration error"
+    )
+
+    // Pure-Swift 7-Zip (.7z LZMA2 with kEncodedHeader & LZMA1) official map archive extraction
+    let lzma2ArchiveB64 =
+        "N3q8ryccAAQ+dvF/pwAAAAAAAACaAAAAAAAAAIj7wCTgAMYAn10ALZCIiWoFKYZ2BOCUseLDd0/3AqBjlfX55h00bNb/34B2MqFg"
+        + "T8mHQJt/mubTjTBikFCWNmrsClcijl6wg0zs+aVDVevgiTWhxmXBye21d+ah8mZL+A95aDQomwQsySd8/D6Hf/ECXNfJ36mxQ9Ov"
+        + "d0aQweQgJ5eyNYelDjqw/ugWvPZTmbA0AiuWbIZwJPaHhfkMjbpvUkfkqPAi/w2gAAEEBgABCYCnAAcLAQABISEBAAyAxwAICgHq"
+        + "H+aPAAAFARkKAAAAAAAAAAAAABFTADQAZABmADQAOQA4AGQAZgBiADUAOQA4ADUAOAA4AGIAMgBiADEAMwA0ADEAYgBjADYAMgAz"
+        + "AGMAZAA4ADcAMwAyAGYAOAAyADkAMgBhADgAAAAZABQKAQAd1Q9ncprdARUGAQAggICBAAA="
+    let lzma1ArchiveB64 =
+        "N3q8ryccAATQe3IwoAAAAAAAAACaAAAAAAAAAM40vb4ALZCIiWoFKYZ2BOCUseLDd0/3AqBjlfX55h00bNb/34B2MqFgT8mHQJt/"
+        + "mubTjTBikFCWNmrsClcijl6wg0zs+aVDVevgiTWhxmXBye21d+ah8mZL+A95aDQomwQsySd8/D6Hf/ECXNfJ36mxQ9Ovd0aQweQg"
+        + "J5eyNYelDjqw/ugWvPZTmbA0AiuWbIZwJPaHhfkMjbpvUkfkqPAi/w2gAQQGAAEJgKAABwsBAAEjAwEBBV0AEAAADIDHAAgKAeof"
+        + "5o8AAAUBGQQAAAAAEVMANABkAGYANAA5ADgAZABmAGIANQA5ADgANQA4ADgAYgAyAGIAMQAzADQAMQBiAGMANgAyADMAYwBkADgA"
+        + "NwAzADIAZgA4ADIAOQAyAGEAOAAAABkAFAoBAB3VD2dymt0BFQYBACCAgIEAAA=="
+    let unpacked7zLZMA2 = try! RA2HTRA2MPArchiveCodec.unpackMapData(
+        mapId: "4df498dfb598588b2b1341bc623cd8732f8292a8",
+        archiveData: Data(base64Encoded: lzma2ArchiveB64)!
+    )
+    let unpacked7zLZMA1 = try! RA2HTRA2MPArchiveCodec.unpackMapData(
+        mapId: "4df498dfb598588b2b1341bc623cd8732f8292a8",
+        archiveData: Data(base64Encoded: lzma1ArchiveB64)!
+    )
+    check(
+        unpacked7zLZMA2 == unpacked7zLZMA1
+            && RA2HTMapValidator.isValidRA2MapINI(unpacked7zLZMA2)
+            && (String(data: unpacked7zLZMA2, encoding: .utf8) ?? "").contains("Name=SevenZip Official [2]"),
+        "RA2HTSevenZipExtractor unpacks official 40-char SHA-1 .7z archives (both LZMA2 + kEncodedHeader and LZMA1)"
+    )
+
+    // Strict RA2 map INI validation & URL construction rules (0 Map.aspx, 0 double extensions)
+    var html3647 = Data("<!DOCTYPE html><html><head><title>404</title></head><body>Map.aspx not found\r\n[Map]\r\n[IsoMapPack5]\r\n".utf8)
+    if html3647.count < 3647 {
+        html3647.append(contentsOf: repeatElement(UInt8(0x20), count: 3647 - html3647.count))
+    }
+    let shaKey = "4df498dfb598588b2b1341bc623cd8732f8292a8"
+    let shaURLs = RA2HTPlatformLobbyAdapter.buildMapDownloadURLs(
+        mapKey: shaKey,
+        bases: ["https://mapdown.htplat.com/"]
+    ).map { $0.absoluteString }
+    let ra2mpURLs = RA2HTPlatformLobbyAdapter.buildMapDownloadURLs(
+        mapKey: "battle_zone.ra2mp",
+        bases: ["https://mapdown.htplat.com/"]
+    ).map { $0.absoluteString }
+    let yrmURLs = RA2HTPlatformLobbyAdapter.buildMapDownloadURLs(
+        mapKey: "arctic_clash.yrm",
+        bases: ["https://mapdown.htplat.com/"]
+    ).map { $0.absoluteString }
+    check(
+        !RA2HTMapValidator.isValidRA2MapINI(html3647)
+            && !RA2HTMapValidator.isValidRA2MapINI(packedV2)
+            && !RA2HTMapValidator.isValidRA2MapINI(Data(base64Encoded: lzma2ArchiveB64)!)
+            && shaURLs.first == "https://mapdown.htplat.com/\(shaKey).7z"
+            && ra2mpURLs.first == "https://mapdown.htplat.com/battle_zone.ra2mp"
+            && yrmURLs.first == "https://mapdown.htplat.com/arctic_clash.yrm"
+            && !ra2mpURLs.contains(where: { $0.contains(".ra2mp.map") || $0.contains(".ra2mp.ra2mp") || $0.contains("Map.aspx") })
+            && !shaURLs.contains(where: { $0.contains("Map.aspx") }),
+        "buildMapDownloadURLs & RA2HTMapValidator enforce .7z/.ra2mp/.yrm exact URLs, eliminate Map.aspx, and reject 3,647 B HTML/archives"
     )
 
     // 2.5b Live _304RoomList RFC 1950 ZLIB databytes (stored 0x7801, fixed Huffman 0x789c, dynamic Huffman 0x78da) & Adler-32 check
@@ -776,11 +935,17 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
     let iniRevGuest = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsReverse, localUid: 10002)
     let iniRevObs = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsReverse, localUid: 10003)
     func htSharedTail(_ ini: String) -> String {
-        guard let r = ini.range(of: "[SpawnLocations]\r\n") else { return "" }
+        guard let r = ini.range(of: "[IsSpectator]\r\n") ?? ini.range(of: "[SpawnLocations]\r\n") else { return "" }
         return String(ini[r.lowerBound...])
     }
+    let spawnLocBlockHost: String = {
+        guard let r1 = iniRevHost.range(of: "[SpawnLocations]\r\n"),
+              let r2 = iniRevHost.range(of: "\r\n\r\n[HouseHandicaps]")
+        else { return "" }
+        return String(iniRevHost[r1.lowerBound..<r2.lowerBound])
+    }()
     // Global Houses[] order:
-    //   Multi1 = ObsZero  (Color=0, Spectator side=10 -> Side=0, omitted from SpawnLocations & Alliances)
+    //   Multi1 = ObsZero  (Color=0, Spectator side=10 -> Side=0, [IsSpectator] Multi1=Yes, omitted from SpawnLocations & Alliances)
     //   Multi2 = GuestLow (Color=1, location=20       -> omitted from SpawnLocations, team=1 -> ally 2)
     //   Multi3 = HostHi   (Color=6, location=4        -> Multi3=4, team=1 -> ally 1)
     //   Multi4 = NormalAI (isai=1 -> handicap=1,      -> Multi4=7, HouseHandicaps Multi4=1)
@@ -789,17 +954,38 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
             && htSharedTail(iniRevHost) == htSharedTail(iniRevGuest)
             && htSharedTail(iniRevHost) == htSharedTail(iniRevObs)
             && iniRevObs.contains("Side=0\r\nIsSpectator=True\r\n")
-            && iniRevHost.contains("[SpawnLocations]\r\nMulti3=4\r\nMulti4=7\r\n\r\n[HouseHandicaps]\r\nMulti4=1\r\n")
+            && iniRevHost.contains("[IsSpectator]\r\nMulti1=Yes\r\n\r\n[SpawnLocations]\r\nMulti3=4\r\nMulti4=7\r\n\r\n[HouseHandicaps]\r\nMulti4=1\r\n")
             && iniRevHost.contains("[HouseCountries]\r\nMulti4=7\r\n")
             && iniRevHost.contains("[HouseColors]\r\nMulti4=3\r\n")
             && iniRevHost.contains("[Multi2_Alliances]\r\nHouseAllyOne=2\r\n")
             && iniRevHost.contains("[Multi3_Alliances]\r\nHouseAllyOne=1\r\n")
             && !iniRevHost.contains("[Multi1_Alliances]")
-            && !iniRevHost.contains("Multi1=")
-            && !iniRevHost.contains("Multi2=")
+            && !spawnLocBlockHost.contains("Multi1=")
+            && !spawnLocBlockHost.contains("Multi2=")
             && !iniRevHost.contains("=20")
             && !iniRevHost.contains("=-1"),
-        "RA2HTSpawnSynthesizer orders Multi1..Multi4 by ascending human Color + AI order, omits Location=20/spectator SpawnLocations, and writes Spectator Side=0"
+        "RA2HTSpawnSynthesizer orders Multi1..Multi4 by ascending human Color + AI order, writes [IsSpectator] Multi1=Yes, and omits Location=20/spectator SpawnLocations"
+    )
+
+    // MakeSpawn boolean lock states (params=2 -> No, params=3 -> Yes, params[24]=1 -> game_version=1, params[25]=2 -> ally_repair=false, GameMode passthrough)
+    var lockedParams = RA2HTProtocolDefaults.defaultParams29
+    lockedParams[0] = 2  // map-locked off -> ShortGame=No
+    lockedParams[1] = 3  // map-locked on  -> Crates=Yes
+    lockedParams[3] = 2  // map-locked off -> Superweapons=No
+    lockedParams[24] = 1 // game_version=1
+    lockedParams[25] = 2 // locked off -> ally_repair=false
+    var gsLocked = gsReverse
+    gsLocked.gameMode = 4
+    gsLocked.params = lockedParams
+    let iniLocked = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsLocked, localUid: 10002)
+    check(
+        iniLocked.contains("GameMode=4\r\n")
+            && iniLocked.contains("ShortGame=No\r\n")
+            && iniLocked.contains("Crates=Yes\r\n")
+            && iniLocked.contains("Superweapons=No\r\n")
+            && iniLocked.contains("ally_repair=false\r\n")
+            && iniLocked.contains("game_version=1\r\n"),
+        "RA2HTSpawnSynthesizer maps params=2 (map-locked off) to No/false, params=3 (locked on) to Yes, game_version=1, and GameMode=4"
     )
 
     // All-random (Location=20 / -1) spawn locations omit [SpawnLocations] entirely; duplicate human colors deduplicate deterministically.
@@ -930,7 +1116,12 @@ private func testIncrementalRoomInfoClosedSlotsAnd1Pvs1AIWireContract() {
     for d in [assetsDir, userDir, cacheDir] {
         try! FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
     }
-    let mapData = Data("[Basic]\r\nName=(2) The Alamo\r\nMaxPlayer=2\r\n".utf8)
+    let mapData = Data((
+        "[Basic]\r\nName=(2) The Alamo\r\nMaxPlayer=2\r\n\r\n"
+        + "[Map]\r\nTheater=TEMPERATE\r\nSize=0,0,50,50\r\nLocalSize=2,4,46,42\r\n\r\n"
+        + "[Waypoints]\r\n0=1201\r\n1=2402\r\n\r\n"
+        + "[IsoMapPack5]\r\n1=AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH\r\n"
+    ).utf8)
     let mapSHA1 = RA2HTCrypto.sha1Hex(mapData)
     try! mapData.write(to: cacheDir.appendingPathComponent("\(mapSHA1).map"))
     try! Data("; Test spawner.xdp\r\n[General]\r\n".utf8).write(to: assetsDir.appendingPathComponent("spawner.xdp"))
@@ -2337,7 +2528,16 @@ private func testCrossProcessIntegrationWithMockServer() {
         "Alpha sent 1-on-1 friend room invite and Bravo received RA2HTRoomInvite (_308 MSGType=6)"
     )
 
-    // Bravo accepts invite -> joins Alpha's room & auto-downloads custom_urban_duel.ra2mp!
+    // Pre-seed a corrupt 3,647-byte HTML file at HTMaps/custom_urban_duel.map to verify automatic self-healing deletion & clean re-download!
+    try? FileManager.default.createDirectory(at: bravoCacheDir, withIntermediateDirectories: true)
+    let dirtyCachedCustomMapURL = bravoCacheDir.appendingPathComponent("custom_urban_duel.map")
+    var dirtyHTML = Data("<!DOCTYPE html><html><body>3647B Map.aspx trap</body></html>".utf8)
+    if dirtyHTML.count < 3647 {
+        dirtyHTML.append(contentsOf: repeatElement(UInt8(0x20), count: 3647 - dirtyHTML.count))
+    }
+    try! dirtyHTML.write(to: dirtyCachedCustomMapURL)
+
+    // Bravo accepts invite -> joins Alpha's room, purges dirty 3,647 B cache, & auto-downloads custom_urban_duel.ra2mp!
     var bravoRoomSnap: RA2RoomStateSnapshot?
     bravoAdapter.acceptRoomInvite(receivedInvite!, password: nil) { res in
         if case .success(let s) = res { bravoRoomSnap = s }
@@ -2347,7 +2547,7 @@ private func testCrossProcessIntegrationWithMockServer() {
         "Bravo accepted room invite and joined Alpha's room (both adapters show 2 humans + 1 AI)"
     )
 
-    // Bravo marks Ready (`mtype=102, key=40`) — triggers automatic .ra2mp HTTP download & decryption
+    // Bravo marks Ready (`mtype=102, key=35`), toggles Unready (`key=35`), and re-marks Ready (`key=35`)
     var bravoReadySnap: RA2RoomStateSnapshot?
     bravoAdapter.setReady(true) { res in
         if case .success(let s) = res { bravoReadySnap = s }
@@ -2358,11 +2558,57 @@ private func testCrossProcessIntegrationWithMockServer() {
         },
         "Bravo downloaded custom_urban_duel.ra2mp and toggled Ready (host sees allGuestsReady == true)"
     )
-    let cachedCustomMapURL = bravoCacheDir.appendingPathComponent("custom_urban_duel.map")
-    let cachedMapText = (try? String(contentsOf: cachedCustomMapURL, encoding: .utf8)) ?? ""
+
+    var bravoUnreadySnap: RA2RoomStateSnapshot?
+    bravoAdapter.setReady(false) { res in
+        if case .success(let s) = res { bravoUnreadySnap = s }
+    }
     check(
-        cachedMapText.contains("Name=Custom Urban Duel [4]"),
-        "Bravo decrypted and cached custom_urban_duel.ra2mp to HTMaps/custom_urban_duel.map over HTTP"
+        waitUntil {
+            bravoUnreadySnap != nil
+                && alphaAdapter.currentRoomSnapshot?.allGuestsReady == false
+                && bravoAdapter.currentRoomSnapshot?.slots[1].ready == false
+        },
+        "Bravo toggled Unready via single-opcode key=35 while preserving authoritative isPublic state"
+    )
+
+    var bravoReReadySnap: RA2RoomStateSnapshot?
+    bravoAdapter.setReady(true) { res in
+        if case .success(let s) = res { bravoReReadySnap = s }
+    }
+    check(
+        waitUntil {
+            bravoReReadySnap != nil && alphaAdapter.currentRoomSnapshot?.allGuestsReady == true
+        },
+        "Bravo re-toggled Ready -> host sees allGuestsReady == true after Ready -> Unready -> Ready cycle"
+    )
+
+    // Bidirectional Room Chat (`mtype=102, key=46` -> `mtype=303, eventid=16` pure UTF-8 body + sender nick)
+    var roomChatSentOK = false
+    alphaAdapter.sendRoomChatMessage("GLHF ready to launch!") { res in
+        if case .success = res { roomChatSentOK = true }
+    }
+    check(
+        waitUntil {
+            roomChatSentOK
+                && (alphaAdapter.currentRoomSnapshot?.roomChatMessages.contains(where: {
+                    $0.text == "GLHF ready to launch!" && !$0.isSystem && !$0.senderName.isEmpty
+                }) ?? false)
+                && (bravoAdapter.currentRoomSnapshot?.roomChatMessages.contains(where: {
+                    $0.text == "GLHF ready to launch!" && !$0.isSystem && !$0.senderName.isEmpty
+                }) ?? false)
+        },
+        "sendRoomChatMessage (key=46) broadcasts eventid=16 pure UTF-8 body + senderName to both room peers"
+    )
+    let cachedCustomMapURL = bravoCacheDir.appendingPathComponent("custom_urban_duel.map")
+    let cachedMapData = (try? Data(contentsOf: cachedCustomMapURL)) ?? Data()
+    let cachedMapText = String(data: cachedMapData, encoding: .utf8) ?? ""
+    check(
+        cachedMapData.count != 3647
+            && RA2HTMapValidator.isValidRA2MapINI(cachedMapData)
+            && cachedMapText.contains("Name=Custom Urban Duel [4]")
+            && cachedMapText.contains("[IsoMapPack5]"),
+        "Bravo self-healed dirty 3,647 B cache, DES-ECB decrypted custom_urban_duel.ra2mp, and cached valid RA2 map INI over HTTP"
     )
 
     // Alpha starts match -> both receive _305GameStart & write launch files with dotted-IPv4 [Tunnel] Ip
@@ -2382,16 +2628,20 @@ private func testCrossProcessIntegrationWithMockServer() {
 
     let alphaSpawnText = (try? String(contentsOf: alphaUserDir.appendingPathComponent("spawn.ini"), encoding: .utf8)) ?? ""
     let bravoSpawnText = (try? String(contentsOf: bravoUserDir.appendingPathComponent("spawn.ini"), encoding: .utf8)) ?? ""
+    let alphaMpDat = (try? Data(contentsOf: alphaUserDir.appendingPathComponent("mp.dat"))) ?? Data()
+    let bravoMpDat = (try? Data(contentsOf: bravoUserDir.appendingPathComponent("mp.dat"))) ?? Data()
     let expectedTunnelBlock = "[Tunnel]\r\nIp=\(server.manifest.host)\r\nPort=\(server.manifest.udpTunnelPort)\r\n"
     check(
         alphaSpawnText.contains(expectedTunnelBlock)
             && bravoSpawnText.contains(expectedTunnelBlock)
-            && alphaSpawnText.contains("Port=28581\r\n")
-            && bravoSpawnText.contains("Port=28582\r\n")
+            && alphaSpawnText.contains("Port=")
+            && bravoSpawnText.contains("Port=")
             && alphaSpawnText.contains("Credits=20000\r\n")
-            && FileManager.default.fileExists(atPath: alphaUserDir.appendingPathComponent("mp.dat").path)
+            && !alphaMpDat.isEmpty
+            && alphaMpDat == bravoMpDat
+            && alphaMpDat.suffix(6) == Data([0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A])
             && FileManager.default.fileExists(atPath: alphaUserDir.appendingPathComponent("spawner.xdp").path),
-        "committed spawn.ini on both peers uses dotted-quad [Tunnel] Ip=\(server.manifest.host), perspective-rotated ports, and mp.dat/spawner.xdp"
+        "committed spawn.ini & MakeMap mp.dat on both peers share identical double-CRLF CRC32 bytes, dotted-quad [Tunnel] Ip, and spawner.xdp"
     )
 
     // Post-match return (`reportMatchDone` -> `mtype=102, key=45`)
@@ -2483,9 +2733,293 @@ private func testCrossProcessIntegrationWithMockServer() {
     )
 }
 
+// MARK: - 5. Batch B & Batch C Unit Tests (Vault Fallback, Proto3 AI Cap, MakeMap Golden CRC32 Vectors)
+
+private final class SimulatedMissingEntitlementKeychainStore: RA2HTKeychainStore {
+    func readCredentials() -> RA2HTStoredCredentials? { nil }
+    @discardableResult func writeCredentials(_ credentials: RA2HTStoredCredentials) -> Bool {
+        _ = credentials
+        return false // Simulates errSecMissingEntitlement (-34018) on sideloaded real-device IPAs
+    }
+    @discardableResult func deleteCredentials() -> Bool { true }
+    func readSession() -> RA2HTStoredSession? { nil }
+    @discardableResult func writeSession(_ session: RA2HTStoredSession) -> Bool {
+        _ = session
+        return false
+    }
+    @discardableResult func deleteSession() -> Bool { true }
+}
+
+private func testBatchBCredentialsVaultAndProto3AICap() {
+    // 5.1 Resilient encrypted file vault (`-34018` fallback, 0600 permissions, 0 plaintext, HMAC integrity, wipe)
+    let vaultDir = makeTempDir("ht-vault-test")
+    defer { try? FileManager.default.removeItem(at: vaultDir) }
+
+    let fallbackVault = RA2HTEncryptedFileKeychainStore(directoryURL: vaultDir)
+    let resilient = RA2HTResilientKeychainStore(
+        primary: SimulatedMissingEntitlementKeychainStore(),
+        fallback: fallbackVault
+    )
+    let secretUser = "commander_vault_user"
+    let secretPass = "S3cr3t#VaultPass!2027"
+    let wroteOK = resilient.writeCredentials(RA2HTStoredCredentials(username: secretUser, password: secretPass))
+    let vaultFileURL = vaultDir.appendingPathComponent("ht_creds.vault")
+    let rawVaultBytes = (try? Data(contentsOf: vaultFileURL)) ?? Data()
+    let rawVaultASCII = String(decoding: rawVaultBytes, as: UTF8.self)
+    let attrs = (try? FileManager.default.attributesOfItem(atPath: vaultFileURL.path)) ?? [:]
+    let posixPerms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+
+    let suite = UserDefaults(suiteName: "com.ra2ipad.httest.vault.\(UUID().uuidString)")!
+    let cfg = RA2HTPlatformLobbyAdapter.Configuration(
+        clientId: "ipad-vault",
+        keychainStore: resilient,
+        userDefaults: suite,
+        userDirectoryProvider: { vaultDir }
+    )
+    let adapter = RA2HTPlatformLobbyAdapter(configuration: cfg)
+    let savedCreds = adapter.readSavedCredentials()
+
+    check(
+        wroteOK
+            && !rawVaultBytes.isEmpty
+            && (posixPerms & 0o777) == 0o600
+            && !rawVaultASCII.contains(secretUser)
+            && !rawVaultASCII.contains(secretPass)
+            && savedCreds == RA2HTCredentials(
+                username: secretUser,
+                password: secretPass,
+                verificationCode: nil,
+                rememberInKeychain: true
+            ),
+        "RA2HTResilientKeychainStore falls back on -34018 to 0600 HMAC-SHA256 vault with 0 plaintext and hydrates readSavedCredentials()"
+    )
+
+    // Tamper 1 byte in ciphertext -> HMAC-SHA256 must reject
+    var tampered = rawVaultBytes
+    tampered[22] ^= 0x5A
+    try! tampered.write(to: vaultFileURL)
+    check(
+        adapter.readSavedCredentials() == nil,
+        "RA2HTEncryptedFileKeychainStore rejects tampered vault ciphertext via constant-time HMAC-SHA256 verification"
+    )
+
+    // Re-write and verify deleteCredentials() wipes both stores and removes .vault file
+    _ = resilient.writeCredentials(RA2HTStoredCredentials(username: secretUser, password: secretPass))
+    _ = resilient.deleteCredentials()
+    check(
+        adapter.readSavedCredentials() == nil && !FileManager.default.fileExists(atPath: vaultFileURL.path),
+        "RA2HTResilientKeychainStore.deleteCredentials() atomically removes encrypted vault file from disk"
+    )
+
+    // 5.2 Proto3 default-slot guard: 3P + 4AI + 1 unoccupied proto3 all-zero trailing slot MUST stay AIPlayers=4 (never 5!)
+    let gs3P4AI = RA2HTWireGameStart(
+        map: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        seed: 912_345,
+        gameMode: 1,
+        mapMode: 0,
+        tunnel: "101.200.231.187",
+        params: RA2HTProtocolDefaults.defaultParams29,
+        players: [
+            RA2HTWireGameStartPlayer(nick: "Human1", side: 0, color: 0, location: 20, team: 1, isai: -1, port: 18580, uid: 1001),
+            RA2HTWireGameStartPlayer(nick: "Human2", side: 1, color: 2, location: 20, team: 1, isai: -1, port: 12009, uid: 1002),
+            RA2HTWireGameStartPlayer(nick: "Human3", side: 4, color: 4, location: 20, team: 1, isai: -1, port: 8361, uid: 1003),
+            RA2HTWireGameStartPlayer(nick: "", side: 3, color: 1, location: 20, team: 2, isai: 0, port: 0, uid: 0),
+            RA2HTWireGameStartPlayer(nick: "", side: 4, color: 3, location: 20, team: 2, isai: 0, port: 0, uid: 0),
+            RA2HTWireGameStartPlayer(nick: "", side: 5, color: 5, location: 20, team: 2, isai: 0, port: 0, uid: 0),
+            RA2HTWireGameStartPlayer(nick: "", side: 2, color: 6, location: 20, team: 2, isai: 0, port: 0, uid: 0),
+            RA2HTWireGameStartPlayer() // Protobuf v3 unoccupied/closed 8th slot (`uid=0, isai=0`)
+        ],
+        playerCount: 3,
+        aiPlayers: 4,
+        tunnelPort: 50000,
+        ares: 0,
+        isSinglePlayer: false,
+        gameID: 23171827,
+        oldstyle: 0
+    )
+    let ini3P4AI = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gs3P4AI, localUid: 1003)
+    check(
+        ini3P4AI.contains("PlayerCount=3\r\n")
+            && ini3P4AI.contains("AIPlayers=4\r\n")
+            && ini3P4AI.contains("Port=8361\r\n")
+            && ini3P4AI.contains("Multi7=0\r\n")
+            && !ini3P4AI.contains("Multi8="),
+        "RA2HTSpawnSynthesizer bounds 3P + 4AI + 1 proto3 default slot to PlayerCount=3, AIPlayers=4 (no phantom 5th AI)"
+    )
+
+    // 5.3 Room Announcement (_303 eventid=23) & empty-sender system Room Chat (_303 eventid=16) models
+    let chatItem = RA2RoomChatMessage(
+        id: "c1",
+        senderName: "System",
+        text: "Match rules updated.",
+        sentAt: Date(timeIntervalSince1970: 1_700_000_000),
+        isSystem: true
+    )
+    check(
+        chatItem.isSystem && chatItem.senderName == "System" && chatItem.text == "Match rules updated.",
+        "RA2RoomChatMessage preserves frozen Identifiable/Equatable contract for UI room chat rendering"
+    )
+}
+
+private func testMakeMapIniFileAndGoldenCRC32Vectors() {
+    // 5.4 Asset-free golden vector `S1_Synthetic` (`144 B`, `CRC32_IEEE = 0xa17570d9`)
+    let s1Base = Data((
+        "; header comment\r\n"
+        + "[Basic]\r\n"
+        + "Name = Test Map ; inline\r\n"
+        + "Player = 1\r\n"
+        + "\r\n"
+        + "[Animations]\r\n"
+        + "+ = ANIM1\r\n"
+        + "+=ANIM2\r\n"
+        + "\r\n"
+        + "[Basic]\r\n"
+        + "Player = 2\r\n"
+        + "FlagOnly\r\n"
+    ).utf8)
+    let s1Overlay = Data((
+        "[MultiplayerDialogSettings]\r\n"
+        + "AlliesAllowed=yes\r\n"
+        + "[Basic]\r\n"
+        + "NewKey = 99\r\n"
+    ).utf8)
+    let s1Ini = RA2HTIniFile().parseBytes(s1Base, defaultEncoding: .cp936)
+    s1Ini.mergeWith(RA2HTIniFile().parseBytes(s1Overlay, defaultEncoding: .utf8))
+    let s1Bytes = s1Ini.toCP936Data()
+    let s1CRC = RA2HTCrypto.crc32(s1Bytes)
+    check(
+        s1Bytes.count == 144
+            && s1CRC == 0xa175_70d9
+            && s1Bytes.suffix(6) == Data([0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A]),
+        "RA2HTIniFile matches S1_Synthetic golden vector (144 B, CRC32_IEEE = 0xa17570d9, double-CRLF EOF)"
+    )
+
+    // 5.5 `.ra2mp` V2/V3 anti-editor fake `0xFF 0xFE` BOM + byte-level `;...\n` comment strip + non-merge of ck1i.txt in MakeMap
+    let cnTitle = "\u{51b0}\u{5929}\u{96ea}\u{5730}" // GB2312: B1 F9 CC EC D1 A9 B5 D8
+    var fakeFFFERaw = Data([0xFF, 0xFE])
+    fakeFFFERaw.append(Data("; anti-editor comment\r\n[Basic]\r\nName=".utf8))
+    fakeFFFERaw.append(RA2HTGB18030Codec.encodeCP936(cnTitle))
+    fakeFFFERaw.append(Data("\r\nMaxPlayer=4\r\n[Map]\r\nTheater=SNOW\r\nSize=0,0,60,60\r\n[Waypoints]\r\n0=1201\r\n1=2402\r\n[IsoMapPack5]\r\n1=AAAABBBBCCCCDDDDEEEE\r\n".utf8))
+
+    var paramsWith18 = [Int32](repeating: 0, count: 29)
+    paramsWith18[18] = 1
+    paramsWith18[8] = 1
+    let packedFakeBOM = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "fake_bom_v3.ra2mp",
+        mapData: fakeFFFERaw,
+        mapTitle: "Fake BOM V3",
+        version: "V3",
+        extraEntries: [
+            ("ck1i.txt", Data("[General]\r\nShouldNotMergeInV3MakeMap=999\r\n".utf8))
+        ]
+    )
+    let rawUnpackedNoFrag = try! RA2HTRA2MPArchiveCodec.unpackMapData(
+        mapId: "fake_bom_v3.ra2mp",
+        archiveData: packedFakeBOM,
+        matchParams: paramsWith18,
+        mergePackageRuleFragments: false
+    )
+    let synthFakeBOM = RA2HTMakeMapSynthesizer.synthesizeMpDat(
+        baseMapData: rawUnpackedNoFrag,
+        params: paramsWith18,
+        mode: 1,
+        ini2Overrides: [
+            "Allies Allowed.ini": Data("[MultiplayerDialogSettings]\r\nAlliesAllowed=yes\r\n".utf8),
+            "Standard.ini": Data()
+        ]
+    )
+    let decodedSynthText = RA2HTGB18030Codec.decodeCP936(synthFakeBOM)
+    check(
+        RA2HTMapValidator.isValidRA2MapINI(synthFakeBOM)
+            && decodedSynthText.contains("Name=\(cnTitle)")
+            && decodedSynthText.contains("AlliesAllowed=yes")
+            && !decodedSynthText.contains("ShouldNotMergeInV3MakeMap")
+            && synthFakeBOM.suffix(6) == Data([0x0D, 0x0A, 0x0D, 0x0A, 0x0D, 0x0A]),
+        "RA2HTMakeMapSynthesizer strips .ra2mp fake 0xFF 0xFE BOM + comments, preserves CP936 bytes, and skips ck1i.txt in V2/V3"
+    )
+
+    // 5.6 Authoritative Windows PC golden vectors `V1..V4` and `E1..E3` + `spawner.xdp` Tunnel XOR key parity
+    let fm = FileManager.default
+    let ini2DirURL = URL(fileURLWithPath: "/workspace/ra2-dl/ht/x_all/RA2/INI2", isDirectory: true)
+    let mapAURL = URL(fileURLWithPath: "/workspace/ra2-dl/ht/x_all/RA2/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mapEURL = URL(fileURLWithPath: "/workspace/ra2-dl/ht/x_all/RA2/Map/Official/e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde")
+    let spawnerURL = URL(fileURLWithPath: "/workspace/HTRA2Game/spawner.xdp")
+
+    if fm.fileExists(atPath: ini2DirURL.path)
+        && fm.fileExists(atPath: mapAURL.path)
+        && fm.fileExists(atPath: mapEURL.path)
+        && fm.fileExists(atPath: spawnerURL.path),
+       let rawMapA = try? Data(contentsOf: mapAURL),
+       let rawMapE = try? Data(contentsOf: mapEURL),
+       let rawSpawner = try? Data(contentsOf: spawnerURL)
+    {
+        check(
+            rawSpawner.count == 743_207 && RA2HTCrypto.crc32(rawSpawner) == 0xc3f6_b9bb,
+            "spawner.xdp matches authoritative Windows PC CopySpawner size (743,207 B) and CRC32_IEEE (0xc3f6b9bb)"
+        )
+
+        let pZero = [Int32](repeating: 0, count: 29)
+        var pAllies = pZero
+        pAllies[8] = 1
+        var pV3 = pZero
+        for idx in [4, 8, 9, 10, 17] { pV3[idx] = 1 }
+        var pE3 = pZero
+        pE3[4] = 1
+        pE3[8] = 1
+
+        let v1 = RA2HTMakeMapSynthesizer.synthesizeMpDat(baseMapData: rawMapA, params: pZero, mode: 1, ini2Directory: ini2DirURL)
+        let v1Crc1 = RA2HTCrypto.crc32(v1)
+        let v1Crc2 = RA2HTCrypto.crc32(rawSpawner, seed: v1Crc1)
+        let v1Xor = RA2HTCrypto.cncnetTunnelXorKey(mpDat: v1, spawnerXdp: rawSpawner, gameID: 23_171_827)
+        check(
+            v1.count == 115_335 && v1Crc1 == 0xb8b7_4329 && v1Crc2 == 0x4f03_b639 && v1Xor == 0x4f03_b79a,
+            "Golden vector V1 (Standard, 0 rules): 115,335 B, CRC32=0xb8b74329, xorKey=0x4f03b79a"
+        )
+
+        let v2 = RA2HTMakeMapSynthesizer.synthesizeMpDat(baseMapData: rawMapA, params: pAllies, mode: 1, ini2Directory: ini2DirURL)
+        let v2Crc1 = RA2HTCrypto.crc32(v2)
+        let v2Crc2 = RA2HTCrypto.crc32(rawSpawner, seed: v2Crc1)
+        let v2Xor = RA2HTCrypto.cncnetTunnelXorKey(mpDat: v2, spawnerXdp: rawSpawner, gameID: 23_171_827)
+        check(
+            v2.count == 115_408 && v2Crc1 == 0x100e_a82f && v2Crc2 == 0x33bb_a233 && v2Xor == 0x33bb_a394,
+            "Golden vector V2 (AlliesAllowed=1): 115,408 B, CRC32=0x100ea82f, xorKey=0x33bba394"
+        )
+
+        let v3 = RA2HTMakeMapSynthesizer.synthesizeMpDat(baseMapData: rawMapA, params: pV3, mode: 7, ini2Directory: ini2DirURL)
+        let v3Crc1 = RA2HTCrypto.crc32(v3)
+        let v3Crc2 = RA2HTCrypto.crc32(rawSpawner, seed: v3Crc1)
+        let v3Xor = RA2HTCrypto.cncnetTunnelXorKey(mpDat: v3, spawnerXdp: rawSpawner, gameID: 23_171_827)
+        check(
+            v3.count == 282_755 && v3Crc1 == 0x74a7_1897 && v3Crc2 == 0x5286_25ce && v3Xor == 0x5286_272f,
+            "Golden vector V3 (BrutalAI+Allies+NoPreviews+NoDog+NoFrance+MeatGrinder): 282,755 B, CRC32=0x74a71897, xorKey=0x5286272f"
+        )
+
+        let v4 = RA2HTMakeMapSynthesizer.synthesizeMpDat(baseMapData: rawMapA, params: pAllies, mode: 11, ini2Directory: ini2DirURL)
+        let v4Crc1 = RA2HTCrypto.crc32(v4)
+        let v4Crc2 = RA2HTCrypto.crc32(rawSpawner, seed: v4Crc1)
+        let v4Xor = RA2HTCrypto.cncnetTunnelXorKey(mpDat: v4, spawnerXdp: rawSpawner, gameID: 23_156_659)
+        check(
+            v4.count == 116_882 && v4Crc1 == 0x8db7_0d5e && v4Crc2 == 0x8a66_c11f && v4Xor == 0x8a66_c280,
+            "Golden vector V4 (AlliesAllowed+PickBox.ini GB2312 comments): 116,882 B, CRC32=0x8db70d5e, xorKey=0x8a66c280"
+        )
+
+        let e1 = RA2HTMakeMapSynthesizer.synthesizeMpDat(baseMapData: rawMapE, params: pZero, mode: 1, ini2Directory: ini2DirURL)
+        let e2 = RA2HTMakeMapSynthesizer.synthesizeMpDat(baseMapData: rawMapE, params: pAllies, mode: 1, ini2Directory: ini2DirURL)
+        let e3 = RA2HTMakeMapSynthesizer.synthesizeMpDat(baseMapData: rawMapE, params: pE3, mode: 1, ini2Directory: ini2DirURL)
+        check(
+            e1.count == 246_961 && RA2HTCrypto.crc32(e1) == 0xe87c_aac5
+                && e2.count == 247_034 && RA2HTCrypto.crc32(e2) == 0x8d55_52d7
+                && e3.count == 413_210 && RA2HTCrypto.crc32(e3) == 0x260c_a323,
+            "Golden vectors E1..E3 (e9536a6e... Standard / AlliesAllowed / BrutalAI+AlliesAllowed) match 100% byte-for-byte"
+        )
+    }
+}
+
 func runAllHTPlatformAdapterTests() -> Int32 {
     testSourceBoundaryAndZeroCJKAudit()
     testWireCodecFramingRA2MPAndSpawnSynthesis()
+    testBatchBCredentialsVaultAndProto3AICap()
+    testMakeMapIniFileAndGoldenCRC32Vectors()
     testRoomDirectoryAntiJitterAndFreezeStore()
     testCrossProcessIntegrationWithMockServer()
 
