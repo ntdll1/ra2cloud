@@ -1,6 +1,6 @@
 # HTPlatform Native Lobby Protocol & iPad Frontend Boundary Specification
 
-- **Status**: v1.8 (Live-verified against `HTEsport.Client` `1.1.1.0` (`clientver = "50"`) NativeAOT disassembly (`StartGame` @ `0x524334`, `MakeMap` @ `0x526f4c..0x528f03`, `CopySpawner` @ `0x5283d0`, `MakeSpawn` @ `0x528f04..0x529ee4`, `PageRoom` @ `0x51bbf8..0x51f5dc`, `IniFile` @ `0x5ed740..0x5eecc0`), `gamemd-spawn.exe` + native `Binkw64.dll` / `HTEsport.dll` Wine 10.0 live memory & `[Tunnel]` packet verification (`0x00b7ba14..0x00b7be0e`), and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411` & CDN `https://mapdown.htplat.com/` / `http://8.140.28.142:91/`, covering 100% `UTF-8` wire encoding across all `NetBag` / `NetBagReturn` `bytes` text fields and `MD5(UTF-8(password))`, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData`, RFC 1950 zlib `NetBagReturn.databytes` for `mtype = 304`, unified Engine Variant (`gamemode` / `r2g_gameStart.GameMode`: `1` = Classic RA2 `Ra2Mode=Yes`, `2` = Yuri's Revenge `Ra2Mode=No`, `4` = GongHui Mod unsupported on iPadOS) vs Scenario Ruleset Mode (`1..12`, `mapmode` / `r2g_roominfo.maptype` / `r2g_gameStart.MapMode` driving BOTH `MakeMap` `MapModeGetFileName` and `MakeSpawn` `[Settings] GameMode`) across `_304RoomList`, `c2g_CreateRoom`, `_302RoomInfo`, `mtype = 102 key = 36`, and `_305GameStart`, complete `174`-map official catalog audit (`172/174` CDN `.7z` HTTP 200 + exact `2` pre-bundled `RA2/Map/Official/` extensionless base maps `e9536a6e...` `246,957 B` & `aaaaaaaa...` `116,383 B` = `363 KB` returning CDN 404, zero Westwood `RA2MixCatalog` fallback, zero `SHA1(raw) == key` cache rejection), 30-element `params[0..29]` (`params[29]` -> `i<params[29]+1>.ini`), `0102-c` Windows PC crossplay `CRC32_IEEE(mp.dat)` golden vectors (`272,877 B / 0x3633355e`), two-step Start Match handshake (`key = 43` -> `303 eventid = 11` -> `HTTP GET /request` -> `key = 42` -> `305 r2g_gameStart`), and proto3 `PlayerCount`/`AIPlayers` slot-cap protection)
+- **Status**: v1.9 (Live-verified against `HTEsport.Client` `1.1.1.0` (`clientver = "50"`) NativeAOT disassembly (`_306UpdateDataRecv` @ `0x52c26c`, `AutoUpdater.UpdateFunc` @ `0x563d80..0x5644d0`, `CheckUpdateUrl` @ `0x5142ac`, `CheckMapUrl` @ `0x514314`, `ProbeURL` @ `0x514e20..0x515061`, `GetFileCRC32` @ `0x52d2b8..0x52d3a2`, `RA2MapDownloader` @ `0x5622ac..0x562930`, `_311MapDataRecv` @ `0x52cbbc`, `StartGame` @ `0x524334`, `MakeMap` @ `0x526f4c..0x528f03`, `CopySpawner` @ `0x5283d0..0x528410`, `MakeSpawn` @ `0x528f04..0x529ee4`, `PageRoom` @ `0x51bbf8..0x51f5dc`, `IniFile` @ `0x5ed740..0x5eecc0`), `gamemd-spawn.exe` + native `Binkw64.dll` (`0x1001f7b0..0x1001fc50`) / `HTEsport.dll` Wine 10.0 live memory & `[Tunnel]` packet verification (`0x00b7ba14..0x00b7be0e`), and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411` & update/map CDNs `http://update.htplat.com/` + `http://8.140.28.142:90/` (`Proxy90`) + `https://mapdown.htplat.com/` + `http://8.140.28.142:91/` (`Proxy91`), enforcing a **100% pure-code `.ipa` boundary (`0` bundled `RA2Assets/`, `0` `.ini`/`.map`/`.yrm`/`.ra2mp`/`.mix`/`.xdp`/`.7z` in `.ipa`)** via dynamic runtime `mtype = 306` `UpdateData` synchronization (`1.txt == "1"` probe + per-file `:90`/`:91` download failover, `CRC32_IEEE` sentinel check on `\RA2\INI2\PickBox.ini` -> `30/PickBox50.7z` extracting 19 `RA2/INI2/*.ini` into `Application Support/RA2/HTUpdate/RA2/INI2/`, and `\RA2\Res\InstallN.dat` `0xb3ede000` -> `22/InstallN89.7z` -> nested `.7z` `spawner.xdp`), instruction-level proof of missing `RA2\Map\Official\{e9536a6e...,aaaaaaaa...}` behavior & external user `<gameDir>/Map/Official/` lookup chain, and complete `.ra2mp` `V2..V6` (`!qP6)93z` / `9-Pm6!pQ` / `!W5]j0Um` + `0x033e0f0d` magic + `Binkw64.dll` `CINI=` merger) crossplay `CRC32_IEEE(mp.dat)` parity)
 - **Target Integration Branch**: `feat/ipad-htplatform-lobby`
 - **Module Ownership**:
   - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, UTF-8 wire codec (with GB18030 decode fallback), auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
@@ -74,20 +74,19 @@ message NetBagReturn {
 }
 
 // Server -> Client unsolicited connect greeting & mtype = 306 payload (Update.proto)
-message UpdateFile {
-  bytes Path = 1;                 // Relative asset path (e.g. "\\RA2\\Res\\Import.dat")
-  uint32 CRC = 2;                 // CRC32 checksum
-  bytes Down = 3;                 // Relative archive URL under DownloadURL (e.g. "5/Import79.7z")
-  bool IfExistThenUpdate = 4;
-}
-
 message UpdateData {
+  message FileInfo {
+    bytes Path = 1;               // Relative asset path under AppDir (e.g. "\\RA2\\INI2\\PickBox.ini")
+    uint32 CRC = 2;               // Standard IEEE CRC-32 (poly 0xedb88320, init 0xffffffff @ 0x52d2b8)
+    bytes Down = 3;               // Relative .7z archive path under DownloadURL (e.g. "30/PickBox50.7z")
+    bool IfExistThenUpdate = 4;   // false = mandatory file; true = update only if already present locally
+  }
   int32 Version = 1;              // Authoritative integer protocol version (live = 50 -> NetBag.clientver = "50")
   bytes VerText = 2;              // Update channel / flag bytes (live = "1")
   bytes DownloadURL = 3;          // Client patch CDN base URL (live = "http://update.htplat.com/")
-  bytes MapURL = 4;               // Custom map CDN base URL (live = "https://mapdown.htplat.com/")
-  repeated UpdateFile Files = 5;  // Incremental patch manifest entries
-  bytes MainexeDown = 6;          // Full client archive path (live = "50/HTEsport.Client17.7z")
+  bytes MapURL = 4;               // Custom/official map CDN base URL (live = "https://mapdown.htplat.com/")
+  repeated UpdateData.FileInfo Files = 5; // Incremental patch manifest entries
+  bytes MainexeDown = 6;          // Full client executable archive path (live = "50/HTEsport.Client17.7z")
 }
 ```
 
@@ -141,11 +140,47 @@ message UpdateData {
 
 ## 1. Account Login, Authentication & Session Keepalive
 
-### 1.1 Pre-Login Bootstrap & Unsolicited `mtype = 306` Connect Greeting
+### 1.1 Pre-Login Bootstrap, Unsolicited `mtype = 306` Connect Greeting & Dynamic Auto-Updater (`_306UpdateDataRecv`)
 
 1. Client establishes TCP connection to `svr.htplat.com:17411` (or direct gateway `39.107.112.123:17411`).
-2. **Unsolicited Server Greeting (`mtype = 306` `UpdateData`)**: Immediately upon TCP `accept()`, the live server pushes an unsolicited `NetBagReturn(mtype = 306)` carrying `UpdateData` (`Version = 50`, `VerText = "1"`, `DownloadURL = "http://update.htplat.com/"`, `MapURL = "https://mapdown.htplat.com/"`, `Files`, `MainexeDown = "50/HTEsport.Client17.7z"`).
-3. No pre-login HTTP request or `mtype = 110` packet is required before sending `mtype = 100` (`c2g_Login`). If `UpdateData.Version > 0` arrives before login, the client uses `String(UpdateData.Version)` (default `"50"`) for `NetBag.clientver`, `c2g_CreateRoom.HostVer`, and `c2g_JoinRoom.myVer`.
+2. **Unsolicited Server Greeting (`mtype = 306` `UpdateData`)**: Immediately upon TCP `accept()`, before any login frame is sent, the live server pushes `NetBagReturn(mtype = 306)` carrying `Any("type.googleapis.com/UpdateData", ...)` (`Version = 50`, `VerText = "1"`, `DownloadURL = "http://update.htplat.com/"`, `MapURL = "https://mapdown.htplat.com/"`, `Files[0..15]`, `MainexeDown = "50/HTEsport.Client17.7z"`).
+3. No pre-login HTTP request or `mtype = 110` packet is required before sending `mtype = 100` (`c2g_Login`). If `UpdateData.Version > 0` arrives before login, the client updates its active protocol version integer to `String(UpdateData.Version)` (default `"50"`) for `NetBag.clientver`, `c2g_CreateRoom.HostVer`, and `c2g_JoinRoom.myVer`.
+
+#### 1.1.1 Native `_306UpdateDataRecv` (`0x52c26c`) & `AutoUpdater.UpdateFunc` (`0x563d80..0x5644d0`) Specification & Pure-Code `.ipa` Dynamic Sync Contract
+
+Verified instruction-by-instruction in `_306UpdateDataRecv` (`0x52c26c..0x52c342`), `AutoUpdater` (`0x530128`, `0x5301b4`, `0x563d80..0x5644d0`), `CheckUpdateUrl` (`0x5142ac..0x514313`), `CheckMapUrl` (`0x514314..0x5143a6`), `ProbeURL` (`0x514e20..0x515061`), `GetFileCRC32` (`0x52d2b8..0x52d3a2`), and `CopySpawner` (`0x5283d0..0x528410` -> `SevenZipExtractSingleFile` @ `0x52e66c`), and validated live against `39.107.112.123:17411`, `http://update.htplat.com/`, and `http://8.140.28.142:90/`:
+
+1. **Pure-Code `.ipa` Hard Boundary**:
+   - The iPadOS `.ipa` (`Payload/RA2iPad.app`) MUST remain **100% pure executable code** — containing **`0` `RA2Assets/` entries** and **`0` `.ini` / `.map` / `.yrm` / `.ra2mp` / `.mix` / `.xdp` / `.7z` game or ruleset files**.
+   - Static bundling of `INI2` inside `.ipa` is strictly forbidden: Windows `HTEsport.Client.exe` synchronizes `RA2\INI2\*` dynamically on every startup against `mtype = 306` `UpdateData.Files`, so any server hotfix (e.g. `PickBox50.7z` -> `PickBox51.7z`) would immediately break static `.ipa` `CRC32_IEEE(mp.dat)` parity with Windows PCs.
+2. **Post-Login Duplicate Guard (`0x52c2bc..0x52c2d3`)**:
+   - `_306UpdateDataRecv` checks `MyClient.UserInfo.Token` (`[0x28dd8ec]->[+0x30]->[+0x8]->[+0x14]`). When `Token != null && Token.Length > 0` (already logged in), it returns early (`jne 0x52c33d`). On unauthenticated pre-login receipt, it spawns `AutoUpdater.UpdateFunc` (`0x563d80`).
+3. **Primary / Backup Server Health Probe (`1.txt == "1"`) & Mandatory Per-File Download Failover**:
+   - **`ProbeURL(baseUrl, out resolvedUrl, tryToggleScheme = 1)` (`0x514e20..0x515061`)**:
+     - Sends `HTTP GET <baseUrl>1.txt` (`0x514eac`) with a `3.0s` (`0x1c9c380` ticks @ `0x514e6c`) timeout.
+     - Passes **if and only if** `StatusCode == 200` (`0xc8`) AND response body text is **exact 1-byte `"1"`** (`length == 1 && char[0] == '1'` / `0x31` @ `0x514fd1..0x514fdc`).
+     - If `tryToggleScheme == 1` and the initial probe fails, swaps `http://` <-> `https://` (`0x514fef..0x51503e`) and retries once.
+   - **Authoritative Primary & Backup Mirrors (`0x512543..0x5125e8`, `0x5142ac`, `0x514314`)**:
+     - **Update CDN (`CheckUpdateUrl` @ `0x5142ac`)**: Primary = `UpdateData.DownloadURL` (live `"http://update.htplat.com/"`); Backup = **`"http://8.140.28.142:90/"`** (`Proxy90`).
+     - **Map CDN (`CheckMapUrl` @ `0x514314`)**: Primary = `UpdateData.MapURL` (live `"https://mapdown.htplat.com/"`); Backup = **`"http://8.140.28.142:91/"`** (`Proxy91`, plus legacy static mirror `"http://nmap.ra2ol.com/"`).
+   - **CRITICAL Per-File Failover Requirement (Empirically Verified Live)**:
+     - From non-mainland networks, `GET http://update.htplat.com/1.txt` can succeed (`HTTP 200`, body `"1"`) while actual archive transfers `GET http://update.htplat.com/30/PickBox50.7z` time out — whereas **`http://8.140.28.142:90/30/PickBox50.7z` (`21,959 B`) and `http://8.140.28.142:90/22/InstallN89.7z` (`2,755,187 B`) immediately return `HTTP 200/206`**! Likewise, `https://mapdown.htplat.com/1.txt` can fail TLS handshake while `http://8.140.28.142:91/1.txt` returns `HTTP 200 "1"`.
+     - Therefore, iPadOS MUST NOT rely solely on a one-time `1.txt` probe: **every individual `<Down>` archive download MUST automatically retry on `http://8.140.28.142:90/<Down>` on timeout/HTTP error**, and **every individual map download MUST automatically retry on `http://8.140.28.142:91/<mapPath>` on timeout/HTTP error**.
+4. **`CRC32_IEEE` & `IfExistThenUpdate` Evaluation (`GetFileCRC32` @ `0x52d2b8`, `UpdateFunc` @ `0x563e50..0x563fd0`)**:
+   - `GetFileCRC32` (`0x52d2b8..0x52d3a2`) computes standard **IEEE 802.3 `CRC-32`** (polynomial `0xedb88320`, initial `0xffffffff`, final `^ 0xffffffff`). Missing files throw `FileNotFoundException` (`0x52d311`), caught at `0x5643d6` (setting computed CRC = `0`).
+   - For each `FileInfo` in `UpdateData.Files`:
+     - **`IfExistThenUpdate == true` (`[fileInfo + 0x14] != 0` @ `0x563e9d`)**: Checks `File.Exists(targetPath)` (`0x563eb3`); if absent, **skips** the entry (`je 0x563fc1`); if present and `CRC32_IEEE(targetPath) != fileInfo.CRC`, queues `fileInfo.Down`.
+     - **`IfExistThenUpdate == false` (`== 0`)**: Mandatory file — if absent or `CRC32_IEEE(targetPath) != fileInfo.CRC` (`0x563eee`), queues `fileInfo.Down`.
+   - Windows extracts each downloaded `<Down>` `.7z` archive (`0x52e748` -> `SharpCompress`) into `AppDir\update\` (`0x56414a..0x5641e6`) and overlays it onto `AppDir\`.
+5. **Live `UpdateData.Files` Inventory (`Version = 50`, `16` Entries) & iPadOS 2-Entry Whitelist**:
+   - Live `39.107.112.123:17411` `mtype = 306` sends 16 `FileInfo` entries (`IfExistThenUpdate = false` on all 16):
+     - **Entry #9 (MANDATORY ON IPADOS)**: `Path = "\RA2\INI2\PickBox.ini"`, `CRC = 0xf67582f3` (`4134896371`), `Down = "30/PickBox50.7z"` (`21,959 B`).
+       - `PickBox.ini` (`1,854 B`, `CRC32_IEEE = 0xf67582f3`) is the **sentinel file** for the entire **19-file `RA2/INI2/*.ini` ruleset bundle** inside `30/PickBox50.7z` (`Allies Allowed.ini`, `Brutal AI.ini`, `Cooperative.ini`, `Land Rush.ini`, `Meat Grinder.ini`, `Megawealth.ini`, `Naval War.ini`, `No Dog Engi Eat.ini`, `No Spawn Previews.ini`, `No_France.ini`, `No_Spy.ini`, `No_Yuri.ini`, `PickBox.ini`, `RepairGameBUG.ini`, `Standard.ini` `0 B`, `Team Alliance.ini`, `Unholy Alliance.ini`, `Weeder.ini`, and `nmap.ini` `173`-map catalog).
+       - **iPadOS Sync Action**: Normalize `FileInfo.Path` (`\` -> `/`, case-insensitive). For `/ra2/ini2/pickbox.ini` (or any `/ra2/ini2/*` entry), check `<Application Support>/RA2/HTUpdate/RA2/INI2/<filename>`. When missing or `CRC32_IEEE != FileInfo.CRC`, download `<DownloadURL><Down>` (falling back to `http://8.140.28.142:90/<Down>`), extract all `.7z` entries via pure-Swift `RA2HTSevenZipExtractor` into `<Application Support>/RA2/HTUpdate/` (producing `<Application Support>/RA2/HTUpdate/RA2/INI2/*.ini`), verify the sentinel's extracted `CRC32_IEEE == FileInfo.CRC`, and enforce an async completion barrier before the first `MakeMap` / `nmap.ini` lookup!
+     - **Entry #7 (CONDITIONAL SPAWNER FALLBACK ON IPADOS)**: `Path = "\RA2\Res\InstallN.dat"`, `CRC = 0xb3ede000` (`3018711040`), `Down = "22/InstallN89.7z"` (`2,755,187 B`).
+       - Inside `22/InstallN89.7z` is `RA2/Res/InstallN.dat` (`2,754,869 B`, `CRC32_IEEE = 0xb3ede000`), which is **itself a nested `.7z` archive**! In `CopySpawner` (`0x5283d0..0x528410`), Windows runs `SevenZipExtractSingleFile(AppDir + "\RA2\Res\InstallN.dat", "spawner.xdp", GameDir + "\spawner.xdp")` (`0x528406 -> 0x52e66c`), extracting **`spawner.xdp` (`743,207 B`, `CRC32_IEEE = 0xc3f6b9bb`)**.
+       - **iPadOS Sync Action**: When `FileInfo.CRC == 0xb3ede000` and local user-MIX synthesis (`RA2SpawnerXDPAssembler` from `Documents/RA2/ra2md.mix` + `expandSPAWN06.mix`) already yields `spawner.xdp` with `CRC32_IEEE == 0xc3f6b9bb` (or `<Application Support>/RA2/HTUpdate/spawner.xdp` is already cached for `InstallN.dat` `CRC == FileInfo.CRC`), **skip the `2.75 MB` download**. If the live server ever updates `\RA2\Res\InstallN.dat` to a new `CRC != 0xb3ede000` (or local MIX synthesis fails/mismatches), download `<DownloadURL><Down>` (with `:90` failover), unpack outer `.7z` -> inner `.7z` `RA2/Res/InstallN.dat` -> extract `"spawner.xdp"` into `<Application Support>/RA2/HTUpdate/spawner.xdp` alongside the recorded `InstallN.dat` `CRC`, ensuring future-proof `SPAWNER.XDP` Tunnel XOR key parity!
+     - **Remaining 14 Windows-Only Entries & `MainexeDown` (IGNORE ON IPADOS)**: `Import.dat`, `ares.dat`, `ares2.dat`, `p31.dat`, `ddraw.dat`, `pnew.dat`, `cncddraw.dat`, `pother.dat`, `p40.dat`, `InstallMN.dat` (`Binkw64.dll`), `InstallMN2.dat` (`HTEsport.dll`), `\Res\Imgdata\*`, `\Res\Headata\*`, and `MainexeDown` (`50/HTEsport.Client17.7z`) contain Windows x86 binaries/DLLs/skins and MUST NOT be downloaded on iPadOS.
 
 ### 1.2 Standard Credential Login (`mtype = 100`, `c2g_Login`)
 
@@ -581,15 +616,22 @@ Verified instruction-by-instruction in `RA2MapDownloader` (`0x5622e0..0x562768`,
    - **Authoritative Base URL**: `UpdateData.MapURL` (`field 4` from `mtype = 306`, live value `https://mapdown.htplat.com/`; static fallbacks `http://nmap.ra2ol.com/` and `http://8.140.28.142:91/` @ `0x514380`, `0x5267a4`). Ensure trailing `/`.
    - **Case 1 — Official 40-char Hex Map Key (`mapKey.Length == 0x28` @ `0x562307`, `0x562516..0x562557`)**:
      - Official maps are indexed by a 40-hex-character key (`173` entries in `RA2/INI2/nmap.ini` + `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` = **`174` official keys total**).
-     - **Complete `RA2/Map/Official/` (`175` files, `8.1 MB`) & Live CDN `<key>.7z` Audit**:
-       - Inside `htesport.beta.1.0.1.1.exe` -> `RA2/Map/Official/`, `173` files (`7.7 MB`) are `thumb_<40hex>.jpg` thumbnails, and **only `2` files (`363 KB` total) are actual extensionless base map INIs**:
-         1. `e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde` (`冰天雪地 [8]`, **`246,957 B`**, `CRC32_IEEE = 0x1d78194a`, actual `SHA-1 = dbbb4d71b11a33202d19be8448cc8d7e8f08bc00`)
-         2. `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` (**`116,383 B`**, `CRC32_IEEE = 0xbc483ab8`, actual `SHA-1 = ef8ae0dc3dd08e26a558323faf21b28910419081`)
-       - Across all `174` official 40-char keys on `https://mapdown.htplat.com/<key>.7z` / `http://8.140.28.142:91/<key>.7z`, **`172 / 174` return `HTTP 200` `.7z` archives** (including `bbf27e9f274138420a67925c771aa6aad5792306` `北极圈 [8]`, raw `271,376 B`), and **only those exact `2` pre-bundled maps return `HTTP 404`**!
-       - Therefore, `ios-build.yml` (`mode=full`) MUST extract those **`2` extensionless official base maps (`363 KB`, excluding `thumb_*.jpg`)** into `Payload/RA2iPad.app/RA2Assets/Map/Official/` at build time (zero game assets committed to git), and the adapter MUST resolve 40-char official keys in strict order:
-         1. `RA2Assets/Map/Official/<40-char-key>` (read-only app bundle)
-         2. Validated disk cache `Library/Caches/RA2/HTMaps/<40-char-key>.map`
-         3. `<MapURL><40-char-key>.7z` (with `<MapURL><40-char-key>.map` secondary fallback strictly for offline mock servers without `.7z` encoders)
+     - **Complete Disassembly & Empirical Proof of Missing `RA2\Map\Official\` Behavior on Windows**:
+       - Windows separates two directories (`0x512604`):
+         1. `GamePath` (`HTRA2Game`, user's Westwood RA2/YR directory containing `ra2.mix`, `ra2md.mix`, `gamemd-spawn.exe`, etc.) — contains **zero** `RA2\Map\Official\` files.
+         2. `AppDir` (`HTEsport.Client` directory unpacked from `https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe`) — `app/RA2/Map/Official/` contains `173` `thumb_<40hex>.jpg` thumbnails (`7.7 MB`) plus **only `2` extensionless base map INIs (`363 KB` total)**:
+            - `e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde` (`冰天雪地 [8]`, **`246,957 B`**, `CRC32_IEEE = 0x1d78194a`, actual `SHA-1 = dbbb4d71b11a33202d19be8448cc8d7e8f08bc00`)
+            - `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` (**`116,383 B`**, `CRC32_IEEE = 0xbc483ab8`, actual `SHA-1 = ef8ae0dc3dd08e26a558323faf21b28910419081`)
+       - Neither `mtype = 306` `UpdateData` (`16` `.7z` packages audited, `0` map files) nor `_311MapDataRecv` (`0x52cbbc`, `mtype = 107 -> 311` `g2c_MapData`, which carries only map-picker catalog metadata `mapName`, `mapFile`, `rid` and zero map bytes) transfers official map files, and there is zero P2P map transfer in `HTEsport.Client.exe` or `gamemd-spawn.exe`.
+       - `RA2MapDownloader.MoveNext` (`0x5622ac..0x562930`) has **only 3 branches**: `len == 40` -> checks `AppDir\RA2\Map\Official\<key>`, else downloads `<MapURL><key>.7z`; `.ra2mp` -> `<MapURL><key>`; `.yrm` -> `<MapURL><key>`.
+       - Across all `174` official 40-char keys on `https://mapdown.htplat.com/<key>.7z` and `http://8.140.28.142:91/<key>.7z`, **`172 / 174` return `HTTP 200` `.7z` archives** (including `bbf27e9f274138420a67925c771aa6aad5792306` `北极圈 [8]`, raw `271,376 B`), while `e9536a6e...` and `aaaaaaaa...` return **`HTTP 404` across all 7 HTPlatform/RA2OL hosts x 5 suffixes (`70` URLs tested)**.
+       - Consequently, on Windows PC, if a user deletes `AppDir\RA2\Map\Official\e9536a6e...` or `aaaaaaaa...`, `RA2MapDownloader` catches the `404` `HttpRequestException` (`0x5627f4..0x562857`), logs it (`0x52df68`), and leaves the file absent; at match start, `MakeMap` (`0x527580 -> File.Copy` @ `0x5275ba`) throws `FileNotFoundException`, caught at `0x52bfa5..0x52bfde` (`"无法开始游戏，请检查网络连接或稍后再试！"`), aborting launch on Windows as well.
+     - **Pure-Code `.ipa` Zero-Bundled Official Map Resolution Order on iPadOS**:
+       - **NEVER bundle any `RA2Assets/Map/Official/` files inside the `.ipa`!** Instead, resolve 40-char official keys in strict order:
+         1. **User-supplied external game asset directory** (`<gameDir>/Map/Official/<40-char-key>` and `<gameDir>/RA2/Map/Official/<40-char-key>`, inside the user's imported `Documents/RA2/` directory alongside `ra2.mix` / `ra2md.mix`, completely outside `.ipa`)
+         2. **Validated sandbox disk cache** `Library/Caches/RA2/HTMaps/<40-char-key>.map` (evicting any corrupt HTML/archive or polluted Westwood `.mix` digest)
+         3. **Online Map CDN** `<MapURL><40-char-key>.7z` with mandatory per-file failover to **`http://8.140.28.142:91/<40-char-key>.7z`** (plus `<MapURL><40-char-key>.map` secondary fallback strictly for offline mock servers)
+         4. **Explicit Missing-Map Diagnostic (Zero `.mix` Fallback)**: If a CDN-unhosted official map (`e9536a6e...` or `aaaaaaaa...`) returns `HTTP 404` and is not present in the user's external `Documents/RA2/Map/Official/` directory, fail cleanly with a pure-English error instructing the user to copy `RA2/Map/Official/<key>` from their PC HTEsport client folder into `Documents/RA2/Map/Official/`.
        - **TWO CRITICAL CACHING & MIX ISOLATION INVARIANTS**:
          1. **NEVER Fall Back to Westwood `RA2MixCatalog` (`multimd.mix` / `multi.mix`) for HTPlatform Rooms**: `0 / 173` official `nmap.ini` maps match original Westwood `.mix` map SHA-1s (`HTPlatform` ships re-saved/fixed official scenarios). Using a `.mix` map produces a guaranteed `CRC32_IEEE(mp.dat)` mismatch against Windows PCs.
          2. **NEVER Enforce `SHA1(rawBaseMap) == 40-char mapKey`**: Over `90%` of live CDN `.7z` official maps (`14 / 15` 8-player official maps, plus `e9536a6e...` and `aaaaaaaa...`) were modified by HTPlatform after their permanent 40-char ID was assigned, so `SHA1(rawBaseMap) != mapKey` is normal! Only evict a cached map when it fails `is_valid_ra2_map_ini` or matches a polluted original Westwood `.mix` map digest.
@@ -608,12 +650,20 @@ Verified instruction-by-instruction in `RA2MapDownloader` (`0x5622e0..0x562768`,
        - `[basic] Ra2mpVer` (`0x527310`): Format version string; **defaults to `"V2"`** whenever `3.txt` or `Ra2mpVer` is absent!
        - `[basic] Ares` (`0x527b3a`): Non-zero integer means the map requires Ares DLL (`gamemd-ares`) and MUST be rejected cleanly with an English error on iPadOS.
      - **`1.txt`** (mandatory map scenario payload):
-       - When `Ra2mpVer` is `"V2"` or `"V3"` (`0x527330..0x5273f1`): encrypted with static password **`"Ra2mpMAP!"`** (`GetRa2mpPassword` @ `0x522810` -> UTF-16 string literal @ `0x29b3c74`).
-       - Otherwise (`"V1"`, `"V4"`, `"V5"`, etc. @ `0x5273fc`): `1.txt` is **plaintext** (or `V4`/`V5` `Binkw64.dll`-handled payload).
+       - When `Ra2mpVer` is `"V2"` or `"V3"` (`0x527330..0x5273f1`): encrypted with static password **`"Ra2mpMAP!"`** (`GetRa2mpPassword` @ `0x522810` -> UTF-16 string literal @ `0x29b3c74`, 8-byte DES key `CE 86 4C B6 0E B2 82 0A`).
+       - When `Ra2mpVer` is **`"V4"`, `"V5"`, or `"V6"`** (`HTEsport.Client.exe` `0x5273fc..0x52756f` + unpacked `Binkw64.dll` `0x1001f7b0..0x1001fc50`, `.rdata` `0x10044441..0x100444fe`): `HTEsport.Client.exe` copies `1.txt` verbatim to `\mp.dat` and writes `[Settings] pack=V4` (or `V5`/`V6`) + `CINI=<csv>` into `spawn.ini`, delegating decryption and `CINI=` merging 100% to `Binkw64.dll` `CreateFileA`/`ReadFile` hooks (`gamemd-spawn.exe` itself has zero `pack=` or `CINI=` logic!). `1.txt` uses the **exact same outer DES-ECB framing** (`[uint32_le(len(stage1))] + stage1 + zero_pad_8B` with XOR-fold + bit-reversed 8-byte DES key) and inner EasyLanguage zlib container (`[uint32_le magic = 0x033e0f0d][uint32_le uncomp_len][RFC 1950 zlib]` @ `0x1001f86c`):
+         - **`Ra2mpVer == "V4"`**: password **`"!qP6)93z"`** -> 8-byte DES key **`84 8E 0A 6C 94 9C CC 5E`**
+         - **`Ra2mpVer == "V5"`**: password **`"9-Pm6!pQ"`** -> 8-byte DES key **`9C B4 0A B6 6C 84 0E 8A`**
+         - **`Ra2mpVer == "V6"`**: password **`"!W5]j0Um"`** -> 8-byte DES key **`84 EA AC BA 56 0C AA B6`**
+       - Otherwise (`"V1"`, etc.): `1.txt` is **plaintext**.
        - **CRITICAL `FF FE` Fake BOM Rule (`0x5273b6..0x5273de` + `0x527620`)**: When a decrypted `V2`/`V3` `1.txt` starts with `0xFF 0xFE` (and contains no UTF-16LE `0x00` bytes), it is an **anti-editor fake BOM over `GB2312` bytes**, NOT UTF-16LE! `HTEsport.Client.exe` runs byte-level comment stripper `0x527620` (on byte `0x3B` `';'`, skips bytes up to `0x0A` `'\n'` while preserving `0x0A`), skips the 2-byte `0xFF 0xFE` prefix (`MemoryStream.Write(arr, 2, len - 2)`), and parses the stream as **`GB2312` (`CP936`)**!
-     - **Optional `.ra2mp` Entries (`ck1i.txt` / `ck2i.txt` / `i<N>.ini` @ `0x5271a0..0x52754e`, `0x528a34..0x528c0f`)**:
+     - **Optional `.ra2mp` Entries (`ck1i.txt` / `ck2i.txt` / `i<N>.ini` @ `0x5271a0..0x52754e`, `0x528a34..0x528c0f`) & `Binkw64.dll` `CINI=` Serializer (`V4`/`V5`/`V6`)**:
        - **CRITICAL FOR `V2` / `V3` `mp.dat` CRC32 PARITY**: At `0x527443`, `MakeMap` calls `BuildIniList(this, workDir = null)` (`xor edx, edx`). Because `workDir == null` (`0x528a55`, `0x528abe`, `0x528b06`), **`HTEsport.Client.exe` NEVER merges `ck1i.txt`, `ck2i.txt`, or `i<N>.ini` into `mp.dat` for `Ra2mpVer = V2 / V3` maps!** Merging them into a `V2`/`V3` `mp.dat` would mismatch Windows PC `CRC32_IEEE(mp.dat)`.
-       - **`V4` / `V5` `CINI` & `params[29]` (`[ecx+0x7c]`)**: Only when `Ra2mpVer` is `"V4"` or `"V5"` (`0x5273fc..0x52754e`), `HTEsport.Client.exe` copies `1.txt` unencrypted to `mp.dat` and calls `BuildIniList(this, ra2Dir)` (`0x5274aa`), collecting `ck1i.txt` (`params[18] % 2 == 1`), `ck2i.txt` (`params[19] % 2 == 1`), and **`i<params[29] + 1>.ini`** (`0x528b29..0x528b39`: `cmp [params.Length], 29; mov edi, params[29]; inc edi` whenever `i1.ini` exists — note **0-based index `29`**, NOT `params[24]`!) plus `INI2\*.ini` into `[Settings] CINI=`.
+       - **`V4` / `V5` / `V6` `CINI=` List & 4-Point `Binkw64.dll` Merger (`0x5274aa`, `0x1001f8a0..0x1001fc50`)**: When `Ra2mpVer` is `"V4"` / `"V5"` / `"V6"`, `BuildIniList(this, ra2Dir)` collects `ck1i.txt` (`params[18] % 2 == 1`), `ck2i.txt` (`params[19] % 2 == 1`), **`i<params[29] + 1>.ini`** (`0x528b29..0x528b39`: **0-based index `29`**, NOT `params[24]`!) followed by the active `RA2\INI2\*.ini` overlays into `[Settings] CINI=`. On Windows, `Binkw64.dll` decrypts `mp.dat` (`magic == 0x033e0f0d`) and merges every `CINI=` file in order before `gamemd-spawn.exe` (`0x00b7ba6c`) hashes `mp.dat`, using `Binkw64.dll`'s serializer which differs from `V2`/`V3` C# `IniFile` (`0x5edf00`) in **4 exact byte rules** (verified bit-for-bit against Wine `/proc/<pid>/mem` `[0x00bb3440]`):
+         1. **No blank line between sections & single `\r\n` at EOF**: Sections are joined with a single `\r\n` (no extra blank line after each section) and the file ends with a single `\r\n` (instead of C# `IniFile`'s `\r\n\r\n\r\n`).
+         2. **Skip empty sections**: Any `[Section]` with `0` valid key-value lines emits no section header.
+         3. **Trim `key` only, preserve `val` whitespace**: After stripping `';'` comments, only the left-hand `key` before `'='` is trimmed; the right-hand `val` preserves leading/trailing spaces verbatim.
+         4. **Distinct `+=` keys, case-sensitive section order, in-place regular key overwrite, `GB2312`/`CP936` encoding**: Multiple `+=` lines in a section remain distinct; existing case-sensitive sections and regular keys are updated in-place. On iPadOS (no `Binkw64.dll`), NEVER write `pack=` or `CINI=` to `spawn.ini`; pre-merge the `V4`/`V5`/`V6` plaintext `mp.dat` directly using these 4 rules!
      - **Role of `"159-*3PL"` (`0x527483`, Wine-Verified with Native `Binkw64.dll`)**:
        - `"159-*3PL"` is **NOT** the `.ra2mp` archive/download password! On Windows, after `HTEsport.Client.exe` decrypts `1.txt` using `"Ra2mpMAP!"` and merges `RA2\INI2\*.ini` via `0x528d40` into plaintext `mpDatBytes`, it calls `EEncrypt(mpDatBytes, "159-*3PL")` (`0x527483` -> `0x522c58`, DES key `8C AC 9C B4 54 CC 0A 32`) and writes `pack=V2`/`V3` into `spawn.ini`; live Wine 10.0 memory & packet inspection of native `Binkw64.dll` (`5,128,552 B`) + `HTEsport.dll` (`632,680 B`) confirms `Binkw64.dll` hooks `CreateFileA`/`ReadFile` to transparently decrypt `mp.dat` back to exact-length plaintext `mpDatBytes` in memory before `gamemd-spawn.exe` (`0x00b7ba6c`) computes `CRC32_IEEE(0, plaintext_mp_dat)` (`987` frames `Wine <-> ra2_aot_runner` with `WSOCK32.dll!ord#7 = 0`). **On iPadOS (no `Binkw64.dll`), NEVER re-encrypt `mp.dat` with `"159-*3PL"` and NEVER emit `pack=` in `spawn.ini`; write the exact `IniFile` (`0x5edf00`) `GB2312` plaintext output directly to `mp.dat`.**
 
@@ -628,12 +678,13 @@ Verified instruction-by-instruction in `RA2MapDownloader` (`0x5622e0..0x562768`,
      - Cipher: Standard FIPS 46-3 **64-bit DES in ECB mode** (`CipherMode.ECB = 2`, `PaddingMode.Zeros = 3`, 8-byte block size, no IV).
      - Encryption prepends `uint32_le(len(stage1))` to `stage1`, zero-pads to an 8-byte multiple, and runs DES-ECB encrypt.
      - Decryption runs DES-ECB decrypt on `1.txt` -> `dec`, reads `L1 = uint32_le(dec[0..4])` (`0 <= L1 <= len(dec) - 4`), and slices `stage1 = dec[4 : 4 + L1]`.
-   - **`V2` vs `V3` Inner Payload (`0x527358..0x5273f1`, `0x522d70` -> `0x522c98`)**:
+   - **`V2` vs `V3` vs `V4`/`V5`/`V6` Inner Payload (`0x527358..0x5273f1`, `0x522d70` -> `0x522c98`, `Binkw64.dll` @ `0x1001f86c`)**:
      - **`Ra2mpVer == "V2"`**: `stage1` is directly the uncompressed scenario INI byte stream (`mapBytes = stage1`).
      - **`Ra2mpVer == "V3"`**: `stage1` has an 8-byte header followed by an RFC 1950 `zlib` stream (`0x78 0x9C` / `0x78 0xDA`):
        - `stage1[0..4]`: 4-byte tag/header (`uint32_le`).
        - `stage1[4..8]`: `uncompressedLen` (`uint32_le`).
        - `stage1[8..]`: RFC 1950 zlib-compressed scenario INI bytes (`zlib.decompress(stage1[8:])` MUST yield `uncompressedLen` bytes).
+     - **`Ra2mpVer == "V4"` / `"V5"` / `"V6"`**: Identical 8-byte header + RFC 1950 `zlib` stream as `"V3"`, except **`stage1[0..4]` MUST equal `uint32_le` magic `0x033e0f0d`** (`0D 0F 3E 03`; otherwise `Binkw64.dll` rejects the payload and truncates `mp.dat` to `0` bytes).
 
 4. **Mandatory Scenario INI Validation & Corrupt-Cache Self-Healing**:
    - Before writing any downloaded map to `Library/Caches/RA2/HTMaps/` or `mp.dat` — **and whenever reading an existing cached file from `Library/Caches/RA2/HTMaps/`** — the adapter MUST verify that the decoded text is a valid RA2/YR scenario INI containing **`[Map]`** and **`[IsoMapPack5]`** (or **`[Map]`**, **`[Basic]`**, and **`[Waypoints]`**), and MUST reject PKZIP/7z headers or HTML/XML responses.

@@ -4,19 +4,23 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import queue
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -2416,6 +2420,277 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
+
+    def test_v19_dynamic_mtype306_updater_7z_failover_and_zero_bundled_maps(self):
+        """v1.9 mtype=306 UpdateData dynamic .7z sync, 1.txt/:90/:91 failover, and pure-code zero-bundled maps."""
+        cluster = self._make_cluster(seed_massive_rooms=4)
+        cli = self._connect(cluster.host, cluster.primary_tcp_port)
+
+        # 1. Unsolicited mtype=306 UpdateData carries realistic Files manifest
+        greet_pkt = cli.wait_for(ht.MTYPE_G2C_UPDATE_DATA)
+        upd = ht.decode_update_data(greet_pkt["any_bytes"])
+        self.assertEqual(upd["Version"], 50)
+        paths = {fi["Path"]: fi for fi in upd["Files"]}
+        self.assertIn(ht.HT_PICKBOX_SENTINEL_PATH, paths)
+        self.assertIn(ht.HT_INSTALLN_SENTINEL_PATH, paths)
+        self.assertIn("\\RA2\\Res\\InstallMN2.dat", paths)
+        self.assertIn("\\Res\\Headata\\0.png", paths)
+        self.assertTrue(paths["\\Res\\Headata\\0.png"]["IfExistThenUpdate"])
+        self.assertFalse(paths[ht.HT_PICKBOX_SENTINEL_PATH]["IfExistThenUpdate"])
+        self.assertEqual(paths[ht.HT_PICKBOX_SENTINEL_PATH]["Down"], "30/PickBox50.7z")
+
+        # 2. ProbeURL (0x514e20): GET <baseUrl>1.txt == b"1", http<->https toggle, and backup failover
+        st_u1, body_u1 = http_bytes(f"{cluster.http_base_url}/update/1.txt")
+        st_m1, body_m1 = http_bytes(f"{cluster.http_base_url}/maps/1.txt")
+        self.assertEqual((st_u1, body_u1), (200, b"1"))
+        self.assertEqual((st_m1, body_m1), (200, b"1"))
+
+        probe_log: list[str] = []
+
+        def fake_probe_getter(url: str, _timeout: float) -> tuple[int, bytes]:
+            probe_log.append(url)
+            if url == "https://broken-primary.example/1.txt":
+                raise OSError("SSL EOF")
+            if url == "http://broken-primary.example/1.txt":
+                return 200, b"1"
+            return 404, b""
+
+        resolved = ht.probe_ht_cdn_base_url(
+            "https://broken-primary.example/",
+            "http://8.140.28.142:91/",
+            http_get=fake_probe_getter,
+        )
+        self.assertEqual(resolved, "http://broken-primary.example/")
+        self.assertEqual(
+            probe_log,
+            [
+                "https://broken-primary.example/1.txt",
+                "http://broken-primary.example/1.txt",
+            ],
+        )
+
+        # 3. Verify 7z CLI compatibility (when 7z is present) on pure-Python build_7z_archive
+        sample_7z = ht.build_7z_archive({
+            "RA2/INI2/Standard.ini": b"",
+            "RA2/INI2/PickBox.ini": b"[General]\r\nCrateMinimum=1\r\n",
+        })
+        extracted_sample = ht.extract_7z_archive(sample_7z)
+        self.assertEqual(extracted_sample["RA2/INI2/Standard.ini"], b"")
+        self.assertEqual(extracted_sample["RA2/INI2/PickBox.ini"], b"[General]\r\nCrateMinimum=1\r\n")
+
+        if shutil.which("7z"):
+            with tempfile.TemporaryDirectory(prefix="ht_v19_7z_cli_") as td:
+                arc_p = os.path.join(td, "test.7z")
+                with open(arc_p, "wb") as wf:
+                    wf.write(sample_7z)
+                rc = subprocess.call(["7z", "t", arc_p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.assertEqual(rc, 0, "7z CLI must validate pure-Python LZMA2 .7z archive")
+
+        # 4. Cold-boot dynamic sync into empty Application Support/RA2/HTUpdate + per-file :90 failover
+        with tempfile.TemporaryDirectory(prefix="ht_v19_appsupport_") as td:
+            ht_update_dir = os.path.join(td, "Application Support", "RA2", "HTUpdate")
+            map_cache_dir = os.path.join(td, "Library", "Caches", "RA2", "HTMaps")
+            user_game_dir = os.path.join(td, "Documents", "RA2")
+            os.makedirs(user_game_dir, exist_ok=True)
+
+            # Simulate live non-CN edge case: primary 1.txt passes (200 "1"), but primary .7z GET times out,
+            # forcing per-file failover to backup_update_url (pointed at cluster.http_base_url + "/update/")!
+            failover_calls: list[str] = []
+
+            def simulated_live_getter(url: str, timeout_sec: float) -> tuple[int, bytes]:
+                failover_calls.append(url)
+                if url == "http://primary-timeout.htplat.invalid/1.txt":
+                    return 200, b"1"
+                if url.startswith("http://primary-timeout.htplat.invalid/"):
+                    raise TimeoutError("Simulated primary archive download timeout")
+                return ht._default_http_get(url, timeout_sec)
+
+            upd_with_flaky_primary = dict(upd)
+            upd_with_flaky_primary["DownloadURL"] = "http://primary-timeout.htplat.invalid/"
+            res1 = ht.sync_ht_dynamic_updates(
+                upd_with_flaky_primary,
+                ht_update_dir,
+                backup_update_url=f"{cluster.http_base_url}/update/",
+                local_spawner_xdp_crc32=None,
+                http_get=simulated_live_getter,
+            )
+            self.assertEqual(len(res1["downloaded"]), 2)
+            self.assertTrue(any(u.endswith("/update/30/PickBox50.7z") for u in res1["downloaded"]))
+            self.assertTrue(any(u.endswith("/update/22/InstallN89.7z") for u in res1["downloaded"]))
+            self.assertTrue(any("primary-timeout.htplat.invalid/30/PickBox50.7z" in u for u in failover_calls))
+
+            # Verify all 19 RA2/INI2/*.ini files + nested spawner.xdp extracted, and 0 Windows DLLs downloaded
+            ini2_dir = os.path.join(ht_update_dir, "RA2", "INI2")
+            for fn in ht.HT_INI2_BUNDLE_FILENAMES:
+                self.assertTrue(os.path.isfile(os.path.join(ini2_dir, fn)), f"Missing {fn}")
+            self.assertEqual(os.path.getsize(os.path.join(ini2_dir, "Standard.ini")), 0)
+            self.assertTrue(os.path.isfile(os.path.join(ht_update_dir, "spawner.xdp")))
+            self.assertFalse(os.path.exists(os.path.join(ht_update_dir, "RA2", "Res", "InstallMN2.dat")))
+            self.assertFalse(os.path.exists(os.path.join(ht_update_dir, "Res", "Headata", "0.png")))
+
+            # Second sync with matching CRCs must perform 0 downloads
+            res2 = ht.sync_ht_dynamic_updates(
+                upd,
+                ht_update_dir,
+                backup_update_url=f"{cluster.http_base_url}/update/",
+            )
+            self.assertEqual(res2["downloaded"], [])
+
+            # Baseline InstallN.dat (0xb3ede000) skip rule when local MIX spawner.xdp has CRC 0xc3f6b9bb
+            live_like_upd = {
+                "Version": 50,
+                "DownloadURL": f"{cluster.http_base_url}/update/",
+                "Files": [
+                    {
+                        "Path": ht.HT_INSTALLN_SENTINEL_PATH,
+                        "CRC": ht.HT_INSTALLN89_CRC32,
+                        "Down": ht.HT_INSTALLN89_DOWN,
+                        "IfExistThenUpdate": False,
+                    }
+                ],
+            }
+            self.assertEqual(
+                ht.plan_ht_update_downloads(
+                    live_like_upd,
+                    {},
+                    ipad_whitelist_only=True,
+                    local_spawner_xdp_crc32=ht.HT_SPAWNER_XDP_CRC32,
+                ),
+                [],
+            )
+            self.assertEqual(
+                len(
+                    ht.plan_ht_update_downloads(
+                        live_like_upd,
+                        {},
+                        ipad_whitelist_only=True,
+                        local_spawner_xdp_crc32=0x11223344,
+                    )
+                ),
+                1,
+            )
+
+            # 5. Live server hotfix rotation (PickBox50.7z -> PickBox51.7z) updates INI2 dynamically
+            b_code, b_resp = http_json(
+                f"{cluster.http_base_url}/mock/bump_update",
+                method="POST",
+                body={"version": 51, "pickbox_down": "31/PickBox51.7z", "pickbox_extra_rule": "CrateRegen=5"},
+            )
+            self.assertEqual(b_code, 200)
+            cli2 = self._connect(cluster.host, cluster.primary_tcp_port)
+            upd51 = ht.decode_update_data(cli2.wait_for(ht.MTYPE_G2C_UPDATE_DATA)["any_bytes"])
+            self.assertEqual(upd51["Version"], 51)
+            res3 = ht.sync_ht_dynamic_updates(
+                upd51,
+                ht_update_dir,
+                backup_update_url=f"{cluster.http_base_url}/update/",
+            )
+            self.assertEqual(res3["downloaded"], [f"{cluster.http_base_url}/update/31/PickBox51.7z"])
+            with open(os.path.join(ini2_dir, "PickBox.ini"), "rb") as pf:
+                self.assertIn(b"CrateRegen=5", pf.read())
+
+            # 6. Zero-bundled 40-char official map resolution: hosted .7z vs CDN-404 user_game_dir
+            hosted_off = next(m for m in cluster.maps_catalog.values() if m.get("is_official"))
+            # Seed a polluted cache entry first to prove self-healing eviction
+            os.makedirs(map_cache_dir, exist_ok=True)
+            with open(os.path.join(map_cache_dir, f"{hosted_off['key']}.map"), "wb") as df:
+                df.write(b"<!DOCTYPE html><html>corrupt cache</html>")
+
+            resolved_bytes, src = ht.resolve_ht_official_map_zero_bundled(
+                hosted_off["key"],
+                user_game_dir=user_game_dir,
+                cache_dir=map_cache_dir,
+                map_url=f"{cluster.http_base_url}/maps/",
+                backup_map_url=f"{cluster.http_base_url}/maps/",
+            )
+            self.assertEqual(resolved_bytes, hosted_off["map_bytes"])
+            self.assertTrue(src.endswith(f"/maps/{hosted_off['key']}.7z"))
+
+            # Unhosted installer-only key returns 404 on CDN -> explicit English error (zero MIX fallback!)
+            unhosted_key = "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+            with self.assertRaises(FileNotFoundError) as ctx404:
+                ht.resolve_ht_official_map_zero_bundled(
+                    unhosted_key,
+                    user_game_dir=user_game_dir,
+                    cache_dir=map_cache_dir,
+                    map_url=f"{cluster.http_base_url}/maps/",
+                    backup_map_url=f"{cluster.http_base_url}/maps/",
+                )
+            self.assertIn("Documents/RA2/Map/Official/", str(ctx404.exception))
+
+            # Once placed in user's external Documents/RA2/Map/Official/<key> (outside .ipa), resolves cleanly
+            _, syn_e95 = ht.build_synthetic_map_bytes("User Imported Official [8]", max_players=8)
+            ext_off_dir = os.path.join(user_game_dir, "Map", "Official")
+            os.makedirs(ext_off_dir, exist_ok=True)
+            with open(os.path.join(ext_off_dir, unhosted_key), "wb") as uf:
+                uf.write(syn_e95)
+            ext_bytes, ext_src = ht.resolve_ht_official_map_zero_bundled(
+                unhosted_key,
+                user_game_dir=user_game_dir,
+                cache_dir=map_cache_dir,
+                map_url=f"{cluster.http_base_url}/maps/",
+                backup_map_url=f"{cluster.http_base_url}/maps/",
+            )
+            self.assertEqual(ext_src, "user_game_dir")
+            self.assertEqual(ext_bytes, syn_e95)
+
+        # 7. Conditional read-only check against local PickBox50.7z when available on box
+        real_pickbox_7z = "/workspace/ra2-dl/ht/updates/PickBox50.7z"
+        if os.path.isfile(real_pickbox_7z):
+            with open(real_pickbox_7z, "rb") as rf:
+                real_entries = ht.extract_7z_archive(rf.read())
+            self.assertEqual(len(real_entries), 19)
+            self.assertEqual(
+                zlib.crc32(real_entries["RA2/INI2/PickBox.ini"]) & 0xFFFFFFFF,
+                ht.HT_PICKBOX50_CRC32,
+            )
+
+    def test_v19_ra2mp_v4_v5_v6_binkw64_crypto_and_cini_merger(self):
+        """v1.9 .ra2mp V4/V5/V6 Binkw64.dll DES-ECB + 0x033e0f0d zlib and 4-point CINI= serializer."""
+        self.assertEqual(ht.derive_ra2mp_des_key(ht.RA2MP_V4_PASSWORD).hex(), "848e0a6c949ccc5e")
+        self.assertEqual(ht.derive_ra2mp_des_key(ht.RA2MP_V5_PASSWORD).hex(), "9cb40ab66c840e8a")
+        self.assertEqual(ht.derive_ra2mp_des_key(ht.RA2MP_V6_PASSWORD).hex(), "84eaacba560caab6")
+
+        _, base_map = ht.build_synthetic_map_bytes("Binkw64 V4 Arena [4]", max_players=4)
+        for ver in ("V4", "V5", "V6"):
+            pkg = ht.pack_ra2mp_archive(
+                f"bink_{ver.lower()}.ra2mp",
+                base_map,
+                f"Binkw64 {ver}",
+                ra2mp_ver=ver,
+                extra_files={
+                    "ck1i.txt": b"[General]\r\nRadarEventSuppressionDistances= 8 \r\n[EmptySec]\r\n; comment only\r\n",
+                    "i1.ini": b"[Animations]\r\n+=NEWANIM1\r\n",
+                    "i2.ini": b"[Animations]\r\n+=NEWANIM2\r\n",
+                },
+            )
+            params30 = list(ht.DEFAULT_PARAMS_30)
+            params30[18] = 1
+            params30[29] = 1  # selects i<1+1>.ini = i2.ini
+            unp = ht.unpack_ra2mp_archive(f"bink_{ver.lower()}.ra2mp", pkg, params=params30)
+            self.assertEqual(unp["ra2mp_ver"], ver)
+            self.assertEqual(unp["map_bytes"], base_map)
+            self.assertEqual(unp["cini_files"], ["ck1i.txt", "i2.ini"])
+
+        # Corrupt magic (!= 0x033e0f0d) inside V4 1.txt must be rejected
+        bad_inner = ht.ra2mp_v3_compress(base_map, header_tag=0xDEADBEEF)
+        bad_1txt = ht.ra2mp_des_encrypt_payload(bad_inner, ht.RA2MP_V4_PASSWORD)
+        bad_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_buf, "w") as zf:
+            zf.writestr("3.txt", b"[basic]\r\nRa2mpVer=V4\r\n")
+            zf.writestr("1.txt", bad_1txt)
+        with self.assertRaises(ValueError):
+            ht.unpack_ra2mp_archive("bad_v4.ra2mp", bad_buf.getvalue())
+
+        # Verify all 4 Binkw64.dll CINI= serializer byte rules
+        bink_out = ht.synthesize_ht_binkw64_cini_mp_dat(
+            b"[Basic]\r\nName = BaseName ; comment\r\n[EmptyBase]\r\n; empty\r\n[Animations]\r\n+=A1\r\n",
+            [b"[Basic]\r\nName =  SpacedVal  ; keep spaces\r\n[Animations]\r\n+=A2\r\n[EmptyOverlay]\r\n"],
+        )
+        self.assertEqual(
+            bink_out,
+            b"[Basic]\r\nName=  SpacedVal  \r\n[Animations]\r\n+=A1\r\n+=A2\r\n",
+        )
 
 
 if __name__ == "__main__":
