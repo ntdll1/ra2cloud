@@ -252,9 +252,10 @@ iPad `RA2BridgeSession`（`targets/ipad/app/Sources/Bridge/`）在此基础上�
 
 - **Universal 双端支持与版本号自动递增**：`TARGETED_DEVICE_FAMILY="1,2"`（`UIDeviceFamily=[1, 2]`，保留 `com.ra2ipad.client`），iPhone 13 横屏安全区 `4:3` 视口（`fit=[162, 0, 520, 390]`）与紧凑顶栏/分段房间布局，CI 自动烙印 `v0.3.<run_number> (<run_number>)`。
 - **Win32/WSOCK32 纯兼容层加固（`dispatch.c` 零游戏逻辑补丁）**：补齐静态 `.tls`（`fs:[0x2c]`）初始化、`VirtualFree(MEM_DECOMMIT)` 物理页清零，以及 `WSOCK32.DLL` 标准序号 `ord#10=inet_addr`、`ord#11=inet_ntoa`、`ord#12=ioctlsocket` 与 `LoadLibraryA("wsock32.dll")` 模块句柄对齐。
-- **HTPlatform 协议 v1.7 与 Windows PC 跨端 `mp.dat` CRC32 字节级互通**：
-  - 完整实现三类在线地图下载与纯 Swift 解包（40 位 SHA-1 `.7z`、`*.ra2mp` 无密码 PKZIP + `Ra2mpMAP!` 64-bit DES-ECB / `V3` Zlib、`*.yrm`），双向强校验 `[Map]` + `[IsoMapPack5]` 并自动剔除 `3,647 B` 非 INI 脏缓存。
-  - 1:1 复刻 PC 端 `HTEsport.Client.exe` `MakeMap` + `IniFile`（CP936/GB2312、`RA2/INI2/` 9 步规则合并、`+=` 匿名递增键、双 `\r\n` 文件尾、固定 `spawner.xdp` `743,207 B / 0xc3f6b9bb`），8 组黄金 `CRC32_IEEE(mp.dat)` 与 CnCNet `[Tunnel]` XOR 密钥向量 100% 逐字节一致；`mode=full` IPA 构建期自动从 `PickBox50.7z` 注入 `Payload/RA2iPad.app/RA2Assets/INI2`（仓库零游戏资产入库）。
+- **HTPlatform 协议 v1.8 与 Windows PC 跨端 `mp.dat` CRC32 / `[Tunnel]` 实局互通**：
+  - 彻底解耦引擎大类 `gameMode`（`_305 tag 3` / `_304 tag 5` / `_302 tag 4` / `key=36 valint2`：`1`=`Ra2Mode=Yes`、`2`=`Ra2Mode=No`、`4`=共和国之辉拦截）与玩法规则 `mapMode`（`_305 tag 4` / `_304 tag 4` / `_302 tag 8` / `key=36 valint1` `1..12`，驱动 `INI2/<Mode>.ini` 合并与 `spawn.ini` `[Settings] GameMode`）；`0102-c` 实测向量（`bbf27e9f` `北极圈 [8]` + `gameMode=2, mapMode=9` `Team Alliance`）产出 `mp.dat = 272,877 B`（`CRC32 = 0x3633355e`，`xor_key = 0x9bfe20e8`）与 Windows PC 100% 逐字节一致。
+  - 完整实现在线与内置官方地图解析链路（优先内置 `RA2Assets/Map/Official/<key>` 无后缀底图，其次经校验的 `Library/Caches/RA2/HTMaps/<key>.map`，再到 CDN `.7z` / `.ra2mp` / `.yrm`）；彻底移除 HTPlatform 通道对原版 `multimd.mix`/`multi.mix` 的回退并自动驱逐命中原版 MIX SHA-1 或非 INI 的污染缓存，同时兼容 `.ra2mp` `params[29]`（`i<params[29]+1>.ini`）及 `Binkw64.dll` `pack=V2..V6`（`159-*3PL` / `!qP6)93z` / `9-Pm6!pQ` / `!W5]j0Um` + `0x033e0f0d` Zlib）解密与 `CINI=` 合并规范。
+  - `mode=full` IPA 构建期通过固定版本 `innoextract 1.10-dev` 与 `7z` 自动注入 `RA2Assets/INI2/` 及 2 张 CDN `404` 的预装无后缀底图 `RA2Assets/Map/Official/{aaaa...,e9536a6e...}`（强制校验 `116,383 B` / `246,957 B` 与零缩略图残留，仓库零游戏资产入库）；`bbf_mode9`、`official_e2`、`ra2mp_v3`、`ra2mp_v4` 共 4/4 组 `Wine (gamemd-spawn.exe + Binkw64.dll + HTEsport.dll) <-> ra2_aot_runner` 跨端 `[Tunnel]` 实局同步跑满 `240..242` 帧（`rc=0`，`WSOCK32.dll!ord#7 = 0`）。
   - 补齐两阶段开局握手（`key=43 -> eventid=11 -> HTTP /request -> key=42 -> _305GameStart`）、`_305` `PlayerCount`/`AIPlayers` 防膨胀截断、观战者 `[IsSpectator]` 独立节、公开加密房 `isPublic` 保真与房客双入口 `Ready <-> Unready`、原生浅色 Grouped Table 房间公告与键盘避让房间聊天（`key=46/49`、`eventid=16/23`），以及侧载 IPA Keychain `-34018` 加密沙盒持久化回退与登录密码自动回填。
 
 ## 其他待办
