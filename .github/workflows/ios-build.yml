@@ -87,6 +87,10 @@ jobs:
         run: |
           swift targets/ipad/tests/test_htplatform_adapter.swift
 
+      - name: Smoke-verify Darwin URLSession HTTP 206 Range official map extraction
+        run: |
+          RA2_SMOKE_NDOWN_RANGE_ONLY=1 swift targets/ipad/tests/test_htplatform_adapter.swift
+
       - name: Install XcodeGen
         env:
           XCODEGEN_VERSION: "2.49.1"
@@ -473,11 +477,7 @@ jobs:
           RUN_NUM="${{ github.run_number }}"
           RUN_ATTEMPT="${{ github.run_attempt }}"
           SHORT_VER="0.3.${RUN_NUM}"
-          if [ "${RUN_ATTEMPT}" -gt 1 ]; then
-            BUILD_VER="${RUN_NUM}.${RUN_ATTEMPT}"
-          else
-            BUILD_VER="${RUN_NUM}"
-          fi
+          BUILD_VER="$((RUN_NUM * 10 + RUN_ATTEMPT))"
           DISPLAY_VER="v${SHORT_VER} (${BUILD_VER})"
           PLIST="targets/ipad/app/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${SHORT_VER}" "$PLIST"
@@ -793,7 +793,12 @@ jobs:
                   sys.exit(f"::error::{label} MinimumOSVersion={pl.get('MinimumOSVersion')} != 16.0")
               short_ver = str(pl.get("CFBundleShortVersionString", ""))
               build_ver = str(pl.get("CFBundleVersion", ""))
-              if short_ver != exp_short or build_ver != exp_build or not re.match(r"^0\.3\.[0-9]+$", short_ver):
+              if (
+                  short_ver != exp_short
+                  or build_ver != exp_build
+                  or not re.match(r"^0\.3\.[0-9]+$", short_ver)
+                  or not re.match(r"^[0-9]+$", build_ver)
+              ):
                   sys.exit(f"::error::{label} version {short_ver} ({build_ver}) != expected {exp_short} ({exp_build})")
               expected_orient = [
                   "UIInterfaceOrientationLandscapeLeft",
