@@ -2871,6 +2871,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private struct InviteMetadata {
         var passwordHint: String?
         var isPublic: Bool
+        var isStarted: Bool = false
     }
 
     private struct PendingRoomUpdateWaiter {
@@ -2944,6 +2945,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private var pendingRoomEntryIsHost: Bool?
     private var pendingRoomEntryPassword: String = ""
     private var pendingRoomEntryIsPublic: Bool?
+    private var pendingRoomEntryFallbackJoinRequest: RA2HTWireJoinRoomRequest?
+    private var pendingRoomEntryInviteId: String?
+    private var pendingRoomEntryGeneration: UInt64 = 0
     private var localMapSHA1Index: [String: Data] = [:]
     private var localMapItemsCache: [RA2LobbyMapItem] = []
     private var vanillaMixMapSHA1s: Set<String> = []
@@ -2951,6 +2955,18 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private var localMapsIndexed = false
     private var inFlightMapResolutions: [String: [(Result<Data, RA2LobbyError>) -> Void]] = [:]
     private let installerRangeExtractLock = NSLock()
+
+    #if !canImport(Darwin)
+    private static let sharedLinuxURLSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 8
+        return URLSession(configuration: cfg)
+    }()
+    #endif
 
     // Pending RPC completions (stateQueue)
     private var pendingLoginCompletion: ((Result<RA2HTUserProfile, RA2LobbyError>) -> Void)?
@@ -3013,12 +3029,17 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             updatedAt: Date()
         )
 
+        #if canImport(Darwin)
         let sessionCfg = URLSessionConfiguration.ephemeral
         sessionCfg.urlCache = nil
         sessionCfg.httpCookieStorage = nil
         sessionCfg.httpShouldSetCookies = false
         sessionCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        sessionCfg.httpMaximumConnectionsPerHost = 8
         self.urlSession = URLSession(configuration: sessionCfg)
+        #else
+        self.urlSession = Self.sharedLinuxURLSession
+        #endif
 
         if let storedCreds = configuration.keychainStore.readCredentials() {
             self.cachedLoginCredentials = RA2HTCredentials(
@@ -3036,7 +3057,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     deinit {
         activeConnection?.closeGracefully()
-        urlSession.invalidateAndCancel()
+        #if canImport(Darwin)
+        urlSession.finishTasksAndInvalidate()
+        #endif
     }
 
     // MARK: - Synchronous Thread-Safe State Getters
@@ -3725,6 +3748,14 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             self.pendingRoomEntryIsHost = false
             self.pendingRoomEntryPassword = pwd
             self.pendingRoomEntryIsPublic = isPublicHint
+            self.pendingRoomEntryInviteId = nil
+            if known == nil {
+                var altReq = req
+                altReq.isPublic = !isPublicHint
+                self.pendingRoomEntryFallbackJoinRequest = altReq
+            } else {
+                self.pendingRoomEntryFallbackJoinRequest = nil
+            }
             self.registerPendingRoomEntryOnQueue(completion)
             if !self.sendAuthenticatedBagOnQueue(
                 conn: conn,
@@ -3739,8 +3770,24 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     // MARK: - 4. RA2LobbyProtocolAdapter Room & Launch Operations
 
+    static func isDefaultClassicRA2OfficialMapKey(_ key: String) -> Bool {
+        key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            == "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+    }
+
     func createRoom(
         _ params: RA2LobbyCreateRoomParams,
+        completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
+    ) {
+        createHTRoom(params, isPublic: nil, mapOverride: nil, paramsOverride: nil, gameModeOverride: nil, completion: completion)
+    }
+
+    func createHTRoom(
+        _ params: RA2LobbyCreateRoomParams,
+        isPublic: Bool? = nil,
+        mapOverride: String? = nil,
+        paramsOverride: [Int32]? = nil,
+        gameModeOverride: Int32? = nil,
         completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
     ) {
         stateQueue.async { [weak self] in
@@ -3762,26 +3809,44 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 }
 
                 self.ensureLocalMapsIndexedOnQueue()
-                let defaultMapItem = self.defaultCreateRoomMapItemOnQueue()
-                let defaultMapKey = defaultMapItem?.id ?? ""
+                let trimmedOverride = mapOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let selectedMapItem: RA2LobbyMapItem?
+                let selectedMapKey: String
+                if !trimmedOverride.isEmpty {
+                    selectedMapKey = trimmedOverride
+                    selectedMapItem = self.localMapItemsCache.first(where: {
+                        $0.id.caseInsensitiveCompare(trimmedOverride) == .orderedSame
+                    }) ?? self.remoteCatalogMapItems.first(where: {
+                        $0.id.caseInsensitiveCompare(trimmedOverride) == .orderedSame
+                    })
+                } else {
+                    let defaultItem = self.defaultCreateRoomMapItemOnQueue()
+                    selectedMapItem = defaultItem
+                    selectedMapKey = defaultItem?.id ?? ""
+                }
                 let trimmedTitle = params.roomName.trimmingCharacters(in: .whitespacesAndNewlines)
                 let effectiveTitle = trimmedTitle.isEmpty
                     ? "\((self.activeUserProfile?.nickname ?? "Commander"))'s Room"
                     : trimmedTitle
                 let pwd = params.token.trimmingCharacters(in: .whitespacesAndNewlines)
-                let isPublicRoom = pwd.isEmpty
+                let isPublicRoom = isPublic ?? pwd.isEmpty
                 // Verified at 0x50e8d1: playerOpen combo index 0 = auto-adjust open slots to map maxPlayers.
                 let openSlotComboIndex: Int32 = 0
-                let isClassic = defaultMapItem?.isClassicRA2 ?? false
-                let createGameMode: Int32 = isClassic ? 1 : 2
+                let isClassic = Self.isDefaultClassicRA2OfficialMapKey(selectedMapKey)
+                    || (selectedMapItem?.isClassicRA2 ?? false)
+                let createGameMode: Int32 = gameModeOverride ?? (isClassic ? 1 : 2)
                 let createMapMode: Int32 = 1
                 let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 12))
+
+                let createParams = (paramsOverride?.count ?? 0) >= 29
+                    ? paramsOverride!
+                    : RA2HTProtocolDefaults.defaultParams29
 
                 let createReq = RA2HTWireCreateRoomRequest(
                     roomname: effectiveTitle,
                     password: pwd,
-                    map: defaultMapKey,
-                    params: RA2HTProtocolDefaults.defaultParams29,
+                    map: selectedMapKey,
+                    params: createParams,
                     gamemode: createGameMode,
                     mapmode: createMapMode,
                     roomtype: 0,
@@ -3798,6 +3863,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 self.pendingRoomEntryIsHost = true
                 self.pendingRoomEntryPassword = pwd
                 self.pendingRoomEntryIsPublic = isPublicRoom
+                self.pendingRoomEntryFallbackJoinRequest = nil
+                self.pendingRoomEntryInviteId = nil
                 self.registerPendingRoomEntryOnQueue(completion)
                 if !self.sendAuthenticatedBagOnQueue(
                     conn: conn,
@@ -4524,14 +4591,17 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
 
+            // Verified in SendFriendRoomInvite (0x50cfc8..0x50d0a5):
+            // mtype=108 key=7 populates valint1=friendUid, valint2=roomid, valstr=mapname,
+            // valint3=(isPublic ? 1 : 0), valint4=(isStarted ? 1 : 0), valstr2=password.
             let param = RA2HTWireChangeParam(
                 key: RA2HTFriendOpKey.roomInvite,
                 valint1: uid,
                 valint2: room.roomid,
                 valstr: room.mapname.isEmpty ? room.map : room.mapname,
-                isPublic: room.isPublic,
-                valstr2: room.password,
-                isStarted: room.isStarted
+                valint3: room.isPublic ? 1 : 0,
+                valint4: room.isStarted ? 1 : 0,
+                valstr2: room.password
             )
             guard self.sendAuthenticatedBagOnQueue(
                 conn: conn,
@@ -4593,7 +4663,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
 
-            let meta = self.inviteMetaById.removeValue(forKey: invite.id)
+            let meta = self.inviteMetaById[invite.id]
             self.removePendingInviteOnQueue(id: invite.id)
 
             if let activeRoom = self.latestWireRoomInfo, activeRoom.roomid != invite.internalRoomId {
@@ -4611,21 +4681,35 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 self.clearActiveRoomOnQueue()
             }
 
-            let effectivePwd = password ?? meta?.passwordHint ?? ""
-            let isPublic = meta?.isPublic ?? effectivePwd.isEmpty
+            let suppliedPwd = password ?? ""
+            let effectivePwd = !suppliedPwd.isEmpty ? suppliedPwd : (meta?.passwordHint ?? "")
+            let known = self.roomDirectoryStore.knownSummary(forRoomNumberOrId: invite.internalRoomId)
+            let isPublic: Bool
+            if let metaPub = meta?.isPublic {
+                isPublic = metaPub
+            } else if known != nil {
+                isPublic = true
+            } else {
+                isPublic = effectivePwd.isEmpty
+            }
+            let isStarted = meta?.isStarted ?? known?.isStarted ?? false
             let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 15))
             let req = RA2HTWireJoinRoomRequest(
                 roomID: invite.internalRoomId,
                 password: effectivePwd,
-                isStarted: false,
+                isStarted: isStarted,
                 isPublic: isPublic,
                 myVer: self.activeProtocolVersionInt,
                 delay: delayMs,
                 mystyle: 0
             )
+            var altReq = req
+            altReq.isPublic = !isPublic
             self.pendingRoomEntryIsHost = false
             self.pendingRoomEntryPassword = effectivePwd
             self.pendingRoomEntryIsPublic = isPublic
+            self.pendingRoomEntryFallbackJoinRequest = altReq
+            self.pendingRoomEntryInviteId = invite.id
             self.registerPendingRoomEntryOnQueue(completion)
             if !self.sendAuthenticatedBagOnQueue(
                 conn: conn,
@@ -5129,6 +5213,11 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
         if let entryCB = pendingRoomEntryCompletion {
             pendingRoomEntryCompletion = nil
+            pendingRoomEntryFallbackJoinRequest = nil
+            if let acceptedInviteId = pendingRoomEntryInviteId {
+                inviteMetaById.removeValue(forKey: acceptedInviteId)
+                pendingRoomEntryInviteId = nil
+            }
             deliverMain {
                 self.onRoomStateChanged?(snapshot)
                 entryCB(.success(snapshot))
@@ -5201,7 +5290,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 if next.mapname.isEmpty { next.mapname = prev.mapname }
                 if next.params.isEmpty { next.params = prev.params }
                 if next.mapmaxplayers <= 0 { next.mapmaxplayers = prev.mapmaxplayers }
-                if !incoming.isInit {
+                if !incoming.isInit && incoming.datatype != RA2HTRoomInfoDataType.fullSnapshot {
                     next.isPublic = prev.isPublic
                 }
                 if next.announce.isEmpty {
@@ -5397,6 +5486,22 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
 
         case RA2HTRoomEventCode.notFound:
+            if pendingRoomEntryCompletion != nil,
+               let fallbackReq = pendingRoomEntryFallbackJoinRequest,
+               let conn = activeConnection,
+               sessionUid > 0
+            {
+                pendingRoomEntryFallbackJoinRequest = nil
+                pendingRoomEntryIsPublic = fallbackReq.isPublic
+                if sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gJoinRoom,
+                    anyType: "c2g_JoinRoom",
+                    payload: fallbackReq.encode()
+                ) {
+                    return
+                }
+            }
             if pendingRoomEntryCompletion != nil {
                 failPendingRoomEntryOnQueue(.invalidEndpoint("Room not found."))
             } else {
@@ -6089,17 +6194,25 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             publishFriendsOnQueue()
 
         case RA2HTFriendMessageType.invited:
+            // Verified in _308FriendInfo (0x52c9cc -> 0x52ca77 -> AddInvite @ 0x50d918..0x50d975):
+            // - Friends[i].roomid (tag 8) = internal roomid
+            // - Friends[i].remark (tag 3) = "<mapName><isPublic:'0'|'1'><isStarted:'0'|'1'>"
+            // - Friends[i].chats[0].chatdata (tag 7 -> tag 2) = plaintext room password (empty when unpassworded)
             for item in fl.friends where item.uid > 0 {
                 let rawMeta = item.chats.last?.chatdata ?? ""
+                let trimmedMeta = rawMeta.trimmingCharacters(in: .whitespacesAndNewlines)
                 var internalId = item.roomid
                 var displayNum = item.roomid
                 var mapTitle = "Multiplayer Map"
-                var modeSummary = "Yuri's Revenge"
+                var modeSummary = "Private Room"
                 var pwdHint: String?
-                var isPublic = true
+                var isPublic = false
+                var isStarted = false
 
-                if let data = rawMeta.data(using: .utf8),
-                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if trimmedMeta.hasPrefix("{"),
+                   let data = trimmedMeta.data(using: .utf8),
+                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                   (json["roomId"] != nil || json["passwordHint"] != nil || json["displayRoomNumber"] != nil)
                 {
                     if let rid = (json["roomId"] as? NSNumber)?.int32Value, rid > 0 {
                         internalId = rid
@@ -6121,8 +6234,36 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     if let pub = json["isPublic"] as? Bool {
                         isPublic = pub
                     }
-                } else if !rawMeta.isEmpty {
-                    mapTitle = rawMeta
+                    if let st = json["isStarted"] as? Bool {
+                        isStarted = st
+                    }
+                } else {
+                    // Never assign `rawMeta` (`chats[0].chatdata`) to `mapTitle`: on HTPlatform wire
+                    // it is strictly the plaintext room password!
+                    pwdHint = rawMeta.isEmpty ? nil : rawMeta
+                    let parsedRemark = Self.parseFriendInviteRemark(item.remark)
+                    let resolvedRemarkMap = resolveKnownMapTitleOnQueue(from: parsedRemark.mapName)
+                    let known = roomDirectoryStore.knownSummary(forRoomNumberOrId: internalId)
+                    if let known = known {
+                        displayNum = known.displayRoomNumber > 0 ? known.displayRoomNumber : internalId
+                        isPublic = parsedRemark.isPublic ?? true
+                        isStarted = parsedRemark.isStarted ?? known.isStarted
+                        let candidateMap = !resolvedRemarkMap.isEmpty ? resolvedRemarkMap : known.mapName
+                        mapTitle = candidateMap.isEmpty ? "Multiplayer Map" : candidateMap
+                        let fallbackMode: String
+                        switch known.variant {
+                        case .classicRA2: fallbackMode = "Classic RA2"
+                        case .unsupportedMod: fallbackMode = "Mod"
+                        default: fallbackMode = "Yuri's Revenge"
+                        }
+                        modeSummary = !known.roomName.isEmpty ? known.roomName : fallbackMode
+                    } else {
+                        displayNum = internalId
+                        isPublic = parsedRemark.isPublic ?? false
+                        isStarted = parsedRemark.isStarted ?? false
+                        mapTitle = resolvedRemarkMap.isEmpty ? "Multiplayer Map" : resolvedRemarkMap
+                        modeSummary = isPublic ? "Public Room" : "Private Room"
+                    }
                 }
                 if displayNum <= 0 {
                     displayNum = internalId
@@ -6141,7 +6282,11 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     modeSummary: modeSummary,
                     receivedAt: Date()
                 )
-                inviteMetaById[invId] = InviteMetadata(passwordHint: pwdHint, isPublic: isPublic)
+                inviteMetaById[invId] = InviteMetadata(
+                    passwordHint: pwdHint,
+                    isPublic: isPublic,
+                    isStarted: isStarted
+                )
                 appendPendingInviteOnQueue(invite)
             }
 
@@ -6997,7 +7142,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                         minPlayers: 2,
                         maxPlayers: maxP,
                         gameMode: modes,
-                        isClassicRA2: false
+                        isClassicRA2: Self.isDefaultClassicRA2OfficialMapKey(mapId)
                     ))
                 }
             }
@@ -7009,9 +7154,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 id: bundledKey,
                 label: bundledKey,
                 minPlayers: 2,
-                maxPlayers: 4,
+                maxPlayers: Self.isDefaultClassicRA2OfficialMapKey(bundledKey) ? 8 : 4,
                 gameMode: "Standard",
-                isClassicRA2: false
+                isClassicRA2: Self.isDefaultClassicRA2OfficialMapKey(bundledKey)
             ))
         }
 
@@ -7079,9 +7224,14 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             self.ensureLocalMapsIndexedOnQueue()
             let lowerBaseKey = trimmedKey.lowercased()
             let lowerKey = lowerBaseKey + overlaySuffix
-            let inflightKey = isSHA1Key
-                ? "\(lowerBaseKey)|dl=\(allowRemoteDownload ? 1 : 0)"
-                : "\(lowerKey)|dl=\(allowRemoteDownload ? 1 : 0)|mrg=\(mergePackageRuleFragments ? 1 : 0)"
+            let remoteInflightKey = isSHA1Key
+                ? "\(lowerBaseKey)|dl=1"
+                : "\(lowerKey)|dl=1|mrg=\(mergePackageRuleFragments ? 1 : 0)"
+            let inflightKey = allowRemoteDownload
+                ? remoteInflightKey
+                : (isSHA1Key
+                    ? "\(lowerBaseKey)|dl=0"
+                    : "\(lowerKey)|dl=0|mrg=\(mergePackageRuleFragments ? 1 : 0)")
             let userDir = self.config.userDirectoryProvider()
             let assetDirs = self.config.assetDirectoriesProvider()
             let cacheDir = self.config.mapCacheDirectoryProvider()
@@ -7096,6 +7246,14 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
 
+            // Coalesce concurrent requests on `stateQueue`: if a remote download (`dl=1`) is already
+            // in flight (e.g. `_302` room-entry warm-up), attach `_305GameStart`, `setReady(true)`,
+            // and `loadMapPreview` directly to that active resolution so zero duplicate HTTP/Range
+            // downloads or disk cache write races can occur.
+            if allowRemoteDownload, self.inFlightMapResolutions[remoteInflightKey] != nil {
+                self.inFlightMapResolutions[remoteInflightKey]?.append(completion)
+                return
+            }
             if self.inFlightMapResolutions[inflightKey] != nil {
                 self.inFlightMapResolutions[inflightKey]?.append(completion)
                 return
@@ -7108,6 +7266,11 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     return
                 }
                 self.stateQueue.async {
+                    if case .success(let resolvedBytes) = result,
+                       RA2HTMapValidator.isValidRA2MapINI(resolvedBytes)
+                    {
+                        self.localMapSHA1Index[lowerKey] = resolvedBytes
+                    }
                     let waiters = self.inFlightMapResolutions.removeValue(forKey: inflightKey) ?? [completion]
                     for cb in waiters {
                         cb(result)
@@ -7234,16 +7397,19 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
                 // 3. Priority 3: For the 2 whitelisted CDN-404 installer-bundled official maps (`aaaa...` & `e9536a6e...`),
                 //    go directly to on-demand HTTP 206 Range + 8 MiB ring-buffer LZMA1 extraction (avoiding wasted 404 TLS timeouts on mapdown.htplat.com).
+                var attemptedInstallerRange = false
                 if isSHA1Key,
                    self.config.httpFetcher == nil,
-                   let rangeSpec = self.config.installerSliceSpecs[lowerBaseKey],
-                   case .success(let extractedBytes) = self.extractOfficialMapViaInstallerRangeSync(
-                       requestedSpec: rangeSpec,
-                       cacheDirectory: cacheDir
-                   )
+                   let rangeSpec = self.config.installerSliceSpecs[lowerBaseKey]
                 {
-                    finishResolution(.success(extractedBytes))
-                    return
+                    attemptedInstallerRange = true
+                    if case .success(let extractedBytes) = self.extractOfficialMapViaInstallerRangeSync(
+                        requestedSpec: rangeSpec,
+                        cacheDirectory: cacheDir
+                    ) {
+                        finishResolution(.success(extractedBytes))
+                        return
+                    }
                 }
 
                 // 4. Priority 4: Download from dynamic MapURL / official HTPlatform CDN mirrors (.7z, .ra2mp, .yrm, or .map)
@@ -7311,9 +7477,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     return
                 }
 
-                // 4. Priority 4: Pure-code zero-bundled on-demand HTTP 206 Range + 8 MiB ring-buffer LZMA1 extraction
-                //    strictly whitelisted to the 2 CDN-404 installer-bundled official maps (`aaaa...` & `e9536a6e...`).
+                // 5. Fallback for custom-fetcher tests (`httpFetcher != nil`) where `.7z` mirrors were checked first.
                 if isSHA1Key,
+                   !attemptedInstallerRange,
                    let rangeSpec = self.config.installerSliceSpecs[lowerBaseKey],
                    case .success(let extractedBytes) = self.extractOfficialMapViaInstallerRangeSync(
                        requestedSpec: rangeSpec,
@@ -7431,9 +7597,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         return .failure(.assetsUnavailable("Failed to extract official map \(requestedSpec.key) via installer HTTP 206 Range."))
     }
 
-    /// Fetches `bytes=<start>-<end>` using 4 parallel `HTTP 206` sub-ranges on real CDN transfers
-    /// (cutting 20.5 MB per-connection throttled latency by ~4x and avoiding shared URLSession head-of-line stalls),
-    /// with automatic single-range fallback and full compatibility with injected test fetchers.
+    /// Fetches `bytes=<start>-<end>` using a 4-worker, 16-chunk (~1.28 MB/chunk) work-stealing `HTTP 206`
+    /// Range queue with per-chunk retry (so fast CDN edges absorb asymmetric per-connection shaping without
+    /// exceeding 4 concurrent connections or discarding completed chunks), with full compatibility with injected test fetchers.
     private func fetchInstallerRangePayloadSync(
         url: URL,
         rangeHeader: String
@@ -7444,7 +7610,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         if let parsed = Self.parseByteRangeBounds(rangeHeader) {
             let totalBytes = parsed.end - parsed.start + 1
             if totalBytes >= 2 * 1024 * 1024 && totalBytes <= 25 * 1024 * 1024 {
-                let partCount = 4
+                let workerCount = 8
+                let targetChunkBytes = 1_310_720 // ~1.25 MiB per chunk -> 16 chunks for 20.5 MB
+                let partCount = max(workerCount, min(24, (totalBytes + targetChunkBytes - 1) / targetChunkBytes))
                 let step = (totalBytes + partCount - 1) / partCount
                 var subRanges: [(idx: Int, lo: Int, hi: Int)] = []
                 for idx in 0..<partCount {
@@ -7454,32 +7622,59 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                         subRanges.append((idx, lo, hi))
                     }
                 }
-                let partLock = NSLock()
+                let sharedSession = self.urlSession
+                let queueLock = NSLock()
+                var nextCursor = 0
                 var chunks = [Data?](repeating: nil, count: subRanges.count)
-                var allOK = true
+                var aborted = false
                 let group = DispatchGroup()
-                for item in subRanges {
+
+                for _ in 0..<min(workerCount, subRanges.count) {
                     group.enter()
                     DispatchQueue.global(qos: .userInitiated).async {
                         defer { group.leave() }
-                        let subHdr = "bytes=\(item.lo)-\(item.hi)"
-                        let expectedLen = item.hi - item.lo + 1
-                        let res = Self.fetchIsolatedHTTPSOrPlainRangeSync(
-                            url: url,
-                            rangeHeader: subHdr,
-                            timeoutSec: 45
-                        )
-                        partLock.lock()
-                        if case .success(let (code, data)) = res, code == 206, data.count == expectedLen {
-                            chunks[item.idx] = data
-                        } else {
-                            allOK = false
+                        while true {
+                            queueLock.lock()
+                            if aborted || nextCursor >= subRanges.count {
+                                queueLock.unlock()
+                                break
+                            }
+                            let item = subRanges[nextCursor]
+                            nextCursor += 1
+                            queueLock.unlock()
+
+                            let subHdr = "bytes=\(item.lo)-\(item.hi)"
+                            let expectedLen = item.hi - item.lo + 1
+                            var fetchedChunk: Data?
+                            for attempt in 0..<2 where fetchedChunk == nil {
+                                let chunkTimeout = (attempt == 0) ? 25 : 35
+                                let res = Self.fetchHTTPSOrPlainRangeSync(
+                                    session: sharedSession,
+                                    url: url,
+                                    rangeHeader: subHdr,
+                                    timeoutSec: chunkTimeout
+                                )
+                                if case .success(let (code, data)) = res,
+                                   code == 206,
+                                   data.count == expectedLen
+                                {
+                                    fetchedChunk = data
+                                }
+                            }
+
+                            queueLock.lock()
+                            if let data = fetchedChunk {
+                                chunks[item.idx] = data
+                            } else {
+                                aborted = true
+                            }
+                            queueLock.unlock()
                         }
-                        partLock.unlock()
                     }
                 }
                 group.wait()
-                if allOK {
+
+                if !aborted {
                     var assembled = Data(capacity: totalBytes)
                     for ch in chunks {
                         if let ch = ch { assembled.append(ch) }
@@ -7488,9 +7683,15 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                         return .success((206, assembled))
                     }
                 }
+                return .failure(.networkError("Chunked HTTP 206 Range transfer incomplete from \(url.host ?? "installer CDN")."))
             }
         }
-        return Self.fetchIsolatedHTTPSOrPlainRangeSync(url: url, rangeHeader: rangeHeader, timeoutSec: 90)
+        return Self.fetchHTTPSOrPlainRangeSync(
+            session: self.urlSession,
+            url: url,
+            rangeHeader: rangeHeader,
+            timeoutSec: 90
+        )
     }
 
     private static func parseByteRangeBounds(_ header: String) -> (start: Int, end: Int)? {
@@ -7509,22 +7710,69 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         return (s, e)
     }
 
-    private static func fetchIsolatedHTTPSOrPlainRangeSync(
+    private final class LockedHTTPOutcomeBox {
+        private let lock = NSLock()
+        private var finished = false
+        private var value: Result<(Int, Data), RA2LobbyError>
+
+        init(defaultError: String) {
+            self.value = .failure(.networkError(defaultError))
+        }
+
+        func completeOnce(_ newValue: Result<(Int, Data), RA2LobbyError>) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return false }
+            finished = true
+            value = newValue
+            return true
+        }
+
+        func read() -> Result<(Int, Data), RA2LobbyError> {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private static func performHTTPSDataTaskSync(
+        session: URLSession,
+        request: URLRequest,
+        waitTimeoutSec: TimeInterval,
+        defaultErrorMessage: String
+    ) -> Result<(Int, Data), RA2LobbyError> {
+        let box = LockedHTTPOutcomeBox(defaultError: defaultErrorMessage)
+        let sem = DispatchSemaphore(value: 0)
+        let task = session.dataTask(with: request) { data, resp, err in
+            let next: Result<(Int, Data), RA2LobbyError>
+            if let err = err {
+                next = .failure(.networkError(err.localizedDescription))
+            } else if let http = resp as? HTTPURLResponse {
+                next = .success((http.statusCode, data ?? Data()))
+            } else {
+                next = .failure(.networkError(defaultErrorMessage))
+            }
+            if box.completeOnce(next) {
+                sem.signal()
+            }
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + waitTimeoutSec) == .timedOut {
+            _ = box.completeOnce(.failure(.networkError("\(defaultErrorMessage) (timed out)")))
+            task.cancel()
+        }
+        return box.read()
+    }
+
+    private static func fetchHTTPSOrPlainRangeSync(
+        session: URLSession,
         url: URL,
         rangeHeader: String,
         timeoutSec: Int
     ) -> Result<(Int, Data), RA2LobbyError> {
         let scheme = (url.scheme ?? "http").lowercased()
         if scheme == "https" {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.urlCache = nil
-            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-            let isolatedSession = URLSession(configuration: cfg)
-            defer { isolatedSession.finishTasksAndInvalidate() }
-
             let timeoutInterval = TimeInterval(max(2, timeoutSec))
-            let sem = DispatchSemaphore(value: 0)
-            var outcome: Result<(Int, Data), RA2LobbyError> = .failure(.networkError("HTTPS Range request failed."))
             var req = URLRequest(
                 url: url,
                 cachePolicy: .reloadIgnoringLocalCacheData,
@@ -7532,19 +7780,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             )
             req.httpMethod = "GET"
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
-            let task = isolatedSession.dataTask(with: req) { data, resp, err in
-                if let err = err {
-                    outcome = .failure(.networkError(err.localizedDescription))
-                } else if let http = resp as? HTTPURLResponse {
-                    outcome = .success((http.statusCode, data ?? Data()))
-                }
-                sem.signal()
-            }
-            task.resume()
-            if sem.wait(timeout: .now() + timeoutInterval + 2.0) == .timedOut {
-                task.cancel()
-            }
-            return outcome
+            return performHTTPSDataTaskSync(
+                session: session,
+                request: req,
+                waitTimeoutSec: timeoutInterval + 2.0,
+                defaultErrorMessage: "HTTPS Range request failed."
+            )
         } else {
             guard let host = url.host, !host.isEmpty else {
                 return .failure(.invalidEndpoint("Invalid Range URL host."))
@@ -7578,8 +7819,6 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         let scheme = (url.scheme ?? "http").lowercased()
         let timeoutInterval = TimeInterval(max(1, timeoutSec))
         if scheme == "https" {
-            let sem = DispatchSemaphore(value: 0)
-            var outcome: Result<(Int, Data), RA2LobbyError> = .failure(.networkError("HTTPS request failed."))
             var req = URLRequest(
                 url: url,
                 cachePolicy: .reloadIgnoringLocalCacheData,
@@ -7589,19 +7828,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             if let rangeHeader = rangeHeader, !rangeHeader.isEmpty {
                 req.setValue(rangeHeader, forHTTPHeaderField: "Range")
             }
-            let task = urlSession.dataTask(with: req) { data, resp, err in
-                if let err = err {
-                    outcome = .failure(.networkError(err.localizedDescription))
-                } else if let http = resp as? HTTPURLResponse {
-                    outcome = .success((http.statusCode, data ?? Data()))
-                }
-                sem.signal()
-            }
-            task.resume()
-            if sem.wait(timeout: .now() + timeoutInterval + 1.0) == .timedOut {
-                task.cancel()
-            }
-            return outcome
+            return Self.performHTTPSDataTaskSync(
+                session: urlSession,
+                request: req,
+                waitTimeoutSec: timeoutInterval + 1.0,
+                defaultErrorMessage: "HTTPS request failed."
+            )
         } else {
             guard let host = url.host, !host.isEmpty else {
                 return .failure(.invalidEndpoint("Invalid map URL host."))
@@ -7635,8 +7867,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         }
     }
 
-    /// Plain-HTTP `GET` with `Range:` header over POSIX sockets (preserving zero-ATS-exemption posture on iOS).
-    private static func fetchPlainHTTPWithRangeSync(
+    /// Plain-HTTP `GET` with `Range:` header over POSIX sockets (preserving zero-ATS-exemption posture on iOS),
+    /// using `O_NONBLOCK` + `poll` for bounded TCP connect timeout and `Content-Length` early stream completion.
+    static func fetchPlainHTTPWithRangeSync(
         host: String,
         port: Int32,
         pathAndQuery: String,
@@ -7675,7 +7908,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         defer { freeaddrinfo(head) }
 
         var sockFD: Int32 = -1
-        let clampedTimeout = max(2, timeoutSec)
+        let clampedTimeout = max(1, timeoutSec)
+        let connectTimeoutMs = min(max(1_000, clampedTimeout * 1_000), 10_000)
         var cur: UnsafeMutablePointer<addrinfo>? = head
         while let ai = cur {
             let info = ai.pointee
@@ -7686,18 +7920,57 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             var yes: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
             #endif
-            var tv = timeval(tv_sec: clampedTimeout, tv_usec: 0)
-            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            let origFlags = fcntl(fd, F_GETFL, 0)
+            if origFlags >= 0 {
+                _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+            }
+
+            let connectStartNs = DispatchTime.now().uptimeNanoseconds
+            let connectDeadlineNs = connectStartNs &+ UInt64(connectTimeoutMs) &* 1_000_000
             #if canImport(Darwin)
             let crc = Darwin.connect(fd, info.ai_addr, info.ai_addrlen)
             #else
             let crc = Glibc.connect(fd, info.ai_addr, info.ai_addrlen)
             #endif
+
+            var connected = false
             if crc == 0 {
+                connected = true
+            } else if errno == EINPROGRESS {
+                while true {
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    if nowNs >= connectDeadlineNs {
+                        break
+                    }
+                    let remMs = Int32(max(1, min(Int64(Int32.max), Int64((connectDeadlineNs - nowNs) / 1_000_000))))
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let prc = poll(&pfd, 1, remMs)
+                    if prc < 0 && errno == EINTR {
+                        continue
+                    }
+                    if prc > 0 && (pfd.revents & Int16(POLLOUT | POLLERR | POLLHUP)) != 0 {
+                        var soErr: Int32 = 0
+                        var soLen = socklen_t(MemoryLayout<Int32>.size)
+                        if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0 {
+                            connected = true
+                        }
+                    }
+                    break
+                }
+            }
+
+            if connected {
+                if origFlags >= 0 {
+                    _ = fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK)
+                }
+                var tv = timeval(tv_sec: clampedTimeout, tv_usec: 0)
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 sockFD = fd
                 break
             }
+
             #if canImport(Darwin)
             _ = Darwin.close(fd)
             #else
@@ -7705,7 +7978,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             #endif
         }
         guard sockFD >= 0 else {
-            return .failure(.networkError("Could not connect to http://\(cleanHost):\(port)."))
+            return .failure(.networkError("Could not connect to http://\(cleanHost):\(port) within \(connectTimeoutMs) ms."))
         }
         defer {
             #if canImport(Darwin)
@@ -7741,7 +8014,15 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         rawResp.reserveCapacity(65_536)
         var buf = [UInt8](repeating: 0, count: 65_536)
         let maxRangeBytes = 25 * 1024 * 1024
+        let crlf2 = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        var parsedBodyStart: Int?
+        var parsedContentLength: Int?
+        let transferDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(clampedTimeout + 2) &* 1_000_000_000
+
         while rawResp.count <= maxRangeBytes {
+            if DispatchTime.now().uptimeNanoseconds > transferDeadlineNs {
+                return .failure(.networkError("HTTP Range transfer timed out after \(clampedTimeout)s."))
+            }
             let n = recv(sockFD, &buf, buf.count, 0)
             if n < 0 {
                 if errno == EINTR { continue }
@@ -7749,12 +8030,34 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
             if n == 0 { break }
             rawResp.append(buf, count: n)
+
+            if parsedBodyStart == nil, let hdrRange = rawResp.range(of: crlf2) {
+                parsedBodyStart = hdrRange.upperBound
+                let hdrText = String(decoding: rawResp.subdata(in: 0..<hdrRange.lowerBound), as: UTF8.self)
+                for line in hdrText.components(separatedBy: "\r\n").dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        if k == "content-length",
+                           let v = Int(line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)),
+                           v >= 0
+                        {
+                            parsedContentLength = v
+                            break
+                        }
+                    }
+                }
+            }
+            if let bStart = parsedBodyStart,
+               let expectedLen = parsedContentLength,
+               rawResp.count - bStart >= expectedLen
+            {
+                break
+            }
         }
         guard rawResp.count <= maxRangeBytes else {
             return .failure(.networkError("HTTP Range response exceeded 25 MiB safety bound."))
         }
 
-        let crlf2 = Data([0x0D, 0x0A, 0x0D, 0x0A])
         guard let hdrRange = rawResp.range(of: crlf2) else {
             return .failure(.networkError("Malformed HTTP Range response headers."))
         }
@@ -8444,6 +8747,53 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         currentActiveServerNodeOnQueue()?.host ?? "svr.htplat.com"
     }
 
+    static func parseFriendInviteRemark(
+        _ remark: String
+    ) -> (mapName: String, isPublic: Bool?, isStarted: Bool?) {
+        let scalars = Array(remark.unicodeScalars)
+        if scalars.count >= 2 {
+            let pubScalar = scalars[scalars.count - 2]
+            let startScalar = scalars[scalars.count - 1]
+            if (pubScalar == "0" || pubScalar == "1") && (startScalar == "0" || startScalar == "1") {
+                let mapPrefix = String(String.UnicodeScalarView(scalars.dropLast(2)))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return (
+                    mapName: mapPrefix,
+                    isPublic: pubScalar == "1",
+                    isStarted: startScalar == "1"
+                )
+            }
+        }
+        return (
+            mapName: remark.trimmingCharacters(in: .whitespacesAndNewlines),
+            isPublic: nil,
+            isStarted: nil
+        )
+    }
+
+    private func resolveKnownMapTitleOnQueue(from rawRemarkMap: String) -> String {
+        let trimmed = rawRemarkMap.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let isFortyHex = trimmed.utf8.count == 40 && trimmed.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46)
+        }
+        if isFortyHex {
+            if let hit = localMapItemsCache.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }),
+               !hit.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               hit.label.caseInsensitiveCompare(trimmed) != .orderedSame
+            {
+                return hit.label
+            }
+            if let hit = remoteCatalogMapItems.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }),
+               !hit.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               hit.label.caseInsensitiveCompare(trimmed) != .orderedSame
+            {
+                return hit.label
+            }
+        }
+        return trimmed
+    }
+
     private func registerPendingRoomEntryOnQueue(
         _ completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
     ) {
@@ -8453,9 +8803,14 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 prev(.failure(.networkError("Superseded by a newer room entry request.")))
             }
         }
+        pendingRoomEntryGeneration &+= 1
+        let expectedGen = pendingRoomEntryGeneration
         pendingRoomEntryCompletion = completion
         stateQueue.asyncAfter(deadline: .now() + config.rpcTimeoutSec) { [weak self] in
-            guard let self = self, self.pendingRoomEntryCompletion != nil else { return }
+            guard let self = self,
+                  self.pendingRoomEntryGeneration == expectedGen,
+                  self.pendingRoomEntryCompletion != nil
+            else { return }
             self.failPendingRoomEntryOnQueue(.networkError("Timed out waiting for HTPlatform room response."))
         }
     }
@@ -8463,6 +8818,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private func failPendingRoomEntryOnQueue(_ error: RA2LobbyError) {
         guard let cb = pendingRoomEntryCompletion else { return }
         pendingRoomEntryCompletion = nil
+        pendingRoomEntryFallbackJoinRequest = nil
+        pendingRoomEntryInviteId = nil
         deliverMain {
             cb(.failure(error))
         }
@@ -8488,6 +8845,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         pendingRoomEntryIsHost = nil
         pendingRoomEntryPassword = ""
         pendingRoomEntryIsPublic = nil
+        pendingRoomEntryFallbackJoinRequest = nil
+        pendingRoomEntryInviteId = nil
         let hadRoom: Bool
         snapshotLock.lock()
         hadRoom = (_currentRoomSnapshot != nil)

@@ -4460,7 +4460,927 @@ func testV20UnreadyRangeLZMA1AndMakeSpawnParity() {
     )
 }
 
+func testV21FriendInvitePasswordRangeAndNonblockingHTTP() {
+    print("--- [7] HTPlatform v2.1 Friend Invite Password Isolation, Public/Private Join, Event 14 Retry & Nonblocking Range ---")
+
+    let pPubWait = RA2HTPlatformLobbyAdapter.parseFriendInviteRemark("Ice and Snow [8]10")
+    let pPrivWait = RA2HTPlatformLobbyAdapter.parseFriendInviteRemark("Ice and Snow [8]00")
+    let pPubStart = RA2HTPlatformLobbyAdapter.parseFriendInviteRemark("Arctic Circle [8]11")
+    let pEmptyMap = RA2HTPlatformLobbyAdapter.parseFriendInviteRemark("00")
+    let pNoFlags = RA2HTPlatformLobbyAdapter.parseFriendInviteRemark("Legacy Custom Map")
+    check(
+        pPubWait.mapName == "Ice and Snow [8]" && pPubWait.isPublic == true && pPubWait.isStarted == false
+            && pPrivWait.mapName == "Ice and Snow [8]" && pPrivWait.isPublic == false && pPrivWait.isStarted == false
+            && pPubStart.mapName == "Arctic Circle [8]" && pPubStart.isPublic == true && pPubStart.isStarted == true
+            && pEmptyMap.mapName == "" && pEmptyMap.isPublic == false && pEmptyMap.isStarted == false
+            && pNoFlags.mapName == "Legacy Custom Map" && pNoFlags.isPublic == nil && pNoFlags.isStarted == nil,
+        "parseFriendInviteRemark extracts trailing <isPublic><isStarted> flags without leaking or mangling map title"
+    )
+
+    // 7.1 Dual-client loopback v2.1 gateway verifying public passworded + private hidden passworded invites,
+    //     eventid=14 !isPublic fallback retry, and eventid=21 .unauthorized password-change retry.
+    final class V21InviteMockGateway {
+        struct RoomRecord {
+            var roomid: Int32
+            var fakeroomid: Int32
+            var roomname: String
+            var password: String
+            var isPublic: Bool
+            var isStarted: Bool
+            var mapKey: String
+            var mapName: String
+            var hostUid: Int32
+            var guestUid: Int32 = 0
+            var guestReady: Int32 = 0
+        }
+
+        let port: UInt16
+        private var listenFD: Int32 = -1
+        private let lock = NSLock()
+        private var stopped = false
+        private var clientFDsByUid: [Int32: Int32] = [:]
+        private var nextRoomId: Int32 = 588001
+        private var nextFakeId: Int32 = 8801
+        var rooms: [Int32: RoomRecord] = [:]
+        var capturedCreates: [RA2HTWireCreateRoomRequest] = []
+        var capturedInvites: [RA2HTWireChangeParam] = []
+        var capturedJoins: [RA2HTWireJoinRoomRequest] = []
+        var capturedReadyMutations: [(isPublic: Bool, valint2: Int32)] = []
+        var capturedQuitNotifies: [Bool] = []
+
+        init() {
+            #if canImport(Glibc)
+            let sockType = Int32(SOCK_STREAM.rawValue)
+            #else
+            let sockType = SOCK_STREAM
+            #endif
+            let fd = socket(AF_INET, sockType, 0)
+            precondition(fd >= 0, "socket() failed")
+            var yes: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            #if canImport(Darwin)
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            #endif
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr.s_addr = UInt32(0x7F00_0001).bigEndian
+            let bindRC = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            precondition(bindRC == 0, "bind() failed")
+            precondition(listen(fd, 16) == 0, "listen() failed")
+            var bound = sockaddr_in()
+            var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &bound) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &boundLen)
+                }
+            }
+            self.listenFD = fd
+            self.port = UInt16(bigEndian: bound.sin_port)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.acceptLoop()
+            }
+        }
+
+        func stop() {
+            lock.lock()
+            guard !stopped else { lock.unlock(); return }
+            stopped = true
+            let fd = listenFD
+            let cfds = Array(clientFDsByUid.values)
+            listenFD = -1
+            clientFDsByUid.removeAll()
+            lock.unlock()
+            for cfd in cfds where cfd >= 0 { _ = close(cfd) }
+            if fd >= 0 { _ = close(fd) }
+        }
+
+        func flipRoomVisibilityOnServer(roomid: Int32, isPublic: Bool) {
+            lock.lock()
+            if var r = rooms[roomid] {
+                r.isPublic = isPublic
+                rooms[roomid] = r
+            }
+            lock.unlock()
+        }
+
+        func updateRoomPasswordOnServer(roomid: Int32, newPassword: String) {
+            lock.lock()
+            if var r = rooms[roomid] {
+                r.password = newPassword
+                rooms[roomid] = r
+            }
+            lock.unlock()
+        }
+
+        func injectSyntheticInviteToGuest(
+            guestUid: Int32,
+            senderUid: Int32,
+            senderNick: String,
+            roomid: Int32,
+            remark: String,
+            passwordChatData: String
+        ) {
+            lock.lock()
+            let gfd = clientFDsByUid[guestUid] ?? -1
+            lock.unlock()
+            guard gfd >= 0 else { return }
+            let fi = RA2HTWireFriendInfo(
+                uid: senderUid,
+                nick: senderNick,
+                remark: remark,
+                status: 1,
+                chats: [RA2HTWireFriendChat(senddate: 1_798_900_000, chatdata: passwordChatData)],
+                roomid: roomid
+            )
+            let fl = RA2HTWireFriendLists(friends: [fi], msgType: RA2HTFriendMessageType.invited)
+            sendPacket(gfd, mtype: RA2HTOpcode.g2cFriendLists, anyType: "g2c_FriendLists", payload: fl.encode())
+        }
+
+        private func sendPacket(_ cfd: Int32, mtype: Int32, anyType: String, payload: Data) {
+            let ret = RA2HTWireNetBagReturn(mtype: mtype, anyTypeName: anyType, anyPayload: payload, extra: 0)
+            guard let frame = try? RA2HTPackFrameCodec.encodeFrame(ret.encode()) else { return }
+            frame.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                while sent < frame.count {
+                    #if canImport(Glibc)
+                    let n = Glibc.send(cfd, base.advanced(by: sent), frame.count - sent, Int32(MSG_NOSIGNAL))
+                    #else
+                    let n = Darwin.send(cfd, base.advanced(by: sent), frame.count - sent, 0)
+                    #endif
+                    if n <= 0 { break }
+                    sent += n
+                }
+            }
+        }
+
+        private func broadcastPublicRoomListLocked() {
+            let publicItems: [RA2HTWireRoomListItem] = rooms.values
+                .filter { $0.isPublic }
+                .sorted { $0.roomid < $1.roomid }
+                .map { r in
+                    let rtype: Int32 = r.password.isEmpty ? 0x40 : (0x40 | 0x200)
+                    return RA2HTWireRoomListItem(
+                        roomid: r.roomid,
+                        roomname: r.roomname,
+                        mapname: r.mapName,
+                        maptype: 1,
+                        gamemode: 1,
+                        roomtype: rtype,
+                        playersNum: r.guestUid > 0 ? 2 : 1,
+                        maxPlayersNum: 8,
+                        fakeroomid: r.fakeroomid
+                    )
+                }
+            let rl = RA2HTWireRoomList(rooms: publicItems, roomsvrid: 1, dtime: Int64(Date().timeIntervalSince1970 * 1000))
+            for cfd in clientFDsByUid.values {
+                sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomList, anyType: "r2g_roomlist", payload: rl.encode())
+            }
+        }
+
+        private func makeFullRoomInfo(_ r: RoomRecord, isInit: Bool) -> RA2HTWireRoomInfo {
+            let hostSlot = RA2HTWireRoomPlayerInfo(
+                uid: r.hostUid, nick: "HostCommander", side: 0, color: 0, location: 0, team: 1,
+                isready: 1, isai: -1, occupied: RA2HTWireSlotState.occupiedActive, extraint: 1
+            )
+            var slots = [hostSlot]
+            if r.guestUid > 0 {
+                slots.append(RA2HTWireRoomPlayerInfo(
+                    uid: r.guestUid, nick: "GuestCommander", side: 1, color: 1, location: 1, team: 2,
+                    isready: r.guestReady, isai: -1, occupied: RA2HTWireSlotState.occupiedActive, extraint: 0
+                ))
+            }
+            return RA2HTWireRoomInfo(
+                roomid: r.roomid,
+                password: r.password,
+                roomname: r.roomname,
+                gamemode: 1,
+                map: r.mapKey,
+                mapname: r.mapName,
+                maptype: 1,
+                params: RA2HTProtocolDefaults.defaultParams29,
+                players: slots,
+                datatype: RA2HTRoomInfoDataType.fullSnapshot,
+                isInit: isInit,
+                mapmaxplayers: 8,
+                isPublic: r.isPublic,
+                isStarted: r.isStarted,
+                fakeroomid: r.isPublic ? r.fakeroomid : 0
+            )
+        }
+
+        private func acceptLoop() {
+            while true {
+                lock.lock()
+                let fd = listenFD
+                let isStopped = stopped
+                lock.unlock()
+                if isStopped || fd < 0 { break }
+                var caddr = sockaddr_in()
+                var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &caddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        accept(fd, $0, &clen)
+                    }
+                }
+                if cfd < 0 { continue }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.handleClient(cfd)
+                }
+            }
+        }
+
+        private func handleClient(_ cfd: Int32) {
+            var sessionUid: Int32 = 0
+            var activeRoomId: Int32 = 0
+            defer {
+                if sessionUid > 0 {
+                    lock.lock()
+                    if clientFDsByUid[sessionUid] == cfd {
+                        clientFDsByUid.removeValue(forKey: sessionUid)
+                    }
+                    lock.unlock()
+                }
+                _ = close(cfd)
+            }
+            #if canImport(Darwin)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            #endif
+            let upd = RA2HTWireUpdateData(version: 50, verText: "1")
+            sendPacket(cfd, mtype: RA2HTOpcode.g2cUpdateData, anyType: "UpdateData", payload: upd.encode())
+
+            let decoder = RA2HTFrameStreamDecoder()
+            var buf = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let n = recv(cfd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                guard let frames = try? decoder.feed(Data(buf[0..<n])) else { break }
+                for frame in frames {
+                    guard let bag = try? RA2HTWireNetBag.decode(frame) else { continue }
+                    switch bag.mtype {
+                    case RA2HTOpcode.c2gLogin:
+                        guard let req = try? RA2HTWireLoginRequest.decode(bag.anyPayload) else { continue }
+                        let isHost = req.username == "host_cmd"
+                        sessionUid = isHost ? 41001 : 41002
+                        let nick = isHost ? "HostCommander" : "GuestCommander"
+                        lock.lock()
+                        clientFDsByUid[sessionUid] = cfd
+                        lock.unlock()
+                        let lr = RA2HTWireLoginReturn(
+                            loginres: RA2HTWireLoginReturn.resultSuccess,
+                            restext: "OK",
+                            tokenBytes: Data("tok-\(sessionUid)".utf8),
+                            uid: sessionUid,
+                            nick: nick
+                        )
+                        sendPacket(cfd, mtype: RA2HTOpcode.g2cLoginReturn, anyType: "g2c_LoginReturn", payload: lr.encode())
+                        lock.lock()
+                        broadcastPublicRoomListLocked()
+                        lock.unlock()
+
+                    case RA2HTOpcode.c2gCreateRoom:
+                        guard let cr = try? RA2HTWireCreateRoomRequest.decode(bag.anyPayload) else { continue }
+                        lock.lock()
+                        capturedCreates.append(cr)
+                        let rid = nextRoomId
+                        let fid = nextFakeId
+                        nextRoomId += 1
+                        nextFakeId += 1
+                        let rec = RoomRecord(
+                            roomid: rid,
+                            fakeroomid: fid,
+                            roomname: cr.roomname,
+                            password: cr.password,
+                            isPublic: cr.ispublic,
+                            isStarted: false,
+                            mapKey: cr.map.isEmpty ? "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde" : cr.map,
+                            mapName: "Ice and Snow [8]",
+                            hostUid: sessionUid
+                        )
+                        rooms[rid] = rec
+                        activeRoomId = rid
+                        let info = makeFullRoomInfo(rec, isInit: true)
+                        broadcastPublicRoomListLocked()
+                        lock.unlock()
+                        sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_roominfo", payload: info.encode())
+
+                    case RA2HTOpcode.c2gFriendOp:
+                        guard let cp = try? RA2HTWireChangeParam.decode(bag.anyPayload),
+                              cp.key == RA2HTFriendOpKey.roomInvite
+                        else { continue }
+                        lock.lock()
+                        capturedInvites.append(cp)
+                        let targetFD = clientFDsByUid[cp.valint1] ?? -1
+                        lock.unlock()
+                        if targetFD >= 0 {
+                            // Exact real HTPlatform server behavior: remark = "\(valstr)\(valint3)\(valint4)", chats[0].chatdata = valstr2!
+                            let remarkWire = "\(cp.valstr)\(cp.valint3)\(cp.valint4)"
+                            let fi = RA2HTWireFriendInfo(
+                                uid: sessionUid,
+                                nick: "HostCommander",
+                                remark: remarkWire,
+                                status: 1,
+                                chats: [RA2HTWireFriendChat(senddate: 1_798_900_001, chatdata: cp.valstr2)],
+                                roomid: cp.valint2
+                            )
+                            let fl = RA2HTWireFriendLists(friends: [fi], msgType: RA2HTFriendMessageType.invited)
+                            sendPacket(targetFD, mtype: RA2HTOpcode.g2cFriendLists, anyType: "g2c_FriendLists", payload: fl.encode())
+                        }
+
+                    case RA2HTOpcode.c2gJoinRoom:
+                        guard let jr = try? RA2HTWireJoinRoomRequest.decode(bag.anyPayload) else { continue }
+                        lock.lock()
+                        capturedJoins.append(jr)
+                        guard var rec = rooms[jr.roomID], rec.isPublic == jr.isPublic else {
+                            lock.unlock()
+                            // Exact real HTPlatform shard routing: mismatched isPublic returns eventid=14 NOT_FOUND!
+                            let evt = RA2HTWireRoomEvent(eventid: RA2HTRoomEventCode.notFound)
+                            sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomEvent, anyType: "r2g_roomevent", payload: evt.encode())
+                            continue
+                        }
+                        if !rec.password.isEmpty && rec.password != jr.password {
+                            lock.unlock()
+                            let evt = RA2HTWireRoomEvent(eventid: RA2HTRoomEventCode.wrongPassword)
+                            sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomEvent, anyType: "r2g_roomevent", payload: evt.encode())
+                            continue
+                        }
+                        rec.guestUid = sessionUid
+                        rec.guestReady = 0
+                        rooms[jr.roomID] = rec
+                        activeRoomId = jr.roomID
+                        let guestInit = makeFullRoomInfo(rec, isInit: true)
+                        let hostUpdate = makeFullRoomInfo(rec, isInit: false)
+                        let hfd = clientFDsByUid[rec.hostUid] ?? -1
+                        broadcastPublicRoomListLocked()
+                        lock.unlock()
+                        sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_roominfo", payload: guestInit.encode())
+                        if hfd >= 0 {
+                            sendPacket(hfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_roominfo", payload: hostUpdate.encode())
+                        }
+
+                    case RA2HTOpcode.c2gChangeParamRoom:
+                        guard let cp = try? RA2HTWireChangeParam.decode(bag.anyPayload),
+                              cp.key == RA2HTRoomMutationKey.guestReady
+                        else { continue }
+                        lock.lock()
+                        capturedReadyMutations.append((isPublic: cp.isPublic, valint2: cp.valint2))
+                        // Enforce real HTPlatform shard check: drop packet silently if cp.isPublic != room.isPublic!
+                        guard var rec = rooms[activeRoomId], rec.isPublic == cp.isPublic else {
+                            lock.unlock()
+                            continue
+                        }
+                        rec.guestReady = (cp.valint2 == 0) ? 0 : 1
+                        rooms[activeRoomId] = rec
+                        let guestSlot = RA2HTWireRoomPlayerInfo(
+                            uid: rec.guestUid, nick: "GuestCommander", side: 1, color: 1, location: 1, team: 2,
+                            isready: rec.guestReady, isai: -1, occupied: RA2HTWireSlotState.occupiedActive, extraint: 0
+                        )
+                        // Incremental datatype=1 omits tag 14 (isPublic=false on wire) to verify adapter preserves room.isPublic!
+                        let delta = RA2HTWireRoomInfo(
+                            roomid: rec.roomid,
+                            players: [guestSlot],
+                            datatype: 1,
+                            isInit: false,
+                            isPublic: false
+                        )
+                        let hfd = clientFDsByUid[rec.hostUid] ?? -1
+                        lock.unlock()
+                        sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_roominfo", payload: delta.encode())
+                        if hfd >= 0 {
+                            sendPacket(hfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_roominfo", payload: delta.encode())
+                        }
+
+                    case RA2HTOpcode.c2gNotifyMessage:
+                        guard let nm = try? RA2HTWireNotifyMessage.decode(bag.anyPayload),
+                              nm.datatype == 1
+                        else { continue }
+                        lock.lock()
+                        capturedQuitNotifies.append(nm.isPublic)
+                        if var rec = rooms[activeRoomId], rec.isPublic == nm.isPublic {
+                            if sessionUid == rec.hostUid {
+                                rooms.removeValue(forKey: activeRoomId)
+                            } else if sessionUid == rec.guestUid {
+                                rec.guestUid = 0
+                                rec.guestReady = 0
+                                rooms[activeRoomId] = rec
+                            }
+                            broadcastPublicRoomListLocked()
+                        }
+                        activeRoomId = 0
+                        lock.unlock()
+
+                    default:
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let fm = FileManager.default
+    let v21Root = fm.temporaryDirectory.appendingPathComponent("ra2-ht-v21-\(UUID().uuidString)", isDirectory: true)
+    let v21Docs = v21Root.appendingPathComponent("Documents/RA2", isDirectory: true)
+    let v21HostUser = v21Root.appendingPathComponent("HostUser/RA2", isDirectory: true)
+    let v21GuestUser = v21Root.appendingPathComponent("GuestUser/RA2", isDirectory: true)
+    let v21Cache = v21Root.appendingPathComponent("Caches/HTMaps", isDirectory: true)
+    for d in [v21Docs, v21HostUser, v21GuestUser, v21Cache] {
+        try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    defer { try? fm.removeItem(at: v21Root) }
+
+    let mapKeyIce = "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+    let validIceMap = Data(
+        "[Basic]\r\nName=Ice and Snow\r\nMultiplayerOnly=1\r\n[Map]\r\nSize=0,0,120,120\r\nLocalSize=2,4,116,112\r\nTheater=SNOW\r\n[Waypoints]\r\n0=1234\r\n1=2345\r\n2=3456\r\n3=4567\r\n4=5678\r\n5=6789\r\n6=7890\r\n7=8901\r\n".utf8
+    )
+    let hostOfficialDir = v21Docs.appendingPathComponent("Map/Official", isDirectory: true)
+    try? fm.createDirectory(at: hostOfficialDir, withIntermediateDirectories: true)
+    try? validIceMap.write(to: hostOfficialDir.appendingPathComponent(mapKeyIce))
+    try? validIceMap.write(to: v21Cache.appendingPathComponent("\(mapKeyIce).map"))
+
+    let v21GW = V21InviteMockGateway()
+    defer { v21GW.stop() }
+
+    func makeV21Adapter(id: String, userDir: URL) -> RA2HTPlatformLobbyAdapter {
+        RA2HTPlatformLobbyAdapter(configuration: RA2HTPlatformLobbyAdapter.Configuration(
+            clientId: id,
+            initialServerNodes: [
+                RA2HTServerNode(id: "v21-gw", displayName: "V21 Mock", host: "127.0.0.1", port: v21GW.port, latencyMs: 1, isCustom: false)
+            ],
+            initialActiveServerId: "v21-gw",
+            keychainStore: RA2HTInMemoryKeychainStore(),
+            userDefaults: UserDefaults(suiteName: "com.ra2ipad.v21.\(id).\(UUID().uuidString)")!,
+            assetDirectoriesProvider: { [v21Docs] },
+            userDirectoryProvider: { userDir },
+            mapCacheDirectoryProvider: { v21Cache },
+            mapMirrorBaseURLs: [],
+            installerArchiveURLs: [],
+            roomListCoalesceInterval: 0.05,
+            rpcTimeoutSec: 2.5
+        ))
+    }
+
+    let hostAdapter = makeV21Adapter(id: "v21-host", userDir: v21HostUser)
+    let guestAdapter = makeV21Adapter(id: "v21-guest", userDir: v21GuestUser)
+    defer {
+        hostAdapter.logout(completion: nil)
+        guestAdapter.logout(completion: nil)
+    }
+
+    var hostLogged = false
+    var guestLogged = false
+    hostAdapter.login(with: RA2HTCredentials(username: "host_cmd", password: "pw1", verificationCode: nil, rememberInKeychain: false)) {
+        if case .success = $0 { hostLogged = true }
+    }
+    guestAdapter.login(with: RA2HTCredentials(username: "guest_cmd", password: "pw2", verificationCode: nil, rememberInKeychain: false)) {
+        if case .success = $0 { guestLogged = true }
+    }
+    check(waitUntil(timeout: 3.0) { hostLogged && guestLogged }, "v2.1 host and guest logged into loopback invite gateway")
+
+    // Case A: Public password-protected room (`isPublic = true`, `password = "SimInviteKey111"`)
+    var pubCreated = false
+    hostAdapter.createHTRoom(
+        RA2LobbyCreateRoomParams(roomName: "Public Locked Ice", hostNickname: "HostCommander", token: "SimInviteKey111"),
+        isPublic: true,
+        mapOverride: mapKeyIce
+    ) { res in
+        if case .success = res { pubCreated = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) {
+            pubCreated && guestAdapter.roomDirectorySnapshot.rooms.contains(where: { $0.internalRoomId == 588001 })
+        }
+            && v21GW.capturedCreates.last?.gamemode == 1,
+        "createHTRoom(isPublic: true) creates Classic RA2 (gamemode=1) public password-protected room visible in guest _304RoomList even when Map/Official/e9536a6e... is pre-indexed"
+    )
+
+    var pubInvite: RA2HTRoomInvite?
+    guestAdapter.onRoomInviteReceived = { inv in pubInvite = inv }
+    var pubInviteSent = false
+    hostAdapter.sendRoomInvite(toFriendUid: 41002) {
+        if case .success = $0 { pubInviteSent = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { pubInviteSent && pubInvite != nil }
+            && v21GW.capturedInvites.last?.valint3 == 1
+            && v21GW.capturedInvites.last?.valint4 == 0
+            && v21GW.capturedInvites.last?.valstr2 == "SimInviteKey111"
+            && pubInvite?.mapName == "Ice and Snow [8]"
+            && !(pubInvite?.mapName.contains("SimInviteKey111") ?? true)
+            && pubInvite?.displayRoomNumber == 8801,
+        "Public passworded room invite encodes valint3=1/valint4=0/valstr2, enriches displayRoomNumber=8801, and never leaks password into mapName"
+    )
+
+    var pubJoined = false
+    guestAdapter.acceptRoomInvite(pubInvite!, password: nil) {
+        if case .success = $0 { pubJoined = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { pubJoined && guestAdapter.isInRoom }
+            && v21GW.capturedJoins.last?.password == "SimInviteKey111"
+            && v21GW.capturedJoins.last?.isPublic == true,
+        "acceptRoomInvite(password: nil) joins public password-protected room with cached password and isPublic=true"
+    )
+
+    for targetReady in [true, false, true] {
+        var toggled = false
+        guestAdapter.setReady(targetReady) {
+            if case .success(let s) = $0, s.slots[1].ready == targetReady { toggled = true }
+        }
+        check(waitUntil(timeout: 2.0) { toggled }, "Public passworded room guest setReady(\(targetReady)) round-trip succeeds")
+    }
+
+    var guestLeftPub = false
+    var hostClosedPub = false
+    guestAdapter.leaveOrCloseRoom { guestLeftPub = true }
+    _ = waitUntil(timeout: 2.0) { guestLeftPub }
+    hostAdapter.leaveOrCloseRoom { hostClosedPub = true }
+    _ = waitUntil(timeout: 2.0) { hostClosedPub }
+
+    // Case B: Private hidden password-protected room (`isPublic = false`, `password = "SimInviteKey111"`, unlisted in _304)
+    var privCreated = false
+    hostAdapter.createHTRoom(
+        RA2LobbyCreateRoomParams(roomName: "Hidden Locked Ice", hostNickname: "HostCommander", token: "SimInviteKey111"),
+        isPublic: false,
+        mapOverride: mapKeyIce
+    ) { res in
+        if case .success = res { privCreated = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { privCreated }
+            && !guestAdapter.roomDirectorySnapshot.rooms.contains(where: { $0.internalRoomId == 588002 }),
+        "createHTRoom(isPublic: false) creates private hidden passworded room omitted from public _304RoomList"
+    )
+
+    var privInvite: RA2HTRoomInvite?
+    guestAdapter.onRoomInviteReceived = { inv in privInvite = inv }
+    var privInviteSent = false
+    hostAdapter.sendRoomInvite(toFriendUid: 41002) {
+        if case .success = $0 { privInviteSent = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { privInviteSent && privInvite != nil }
+            && v21GW.capturedInvites.last?.valint3 == 0
+            && v21GW.capturedInvites.last?.valint4 == 0
+            && v21GW.capturedInvites.last?.valstr2 == "SimInviteKey111"
+            && privInvite?.mapName == "Ice and Snow [8]"
+            && !(privInvite?.mapName.contains("SimInviteKey111") ?? true)
+            && privInvite?.displayRoomNumber == 588002,
+        "Private hidden passworded invite encodes valint3=0/valint4=0/valstr2 and never leaks password into mapName"
+    )
+
+    var privJoined = false
+    guestAdapter.acceptRoomInvite(privInvite!, password: nil) {
+        if case .success = $0 { privJoined = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { privJoined && guestAdapter.isInRoom }
+            && v21GW.capturedJoins.last?.password == "SimInviteKey111"
+            && v21GW.capturedJoins.last?.isPublic == false,
+        "acceptRoomInvite(password: nil) joins private hidden password-protected room with cached password and isPublic=false"
+    )
+
+    let prePrivMutationCount = v21GW.capturedReadyMutations.count
+    for targetReady in [true, false, true] {
+        var toggled = false
+        guestAdapter.setReady(targetReady) {
+            if case .success(let s) = $0, s.slots[1].ready == targetReady { toggled = true }
+        }
+        check(waitUntil(timeout: 2.0) { toggled }, "Private hidden passworded room guest setReady(\(targetReady)) round-trip succeeds")
+    }
+    let privMutations = Array(v21GW.capturedReadyMutations.dropFirst(prePrivMutationCount))
+    check(
+        privMutations.count == 3
+            && privMutations.allSatisfy({ $0.isPublic == false })
+            && privMutations.map({ $0.valint2 }) == [1, 0, 1],
+        "Private hidden room preserves isPublic=false across incremental datatype=1 packets for Ready -> Cancel Ready -> Ready"
+    )
+
+    let quitCountBeforePrivLeave = v21GW.capturedQuitNotifies.count
+    var guestLeftPriv = false
+    guestAdapter.leaveOrCloseRoom { guestLeftPriv = true }
+    check(
+        waitUntil(timeout: 2.0) {
+            guestLeftPriv
+                && !guestAdapter.isInRoom
+                && v21GW.capturedQuitNotifies.count > quitCountBeforePrivLeave
+                && v21GW.capturedQuitNotifies.last == false
+        },
+        "Leaving private hidden room transmits mtype=104 NotifyMessage(datatype=1, isPublic=false)"
+    )
+
+    // Case C: Empty remark map ("00") + host flips visibility (`eventid=14` auto-retry) + password change (`.unauthorized` retry)
+    var emptyRemarkInvite: RA2HTRoomInvite?
+    guestAdapter.onRoomInviteReceived = { inv in emptyRemarkInvite = inv }
+    v21GW.flipRoomVisibilityOnServer(roomid: 588002, isPublic: true)
+    v21GW.injectSyntheticInviteToGuest(
+        guestUid: 41002,
+        senderUid: 41001,
+        senderNick: "HostCommander",
+        roomid: 588002,
+        remark: "00",
+        passwordChatData: "SimInviteKey111"
+    )
+    check(
+        waitUntil(timeout: 2.0) { emptyRemarkInvite != nil }
+            && emptyRemarkInvite?.mapName == "Multiplayer Map"
+            && !(emptyRemarkInvite?.mapName.contains("SimInviteKey111") ?? true),
+        "Empty-map remark ('00') falls back to 'Multiplayer Map' placeholder with zero password leak"
+    )
+
+    let joinsBeforeFlipRetry = v21GW.capturedJoins.count
+    var flipRetryJoined = false
+    guestAdapter.acceptRoomInvite(emptyRemarkInvite!, password: nil) {
+        if case .success = $0 { flipRetryJoined = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { flipRetryJoined && guestAdapter.isInRoom }
+            && (v21GW.capturedJoins.count - joinsBeforeFlipRetry) == 2
+            && v21GW.capturedJoins[joinsBeforeFlipRetry].isPublic == false
+            && v21GW.capturedJoins[joinsBeforeFlipRetry + 1].isPublic == true,
+        "acceptRoomInvite automatically retries c2g_JoinRoom with !isPublic on eventid=14 (NOT_FOUND)"
+    )
+    var leftAfterFlip = false
+    guestAdapter.leaveOrCloseRoom { leftAfterFlip = true }
+    _ = waitUntil(timeout: 2.0) { leftAfterFlip }
+
+    // Switch back to private and rotate password on server -> first join returns .unauthorized, retry with new password preserves isPublic=false!
+    v21GW.flipRoomVisibilityOnServer(roomid: 588002, isPublic: false)
+    v21GW.updateRoomPasswordOnServer(roomid: 588002, newPassword: "SimInviteKey222")
+    var rotatedPwdInvite: RA2HTRoomInvite?
+    guestAdapter.onRoomInviteReceived = { inv in rotatedPwdInvite = inv }
+    v21GW.injectSyntheticInviteToGuest(
+        guestUid: 41002,
+        senderUid: 41001,
+        senderNick: "HostCommander",
+        roomid: 588002,
+        remark: "Ice and Snow [8]00",
+        passwordChatData: "SimInviteKey111"
+    )
+    _ = waitUntil(timeout: 2.0) { rotatedPwdInvite != nil }
+
+    var gotUnauthorized = false
+    guestAdapter.acceptRoomInvite(rotatedPwdInvite!, password: nil) {
+        if case .failure(.unauthorized) = $0 { gotUnauthorized = true }
+    }
+    check(waitUntil(timeout: 2.5) { gotUnauthorized }, "Stale invite password yields .unauthorized for UI fallback prompt")
+
+    var retryWithNewPwdOK = false
+    guestAdapter.acceptRoomInvite(rotatedPwdInvite!, password: "SimInviteKey222") {
+        if case .success = $0 { retryWithNewPwdOK = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { retryWithNewPwdOK && guestAdapter.isInRoom }
+            && v21GW.capturedJoins.last?.isPublic == false
+            && v21GW.capturedJoins.last?.password == "SimInviteKey222",
+        "Retrying acceptRoomInvite with updated password preserves cached isPublic=false metadata and enters private room"
+    )
+
+    // 7.2 fetchPlainHTTPWithRangeSync O_NONBLOCK + poll timeout and HTTP/1.1 keep-alive Content-Length early completion
+    func makeOneShotPlainHTTPListener(handler: @escaping (Int32) -> Void) -> (fd: Int32, port: Int32) {
+        #if canImport(Glibc)
+        let sockType = Int32(SOCK_STREAM.rawValue)
+        #else
+        let sockType = SOCK_STREAM
+        #endif
+        let fd = socket(AF_INET, sockType, 0)
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        #if canImport(Darwin)
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = UInt32(0x7F00_0001).bigEndian
+        _ = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        _ = listen(fd, 4)
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &boundLen)
+            }
+        }
+        let p = Int32(UInt16(bigEndian: bound.sin_port))
+        DispatchQueue.global(qos: .userInitiated).async {
+            var caddr = sockaddr_in()
+            var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &caddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    accept(fd, $0, &clen)
+                }
+            }
+            if cfd >= 0 {
+                handler(cfd)
+                _ = close(cfd)
+            }
+            _ = close(fd)
+        }
+        return (fd, p)
+    }
+
+    let expectedSlice = Data("0123456789ABCDEF0123456789ABCDEF".utf8)
+    let keepAliveSrv = makeOneShotPlainHTTPListener { cfd in
+        var reqBuf = [UInt8](repeating: 0, count: 1024)
+        _ = recv(cfd, &reqBuf, reqBuf.count, 0)
+        let hdr = "HTTP/1.1 206 Partial Content\r\nConnection: keep-alive\r\nContent-Length: \(expectedSlice.count)\r\n\r\n"
+        var resp = Data(hdr.utf8)
+        resp.append(expectedSlice)
+        resp.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                _ = send(cfd, base, resp.count, 0)
+            }
+        }
+        // Hold socket open without FIN to prove Content-Length early completion!
+        Thread.sleep(forTimeInterval: 5.0)
+    }
+    let kaStart = DispatchTime.now().uptimeNanoseconds
+    let kaRes = RA2HTPlatformLobbyAdapter.fetchPlainHTTPWithRangeSync(
+        host: "127.0.0.1",
+        port: keepAliveSrv.port,
+        pathAndQuery: "/htesport.beta.1.0.1.1.exe",
+        rangeHeader: "bytes=0-31",
+        timeoutSec: 4
+    )
+    let kaElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - kaStart) / 1_000_000.0
+    var kaMatched = false
+    if case .success(let (code, body)) = kaRes {
+        kaMatched = (code == 206 && body == expectedSlice && kaElapsedMs < 1_500.0)
+    }
+    check(kaMatched, "fetchPlainHTTPWithRangeSync completes immediately on Content-Length without waiting for server FIN")
+
+    let silentSrv = makeOneShotPlainHTTPListener { cfd in
+        var reqBuf = [UInt8](repeating: 0, count: 1024)
+        _ = recv(cfd, &reqBuf, reqBuf.count, 0)
+        Thread.sleep(forTimeInterval: 4.0)
+    }
+    let stStart = DispatchTime.now().uptimeNanoseconds
+    let stRes = RA2HTPlatformLobbyAdapter.fetchPlainHTTPWithRangeSync(
+        host: "127.0.0.1",
+        port: silentSrv.port,
+        pathAndQuery: "/stall",
+        rangeHeader: "bytes=0-31",
+        timeoutSec: 1
+    )
+    let stElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - stStart) / 1_000_000.0
+    var stTimedOutCleanly = false
+    if case .failure = stRes {
+        stTimedOutCleanly = (stElapsedMs < 3_800.0)
+    }
+    check(stTimedOutCleanly, "fetchPlainHTTPWithRangeSync enforces bounded socket timeout against stalled server")
+
+    // 7.3 Concurrent _302RoomInfo background warm-up and _305GameStart cold-start share 1 inFlightMapResolutions call
+    let coalesceRoot = fm.temporaryDirectory.appendingPathComponent("ra2-ht-v21-coal-\(UUID().uuidString)", isDirectory: true)
+    let coalDocs = coalesceRoot.appendingPathComponent("Docs/RA2", isDirectory: true)
+    let coalUser = coalesceRoot.appendingPathComponent("User/RA2", isDirectory: true)
+    let coalCache = coalesceRoot.appendingPathComponent("Caches/HTMaps", isDirectory: true)
+    for d in [coalDocs, coalUser, coalCache] {
+        try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    defer { try? fm.removeItem(at: coalesceRoot) }
+
+    try? Data("; YR spawner\r\n[General]\r\nName=YR\r\n".utf8).write(to: coalDocs.appendingPathComponent("spawner.xdp"))
+    try? Data("; RA2 spawner2\r\n[General]\r\nName=RA2\r\n".utf8).write(to: coalDocs.appendingPathComponent("spawner2.xdp"))
+
+    let synCrc = RA2HTCrypto.crc32(validIceMap)
+    let synZlb = encodeSyntheticInnoZlbLZMA1Literals([UInt8](validIceMap))
+    let synSpec = RA2HTSevenZipExtractor.InnoRangeSliceSpec(
+        key: mapKeyIce,
+        offset: 0,
+        length: validIceMap.count,
+        expectedCRC32: synCrc
+    )
+
+    let coalLock = NSLock()
+    var coalRangeFetches = 0
+    let coalAdapter = RA2HTPlatformLobbyAdapter(configuration: RA2HTPlatformLobbyAdapter.Configuration(
+        clientId: "v21-coalesce",
+        keychainStore: RA2HTInMemoryKeychainStore(),
+        userDefaults: UserDefaults(suiteName: "com.ra2ipad.v21.coal.\(UUID().uuidString)")!,
+        assetDirectoriesProvider: { [coalDocs] },
+        userDirectoryProvider: { coalUser },
+        mapCacheDirectoryProvider: { coalCache },
+        mapMirrorBaseURLs: [],
+        installerArchiveURLs: ["https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe"],
+        installerRangeHeader: "bytes=0-\(synZlb.count - 1)",
+        installerSliceSpecs: [mapKeyIce: synSpec],
+        httpRangeFetcher: { _, _ in
+            coalLock.lock()
+            coalRangeFetches += 1
+            coalLock.unlock()
+            Thread.sleep(forTimeInterval: 0.16)
+            return .success((206, synZlb))
+        }
+    ))
+
+    let coalGroup = DispatchGroup()
+    var resWarm: Data?
+    var resLaunch: Data?
+    coalGroup.enter()
+    coalAdapter.fetchAndValidateMapData(mapKey: mapKeyIce) {
+        if case .success(let d) = $0 { resWarm = d }
+        coalGroup.leave()
+    }
+    Thread.sleep(forTimeInterval: 0.02)
+    coalGroup.enter()
+    coalAdapter.fetchAndValidateMapData(mapKey: mapKeyIce) {
+        if case .success(let d) = $0 { resLaunch = d }
+        coalGroup.leave()
+    }
+    _ = coalGroup.wait(timeout: .now() + 3.0)
+    coalLock.lock()
+    let totalCoalFetches = coalRangeFetches
+    coalLock.unlock()
+    check(
+        totalCoalFetches == 1 && resWarm == validIceMap && resLaunch == validIceMap,
+        "Concurrent _302 warm-up and _305 cold-start map resolutions share inFlightMapResolutions with 1 HTTP 206 Range transfer"
+    )
+}
+
+func runLiveNdownRangeSmokeVerification() -> Int32 {
+    let fm = FileManager.default
+    let smokeRoot = fm.temporaryDirectory.appendingPathComponent("ra2-ndown-smoke-\(UUID().uuidString)", isDirectory: true)
+    let smokeDocs = smokeRoot.appendingPathComponent("Documents/RA2", isDirectory: true)
+    let smokeUser = smokeRoot.appendingPathComponent("AppSupport/RA2", isDirectory: true)
+    let smokeCache = smokeRoot.appendingPathComponent("Caches/HTMaps", isDirectory: true)
+    for d in [smokeDocs, smokeUser, smokeCache] {
+        try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    defer { try? fm.removeItem(at: smokeRoot) }
+
+    let adapter = RA2HTPlatformLobbyAdapter(configuration: RA2HTPlatformLobbyAdapter.Configuration(
+        clientId: "ndown-range-smoke",
+        keychainStore: RA2HTInMemoryKeychainStore(),
+        userDefaults: UserDefaults(suiteName: "com.ra2ipad.ndown.smoke.\(UUID().uuidString)")!,
+        assetDirectoriesProvider: { [smokeDocs] },
+        userDirectoryProvider: { smokeUser },
+        mapCacheDirectoryProvider: { smokeCache },
+        mapMirrorBaseURLs: []
+    ))
+
+    let iceKey = "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+    let sibKey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sem = DispatchSemaphore(value: 0)
+    var extractedIce: Data?
+    var extractErr: RA2LobbyError?
+
+    adapter.fetchAndValidateMapData(mapKey: iceKey, allowRemoteDownload: true) { res in
+        switch res {
+        case .success(let d):
+            extractedIce = d
+        case .failure(let e):
+            extractErr = e
+        }
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + 120.0) == .timedOut {
+        FileHandle.standardError.write(Data("[SMOKE FAIL] Timed out extracting official map via HTTP 206 Range.\n".utf8))
+        return 1
+    }
+    guard let iceData = extractedIce else {
+        FileHandle.standardError.write(Data("[SMOKE FAIL] Extraction failed: \(String(describing: extractErr))\n".utf8))
+        return 1
+    }
+    let iceCRC = RA2HTCrypto.crc32(iceData)
+    let sibURL = smokeCache.appendingPathComponent("\(sibKey).map")
+    let sibData = (try? Data(contentsOf: sibURL)) ?? Data()
+    let sibCRC = RA2HTCrypto.crc32(sibData)
+
+    guard iceData.count == 246_957,
+          iceCRC == 0x1D78_194A,
+          RA2HTMapValidator.isValidRA2MapINI(iceData),
+          sibData.count == 116_383,
+          sibCRC == 0xBC48_3AB8,
+          RA2HTMapValidator.isValidRA2MapINI(sibData)
+    else {
+        FileHandle.standardError.write(Data(
+            "[SMOKE FAIL] Size/CRC mismatch: ice=\(iceData.count)/\(String(format: "0x%08x", iceCRC)) sib=\(sibData.count)/\(String(format: "0x%08x", sibCRC))\n".utf8
+        ))
+        return 1
+    }
+
+    print(String(
+        format: "NDOWN_HTTP206_RANGE_SMOKE_PASS ice=%d/0x%08x sibling=%d/0x%08x",
+        iceData.count, iceCRC, sibData.count, sibCRC
+    ))
+    return 0
+}
+
 func runAllHTPlatformAdapterTests() -> Int32 {
+    if ProcessInfo.processInfo.environment["RA2_SMOKE_NDOWN_RANGE_ONLY"] == "1" {
+        return runLiveNdownRangeSmokeVerification()
+    }
+
     testSourceBoundaryAndZeroCJKAudit()
     testWireCodecFramingRA2MPAndSpawnSynthesis()
     testBatchBCredentialsVaultAndProto3AICap()
@@ -4468,6 +5388,7 @@ func runAllHTPlatformAdapterTests() -> Int32 {
     testRoomDirectoryAntiJitterAndFreezeStore()
     testCrossProcessIntegrationWithMockServer()
     testV20UnreadyRangeLZMA1AndMakeSpawnParity()
+    testV21FriendInvitePasswordRangeAndNonblockingHTTP()
 
     if failureLabels.isEmpty {
         print("ALL \(passCount) HTPLATFORM ADAPTER TESTS PASSED")
