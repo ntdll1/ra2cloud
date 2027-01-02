@@ -104,6 +104,7 @@ func bootstrapAndRunHTPlatformAdapterTests() -> Never {
     }
 
     let compilerArgs = [
+        "-O",
         "-swift-version", "5",
         "-DRA2_HT_ADAPTER_TEST_COMPILED",
         "-import-objc-header", mixHeaderURL.path
@@ -3828,6 +3829,637 @@ private func testMakeMapIniFileAndGoldenCRC32Vectors() {
     )
 }
 
+private func encodeSyntheticInnoZlbLZMA1Literals(_ plain: [UInt8]) -> Data {
+    var out: [UInt8] = [
+        0x7A, 0x6C, 0x62, 0x1A, // "zlb\x1a"
+        0x5D,                   // lc=3, lp=0, pb=2
+        0x00, 0x10, 0x00, 0x00  // 4096-byte dictionary
+    ]
+    out.reserveCapacity(plain.count + 32)
+    var isMatch = [UInt16](repeating: 1024, count: 16)
+    var literal = [UInt16](repeating: 1024, count: 0x300 * 8)
+
+    var low: UInt64 = 0
+    var range: UInt32 = 0xFFFF_FFFF
+    var cacheSize: Int = 1
+    var cache: UInt8 = 0
+
+    func shiftLow() {
+        if UInt32(low & 0xFFFF_FFFF) < 0xFF00_0000 || (low >> 32) != 0 {
+            var temp = cache
+            repeat {
+                out.append(temp &+ UInt8((low >> 32) & 0xFF))
+                temp = 0xFF
+                cacheSize -= 1
+            } while cacheSize != 0
+            cache = UInt8(UInt32(low & 0xFFFF_FFFF) >> 24)
+        }
+        cacheSize += 1
+        low = (low & 0x00FF_FFFF) << 8
+    }
+
+    func encodeBit(_ prob: inout UInt16, _ bit: Int) {
+        let ttt = UInt32(prob)
+        let bound = (range >> 11) &* ttt
+        if bit == 0 {
+            range = bound
+            prob = UInt16(ttt + ((2048 - ttt) >> 5))
+        } else {
+            low &+= UInt64(bound)
+            range &-= bound
+            prob = UInt16(ttt - (ttt >> 5))
+        }
+        if range < 0x0100_0000 {
+            range <<= 8
+            shiftLow()
+        }
+    }
+
+    for pos in 0..<plain.count {
+        let posState = pos & 3
+        encodeBit(&isMatch[posState], 0)
+        let prevByte = pos > 0 ? Int(plain[pos - 1]) : 0
+        let litBase = 0x300 * (prevByte >> 5)
+        let b = Int(plain[pos])
+        var ctx = 1
+        for shift in stride(from: 7, through: 0, by: -1) {
+            let bit = (b >> shift) & 1
+            encodeBit(&literal[litBase + ctx], bit)
+            ctx = (ctx << 1) | bit
+        }
+    }
+    for _ in 0..<5 {
+        shiftLow()
+    }
+    return Data(out)
+}
+
+func testV20UnreadyRangeLZMA1AndMakeSpawnParity() {
+    // 1. MakeSpawn v2.0 complete key-value parity (`Protocol=1`, `ConnTimeout=600`, `ReconnectTimeout=400`, `AttackNeutralUnits=Yes`)
+    var mpParams = RA2HTProtocolDefaults.defaultParams29
+    while mpParams.count < 30 { mpParams.append(0) }
+    mpParams[12] = 1 // disable_reconn=True
+    mpParams[14] = 1 // DisableChat=True
+    mpParams[17] = 1 // fix_bug=True, AST=True
+    mpParams[21] = 0 // quick_match=False
+    mpParams[23] = 1 // Protocol=1 in multiplayer only
+
+    let twoPlayerStart = RA2HTWireGameStart(
+        map: "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde",
+        seed: 778899,
+        gameMode: 1, // Classic RA2 -> Ra2Mode=Yes
+        mapMode: 1,  // Standard -> GameMode=1
+        tunnel: "127.0.0.1",
+        params: mpParams,
+        players: [
+            RA2HTWireGameStartPlayer(nick: "HostWin", side: 0, color: 0, location: 0, team: 1, isai: -1, port: -190, uid: 1001),
+            RA2HTWireGameStartPlayer(nick: "GuestPad", side: 5, color: 2, location: 3, team: 2, isai: -1, port: -7592, uid: 2002)
+        ],
+        playerCount: 2,
+        aiPlayers: 0,
+        tunnelPort: 50000,
+        ares: 0,
+        isSinglePlayer: false,
+        gameID: 23199999
+    )
+    let mpIni = (try? RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: twoPlayerStart, localUid: 2002)) ?? ""
+    check(
+        mpIni.contains("Port=57944") && mpIni.contains("Port=65346"),
+        "v2.0 MakeSpawn normalizes sign-extended negative Int16 live Tunnel virtual ports (-7592 -> 57944, -190 -> 65346) instead of falling back to 28581"
+    )
+    check(
+        mpIni.contains("Ra2Mode=Yes\r\n") || mpIni.contains("Ra2Mode=Yes\n"),
+        "v2.0 MakeSpawn emits Ra2Mode=Yes when tag 3 gameMode == 1"
+    )
+    check(
+        mpIni.contains("Protocol=1")
+            && mpIni.contains("ConnTimeout=600")
+            && mpIni.contains("ReconnectTimeout=400")
+            && mpIni.contains("AttackNeutralUnits=Yes")
+            && mpIni.contains("DisableChat=True")
+            && mpIni.contains("disable_reconn=True")
+            && mpIni.contains("clicks=10")
+            && mpIni.contains("quick_match=False")
+            && mpIni.contains("fix_bug=True")
+            && mpIni.contains("AST=True")
+            && mpIni.contains("UU=2002")
+            && mpIni.contains("block_t=false"),
+        "v2.0 MakeSpawn emits Protocol=1 (multiplayer params[23]==1), ConnTimeout=600, ReconnectTimeout=400, AttackNeutralUnits=Yes, and extended [Settings] keys"
+    )
+
+    var mpParamsNoProto = mpParams
+    mpParamsNoProto[23] = 0
+    var twoPlayerNoProto = twoPlayerStart
+    twoPlayerNoProto.params = mpParamsNoProto
+    let mpIniNoProto = (try? RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: twoPlayerNoProto, localUid: 2002)) ?? ""
+
+    var singleStartWithParam23 = twoPlayerStart
+    singleStartWithParam23.isSinglePlayer = true
+    singleStartWithParam23.playerCount = 1
+    singleStartWithParam23.aiPlayers = 1
+    singleStartWithParam23.players = [
+        RA2HTWireGameStartPlayer(nick: "SoloPad", side: 0, color: 0, location: 0, team: 1, isai: -1, port: 0, uid: 2002),
+        RA2HTWireGameStartPlayer(nick: "HardAI", side: 5, color: 2, location: 3, team: 2, isai: 0, port: 0, uid: 0)
+    ]
+    let spIni = (try? RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: singleStartWithParam23, localUid: 2002)) ?? ""
+    check(
+        !mpIniNoProto.contains("Protocol=") && !spIni.contains("Protocol="),
+        "v2.0 MakeSpawn omits Protocol=1 when params[23] != 1 or in single-player mode"
+    )
+
+    // 2. Inno Setup zlb\x1a + LZMA1 8 MiB ring-buffer multi-slice extractor + CRC32_IEEE validation
+    let mapKeyA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let mapKeyIce = "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+    let synMapA = Data((
+        "[Basic]\r\nName=Synthetic AAAA Duel\r\nMultiplayerOnly=1\r\n\r\n"
+        + "[Map]\r\nSize=0,0,50,50\r\nLocalSize=2,4,46,42\r\nTheater=TEMPERATE\r\n\r\n"
+        + "[Waypoints]\r\n0=1234\r\n1=2345\r\n"
+    ).utf8)
+    let synMapIce = Data((
+        "[Basic]\r\nName=Synthetic Ice and Snow [8]\r\nMultiplayerOnly=1\r\n\r\n"
+        + "[Map]\r\nSize=0,0,120,120\r\nLocalSize=2,4,116,112\r\nTheater=SNOW\r\n\r\n"
+        + "[Waypoints]\r\n0=1010\r\n1=2020\r\n2=3030\r\n3=4040\r\n4=5050\r\n5=6060\r\n6=7070\r\n7=8080\r\n"
+    ).utf8)
+    let prefixPad = [UInt8](repeating: 0x3B, count: 512)
+    let suffixPad = [UInt8](repeating: 0x20, count: 128)
+    let combinedStream = prefixPad + [UInt8](synMapA) + [UInt8](synMapIce) + suffixPad
+    let encodedZlb = encodeSyntheticInnoZlbLZMA1Literals(combinedStream)
+
+    let specA = RA2HTSevenZipExtractor.InnoRangeSliceSpec(
+        key: mapKeyA,
+        offset: prefixPad.count,
+        length: synMapA.count,
+        expectedCRC32: RA2HTCrypto.crc32(synMapA)
+    )
+    let specIce = RA2HTSevenZipExtractor.InnoRangeSliceSpec(
+        key: mapKeyIce,
+        offset: prefixPad.count + synMapA.count,
+        length: synMapIce.count,
+        expectedCRC32: RA2HTCrypto.crc32(synMapIce)
+    )
+    let extractedSlices = try? RA2HTSevenZipExtractor.extractInnoLZMA1RangeSlices(
+        payload: encodedZlb,
+        slices: [specA, specIce]
+    )
+    let badCRCSpec = RA2HTSevenZipExtractor.InnoRangeSliceSpec(
+        key: mapKeyIce,
+        offset: specIce.offset,
+        length: specIce.length,
+        expectedCRC32: specIce.expectedCRC32 ^ 0xDEAD_BEEF
+    )
+    let rejectedBadCRC = (try? RA2HTSevenZipExtractor.extractInnoLZMA1RangeSlices(
+        payload: encodedZlb,
+        slices: [badCRCSpec]
+    )) == nil
+    let rejectedBadMagic = (try? RA2HTSevenZipExtractor.extractInnoLZMA1RangeSlices(
+        payload: Data([0x00, 0x01, 0x02, 0x03]) + encodedZlb.dropFirst(4),
+        slices: [specA]
+    )) == nil
+    check(
+        extractedSlices?[mapKeyA] == synMapA
+            && extractedSlices?[mapKeyIce] == synMapIce
+            && rejectedBadCRC
+            && rejectedBadMagic,
+        "extractInnoLZMA1RangeSlices extracts multi-slice Inno zlb+LZMA1 payloads and enforces zlb magic + CRC32_IEEE"
+    )
+
+    let fm = FileManager.default
+    let localInstallerPath = "/workspace/ra2-original-before-migration/ra2-dl/ht/htesport.beta.1.0.1.1.exe"
+    if fm.fileExists(atPath: localInstallerPath),
+       let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: localInstallerPath))
+    {
+        defer { try? fh.close() }
+        try? fh.seek(toOffset: 845_824)
+        if let realRangeData = try? fh.read(upToCount: 21_359_999 - 845_824 + 1),
+           realRangeData.count == 20_514_176
+        {
+            let realSpecs = Array(RA2HTPlatformLobbyAdapter.bundledOfficialInstallerMapSlices.values)
+                .sorted { $0.offset < $1.offset }
+            let realExtracted = try? RA2HTSevenZipExtractor.extractInnoLZMA1RangeSlices(
+                payload: realRangeData,
+                slices: realSpecs
+            )
+            check(
+                realExtracted?[mapKeyA]?.count == 116_383
+                    && realExtracted?[mapKeyIce]?.count == 246_957
+                    && RA2HTCrypto.crc32(realExtracted?[mapKeyA] ?? Data()) == 0xbc48_3ab8
+                    && RA2HTCrypto.crc32(realExtracted?[mapKeyIce] ?? Data()) == 0x1d78_194a,
+                "Real htesport.beta.1.0.1.1.exe Range bytes=845824-21359999 extracts authoritative 116,383B (0xbc483ab8) and 246,957B (0x1d78194a) official maps"
+            )
+        }
+    }
+
+    // 3. In-process v2.0 Gateway test:
+    //    - Unsolicited hall broadcast invite (mtype=307, returncode=4, flag>0) ignored during joinRoom
+    //    - Room entry map warm-up + concurrent setReady(true) coalesced into a single HTTP 206 Range fetch
+    //    - setReady(true) -> key=35, valint2=1; setReady(false) -> key=35, valint2=0
+    //    - setReady(true) on missing CDN-404 non-whitelisted SHA-1 fails with .assetsUnavailable and sends 0 key=35 packets
+    //    - Ra2Mode=Yes (gameMode == 1) match launch commits BOTH spawner.xdp and spawner2.xdp without overwriting spawner.xdp
+    final class V20RoomMockGateway {
+        private let lock = NSLock()
+        private var listenFD: Int32 = -1
+        private var stopped = false
+        let port: UInt16
+        var activeClientFD: Int32 = -1
+        var recordedReadyValues: [Int32] = []
+        var activeMapKey: String
+
+        init(initialMapKey: String) {
+            self.activeMapKey = initialMapKey
+            #if canImport(Glibc)
+            let sockType = Int32(SOCK_STREAM.rawValue)
+            #else
+            let sockType = SOCK_STREAM
+            #endif
+            let fd = socket(AF_INET, sockType, 0)
+            precondition(fd >= 0, "socket() failed")
+            var yes: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            #if canImport(Darwin)
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            #endif
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr.s_addr = UInt32(0x7F00_0001).bigEndian
+            let bindRC = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            precondition(bindRC == 0, "bind() failed")
+            precondition(listen(fd, 8) == 0, "listen() failed")
+            var bound = sockaddr_in()
+            var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &bound) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &boundLen)
+                }
+            }
+            self.listenFD = fd
+            self.port = UInt16(bigEndian: bound.sin_port)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.acceptLoop()
+            }
+        }
+
+        func stop() {
+            lock.lock()
+            guard !stopped else { lock.unlock(); return }
+            stopped = true
+            let fd = listenFD
+            let cfd = activeClientFD
+            listenFD = -1
+            activeClientFD = -1
+            lock.unlock()
+            if cfd >= 0 { _ = close(cfd) }
+            if fd >= 0 { _ = close(fd) }
+        }
+
+        private func sendPacket(_ cfd: Int32, mtype: Int32, anyType: String, payload: Data) {
+            let ret = RA2HTWireNetBagReturn(mtype: mtype, anyTypeName: anyType, anyPayload: payload, extra: 0)
+            guard let frame = try? RA2HTPackFrameCodec.encodeFrame(ret.encode()) else { return }
+            frame.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                while sent < frame.count {
+                    #if canImport(Glibc)
+                    let n = Glibc.send(cfd, base.advanced(by: sent), frame.count - sent, Int32(MSG_NOSIGNAL))
+                    #else
+                    let n = Darwin.send(cfd, base.advanced(by: sent), frame.count - sent, 0)
+                    #endif
+                    if n <= 0 { break }
+                    sent += n
+                }
+            }
+        }
+
+        func pushMapSwitch(to newMapKey: String) {
+            lock.lock()
+            activeMapKey = newMapKey
+            let cfd = activeClientFD
+            lock.unlock()
+            guard cfd >= 0 else { return }
+            let delta = RA2HTWireRoomInfo(
+                roomid: 534048,
+                gamemode: 1,
+                map: newMapKey,
+                mapname: "Switched Map [8]",
+                maptype: 1,
+                datatype: RA2HTRoomInfoDataType.mapAndModeOnly,
+                isInit: false,
+                mapmaxplayers: 8,
+                isPublic: true,
+                fakeroomid: 1088
+            )
+            sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_RoomInfo", payload: delta.encode())
+        }
+
+        func pushClassicRA2GameStart() {
+            lock.lock()
+            let mapNow = activeMapKey
+            let cfd = activeClientFD
+            lock.unlock()
+            guard cfd >= 0 else { return }
+            var p29 = RA2HTProtocolDefaults.defaultParams29
+            p29[23] = 1
+            let gs = RA2HTWireGameStart(
+                map: mapNow,
+                seed: 13579,
+                gameMode: 1,
+                mapMode: 1,
+                tunnel: "127.0.0.1",
+                params: p29,
+                players: [
+                    RA2HTWireGameStartPlayer(nick: "WinHost", side: 0, color: 0, location: 0, team: 1, isai: -1, port: 51001, uid: 1001),
+                    RA2HTWireGameStartPlayer(nick: "PadGuest", side: 5, color: 2, location: 1, team: 2, isai: -1, port: 51002, uid: 2002)
+                ],
+                playerCount: 2,
+                aiPlayers: 0,
+                tunnelPort: 50000,
+                ares: 0,
+                isSinglePlayer: false,
+                gameID: 88001
+            )
+            sendPacket(cfd, mtype: RA2HTOpcode.r2gGameStart, anyType: "r2g_GameStart", payload: gs.encode())
+        }
+
+        private func acceptLoop() {
+            while true {
+                lock.lock()
+                let fd = listenFD
+                let isStopped = stopped
+                lock.unlock()
+                if isStopped || fd < 0 { break }
+                var caddr = sockaddr_in()
+                var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &caddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        accept(fd, $0, &clen)
+                    }
+                }
+                if cfd < 0 { continue }
+                lock.lock()
+                activeClientFD = cfd
+                lock.unlock()
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.handleClient(cfd)
+                }
+            }
+        }
+
+        private func handleClient(_ cfd: Int32) {
+            defer { _ = close(cfd) }
+            #if canImport(Darwin)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            #endif
+            let upd = RA2HTWireUpdateData(version: 50, verText: "1")
+            sendPacket(cfd, mtype: RA2HTOpcode.g2cUpdateData, anyType: "UpdateData", payload: upd.encode())
+
+            let decoder = RA2HTFrameStreamDecoder()
+            var buf = [UInt8](repeating: 0, count: 8192)
+            var guestReady: Int32 = 0
+
+            while true {
+                let n = recv(cfd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                guard let frames = try? decoder.feed(Data(buf[0..<n])) else { break }
+                for frame in frames {
+                    guard let bag = try? RA2HTWireNetBag.decode(frame) else { continue }
+                    if bag.mtype == RA2HTOpcode.c2gLogin {
+                        let lr = RA2HTWireLoginReturn(
+                            loginres: RA2HTWireLoginReturn.resultSuccess,
+                            restext: "OK",
+                            tokenBytes: Data("tok-v20".utf8),
+                            uid: 2002,
+                            nick: "PadGuest"
+                        )
+                        sendPacket(cfd, mtype: RA2HTOpcode.g2cLoginReturn, anyType: "g2c_LoginReturn", payload: lr.encode())
+                    } else if bag.mtype == RA2HTOpcode.c2gJoinRoom {
+                        // First emit an unsolicited hall invite (mtype=307, returncode=4, flag=529598) BEFORE _302RoomInfo
+                        // just like the live HTPlatform hall does! Adapter must NOT fail joinRoom on this broadcast.
+                        let hallInvite = RA2HTWireGenericReturn(returncode: 4, returntext: "Hall invite", flag: 529598)
+                        sendPacket(cfd, mtype: RA2HTOpcode.g2cGenericReturn, anyType: "g2c_ReturnData", payload: hallInvite.encode())
+
+                        lock.lock()
+                        let curMap = activeMapKey
+                        lock.unlock()
+                        var p29 = RA2HTProtocolDefaults.defaultParams29
+                        p29[23] = 1
+                        let hostSlot = RA2HTWireRoomPlayerInfo(
+                            uid: 1001, nick: "WinHost", side: 0, color: 0, location: 0, team: 1,
+                            isready: 1, isai: -1, occupied: RA2HTWireSlotState.occupiedActive, extraint: 1
+                        )
+                        let guestSlot = RA2HTWireRoomPlayerInfo(
+                            uid: 2002, nick: "PadGuest", side: 5, color: 2, location: 1, team: 2,
+                            isready: guestReady, isai: -1, occupied: RA2HTWireSlotState.occupiedActive, extraint: 0
+                        )
+                        let ri = RA2HTWireRoomInfo(
+                            roomid: 534048,
+                            roomname: "Ice And Snow Classic Room",
+                            gamemode: 1,
+                            map: curMap,
+                            mapname: "Ice and Snow [8]",
+                            maptype: 1,
+                            params: p29,
+                            players: [hostSlot, guestSlot],
+                            isInit: true,
+                            mapmaxplayers: 8,
+                            isPublic: true,
+                            fakeroomid: 1088
+                        )
+                        sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_RoomInfo", payload: ri.encode())
+                    } else if bag.mtype == RA2HTOpcode.c2gChangeParamRoom,
+                              let cp = try? RA2HTWireChangeParam.decode(bag.anyPayload),
+                              cp.key == RA2HTRoomMutationKey.guestReady
+                    {
+                        lock.lock()
+                        recordedReadyValues.append(cp.valint2)
+                        lock.unlock()
+                        // Match real HTPlatform server idempotency: valint2=1 sets isready=1 (no-op if already 1!),
+                        // valint2=0 sets isready=0!
+                        let nextReady: Int32 = (cp.valint2 == 0) ? 0 : 1
+                        if nextReady == guestReady && guestReady == 1 {
+                            continue
+                        }
+                        guestReady = nextReady
+                        let guestSlot = RA2HTWireRoomPlayerInfo(
+                            uid: 2002, nick: "PadGuest", side: 5, color: 2, location: 1, team: 2,
+                            isready: guestReady, isai: -1, occupied: RA2HTWireSlotState.occupiedActive, extraint: 0
+                        )
+                        let delta = RA2HTWireRoomInfo(
+                            roomid: 534048,
+                            players: [guestSlot],
+                            datatype: 1,
+                            isInit: false,
+                            isPublic: true,
+                            fakeroomid: 1088
+                        )
+                        sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_RoomInfo", payload: delta.encode())
+                    }
+                }
+            }
+        }
+    }
+
+    let v20Root = fm.temporaryDirectory.appendingPathComponent("ra2-ht-v20-\(UUID().uuidString)", isDirectory: true)
+    let v20Docs = v20Root.appendingPathComponent("Documents/RA2", isDirectory: true)
+    let v20User = v20Root.appendingPathComponent("AppSupport/RA2", isDirectory: true)
+    let v20Cache = v20Root.appendingPathComponent("Caches/HTMaps", isDirectory: true)
+    try? fm.createDirectory(at: v20Docs, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: v20User, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: v20Cache, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: v20Root) }
+
+    // Seed distinct spawner.xdp (YR rules / Tunnel key source) and spawner2.xdp (Classic RA2 rules) in Documents/RA2
+    let fixtureSpawner1 = Data("; Authoritative YR spawner.xdp fixture\r\n[General]\r\nName=YR\r\n".utf8)
+    let fixtureSpawner2 = Data("; Authoritative Classic RA2 spawner2.xdp fixture\r\n[General]\r\nName=RA2Classic\r\n".utf8)
+    try? fixtureSpawner1.write(to: v20Docs.appendingPathComponent("spawner.xdp"))
+    try? fixtureSpawner2.write(to: v20Docs.appendingPathComponent("spawner2.xdp"))
+
+    let v20Gateway = V20RoomMockGateway(initialMapKey: mapKeyIce)
+    defer { v20Gateway.stop() }
+
+    let rangeLock = NSLock()
+    var installerRangeCalls = 0
+    var observedRangeHeader: String?
+
+    let v20Cfg = RA2HTPlatformLobbyAdapter.Configuration(
+        clientId: "v20-guest",
+        initialServerNodes: [
+            RA2HTServerNode(id: "v20-mock", displayName: "V20 Mock", host: "127.0.0.1", port: v20Gateway.port, latencyMs: 1, isCustom: false)
+        ],
+        initialActiveServerId: "v20-mock",
+        keychainStore: RA2HTInMemoryKeychainStore(),
+        userDefaults: UserDefaults(suiteName: "com.ra2ipad.v20.\(UUID().uuidString)")!,
+        assetDirectoriesProvider: { [v20Docs] },
+        userDirectoryProvider: { v20User },
+        mapCacheDirectoryProvider: { v20Cache },
+        mapMirrorBaseURLs: ["https://mapdown.htplat.com/", "http://8.140.28.142:91/"],
+        installerArchiveURLs: ["https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe"],
+        installerRangeHeader: "bytes=845824-21359999",
+        installerSliceSpecs: [
+            mapKeyA: specA,
+            mapKeyIce: specIce
+        ],
+        rpcTimeoutSec: 3.0,
+        httpRangeFetcher: { url, rangeHdr in
+            if url.absoluteString.contains("ndown.ra2ol.com/htesport.beta.1.0.1.1.exe") {
+                rangeLock.lock()
+                installerRangeCalls += 1
+                observedRangeHeader = rangeHdr
+                rangeLock.unlock()
+                // Sleep 120ms so room-entry warm-up and immediate setReady(true) overlap in flight!
+                Thread.sleep(forTimeInterval: 0.12)
+                return .success((206, encodedZlb))
+            }
+            return .success((404, Data()))
+        }
+    )
+
+    let v20Adapter = RA2HTPlatformLobbyAdapter(configuration: v20Cfg)
+    var roomErrors: [String] = []
+    v20Adapter.onRoomError = { msg in roomErrors.append(msg) }
+    var launchedCtx: RA2LobbyLaunchContext?
+    v20Adapter.onMatchLaunch = { ctx in launchedCtx = ctx }
+
+    var loggedIn = false
+    v20Adapter.login(
+        with: RA2HTCredentials(username: "sim_guest", password: "pw", verificationCode: nil, rememberInKeychain: false)
+    ) { res in
+        if case .success = res { loggedIn = true }
+    }
+    check(waitUntil(timeout: 2.0) { loggedIn }, "v2.0 guest login succeeded")
+
+    var joinedSnap: RA2RoomStateSnapshot?
+    v20Adapter.joinRoom(
+        RA2LobbyJoinRoomParams(host: "534048", port: 0, token: "", nickname: "PadGuest")
+    ) { res in
+        if case .success(let s) = res { joinedSnap = s }
+    }
+    check(
+        waitUntil(timeout: 2.0) { joinedSnap != nil } && roomErrors.isEmpty,
+        "joinRoom succeeds cleanly when server pushes unsolicited mtype=307 returncode=4 hall invite before _302RoomInfo"
+    )
+
+    // Immediately invoke setReady(true) while room-entry background warm-up HTTP 206 Range download is in flight!
+    var ready1OK = false
+    v20Adapter.setReady(true) { res in
+        if case .success(let s) = res, s.slots[1].ready == true {
+            ready1OK = true
+        }
+    }
+    check(
+        waitUntil(timeout: 2.5) { ready1OK },
+        "setReady(true) awaits coalesced HTTP 206 Range LZMA1 extraction of e9536a6e... and transitions guest to Ready"
+    )
+    rangeLock.lock()
+    let callsAfterReady = installerRangeCalls
+    let hdrSeen = observedRangeHeader
+    rangeLock.unlock()
+    check(
+        callsAfterReady == 1
+            && hdrSeen == "bytes=845824-21359999"
+            && (try? Data(contentsOf: v20Cache.appendingPathComponent("\(mapKeyIce).map"))) == synMapIce
+            && (try? Data(contentsOf: v20Cache.appendingPathComponent("\(mapKeyA).map"))) == synMapA,
+        "Concurrent room warm-up and setReady(true) coalesce into 1 HTTP 206 Range fetch and cache both CRC32-verified official maps"
+    )
+
+    // Toggle Cancel Ready (`setReady(false)`) -> must send `key=35, valint2=0` and immediately transition to `ready == false`!
+    var unreadyOK = false
+    v20Adapter.setReady(false) { res in
+        if case .success(let s) = res, s.slots[1].ready == false {
+            unreadyOK = true
+        }
+    }
+    check(
+        waitUntil(timeout: 2.0) { unreadyOK } && v20Gateway.recordedReadyValues == [1, 0],
+        "setReady(false) transmits key=35 valint2=0 (after valint2=1) and completes Cancel Ready round-trip without timeout"
+    )
+
+    // Switch room to a nonexistent CDN-404 SHA-1 map (`ffff...`): setReady(true) MUST fail with .assetsUnavailable and send 0 key=35 packets!
+    let missingSHA1 = "ffffffffffffffffffffffffffffffffffffffff"
+    v20Gateway.pushMapSwitch(to: missingSHA1)
+    _ = waitUntil(timeout: 1.5) { v20Adapter.currentRoomSnapshot?.settings.mapName == missingSHA1 }
+
+    var blockedFalseReadyError: RA2LobbyError?
+    v20Adapter.setReady(true) { res in
+        if case .failure(let err) = res {
+            blockedFalseReadyError = err
+        }
+    }
+    check(
+        waitUntil(timeout: 2.0) { blockedFalseReadyError != nil }
+            && v20Gateway.recordedReadyValues == [1, 0]
+            && !roomErrors.isEmpty,
+        "setReady(true) strictly blocks false ready and notifies onRoomError when map resolution fails with .assetsUnavailable"
+    )
+
+    // Switch back to Ice and Snow (`e9536a6e...`, already cached in HTMaps -> 0 extra HTTP fetches!) and launch Classic RA2 (`Ra2Mode=Yes`)
+    v20Gateway.pushMapSwitch(to: mapKeyIce)
+    _ = waitUntil(timeout: 1.5) { v20Adapter.currentRoomSnapshot?.settings.mapName == mapKeyIce }
+    v20Gateway.pushClassicRA2GameStart()
+    check(
+        waitUntil(timeout: 2.5) { launchedCtx != nil },
+        "Classic RA2 (gameMode=1, Ra2Mode=Yes) match launch succeeds from HTTP 206 Range-cached e9536a6e... map"
+    )
+    let committedSpawner1 = try? Data(contentsOf: v20User.appendingPathComponent("spawner.xdp"))
+    let committedSpawner2 = try? Data(contentsOf: v20User.appendingPathComponent("spawner2.xdp"))
+    let committedSpawnIni = (try? String(contentsOf: v20User.appendingPathComponent("spawn.ini"), encoding: .utf8)) ?? ""
+    rangeLock.lock()
+    let finalRangeCalls = installerRangeCalls
+    rangeLock.unlock()
+    check(
+        committedSpawner1 == fixtureSpawner1
+            && committedSpawner2 == fixtureSpawner2
+            && committedSpawnIni.contains("Ra2Mode=Yes")
+            && committedSpawnIni.contains("Protocol=1")
+            && finalRangeCalls == 1,
+        "Ra2Mode=Yes launch writes both spawner.xdp and spawner2.xdp side-by-side without overwriting spawner.xdp and reuses cached map"
+    )
+}
+
 func runAllHTPlatformAdapterTests() -> Int32 {
     testSourceBoundaryAndZeroCJKAudit()
     testWireCodecFramingRA2MPAndSpawnSynthesis()
@@ -3835,6 +4467,7 @@ func runAllHTPlatformAdapterTests() -> Int32 {
     testMakeMapIniFileAndGoldenCRC32Vectors()
     testRoomDirectoryAntiJitterAndFreezeStore()
     testCrossProcessIntegrationWithMockServer()
+    testV20UnreadyRangeLZMA1AndMakeSpawnParity()
 
     if failureLabels.isEmpty {
         print("ALL \(passCount) HTPLATFORM ADAPTER TESTS PASSED")
