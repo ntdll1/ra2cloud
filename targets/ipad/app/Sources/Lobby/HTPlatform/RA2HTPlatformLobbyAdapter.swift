@@ -435,24 +435,41 @@ enum RA2HTRA2MPArchiveCodec {
         return false
     }
 
+    static func innerDecryptPassword(for version: String) -> String {
+        switch version.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "V4":
+            return "!qP6)93z"   // DES key 84 8E 0A 6C 94 9C CC 5E (Binkw64.dll 0x10044441)
+        case "V5":
+            return "9-Pm6!pQ"   // DES key 9C B4 0A B6 6C 84 0E 8A
+        case "V6":
+            return "!W5]j0Um"   // DES key 84 EA AC BA 56 0C AA B6
+        default:
+            return RA2HTProtocolDefaults.ra2mpInnerDecryptPassword
+        }
+    }
+
     static func deriveInnerDESKey(password: String = RA2HTProtocolDefaults.ra2mpInnerDecryptPassword) -> [UInt8] {
         RA2HTCrypto.deriveRa2mpDESKey(password: password)
     }
 
-    /// Decrypts `.ra2mp` inner `1.txt` according to `HTEsport.Client.exe` `0x522bf4` (`V2`) and `0x522d70` (`V3`):
-    /// - DES-ECB decrypts `cipherData` using the 8-byte bit-reversed XOR-folded `"Ra2mpMAP!"` key (`CE 86 4C B6 0E B2 82 0A`).
+    /// Decrypts `.ra2mp` inner `1.txt` across `V2`/`V3` (`HTEsport.Client.exe` `0x522bf4`/`0x522d70`, `"Ra2mpMAP!"`)
+    /// and `V4`/`V5`/`V6` (`Binkw64.dll` `0x1001f7b0..0x1001f890`, `"!qP6)93z"` / `"9-Pm6!pQ"` / `"!W5]j0Um"` + `0x033e0f0d` header):
+    /// - DES-ECB decrypts `cipherData` using the 8-byte bit-reversed XOR-folded password key.
     /// - Strips the 4-byte little-endian `L1` header (`stage1 = dec[4 ..< 4 + L1]`).
-    /// - For `"V3"`, reads 4-byte little-endian `uncompLen = stage1[4..<8]` and inflates `stage1[8...]` (`0x78 0x9C` / `0x78 0xDA`).
+    /// - For `"V3"`, reads `uncompLen = stage1[4..<8]` and inflates `stage1[8...]`.
+    /// - For `"V4"` / `"V5"` / `"V6"`, verifies `magic = stage1[0..<4] == 0x033e0f0d`, reads `uncompLen = stage1[4..<8]`, and inflates `stage1[8...]`.
     static func decryptInnerMapPayload(
         _ cipherData: Data,
         version: String = "V2",
-        password: String = RA2HTProtocolDefaults.ra2mpInnerDecryptPassword
+        password: String? = nil
     ) throws -> Data {
         let verUpper = version.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard verUpper == "V2" || verUpper == "V3" else {
+        let isBinkV456 = (verUpper == "V4" || verUpper == "V5" || verUpper == "V6")
+        guard verUpper == "V2" || verUpper == "V3" || isBinkV456 else {
             return cipherData
         }
-        let key8 = deriveInnerDESKey(password: password)
+        let resolvedPassword = password ?? innerDecryptPassword(for: verUpper)
+        let key8 = deriveInnerDESKey(password: resolvedPassword)
         guard let dec = RA2HTCrypto.desECBDecrypt(cipherData, key: key8), dec.count > 4 else {
             throw RA2LobbyError.assetsUnavailable("Failed to DES-ECB decrypt .ra2mp inner map stream.")
         }
@@ -470,16 +487,25 @@ enum RA2HTRA2MPArchiveCodec {
             return Data(stage1)
         }
 
-        // V3 second-layer ZLIB decompression (`0x522d70 -> 0x522c98`)
+        // V3 (`[crc32][uncompLen][zlib]`) & V4/V5/V6 (`[0x033e0f0d][uncompLen][zlib]`) ZLIB decompression
         guard stage1.count >= 8 else {
-            throw RA2LobbyError.assetsUnavailable("Truncated V3 compression header inside .ra2mp payload.")
+            throw RA2LobbyError.assetsUnavailable("Truncated \(verUpper) compression header inside .ra2mp payload.")
+        }
+        if isBinkV456 {
+            let magic = UInt32(stage1[0])
+                | (UInt32(stage1[1]) << 8)
+                | (UInt32(stage1[2]) << 16)
+                | (UInt32(stage1[3]) << 24)
+            guard magic == 0x033E_0F0D else {
+                throw RA2LobbyError.assetsUnavailable("Invalid \(verUpper) Binkw64 compression magic 0x\(String(magic, radix: 16)) inside .ra2mp payload.")
+            }
         }
         let uncompLen = Int(UInt32(stage1[4])
             | (UInt32(stage1[5]) << 8)
             | (UInt32(stage1[6]) << 16)
             | (UInt32(stage1[7]) << 24))
         guard uncompLen > 0 && uncompLen <= 64 * 1024 * 1024 else {
-            throw RA2LobbyError.assetsUnavailable("Invalid V3 uncompressed length \(uncompLen) inside .ra2mp payload.")
+            throw RA2LobbyError.assetsUnavailable("Invalid \(verUpper) uncompressed length \(uncompLen) inside .ra2mp payload.")
         }
         let zstream = Data(stage1[8..<stage1.count])
         let inflated: Data
@@ -495,46 +521,47 @@ enum RA2HTRA2MPArchiveCodec {
                     maxOutputBytes: 64 * 1024 * 1024
                 )
             } catch {
-                throw RA2LobbyError.assetsUnavailable("Failed to inflate V3 ZLIB map stream in .ra2mp package.")
+                throw RA2LobbyError.assetsUnavailable("Failed to inflate \(verUpper) ZLIB map stream in .ra2mp package.")
             }
         } else {
             inflated = zstream
         }
         guard inflated.count == uncompLen else {
             throw RA2LobbyError.assetsUnavailable(
-                "V3 .ra2mp inflated length mismatch (\(inflated.count) != \(uncompLen))."
+                "\(verUpper) .ra2mp inflated length mismatch (\(inflated.count) != \(uncompLen))."
             )
         }
         return inflated
     }
 
-    /// Encrypts plaintext map bytes into `.ra2mp` `1.txt` format (`V2` DES-ECB, `V3` ZLIB + DES-ECB, or `V1` plaintext).
+    /// Encrypts plaintext map bytes into `.ra2mp` `1.txt` format (`V2` DES-ECB, `V3` ZLIB+DES-ECB, `V4`/`V5`/`V6` `0x033e0f0d`+ZLIB+DES-ECB, or `V1` plaintext).
     static func encryptInnerMapPayload(
         _ plainData: Data,
         version: String = "V2",
-        password: String = RA2HTProtocolDefaults.ra2mpInnerDecryptPassword
+        password: String? = nil
     ) -> Data {
         let verUpper = version.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard verUpper == "V2" || verUpper == "V3" else {
+        let isBinkV456 = (verUpper == "V4" || verUpper == "V5" || verUpper == "V6")
+        guard verUpper == "V2" || verUpper == "V3" || isBinkV456 else {
             return plainData
         }
 
         let stage1: Data
-        if verUpper == "V3" {
+        if verUpper == "V3" || isBinkV456 {
             let zstream = RA2HTZlibDecompressor.compressZlibStored(plainData)
-            var v3 = Data(capacity: 8 + zstream.count)
-            let crc = RA2HTCrypto.crc32(plainData)
+            var inner = Data(capacity: 8 + zstream.count)
+            let hdr0: UInt32 = isBinkV456 ? 0x033E_0F0D : RA2HTCrypto.crc32(plainData)
             let uLen = UInt32(plainData.count)
-            v3.append(UInt8(crc & 0xFF))
-            v3.append(UInt8((crc >> 8) & 0xFF))
-            v3.append(UInt8((crc >> 16) & 0xFF))
-            v3.append(UInt8((crc >> 24) & 0xFF))
-            v3.append(UInt8(uLen & 0xFF))
-            v3.append(UInt8((uLen >> 8) & 0xFF))
-            v3.append(UInt8((uLen >> 16) & 0xFF))
-            v3.append(UInt8((uLen >> 24) & 0xFF))
-            v3.append(zstream)
-            stage1 = v3
+            inner.append(UInt8(hdr0 & 0xFF))
+            inner.append(UInt8((hdr0 >> 8) & 0xFF))
+            inner.append(UInt8((hdr0 >> 16) & 0xFF))
+            inner.append(UInt8((hdr0 >> 24) & 0xFF))
+            inner.append(UInt8(uLen & 0xFF))
+            inner.append(UInt8((uLen >> 8) & 0xFF))
+            inner.append(UInt8((uLen >> 16) & 0xFF))
+            inner.append(UInt8((uLen >> 24) & 0xFF))
+            inner.append(zstream)
+            stage1 = inner
         } else {
             stage1 = plainData
         }
@@ -547,7 +574,8 @@ enum RA2HTRA2MPArchiveCodec {
         framed.append(UInt8((l1 >> 24) & 0xFF))
         framed.append(stage1)
 
-        let key8 = deriveInnerDESKey(password: password)
+        let resolvedPassword = password ?? innerDecryptPassword(for: verUpper)
+        let key8 = deriveInnerDESKey(password: resolvedPassword)
         return RA2HTCrypto.desECBEncrypt(framed, key: key8) ?? framed
     }
 
@@ -576,8 +604,8 @@ enum RA2HTRA2MPArchiveCodec {
     /// - Parses `3.txt` (`[basic]` -> `Ra2mpVer` default `"V2"`, and `Ares` -> rejects Ares DLL maps in clear English).
     /// - Decrypts `1.txt` via DES-ECB (`"Ra2mpMAP!"` -> `CE 86 4C B6 0E B2 82 0A`) and optional `V3` ZLIB.
     /// - Strips `FF FE` / UTF-8 BOMs (`RA2HTMapValidator.normalizeMapData`).
-    /// - Merges active optional rule INI overlays (`ck1i.txt` when `params[18] % 2 == 1`, `ck2i.txt` when `params[19] % 2 == 1`,
-    ///   and `i<params[24]+1>.ini` when `i1.ini` is present).
+    /// - Merges active optional rule INI overlays when requested (`ck1i.txt` when `params[18] % 2 == 1`,
+    ///   `ck2i.txt` when `params[19] % 2 == 1`, and `i<params[29]+1>.ini` @ `0x5271f4` / `0x528b36` when `i1.ini` is present).
     static func unpackMapData(
         mapId: String,
         archiveData: Data,
@@ -626,6 +654,18 @@ enum RA2HTRA2MPArchiveCodec {
             let verUpper = ra2mpVersion.uppercased()
             if verUpper == "V2" || verUpper == "V3" {
                 rawMapBytes = try decryptInnerMapPayload(oneTxt, version: verUpper)
+            } else if verUpper == "V4" || verUpper == "V5" || verUpper == "V6" {
+                if let decrypted = try? decryptInnerMapPayload(oneTxt, version: verUpper) {
+                    rawMapBytes = decrypted
+                } else {
+                    let candidate = RA2HTMapValidator.normalizeMapData(oneTxt)
+                    guard RA2HTMapValidator.isValidRA2MapINI(candidate) else {
+                        throw RA2LobbyError.assetsUnavailable(
+                            "Failed to decrypt .ra2mp \(verUpper) map stream."
+                        )
+                    }
+                    rawMapBytes = oneTxt
+                }
             } else {
                 rawMapBytes = oneTxt
             }
@@ -648,7 +688,7 @@ enum RA2HTRA2MPArchiveCodec {
             return normalized
         }
 
-        // Optional `.ra2mp` rule INI overlays (`0x5270a2..0x527302` & `0x528a34..0x528c0f`)
+        // Optional `.ra2mp` rule INI overlays (`0x5270a2..0x527302` & `0x528a34..0x528c0f`, `params[29]` @ `[ecx+0x7c]`)
         var overlays: [Data] = []
         if matchParams.count > 18 && ((matchParams[18] % 2) == 1),
            let ck1 = byLowerBasename["ck1i.txt"], !ck1.isEmpty
@@ -661,7 +701,7 @@ enum RA2HTRA2MPArchiveCodec {
             overlays.append(ck2)
         }
         if byLowerBasename["i1.ini"] != nil {
-            let modeOffset = (matchParams.count > 24 && matchParams[24] >= 0) ? Int(matchParams[24]) : 0
+            let modeOffset = (matchParams.count > 29 && matchParams[29] >= 0) ? Int(matchParams[29]) : 0
             let modeFile = "i\(modeOffset + 1).ini"
             if let modeINI = byLowerBasename[modeFile], !modeINI.isEmpty {
                 overlays.append(modeINI)
@@ -669,11 +709,103 @@ enum RA2HTRA2MPArchiveCodec {
         }
 
         if !overlays.isEmpty {
-            for ov in overlays {
-                normalized = mergeINISections(baseData: normalized, overlayData: ov)
+            let verUpper = ra2mpVersion.uppercased()
+            if verUpper == "V4" || verUpper == "V5" || verUpper == "V6" {
+                normalized = RA2HTBinkw64IniMerger.merge(baseMapData: normalized, overlays: overlays)
+            } else {
+                for ov in overlays {
+                    normalized = mergeINISections(baseData: normalized, overlayData: ov)
+                }
             }
         }
         return normalized
+    }
+
+    /// Synthesizes byte-exact `Binkw64.dll` `CINI=` `mp.dat` when `archiveData` is a `.ra2mp` `V4`/`V5`/`V6` package
+    /// (`0x1001f7b0..0x1001fc50`: decrypt `1.txt`, then merge `[ck1i.txt, ck2i.txt, i<params[29]+1>.ini, ...RA2/INI2/*.ini]`
+    /// with single `\r\n`, no blank line between sections, empty sections skipped, and `val` spaces preserved).
+    /// Returns `nil` when `archiveData` is not a `V4`/`V5`/`V6` `.ra2mp` package.
+    static func synthesizeV456LaunchMpDatIfApplicable(
+        mapId: String,
+        archiveData: Data,
+        decryptedBaseMap: Data? = nil,
+        params: [Int32],
+        mode: Int32,
+        ini2Directory: URL? = nil,
+        ini2Overrides: [String: Data]? = nil
+    ) throws -> Data? {
+        guard isArchivePayload(archiveData),
+              let entries = try? unpackArchive(mapId: mapId, archiveData: archiveData)
+        else {
+            return nil
+        }
+        var byLowerBasename: [String: Data] = [:]
+        for (rawPath, content) in entries {
+            let norm = rawPath.replacingOccurrences(of: "\\", with: "/")
+            guard !norm.hasSuffix("/") else { continue }
+            let base = ((norm as NSString).lastPathComponent).lowercased()
+            if !base.isEmpty {
+                byLowerBasename[base] = content
+            }
+        }
+        guard let threeTxt = byLowerBasename["3.txt"],
+              let oneTxt = byLowerBasename["1.txt"],
+              !oneTxt.isEmpty
+        else {
+            return nil
+        }
+        let infoText = RA2HTGB18030Codec.decode(RA2HTMapValidator.normalizeMapData(threeTxt))
+        let basicValues = parseINISectionValues(text: infoText, targetSectionLower: "basic")
+        let verUpper = (basicValues["ra2mpver"] ?? "V2").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard verUpper == "V4" || verUpper == "V5" || verUpper == "V6" else {
+            return nil
+        }
+        let rawBase: Data
+        if let preDecrypted = decryptedBaseMap, !preDecrypted.isEmpty {
+            rawBase = RA2HTMapValidator.normalizeMapData(preDecrypted)
+        } else if let decrypted = try? decryptInnerMapPayload(oneTxt, version: verUpper) {
+            rawBase = RA2HTMapValidator.normalizeMapData(decrypted)
+        } else {
+            let candidate = RA2HTMapValidator.normalizeMapData(oneTxt)
+            guard RA2HTMapValidator.isValidRA2MapINI(candidate) else {
+                throw RA2LobbyError.assetsUnavailable("Failed to decrypt .ra2mp \(verUpper) map stream.")
+            }
+            rawBase = candidate
+        }
+
+        var ciniOverlays: [Data] = []
+        if params.count > 18 && ((params[18] % 2) == 1),
+           let ck1 = byLowerBasename["ck1i.txt"], !ck1.isEmpty
+        {
+            ciniOverlays.append(ck1)
+        }
+        if params.count > 19 && ((params[19] % 2) == 1),
+           let ck2 = byLowerBasename["ck2i.txt"], !ck2.isEmpty
+        {
+            ciniOverlays.append(ck2)
+        }
+        if byLowerBasename["i1.ini"] != nil {
+            let modeOffset = (params.count > 29 && params[29] >= 0) ? Int(params[29]) : 0
+            let modeFile = "i\(modeOffset + 1).ini"
+            if let modeINI = byLowerBasename[modeFile], !modeINI.isEmpty {
+                ciniOverlays.append(modeINI)
+            }
+        }
+        let fm = FileManager.default
+        for iniName in RA2HTMakeMapSynthesizer.buildIniList(params: params, mode: mode) {
+            if let ov = ini2Overrides?[iniName], !ov.isEmpty {
+                ciniOverlays.append(ov)
+            } else if let ini2Dir = ini2Directory {
+                let fURL = ini2Dir.appendingPathComponent(iniName)
+                if fm.fileExists(atPath: fURL.path),
+                   let diskRule = try? Data(contentsOf: fURL),
+                   !diskRule.isEmpty
+                {
+                    ciniOverlays.append(diskRule)
+                }
+            }
+        }
+        return RA2HTBinkw64IniMerger.merge(baseMapData: rawBase, overlays: ciniOverlays)
     }
 
     static func packArchive(
@@ -1356,6 +1488,161 @@ final class RA2HTIniFile {
     }
 }
 
+/// Replicates `Binkw64.dll` (`0x1001f8a0..0x1001fc50`) `CINI=` rule serializer used for `.ra2mp` `V4`/`V5`/`V6`:
+/// 1. Single `\r\n` line endings with NO blank line between sections and a single `\r\n` at EOF.
+/// 2. Empty sections (0 valid `key=val` entries) are skipped completely.
+/// 3. Strips `;` comments first, trims only `key` (left of `=`), and preserves raw leading/trailing spaces on `val` (right of `=`).
+/// 4. Anonymous `+=` entries remain independent; section names are case-sensitive order-preserving; normal duplicate keys overwrite in-place; output is CP936.
+enum RA2HTBinkw64IniMerger {
+    private struct Section {
+        var name: String
+        var entries: [(id: String, outKey: String, value: String)]
+        var indexById: [String: Int]
+    }
+
+    @inline(__always)
+    private static func isWS(_ b: UInt8) -> Bool {
+        b == 0x20 || (b >= 0x09 && b <= 0x0D)
+    }
+
+    private static func trimASCII(_ buf: [UInt8], _ loIn: Int, _ hiIn: Int) -> Range<Int> {
+        var lo = loIn
+        var hi = hiIn
+        while lo < hi && isWS(buf[lo]) { lo += 1 }
+        while hi > lo && isWS(buf[hi - 1]) { hi -= 1 }
+        return lo..<hi
+    }
+
+    static func merge(baseMapData: Data, overlays: [Data]) -> Data {
+        var sections: [Section] = []
+        var sectionIndexByName: [String: Int] = [:]
+        var anonCounter = 0
+
+        func decodeStream(_ data: Data) -> String {
+            let bytes = [UInt8](data)
+            if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+                return String(decoding: bytes.dropFirst(3), as: UTF8.self)
+            }
+            return RA2HTGB18030Codec.decodeCP936(data)
+        }
+
+        func ingest(_ raw: Data) {
+            guard !raw.isEmpty else { return }
+            let utf8 = Array(decodeStream(raw).utf8)
+            let n = utf8.count
+            var currentSecIdx: Int?
+            var i = 0
+
+            while i < n {
+                let lineStart = i
+                while i < n && utf8[i] != 0x0D && utf8[i] != 0x0A {
+                    i += 1
+                }
+                let lineEnd = i
+                if i < n {
+                    if utf8[i] == 0x0D && i + 1 < n && utf8[i + 1] == 0x0A {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+
+                var contentEnd = lineEnd
+                var p = lineStart
+                while p < lineEnd {
+                    if utf8[p] == 0x3B { // ';'
+                        contentEnd = p
+                        break
+                    }
+                    p += 1
+                }
+
+                let tr = trimASCII(utf8, lineStart, contentEnd)
+                if tr.isEmpty {
+                    continue
+                }
+                if utf8[tr.lowerBound] == 0x5B { // '['
+                    var closePos = -1
+                    var q = tr.lowerBound + 1
+                    while q < tr.upperBound {
+                        if utf8[q] == 0x5D { // ']'
+                            closePos = q
+                            break
+                        }
+                        q += 1
+                    }
+                    if closePos > tr.lowerBound {
+                        let secName = String(decoding: utf8[(tr.lowerBound + 1)..<closePos], as: UTF8.self)
+                        if let existing = sectionIndexByName[secName] {
+                            currentSecIdx = existing
+                        } else {
+                            let idx = sections.count
+                            sections.append(Section(name: secName, entries: [], indexById: [:]))
+                            sectionIndexByName[secName] = idx
+                            currentSecIdx = idx
+                        }
+                        continue
+                    }
+                }
+
+                guard let sIdx = currentSecIdx else { continue }
+                var eqPos = -1
+                var q = lineStart
+                while q < contentEnd {
+                    if utf8[q] == 0x3D { // '='
+                        eqPos = q
+                        break
+                    }
+                    q += 1
+                }
+                guard eqPos >= lineStart else { continue }
+                let keyRange = trimASCII(utf8, lineStart, eqPos)
+                guard !keyRange.isEmpty else { continue }
+                let key = String(decoding: utf8[keyRange], as: UTF8.self)
+                let val = String(decoding: utf8[(eqPos + 1)..<contentEnd], as: UTF8.self)
+                if key == "+" {
+                    let uid = "$ANON$\(anonCounter)"
+                    anonCounter += 1
+                    sections[sIdx].entries.append((id: uid, outKey: "+", value: val))
+                } else if let pos = sections[sIdx].indexById[key] {
+                    sections[sIdx].entries[pos].value = val
+                } else {
+                    let pos = sections[sIdx].entries.count
+                    sections[sIdx].entries.append((id: key, outKey: key, value: val))
+                    sections[sIdx].indexById[key] = pos
+                }
+            }
+        }
+
+        ingest(baseMapData)
+        for ov in overlays {
+            ingest(ov)
+        }
+
+        var totalCap = 64
+        for sec in sections where !sec.entries.isEmpty {
+            totalCap += sec.name.utf8.count + 4
+            for ent in sec.entries {
+                totalCap += ent.outKey.utf8.count + ent.value.utf8.count + 3
+            }
+        }
+        var out = ""
+        out.reserveCapacity(totalCap)
+        for sec in sections where !sec.entries.isEmpty {
+            out.append("[")
+            out.append(sec.name)
+            out.append("]\r\n")
+            for ent in sec.entries {
+                out.append(ent.outKey)
+                out.append("=")
+                out.append(ent.value)
+                out.append("\r\n")
+            }
+        }
+        return RA2HTGB18030Codec.encodeCP936(out)
+    }
+}
+
 /// Replicates `HTEsport.Client.exe` `MakeMap` (`0x526f4c..0x528f03`, `BuildIniList` @ `0x52871c`,
 /// `MapModeGetFileName` @ `0x528e28`, `ParamsGetIniFileName` @ `0x528e8c`).
 enum RA2HTMakeMapSynthesizer {
@@ -1397,6 +1684,12 @@ enum RA2HTMakeMapSynthesizer {
         return selected
     }
 
+    static func prioritizedAssetDirectories(_ assetDirectories: [URL]) -> [URL] {
+        let bundled = assetDirectories.filter { $0.lastPathComponent == "RA2Assets" }
+        let others = assetDirectories.filter { $0.lastPathComponent != "RA2Assets" }
+        return bundled + others
+    }
+
     static func resolveINI2Directory(in assetDirectories: [URL]) -> URL? {
         let fm = FileManager.default
         func hasINI2RuleFiles(_ candidate: URL) -> Bool {
@@ -1409,7 +1702,7 @@ enum RA2HTMakeMapSynthesizer {
                 || fm.fileExists(atPath: candidate.appendingPathComponent("PickBox.ini").path)
         }
 
-        for dir in assetDirectories {
+        for dir in prioritizedAssetDirectories(assetDirectories) {
             let candidates = [
                 dir.appendingPathComponent("INI2", isDirectory: true),
                 dir.appendingPathComponent("RA2/INI2", isDirectory: true),
@@ -1507,7 +1800,9 @@ enum RA2HTSpawnSynthesizer {
         localUid: Int32,
         roomPlayersHint: [RA2HTWireRoomPlayerInfo]? = nil
     ) throws -> String {
-        if gameStart.ares != 0 || gameStart.mapMode == 2 {
+        // Disassembled in CopySpawner (0x5283d9): tag 3 gameMode == 4 selects GongHui MODGH.dat;
+        // tag 11 ares != 0 requires Ares DLL. tag 4 mapMode (1..12) is the gameplay rules mode!
+        if gameStart.ares != 0 || gameStart.gameMode == 4 {
             throw RA2LobbyError.invalidConfiguration(
                 "Unsupported mod room: Ares and GongHui DLL mods are not supported on the native iPadOS Yuri's Revenge 1.001 engine."
             )
@@ -1694,7 +1989,10 @@ enum RA2HTSpawnSynthesizer {
 
         let isSingle = gameStart.isSinglePlayer || normHumans.count <= 1
         let sanitizedLocalName = sanitizeIniPlayerName(localPlayer.nick, fallback: "Player\(localIdx + 1)")
-        let resolvedGameMode: Int32 = gameStart.gameMode > 0 ? gameStart.gameMode : 1
+        // Verified in MakeSpawn (0x529128..0x529152):
+        // - tag 3 `gameMode` is the engine variant (`1` = Classic RA2 -> `Ra2Mode=Yes`, `2`/`0` = Yuri's Revenge -> `Ra2Mode=No`).
+        // - tag 4 `mapMode` is the gameplay rules mode (`1..12`, e.g. `9` = Team Alliance) -> `[Settings] GameMode=<mapMode>`.
+        let resolvedGameMode: Int32 = gameStart.mapMode > 0 ? gameStart.mapMode : 1
         let resolvedGameVersion: Int32 = (params[24] == 1) ? 1 : 0
 
         var lines: [String] = [
@@ -1708,7 +2006,7 @@ enum RA2HTSpawnSynthesizer {
             "AIPlayers=\(normAIs.count)",
             "PlayerCount=\(normHumans.count)",
             "Seed=\(gameStart.seed)",
-            "Ra2Mode=\(gameStart.mapMode == 1 ? "Yes" : "No")",
+            "Ra2Mode=\(gameStart.gameMode == 1 ? "Yes" : "No")",
             "GameMode=\(resolvedGameMode)",
             "Bases=Yes",
             "FogOfWar=No",
@@ -2100,10 +2398,11 @@ final class RA2HTRoomDirectoryStore {
     }
 
     static func classifyVariant(maptype: Int32, gamemode: Int32, roomtype: Int32) -> RA2HTGameVariant {
-        if maptype == 2 || (roomtype & 0x400) != 0 || gamemode >= 99 {
+        _ = maptype
+        if gamemode == 4 || (roomtype & 0x400) != 0 || gamemode >= 99 {
             return .unsupportedMod
         }
-        if (roomtype & 0x40) != 0 || gamemode == 98 {
+        if gamemode == 1 || (roomtype & 0x40) != 0 || gamemode == 98 {
             return .classicRA2
         }
         return .yurisRevenge
@@ -2522,6 +2821,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private var pendingRoomEntryIsPublic: Bool?
     private var localMapSHA1Index: [String: Data] = [:]
     private var localMapItemsCache: [RA2LobbyMapItem] = []
+    private var vanillaMixMapSHA1s: Set<String> = []
     private var remoteCatalogMapItems: [RA2LobbyMapItem] = []
     private var localMapsIndexed = false
 
@@ -3338,7 +3638,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             let openSlotComboIndex: Int32 = 0
             let isClassic = defaultMapItem?.isClassicRA2 ?? false
             let createGameMode: Int32 = isClassic ? 1 : 2
-            let createMapMode: Int32 = isClassic ? 1 : 0
+            let createMapMode: Int32 = 1
             let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 12))
 
             let createReq = RA2HTWireCreateRoomRequest(
@@ -5303,7 +5603,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         //    RA2 scenario INI, write launch files, and emit launch context.
         resolveMapDataAsync(
             mapKey: gameStart.map,
-            matchParams: [],
+            matchParams: gameStart.params,
             allowRemoteDownload: true,
             mergePackageRuleFragments: false
         ) { [weak self] mapResult in
@@ -5320,18 +5620,33 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
 
-            let effectiveModeId: Int32 = (gameStart.gameMode > 0)
-                ? gameStart.gameMode
-                : ((gameStart.mapMode >= 3) ? gameStart.mapMode : 1)
+            // Disassembled at 0x5243fe -> 0x528c0f -> MapModeGetFileName (0x528e28):
+            // r2g_gameStart tag 4 `mapMode` (1..12) drives INI2/<Mode>.ini selection; tag 3 `gameMode`
+            // is the engine variant (1=RA2, 2=YR, 4=GH) and MUST NEVER override `mapMode`!
+            let effectiveModeId: Int32 = (gameStart.mapMode > 0) ? gameStart.mapMode : 1
             let ini2Dir = RA2HTMakeMapSynthesizer.resolveINI2Directory(
                 in: self.config.assetDirectoriesProvider()
             )
-            let mpDatBytes = RA2HTMakeMapSynthesizer.synthesizeMpDat(
-                baseMapData: rawBaseMapBytes,
-                params: gameStart.params,
-                mode: effectiveModeId,
-                ini2Directory: ini2Dir
-            )
+            let mpDatBytes: Data
+            if let rawArchive = self.findRawMapArchiveIfPresent(mapKey: gameStart.map),
+               let v456Bytes = try? RA2HTRA2MPArchiveCodec.synthesizeV456LaunchMpDatIfApplicable(
+                   mapId: gameStart.map,
+                   archiveData: rawArchive,
+                   decryptedBaseMap: rawBaseMapBytes,
+                   params: gameStart.params,
+                   mode: effectiveModeId,
+                   ini2Directory: ini2Dir
+               )
+            {
+                mpDatBytes = v456Bytes
+            } else {
+                mpDatBytes = RA2HTMakeMapSynthesizer.synthesizeMpDat(
+                    baseMapData: rawBaseMapBytes,
+                    params: gameStart.params,
+                    mode: effectiveModeId,
+                    ini2Directory: ini2Dir
+                )
+            }
 
             guard RA2HTMapValidator.isValidRA2MapINI(mpDatBytes) else {
                 let err = RA2LobbyError.assetsUnavailable(
@@ -5810,18 +6125,78 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         return conn.sendBag(bag)
     }
 
-    // MARK: - 8. Map Resolution (Local MIX SHA-1 / Cache / HTTP .map & .ra2mp Download)
+    // MARK: - 8. Map Resolution (Bundled Map/Official -> Validated Cache -> CDN .7z / .ra2mp Download)
+
+    private static let authoritativeSpawnerXDPSize = 743_207
+    private static let authoritativeSpawnerXDPCRC32: UInt32 = 0xc3f6_b9bb
+    private static let legacySpawner2XDPSize = 542_708
+
+    private static func findBundledOfficialMapFile(key: String, in assetDirectories: [URL]) -> Data? {
+        let fm = FileManager.default
+        let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirectories)
+        for dir in orderedDirs {
+            for rel in ["Map/Official/\(key)", "RA2/Map/Official/\(key)"] {
+                let fileURL = dir.appendingPathComponent(rel)
+                guard fm.fileExists(atPath: fileURL.path),
+                      let raw = try? Data(contentsOf: fileURL),
+                      !raw.isEmpty
+                else {
+                    continue
+                }
+                let norm = RA2HTMapValidator.normalizeMapData(raw)
+                if RA2HTMapValidator.isValidRA2MapINI(norm) {
+                    return norm
+                }
+            }
+        }
+        return nil
+    }
 
     private func ensureLocalMapsIndexedOnQueue() {
         guard !localMapsIndexed else { return }
         localMapsIndexed = true
 
+        let fm = FileManager.default
         let assetDirs = config.assetDirectoriesProvider()
+        let cacheDir = config.mapCacheDirectoryProvider()
+        let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirs)
         var items: [RA2LobbyMapItem] = []
         var shaIndex: [String: Data] = [:]
         var seenIds = Set<String>()
 
-        // 1. Authoritative HTPlatform official map catalog (`RA2/INI2/nmap.ini` from PickBox50.7z),
+        // 1. Pre-index built-in extensionless official maps (`RA2Assets/Map/Official/<40-char>`, e.g.
+        //    `e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde` 246,957 B and `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` 116,383 B)
+        //    strictly by their 40-char filename key so CDN-404 built-in maps always resolve locally,
+        //    purging any stale/poisoned disk cache entry for those bundled keys immediately.
+        var bundledOfficialByKey: [String: Data] = [:]
+        for dir in orderedDirs {
+            for relDir in ["Map/Official", "RA2/Map/Official"] {
+                let officialDir = dir.appendingPathComponent(relDir, isDirectory: true)
+                guard let entries = try? fm.contentsOfDirectory(atPath: officialDir.path) else { continue }
+                for entry in entries.sorted() {
+                    let low = entry.lowercased()
+                    if low.hasPrefix("thumb_") || low.hasSuffix(".jpg") || low.hasSuffix(".jpeg") || low.hasSuffix(".png") {
+                        continue
+                    }
+                    guard RA2HTCrypto.is40CharHexSHA1(low), bundledOfficialByKey[low] == nil else { continue }
+                    let fURL = officialDir.appendingPathComponent(entry)
+                    guard let raw = try? Data(contentsOf: fURL), !raw.isEmpty else { continue }
+                    let norm = RA2HTMapValidator.normalizeMapData(raw)
+                    if RA2HTMapValidator.isValidRA2MapINI(norm) {
+                        bundledOfficialByKey[low] = norm
+                        shaIndex[low] = norm
+                        let staleCacheURL = cacheDir.appendingPathComponent("\(low).map")
+                        if fm.fileExists(atPath: staleCacheURL.path),
+                           (try? Data(contentsOf: staleCacheURL)) != norm
+                        {
+                            try? fm.removeItem(at: staleCacheURL)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Authoritative HTPlatform official map catalog (`RA2/INI2/nmap.ini` from PickBox50.7z),
         //    ensuring `c2g_CreateRoom.map` and the room map selector use genuine 40-char HTPlatform map IDs.
         if let ini2Dir = RA2HTMakeMapSynthesizer.resolveINI2Directory(in: assetDirs) {
             let nmapURL = ini2Dir.appendingPathComponent("nmap.ini")
@@ -5855,21 +6230,31 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
         }
 
-        // 2. Local MIX scenario archive fallback / raw byte index
+        for (bundledKey, _) in bundledOfficialByKey.sorted(by: { $0.key < $1.key }) where !seenIds.contains(bundledKey) {
+            seenIds.insert(bundledKey)
+            items.append(RA2LobbyMapItem(
+                id: bundledKey,
+                label: bundledKey,
+                minPlayers: 2,
+                maxPlayers: 4,
+                gameMode: "Standard",
+                isClassicRA2: false
+            ))
+        }
+
+        // 3. Record vanilla `multimd.mix` / `multi.mix` map SHA-1 digests ONLY as a poison-eviction set
+        //    so vanilla Westwood MIX maps can NEVER masquerade as HTPlatform 40-char official maps or linger in HTMaps cache.
+        var vanillaSHA1Set = Set<String>()
         let mixMaps = RA2MixCatalog.shared.officialMaps(in: assetDirs)
         for item in mixMaps {
-            if let raw = RA2MixCatalog.shared.extractMapData(named: item.id, in: assetDirs) {
-                let sha = RA2HTCrypto.sha1Hex(raw)
-                shaIndex[sha] = raw
-                shaIndex[item.id.lowercased()] = raw
-                if !seenIds.contains(sha) {
-                    seenIds.insert(sha)
-                    var shaItem = item
-                    shaItem.id = sha
-                    items.append(shaItem)
-                }
+            if let raw = RA2MixCatalog.shared.extractMapData(named: item.id, in: assetDirs), !raw.isEmpty {
+                vanillaSHA1Set.insert(RA2HTCrypto.sha1Hex(raw))
+                let norm = RA2HTMapValidator.normalizeMapData(raw)
+                vanillaSHA1Set.insert(RA2HTCrypto.sha1Hex(norm))
             }
         }
+
+        vanillaMixMapSHA1s = vanillaSHA1Set
         localMapSHA1Index = shaIndex
         localMapItemsCache = items
     }
@@ -5884,13 +6269,16 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     }
 
     private func defaultCreateRoomMapKeyOnQueue() -> String {
-        defaultCreateRoomMapItemOnQueue()?.id ?? ""
+        if let item = defaultCreateRoomMapItemOnQueue(), !item.id.isEmpty {
+            return item.id
+        }
+        return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
 
     private static func mapOverlayCacheSuffix(for matchParams: [Int32]) -> String {
-        let ck1 = (matchParams.count > 18 && ((matchParams[18] & 1) == 1)) ? 1 : 0
-        let ck2 = (matchParams.count > 19 && ((matchParams[19] & 1) == 1)) ? 1 : 0
-        let modeIdx = (matchParams.count > 24 && matchParams[24] > 0) ? Int(matchParams[24]) : 0
+        let ck1 = (matchParams.count > 18 && ((matchParams[18] % 2) == 1)) ? 1 : 0
+        let ck2 = (matchParams.count > 19 && ((matchParams[19] % 2) == 1)) ? 1 : 0
+        let modeIdx = (matchParams.count > 29 && matchParams[29] > 0) ? Int(matchParams[29]) : 0
         if ck1 == 0 && ck2 == 0 && modeIdx == 0 {
             return ""
         }
@@ -5916,7 +6304,14 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         stateQueue.async { [weak self] in
             guard let self = self else { return }
             self.ensureLocalMapsIndexedOnQueue()
-            let lowerKey = trimmedKey.lowercased() + overlaySuffix
+            let lowerBaseKey = trimmedKey.lowercased()
+            let lowerKey = lowerBaseKey + overlaySuffix
+            let assetDirs = self.config.assetDirectoriesProvider()
+            let cacheDir = self.config.mapCacheDirectoryProvider()
+            let dynBase = self.dynamicMapBaseURL
+            let mirrors = self.config.mapMirrorBaseURLs
+            let vanillaSHA1s = self.vanillaMixMapSHA1s
+
             if let memHit = self.localMapSHA1Index[lowerKey],
                RA2HTMapValidator.isValidRA2MapINI(memHit)
             {
@@ -5924,64 +6319,34 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
 
-            let assetDirs = self.config.assetDirectoriesProvider()
-            let cacheDir = self.config.mapCacheDirectoryProvider()
-            let dynBase = self.dynamicMapBaseURL
-            let mirrors = self.config.mapMirrorBaseURLs
-
             self.ioQueue.async { [weak self] in
                 guard let self = self else { return }
                 let fm = FileManager.default
-
-                // 1. Check disk cache (`Library/Caches/RA2/HTMaps/<key>.map`) and automatically
-                // purge any corrupt/unextracted/HTML files (such as historical 3,647 B Map.aspx responses).
                 let safeStem = Self.sanitizeCacheFileStem(trimmedKey)
                 let baseCachedMapURL = cacheDir.appendingPathComponent("\(safeStem).map")
                 let targetCachedMapURL = overlaySuffix.isEmpty
                     ? baseCachedMapURL
                     : cacheDir.appendingPathComponent("\(safeStem)\(overlaySuffix).map")
 
-                if !overlaySuffix.isEmpty && fm.fileExists(atPath: baseCachedMapURL.path) {
-                    if let rawBase = try? Data(contentsOf: baseCachedMapURL) {
-                        let normBase = RA2HTMapValidator.normalizeMapData(rawBase)
-                        if !RA2HTMapValidator.isValidRA2MapINI(normBase) {
-                            try? fm.removeItem(at: baseCachedMapURL)
-                        }
-                    } else {
+                // 1. Priority 1: Direct lookup in `RA2Assets/Map/Official/<key>` / `RA2/Map/Official/<key>`
+                //    (and loose non-MIX files for custom map stems), healing any stale disk cache entry.
+                if isSHA1Key, let officialBytes = Self.findBundledOfficialMapFile(key: lowerBaseKey, in: assetDirs) {
+                    if fm.fileExists(atPath: baseCachedMapURL.path),
+                       (try? Data(contentsOf: baseCachedMapURL)) != officialBytes
+                    {
                         try? fm.removeItem(at: baseCachedMapURL)
                     }
-                }
-
-                if fm.fileExists(atPath: targetCachedMapURL.path) {
-                    if let diskData = try? Data(contentsOf: targetCachedMapURL), !diskData.isEmpty {
-                        let normalizedDisk = RA2HTMapValidator.normalizeMapData(diskData)
-                        if RA2HTMapValidator.isValidRA2MapINI(normalizedDisk) {
-                            self.cacheResolvedMapInMemory(key: lowerKey, data: normalizedDisk, indexBySHA1: overlaySuffix.isEmpty)
-                            completion(.success(normalizedDisk))
-                            return
-                        }
-                    }
-                    // Self-heal dirty disk cache before falling through to MIX / CDN download.
-                    try? fm.removeItem(at: targetCachedMapURL)
-                }
-
-                // 2. Check MIX archives or loose files in asset directories directly by name
-                if let mixData = RA2MixCatalog.shared.extractMapData(named: trimmedKey, in: assetDirs),
-                   RA2HTMapValidator.isValidRA2MapINI(mixData)
-                {
-                    let normMix = RA2HTMapValidator.normalizeMapData(mixData)
-                    self.cacheResolvedMapInMemory(key: lowerKey, data: normMix, indexBySHA1: true)
-                    completion(.success(normMix))
+                    self.cacheResolvedMapInMemory(key: lowerKey, data: officialBytes, indexBySHA1: false)
+                    completion(.success(officialBytes))
                     return
                 }
-                for dir in assetDirs {
-                    for candidate in [
-                        trimmedKey,
-                        "\(trimmedKey).map",
-                        "\(trimmedKey).yrm",
-                        "Map/Official/\(trimmedKey)",
-                        "RA2/Map/Official/\(trimmedKey)"
-                    ] {
+
+                let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirs)
+                for dir in orderedDirs {
+                    let candidates: [String] = isSHA1Key
+                        ? ["Map/Official/\(trimmedKey)", "RA2/Map/Official/\(trimmedKey)", trimmedKey, "\(trimmedKey).map"]
+                        : [trimmedKey, "\(trimmedKey).map", "\(trimmedKey).yrm", "Map/Official/\(trimmedKey)", "RA2/Map/Official/\(trimmedKey)"]
+                    for candidate in candidates {
                         let fileURL = dir.appendingPathComponent(candidate)
                         guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { continue }
                         let resolved: Data
@@ -6006,11 +6371,52 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                             resolved = RA2HTMapValidator.normalizeMapData(data)
                         }
                         if RA2HTMapValidator.isValidRA2MapINI(resolved) {
-                            self.cacheResolvedMapInMemory(key: lowerKey, data: resolved, indexBySHA1: overlaySuffix.isEmpty)
+                            self.cacheResolvedMapInMemory(key: lowerKey, data: resolved, indexBySHA1: false)
                             completion(.success(resolved))
                             return
                         }
                     }
+                }
+
+                // 2. Priority 2: Disk cache (`Library/Caches/RA2/HTMaps/<key>.map`).
+                //    Automatically evicts non-INI files (e.g. historical 3,647 B Map.aspx HTML) AND
+                //    any vanilla `multimd.mix` / `multi.mix` map bytes cached by older builds.
+                //    Does NOT require `SHA1(raw) == 40-char key` for non-MIX maps because CDN `.7z`
+                //    official maps use historical CnCNet catalog IDs whose modified bytes differ from the key.
+                func isVanillaMixPoisonedCache(raw: Data, normalized: Data) -> Bool {
+                    guard isSHA1Key, !vanillaSHA1s.isEmpty else { return false }
+                    let rawSHA = RA2HTCrypto.sha1Hex(raw)
+                    let normSHA = RA2HTCrypto.sha1Hex(normalized)
+                    guard rawSHA != lowerBaseKey && normSHA != lowerBaseKey else { return false }
+                    return vanillaSHA1s.contains(rawSHA) || vanillaSHA1s.contains(normSHA)
+                }
+
+                if !overlaySuffix.isEmpty && fm.fileExists(atPath: baseCachedMapURL.path) {
+                    if let rawBase = try? Data(contentsOf: baseCachedMapURL) {
+                        let normBase = RA2HTMapValidator.normalizeMapData(rawBase)
+                        if !RA2HTMapValidator.isValidRA2MapINI(normBase)
+                            || isVanillaMixPoisonedCache(raw: rawBase, normalized: normBase)
+                        {
+                            try? fm.removeItem(at: baseCachedMapURL)
+                        }
+                    } else {
+                        try? fm.removeItem(at: baseCachedMapURL)
+                    }
+                }
+
+                if fm.fileExists(atPath: targetCachedMapURL.path) {
+                    if let diskData = try? Data(contentsOf: targetCachedMapURL), !diskData.isEmpty {
+                        let normalizedDisk = RA2HTMapValidator.normalizeMapData(diskData)
+                        if RA2HTMapValidator.isValidRA2MapINI(normalizedDisk)
+                            && !isVanillaMixPoisonedCache(raw: diskData, normalized: normalizedDisk)
+                        {
+                            self.cacheResolvedMapInMemory(key: lowerKey, data: normalizedDisk, indexBySHA1: false)
+                            completion(.success(normalizedDisk))
+                            return
+                        }
+                    }
+                    // Self-heal dirty or vanilla-MIX-polluted disk cache before falling through to CDN download.
+                    try? fm.removeItem(at: targetCachedMapURL)
                 }
 
                 guard allowRemoteDownload else {
@@ -6018,7 +6424,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     return
                 }
 
-                // 3. Download from dynamic MapURL / official HTPlatform CDN mirrors (.7z, .ra2mp, .yrm, or .map)
+                // 3. Priority 3: Download from dynamic MapURL / official HTPlatform CDN mirrors (.7z, .ra2mp, .yrm, or .map)
                 var baseList: [String] = []
                 if let dyn = dynBase, !dyn.isEmpty {
                     baseList.append(dyn)
@@ -6062,20 +6468,22 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                         resolvedMapBytes = RA2HTMapValidator.normalizeMapData(body)
                     }
 
-                    // Enforce valid Red Alert 2 scenario INI structure ([Map]+[IsoMapPack5] or [Basic]+[Waypoints]).
-                    // Note: 40-char hex official HTPlatform map keys (e.g. nmap.ini entries and aaaa... / e9536a...)
-                    // are CnCNet catalog IDs rather than raw-file SHA-1 digests; archive integrity is already
-                    // verified by 7z/ZIP CRC-32 during extraction.
-                    guard RA2HTMapValidator.isValidRA2MapINI(resolvedMapBytes) else {
+                    guard RA2HTMapValidator.isValidRA2MapINI(resolvedMapBytes)
+                        && !isVanillaMixPoisonedCache(raw: resolvedMapBytes, normalized: resolvedMapBytes)
+                    else {
                         continue
                     }
 
                     try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                    if shouldUnpackArchive && lowerBaseKey.hasSuffix(".ra2mp") {
+                        let pkgCacheURL = cacheDir.appendingPathComponent("\(safeStem).ra2mp.pkg")
+                        try? body.write(to: pkgCacheURL, options: .atomic)
+                    }
                     try? resolvedMapBytes.write(to: targetCachedMapURL, options: .atomic)
                     self.cacheResolvedMapInMemory(
                         key: lowerKey,
                         data: resolvedMapBytes,
-                        indexBySHA1: overlaySuffix.isEmpty
+                        indexBySHA1: false
                     )
                     completion(.success(resolvedMapBytes))
                     return
@@ -6088,7 +6496,25 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         }
     }
 
-    private func cacheResolvedMapInMemory(key: String, data: Data, indexBySHA1: Bool = true) {
+    private func findRawMapArchiveIfPresent(mapKey: String) -> Data? {
+        let trimmed = mapKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasSuffix(".ra2mp") else { return nil }
+        let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(config.assetDirectoriesProvider())
+        for dir in orderedDirs {
+            let fURL = dir.appendingPathComponent(trimmed)
+            if let data = try? Data(contentsOf: fURL), RA2HTRA2MPArchiveCodec.isArchivePayload(data) {
+                return data
+            }
+        }
+        let safeStem = Self.sanitizeCacheFileStem(trimmed)
+        let pkgURL = config.mapCacheDirectoryProvider().appendingPathComponent("\(safeStem).ra2mp.pkg")
+        if let data = try? Data(contentsOf: pkgURL), RA2HTRA2MPArchiveCodec.isArchivePayload(data) {
+            return data
+        }
+        return nil
+    }
+
+    private func cacheResolvedMapInMemory(key: String, data: Data, indexBySHA1: Bool = false) {
         guard RA2HTMapValidator.isValidRA2MapINI(data) else { return }
         let sha = RA2HTCrypto.sha1Hex(data)
         stateQueue.async { [weak self] in
@@ -6153,18 +6579,30 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     /// Replicates `HTEsport.Client.exe` `CopySpawner` (`0x5283d0`) + `gamemd-spawn.exe` (`0x00b7bb56`):
     /// for all supported HTPlatform rooms (covering both Yuri's Revenge `Ra2Mode=No` and Classic RA2 `Ra2Mode=Yes`),
-    /// always writes `spawner.xdp` (`743,207 B`, `CRC32_IEEE = 0xc3f6b9bb`) and never substitutes `spawner2.xdp`.
+    /// always writes authoritative `spawner.xdp` (`743,207 B`, `CRC32_IEEE = 0xc3f6b9bb`) and automatically
+    /// heals any corrupt or `542,708 B` `spawner2.xdp` loose file via `RA2MixCatalog.assembledSpawnerXDP`.
     private func resolveSpawnerXDPData(mapMode: Int32) -> Data? {
         _ = mapMode
-        let assetDirs = config.assetDirectoriesProvider()
+        let assetDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(config.assetDirectoriesProvider())
+        var looseFallback: Data?
         for dir in assetDirs {
             let fURL = dir.appendingPathComponent("spawner.xdp")
             if let raw = try? Data(contentsOf: fURL), !raw.isEmpty {
-                return raw
+                if raw.count == Self.authoritativeSpawnerXDPSize
+                    && RA2HTCrypto.crc32(raw) == Self.authoritativeSpawnerXDPCRC32
+                {
+                    return raw
+                }
+                if looseFallback == nil && raw.count != Self.legacySpawner2XDPSize && raw.count < 65_536 {
+                    looseFallback = raw
+                }
             }
         }
         if let assembled = RA2MixCatalog.shared.assembledSpawnerXDP(in: assetDirs), !assembled.isEmpty {
             return assembled
+        }
+        if let syntheticFixture = looseFallback {
+            return syntheticFixture
         }
         if config.allowSyntheticSpawnerXDPFallback {
             return Data("; Synthetic test spawner.xdp\r\n[General]\r\n".utf8)
@@ -6359,7 +6797,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         rules.multiEngineer = params[6] != 0
         rules.bridgeDestroy = params[7] != 0
         rules.alliesAllowed = params[8] != 0
-        rules.ra2Mode = (info.roomtype & 0x40) != 0
+        rules.ra2Mode = (info.gamemode == 1) || ((info.roomtype & 0x40) != 0)
 
         var settings = RA2RoomMatchSettings()
         settings.mapName = info.map.isEmpty ? "mp.dat" : info.map
@@ -6450,6 +6888,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             key: Int32,
             v1: Int32 = 0,
             v2: Int32 = 0,
+            v3: Int32 = 0,
             s1: String = "",
             s2: String = ""
         ) -> RA2HTWireChangeParam {
@@ -6459,6 +6898,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 valint2: v2,
                 valstr: s1,
                 isPublic: isPub,
+                valint3: v3,
                 valstr2: s2,
                 isStarted: isSt
             )
@@ -6609,9 +7049,13 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 })
                 let maxP = Int32(min(max(matchedItem?.maxPlayers ?? 8, 2), 8))
                 let title = matchedItem?.label ?? newSettings.mapName
+                let activeRulesetMode: Int32 = wireInfo.maptype > 0 ? wireInfo.maptype : 1
+                let activeEngineMode: Int32 = newSettings.rules.ra2Mode ? 1 : 2
                 cmds.append(makeCmd(
                     key: RA2HTRoomMutationKey.changeMap,
-                    v1: maxP,
+                    v1: activeRulesetMode,
+                    v2: activeEngineMode,
+                    v3: maxP,
                     s1: newSettings.mapName,
                     s2: title
                 ))
@@ -6637,10 +7081,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
             if newSettings.rules.ra2Mode != oldSettings.rules.ra2Mode {
                 let modeVal: Int32 = newSettings.rules.ra2Mode ? 1 : 2
+                let activeRulesetMode: Int32 = wireInfo.maptype > 0 ? wireInfo.maptype : 1
                 cmds.append(makeCmd(
                     key: RA2HTRoomMutationKey.changeMap,
-                    v1: Int32(min(max(wireInfo.mapmaxplayers, 2), 8)),
+                    v1: activeRulesetMode,
                     v2: modeVal,
+                    v3: Int32(min(max(wireInfo.mapmaxplayers, 2), 8)),
                     s1: newSettings.mapName,
                     s2: wireInfo.mapname.isEmpty ? newSettings.mapName : wireInfo.mapname
                 ))

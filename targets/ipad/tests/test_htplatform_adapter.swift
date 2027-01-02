@@ -635,10 +635,10 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         utf16BOMMap.append(UInt8(cu & 0xFF))
         utf16BOMMap.append(UInt8((cu >> 8) & 0xFF))
     }
-    var mergeParams = RA2HTProtocolDefaults.defaultParams29
+    var mergeParams = RA2HTProtocolDefaults.defaultParams29 + [0]
     mergeParams[18] = 1 // ck1i.txt active
     mergeParams[19] = 1 // ck2i.txt active
-    mergeParams[24] = 1 // i2.ini active (params[24] + 1)
+    mergeParams[29] = 1 // i2.ini active (params[29] + 1 @ 0x5271f4 / 0x528b36)
     let packedWithOverlays = RA2HTRA2MPArchiveCodec.packArchive(
         mapId: "overlay_test.ra2mp",
         mapData: utf16BOMMap,
@@ -898,15 +898,30 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
     } catch {}
 
     var ghGS = gs
-    ghGS.mapMode = 2
+    ghGS.gameMode = 4
     do {
         _ = try RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: ghGS, localUid: 10001)
     } catch RA2LobbyError.invalidConfiguration(let msg) {
         gongHuiBlocked = msg.contains("GongHui")
     } catch {}
+
+    // Verify tag 4 mapMode == 2 (Standard) is NEVER falsely blocked as GongHui, and tag 3 gameMode == 2 vs 1 controls Ra2Mode!
+    var yrMode2GS = gs
+    yrMode2GS.gameMode = 2
+    yrMode2GS.mapMode = 2
+    let yrMode2Ini = (try? RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: yrMode2GS, localUid: 10001)) ?? ""
+    var classicRA2GS = gs
+    classicRA2GS.gameMode = 1
+    classicRA2GS.mapMode = 9
+    let classicRA2Ini = (try? RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: classicRA2GS, localUid: 10001)) ?? ""
     check(
-        aresBlocked && gongHuiBlocked,
-        "RA2HTSpawnSynthesizer blocks Ares!=0 and GongHui MapMode==2 rooms with English invalidConfiguration error"
+        aresBlocked
+            && gongHuiBlocked
+            && yrMode2Ini.contains("Ra2Mode=No\r\n")
+            && yrMode2Ini.contains("GameMode=2\r\n")
+            && classicRA2Ini.contains("Ra2Mode=Yes\r\n")
+            && classicRA2Ini.contains("GameMode=9\r\n"),
+        "RA2HTSpawnSynthesizer blocks Ares!=0 and GongHui gameMode==4, allows mapMode==2, and separates Ra2Mode(tag 3) from GameMode(tag 4)"
     )
 
     // 2.6b Global Color-sorted Multi1..MultiN order (reverse human Color, interleaved AI, random location=-1/20, spectator side=10 -> Side=0, duplicate Color & location checks)
@@ -975,17 +990,19 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
     lockedParams[24] = 1 // game_version=1
     lockedParams[25] = 2 // locked off -> ally_repair=false
     var gsLocked = gsReverse
-    gsLocked.gameMode = 4
+    gsLocked.gameMode = 2
+    gsLocked.mapMode = 4
     gsLocked.params = lockedParams
     let iniLocked = try! RA2HTSpawnSynthesizer.synthesizeSpawnIni(gameStart: gsLocked, localUid: 10002)
     check(
-        iniLocked.contains("GameMode=4\r\n")
+        iniLocked.contains("Ra2Mode=No\r\n")
+            && iniLocked.contains("GameMode=4\r\n")
             && iniLocked.contains("ShortGame=No\r\n")
             && iniLocked.contains("Crates=Yes\r\n")
             && iniLocked.contains("Superweapons=No\r\n")
             && iniLocked.contains("ally_repair=false\r\n")
             && iniLocked.contains("game_version=1\r\n"),
-        "RA2HTSpawnSynthesizer maps params=2 (map-locked off) to No/false, params=3 (locked on) to Yes, game_version=1, and GameMode=4"
+        "RA2HTSpawnSynthesizer maps params=2 (map-locked off) to No/false, params=3 (locked on) to Yes, game_version=1, Ra2Mode=No, and GameMode=4"
     )
 
     // All-random (Location=20 / -1) spawn locations omit [SpawnLocations] entirely; duplicate human colors deduplicate deterministically.
@@ -3012,7 +3029,213 @@ private func testMakeMapIniFileAndGoldenCRC32Vectors() {
                 && e3.count == 413_210 && RA2HTCrypto.crc32(e3) == 0x260c_a323,
             "Golden vectors E1..E3 (e9536a6e... Standard / AlliesAllowed / BrutalAI+AlliesAllowed) match 100% byte-for-byte"
         )
+
+        let bbfCandidates = [
+            URL(fileURLWithPath: "/tmp/ra2_hal_probe/bbf_x/bbf27e9f274138420a67925c771aa6aad5792306"),
+            URL(fileURLWithPath: "/workspace/ra2-dl/ht/x_all/RA2/Map/Official/bbf27e9f274138420a67925c771aa6aad5792306")
+        ]
+        if let bbfURL = bbfCandidates.first(where: { fm.fileExists(atPath: $0.path) }),
+           let rawBbf = try? Data(contentsOf: bbfURL)
+        {
+            let bbfMode9 = RA2HTMakeMapSynthesizer.synthesizeMpDat(
+                baseMapData: rawBbf,
+                params: pZero,
+                mode: 9,
+                ini2Directory: ini2DirURL
+            )
+            let bbfCrc = RA2HTCrypto.crc32(bbfMode9)
+            let bbfXor = RA2HTCrypto.cncnetTunnelXorKey(mpDat: bbfMode9, spawnerXdp: rawSpawner, gameID: 23_197_000)
+            check(
+                rawBbf.count == 271_376
+                    && bbfMode9.count == 272_877
+                    && bbfCrc == 0x3633_355e
+                    && bbfXor == 0x9bfe_20e8,
+                "Golden vector 0102-c (Arctic Circle bbf27e9f... + Team Alliance mode=9): 272,877 B, CRC32=0x3633355e, xorKey=0x9bfe20e8"
+            )
+        }
     }
+
+    // 5.7 Asset-free regression:
+    //  (a) `RA2Assets/Map/Official/<40-char>` takes priority over stale `HTMaps/<40-char>.map` and heals cache;
+    //  (b) Vanilla `multimd.mix` maps NEVER satisfy HTPlatform 40-char map keys and any vanilla-MIX-polluted
+    //      `HTMaps/<40-char>.map` cache file is evicted automatically before downloading the genuine CDN map;
+    //  (c) Non-MIX CDN official maps whose `SHA1(raw)` differs from their 40-char catalog ID are preserved in cache!
+    let isoRoot = fm.temporaryDirectory.appendingPathComponent("ra2-ht-mix-isolation-\(UUID().uuidString)", isDirectory: true)
+    let ra2AssetsDir = isoRoot.appendingPathComponent("RA2Assets", isDirectory: true)
+    let userDocsRA2Dir = isoRoot.appendingPathComponent("Documents/RA2", isDirectory: true)
+    let htCacheDir = isoRoot.appendingPathComponent("Caches/RA2/HTMaps", isDirectory: true)
+    defer { try? fm.removeItem(at: isoRoot) }
+    for d in [
+        ra2AssetsDir.appendingPathComponent("Map/Official", isDirectory: true),
+        ra2AssetsDir.appendingPathComponent("INI2", isDirectory: true),
+        userDocsRA2Dir,
+        htCacheDir
+    ] {
+        try! fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+
+    let vanillaMixMapBytes = Data((
+        "[Basic]\r\nName=Vanilla MP03T8\r\nMaxPlayer=8\r\n\r\n"
+        + "[Map]\r\nTheater=SNOW\r\nSize=0,0,100,100\r\nLocalSize=2,4,96,92\r\n\r\n"
+        + "[Waypoints]\r\n0=1201\r\n1=2402\r\n\r\n"
+        + "[IsoMapPack5]\r\n1=VANILLAMIXPAYLOADAAAABBBB\r\n"
+    ).utf8)
+    let missionsMDPKT = Data((
+        "[MultiMaps]\r\n1=mp03t8\r\n\r\n"
+        + "; Arctic Vanilla\r\n[mp03t8]\r\nDescription=Name:mp03t8\r\nMinPlayers=2\r\nMaxPlayers=8\r\nGameMode=standard\r\n"
+    ).utf8)
+    let multimdArchive = RA2MixArchiveBuilder.buildArchive(
+        files: [("mp03t8.map", vanillaMixMapBytes)],
+        encrypted: false
+    )
+    let langmdArchive = RA2MixArchiveBuilder.buildArchive(
+        files: [("missionsmd.pkt", missionsMDPKT)],
+        encrypted: false
+    )
+    try! multimdArchive.write(to: userDocsRA2Dir.appendingPathComponent("multimd.mix"))
+    try! langmdArchive.write(to: userDocsRA2Dir.appendingPathComponent("langmd.mix"))
+
+    let bundledKeyE = "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+    let bundledOfficialBytes = Data((
+        "[Basic]\r\nName=HT Bundled Snow [8]\r\nMaxPlayer=8\r\n\r\n"
+        + "[Map]\r\nTheater=SNOW\r\nSize=0,0,110,110\r\nLocalSize=2,4,106,102\r\n\r\n"
+        + "[Waypoints]\r\n0=1111\r\n1=2222\r\n\r\n"
+        + "[IsoMapPack5]\r\n1=HTBUNDLEDOFFICIALMAP8888\r\n"
+    ).utf8)
+    try! bundledOfficialBytes.write(
+        to: ra2AssetsDir.appendingPathComponent("Map/Official/\(bundledKeyE)")
+    )
+    // Poison HTMaps/e9536a...map with vanilla multimd.mix bytes to verify Map/Official wins and purges poison!
+    let poisonedBundledCacheURL = htCacheDir.appendingPathComponent("\(bundledKeyE).map")
+    try! vanillaMixMapBytes.write(to: poisonedBundledCacheURL)
+
+    // Poison HTMaps/bbf27e9f...map with vanilla multimd.mix bytes; CDN returns genuine HT map (whose SHA1 != key!)
+    let cdnKeyBbf = "bbf27e9f274138420a67925c771aa6aad5792306"
+    let poisonedCdnCacheURL = htCacheDir.appendingPathComponent("\(cdnKeyBbf).map")
+    try! vanillaMixMapBytes.write(to: poisonedCdnCacheURL)
+    let genuineCdnMapBytes = Data((
+        "[Basic]\r\nName=HT Arctic Circle [8]\r\nMaxPlayer=8\r\n\r\n"
+        + "[Map]\r\nTheater=SNOW\r\nSize=0,0,120,120\r\nLocalSize=2,4,116,112\r\n\r\n"
+        + "[Waypoints]\r\n0=3333\r\n1=4444\r\n\r\n"
+        + "[IsoMapPack5]\r\n1=HTGENUINECDNARCTICCIRCLE9999\r\n"
+    ).utf8)
+
+    var cdnFetchHits = 0
+    let isoCfg = RA2HTPlatformLobbyAdapter.Configuration(
+        clientId: "mix-iso-test",
+        keychainStore: RA2HTInMemoryKeychainStore(),
+        userDefaults: UserDefaults(suiteName: "com.ra2ipad.mixiso.\(UUID().uuidString)")!,
+        assetDirectoriesProvider: { [userDocsRA2Dir, ra2AssetsDir] },
+        mapCacheDirectoryProvider: { htCacheDir },
+        mapMirrorBaseURLs: ["http://cdn.ht-test.invalid/"],
+        httpFetcher: { url in
+            if url.absoluteString == "http://cdn.ht-test.invalid/\(cdnKeyBbf).7z"
+                || url.absoluteString == "http://cdn.ht-test.invalid/\(cdnKeyBbf).map"
+            {
+                if url.path.hasSuffix(".map") {
+                    cdnFetchHits += 1
+                    return .success((200, genuineCdnMapBytes))
+                }
+                return .success((404, Data()))
+            }
+            return .success((404, Data()))
+        }
+    )
+    let isoAdapter = RA2HTPlatformLobbyAdapter(configuration: isoCfg)
+
+    var resolvedBundled: Data?
+    isoAdapter.fetchAndValidateMapData(mapKey: bundledKeyE, allowRemoteDownload: false) { res in
+        if case .success(let d) = res { resolvedBundled = d }
+    }
+    check(
+        waitUntil(timeout: 2.0) { resolvedBundled != nil }
+            && resolvedBundled == bundledOfficialBytes
+            && !fm.fileExists(atPath: poisonedBundledCacheURL.path),
+        "RA2Assets/Map/Official/<key> overrides user Documents and purges poisoned vanilla-MIX cache entry"
+    )
+
+    var resolvedCdn: Data?
+    isoAdapter.fetchAndValidateMapData(mapKey: cdnKeyBbf, allowRemoteDownload: true) { res in
+        if case .success(let d) = res { resolvedCdn = d }
+    }
+    check(
+        waitUntil(timeout: 2.0) { resolvedCdn != nil }
+            && resolvedCdn == genuineCdnMapBytes
+            && cdnFetchHits == 1,
+        "Poisoned vanilla multimd.mix cache under 40-char key is auto-evicted and replaced by genuine CDN map"
+    )
+
+    // Second read of `cdnKeyBbf` (with remote download disabled!) MUST hit disk cache even though SHA1(raw) != cdnKeyBbf!
+    let freshIsoAdapter = RA2HTPlatformLobbyAdapter(configuration: isoCfg)
+    var resolvedCdnFromCache: Data?
+    freshIsoAdapter.fetchAndValidateMapData(mapKey: cdnKeyBbf, allowRemoteDownload: false) { res in
+        if case .success(let d) = res { resolvedCdnFromCache = d }
+    }
+    check(
+        waitUntil(timeout: 2.0) { resolvedCdnFromCache != nil }
+            && resolvedCdnFromCache == genuineCdnMapBytes
+            && RA2HTCrypto.sha1Hex(genuineCdnMapBytes) != cdnKeyBbf,
+        "Non-MIX CDN official map with SHA1(raw) != 40-char catalog key persists cleanly in HTMaps cache without false eviction"
+    )
+
+    // 5.8 .ra2mp V4/V5/V6 Binkw64.dll 0x033e0f0d DES+ZLIB decryption, CINI= single-CRLF/skip-empty-section/untrimmed-val merger, and v1.8 classifyVariant
+    let v4BaseMap = Data((
+        "[Basic]\r\nName=Binkw64 V4 Test\r\nMaxPlayer=4\r\n\r\n"
+        + "[EmptySection]\r\n; comment-only section skipped by Binkw64\r\n\r\n"
+        + "[Map]\r\nTheater=TEMPERATE\r\nSize=0,0,60,60\r\nLocalSize=2,4,56,52\r\n\r\n"
+        + "[Waypoints]\r\n0=1201\r\n1=2402\r\n\r\n"
+        + "[IsoMapPack5]\r\n1=AAAABBBBCCCC\r\n"
+    ).utf8)
+    let v4Ck1 = Data("[Basic]\r\nUntrimmedVal=  keep trailing  \r\n[TaskForces]\r\n+=TF_A\r\n".utf8)
+    let v4I2 = Data("[TaskForces]\r\n+=TF_B\r\n".utf8)
+    let v4Archive = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "bink_v4_test.ra2mp",
+        mapData: v4BaseMap,
+        mapTitle: "Bink V4",
+        version: "V4",
+        extraEntries: [("ck1i.txt", v4Ck1), ("i1.ini", Data("[Basic]\r\nSlot=1\r\n".utf8)), ("i2.ini", v4I2)]
+    )
+    let v5Archive = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "bink_v5_test.ra2mp",
+        mapData: v4BaseMap,
+        mapTitle: "Bink V5",
+        version: "V5"
+    )
+    let v6Archive = RA2HTRA2MPArchiveCodec.packArchive(
+        mapId: "bink_v6_test.ra2mp",
+        mapData: v4BaseMap,
+        mapTitle: "Bink V6",
+        version: "V6"
+    )
+    var v4Params = [Int32](repeating: 0, count: 30)
+    v4Params[18] = 1  // ck1i.txt ON
+    v4Params[29] = 1  // i<1+1>.ini -> i2.ini
+    let v4Merged = (try? RA2HTRA2MPArchiveCodec.synthesizeV456LaunchMpDatIfApplicable(
+        mapId: "bink_v4_test.ra2mp",
+        archiveData: v4Archive,
+        params: v4Params,
+        mode: 1,
+        ini2Overrides: ["Standard.ini": Data()]
+    )) ?? Data()
+    let v4MergedText = String(decoding: v4Merged, as: UTF8.self)
+    let v5Unpacked = try? RA2HTRA2MPArchiveCodec.unpackMapData(mapId: "bink_v5_test.ra2mp", archiveData: v5Archive)
+    let v6Unpacked = try? RA2HTRA2MPArchiveCodec.unpackMapData(mapId: "bink_v6_test.ra2mp", archiveData: v6Archive)
+    check(
+        RA2HTRA2MPArchiveCodec.deriveInnerDESKey(password: "!qP6)93z") == [0x84, 0x8E, 0x0A, 0x6C, 0x94, 0x9C, 0xCC, 0x5E]
+            && RA2HTRA2MPArchiveCodec.deriveInnerDESKey(password: "9-Pm6!pQ") == [0x9C, 0xB4, 0x0A, 0xB6, 0x6C, 0x84, 0x0E, 0x8A]
+            && RA2HTRA2MPArchiveCodec.deriveInnerDESKey(password: "!W5]j0Um") == [0x84, 0xEA, 0xAC, 0xBA, 0x56, 0x0C, 0xAA, 0xB6]
+            && !v4MergedText.contains("[EmptySection]")
+            && !v4MergedText.contains("\r\n\r\n")
+            && v4MergedText.hasSuffix("\r\n")
+            && v4MergedText.contains("UntrimmedVal=  keep trailing  \r\n")
+            && v4MergedText.contains("+=TF_A\r\n+=TF_B\r\n")
+            && v5Unpacked != nil
+            && v6Unpacked != nil
+            && RA2HTRoomDirectoryStore.classifyVariant(maptype: 2, gamemode: 2, roomtype: 0) == .yurisRevenge
+            && RA2HTRoomDirectoryStore.classifyVariant(maptype: 9, gamemode: 1, roomtype: 0) == .classicRA2
+            && RA2HTRoomDirectoryStore.classifyVariant(maptype: 1, gamemode: 4, roomtype: 0) == .unsupportedMod,
+        ".ra2mp V4/V5/V6 DES+0x033e0f0d decryption, Binkw64 CINI= merger, and v1.8 classifyVariant(gamemode=1/2/4 vs maptype=1..12)"
+    )
 }
 
 func runAllHTPlatformAdapterTests() -> Int32 {
