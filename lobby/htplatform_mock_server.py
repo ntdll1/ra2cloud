@@ -38,6 +38,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import lzma
 import os
 import re
 import socket
@@ -45,7 +46,9 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zipfile
 import zlib
 
@@ -213,8 +216,50 @@ FRIEND_KEY_QUERY_BLACKLIST = 8
 FRIEND_KEY_SET_BLACKLIST = 9
 
 RA2MP_PASSWORD = "Ra2mpMAP!"            # GetRa2mpPassword @ 0x522810 -> DES key ce864cb60eb2820a
+RA2MP_V4_PASSWORD = "!qP6)93z"          # Binkw64.dll @ 0x10044441 -> DES key 848e0a6c949ccc5e
+RA2MP_V5_PASSWORD = "9-Pm6!pQ"          # Binkw64.dll -> DES key 9cb40ab66c840e8a
+RA2MP_V6_PASSWORD = "!W5]j0Um"          # Binkw64.dll -> DES key 84eaacba560caab6
+RA2MP_BINKW64_ZLIB_MAGIC = 0x033E0F0D   # Binkw64.dll @ 0x1001f86c EasyLanguage zlib header magic
 RA2MP_WIN_MPDAT_PASSWORD = "159-*3PL"   # Windows-only mp.dat re-encrypt @ 0x527483 -> 8cac9cb454cc0a32
 RA2MP_KEY_PREFIX = RA2MP_WIN_MPDAT_PASSWORD
+
+# Authoritative mtype=306 UpdateData primary/backup CDN base URLs & sentinel entries
+# (_306UpdateDataRecv @ 0x52c26c, AutoUpdater.UpdateFunc @ 0x563d80, CheckUpdateUrl @ 0x5142ac,
+# CheckMapUrl @ 0x514314, ProbeURL @ 0x514e20, CopySpawner @ 0x5283d0):
+HT_PRIMARY_UPDATE_URL = "http://update.htplat.com/"
+HT_BACKUP_UPDATE_URL = "http://8.140.28.142:90/"
+HT_PRIMARY_MAP_URL = "https://mapdown.htplat.com/"
+HT_BACKUP_MAP_URL = "http://8.140.28.142:91/"
+
+HT_PICKBOX_SENTINEL_PATH = "\\RA2\\INI2\\PickBox.ini"
+HT_PICKBOX50_CRC32 = 0xF67582F3
+HT_PICKBOX50_DOWN = "30/PickBox50.7z"
+
+HT_INSTALLN_SENTINEL_PATH = "\\RA2\\Res\\InstallN.dat"
+HT_INSTALLN89_CRC32 = 0xB3EDE000
+HT_INSTALLN89_DOWN = "22/InstallN89.7z"
+
+HT_INI2_BUNDLE_FILENAMES: tuple[str, ...] = (
+    "Allies Allowed.ini",
+    "Brutal AI.ini",
+    "Cooperative.ini",
+    "Land Rush.ini",
+    "Meat Grinder.ini",
+    "Megawealth.ini",
+    "Naval War.ini",
+    "No Dog Engi Eat.ini",
+    "No Spawn Previews.ini",
+    "No_France.ini",
+    "No_Spy.ini",
+    "No_Yuri.ini",
+    "PickBox.ini",
+    "RepairGameBUG.ini",
+    "Standard.ini",
+    "Team Alliance.ini",
+    "Unholy Alliance.ini",
+    "Weeder.ini",
+    "nmap.ini",
+)
 
 # Unified Engine Variant enum across _304RoomList (tag 5), c2g_CreateRoom (tag 5),
 # _302RoomInfo (tag 4), mtype=102 key=36 (valint2), and _305GameStart (tag 3 GameMode):
@@ -2027,6 +2072,18 @@ def parse_ra2mp_3txt_meta(raw_3txt: bytes) -> dict:
     return {"Ra2mpVer": ver, "Ares": ares}
 
 
+def ra2mp_password_for_version(ra2mp_ver: str) -> str:
+    """Return authoritative 1.txt DES-ECB password for Ra2mpVer V2..V6."""
+    ver_upper = (ra2mp_ver or "V2").strip().upper()
+    if ver_upper == "V4":
+        return RA2MP_V4_PASSWORD
+    if ver_upper == "V5":
+        return RA2MP_V5_PASSWORD
+    if ver_upper == "V6":
+        return RA2MP_V6_PASSWORD
+    return RA2MP_PASSWORD
+
+
 def pack_ra2mp_archive(
     map_id: str,
     map_bytes: bytes,
@@ -2038,13 +2095,16 @@ def pack_ra2mp_archive(
     compression: int = zipfile.ZIP_DEFLATED,
     include_3txt: bool = True,
 ) -> bytes:
-    """Build an authentic unencrypted PKZIP .ra2mp package (3.txt + DES-ECB/V3/plain 1.txt)."""
+    """Build an authentic unencrypted PKZIP .ra2mp package (3.txt + DES-ECB V2..V6 / plain 1.txt)."""
     ver_clean = (ra2mp_ver or "V2").strip()
     ver_upper = ver_clean.upper()
     if ver_upper == "V2":
         payload_1txt = ra2mp_des_encrypt_payload(map_bytes, RA2MP_PASSWORD)
     elif ver_upper == "V3":
         payload_1txt = ra2mp_des_encrypt_payload(ra2mp_v3_compress(map_bytes), RA2MP_PASSWORD)
+    elif ver_upper in ("V4", "V5", "V6"):
+        inner = ra2mp_v3_compress(map_bytes, header_tag=RA2MP_BINKW64_ZLIB_MAGIC)
+        payload_1txt = ra2mp_des_encrypt_payload(inner, ra2mp_password_for_version(ver_upper))
     else:
         payload_1txt = map_bytes
 
@@ -2105,6 +2165,16 @@ def unpack_ra2mp_archive(
     elif ver_upper == "V3":
         stage1 = ra2mp_des_decrypt_payload(raw_1txt, RA2MP_PASSWORD)
         map_bytes = normalize_ra2_map_ini_bytes(ra2mp_v3_decompress(stage1))
+    elif ver_upper in ("V4", "V5", "V6"):
+        stage1 = ra2mp_des_decrypt_payload(raw_1txt, ra2mp_password_for_version(ver_upper))
+        if len(stage1) < 8:
+            raise ValueError(f"Truncated {ver_upper} Binkw64 stage1 payload ({len(stage1)} B)")
+        magic = struct.unpack_from("<I", stage1, 0)[0]
+        if magic != RA2MP_BINKW64_ZLIB_MAGIC:
+            raise ValueError(
+                f"Invalid {ver_upper} Binkw64 magic 0x{magic:08x} != 0x{RA2MP_BINKW64_ZLIB_MAGIC:08x}"
+            )
+        map_bytes = normalize_ra2_map_ini_bytes(ra2mp_v3_decompress(stage1))
     else:
         map_bytes = normalize_ra2_map_ini_bytes(raw_1txt)
 
@@ -2135,7 +2205,7 @@ def unpack_ra2mp_archive(
         "ares": ares,
         "map_bytes": map_bytes,
         "merged_map_bytes": merged_bytes,
-        "cini_files": cini_files if ver_upper in ("V4", "V5") else [],
+        "cini_files": cini_files if ver_upper in ("V4", "V5", "V6") else [],
         "entries": entries,
         f"{stem}.map": map_bytes,
     }
@@ -2457,6 +2527,799 @@ def compute_cncnet_tunnel_xor_key(
         "combined_crc32": crc2,
         "xor_key": xor_key,
     }
+
+
+def synthesize_ht_binkw64_cini_mp_dat(
+    base_map_bytes: bytes,
+    cini_blobs: list[bytes],
+    *,
+    encoding: str = "cp936",
+) -> bytes:
+    """Replicate Binkw64.dll (0x1001f8a0..0x1001fc50) V4/V5/V6 CINI= serializer.
+
+    Verified bit-for-bit against live Wine /proc/<pid>/mem [0x00bb3440]:
+    1. Single CRLF between sections (no blank line) and single CRLF at EOF.
+    2. Skip empty sections with zero key-value lines.
+    3. Trim left-hand key only; preserve right-hand value whitespace verbatim after ';' strip.
+    4. Keep multiple '+=' keys distinct, match section & regular key names case-sensitively
+       in-place, and serialize in GB2312/CP936.
+    """
+    sections: list[list] = []
+    sec_index: dict[str, int] = {}
+    plus_seq = 0
+
+    def ingest(raw: bytes, default_enc: str) -> None:
+        nonlocal plus_seq
+        if raw.startswith(b"\xef\xbb\xbf"):
+            txt = raw[3:].decode("utf-8", errors="replace")
+        elif raw.startswith(b"\xff\xfe"):
+            if b"\x00" in raw[2:66]:
+                txt = raw[2:].decode("utf-16-le", errors="replace")
+            else:
+                txt = strip_ra2mp_fffe_fake_bom_and_comments(raw).decode(default_enc, errors="replace")
+        else:
+            txt = raw.decode(default_enc, errors="replace")
+
+        cur_sidx = -1
+        for raw_line in _dotnet_read_lines(txt):
+            semi = raw_line.find(";")
+            line = raw_line[:semi] if semi >= 0 else raw_line
+            if _dotnet_is_null_or_whitespace(line):
+                continue
+            stripped_lead = line.lstrip(" \t")
+            if stripped_lead.startswith("["):
+                rbr = stripped_lead.find("]")
+                if rbr == -1:
+                    continue
+                sec_name = stripped_lead[1:rbr]
+                if sec_name not in sec_index:
+                    sec_index[sec_name] = len(sections)
+                    sections.append([sec_name, []])
+                cur_sidx = sec_index[sec_name]
+                continue
+            if cur_sidx < 0 or "=" not in line:
+                continue
+            eq = line.find("=")
+            key = _dotnet_trim(line[:eq])
+            if not key:
+                continue
+            val = line[eq + 1:]
+            keys = sections[cur_sidx][1]
+            if key == "+":
+                plus_seq += 1
+                keys.append([f"$PLUS${plus_seq}", val])
+            else:
+                replaced = False
+                for kv in keys:
+                    if kv[0] == key:
+                        kv[1] = val
+                        replaced = True
+                        break
+                if not replaced:
+                    keys.append([key, val])
+
+    ingest(base_map_bytes, encoding)
+    for overlay in cini_blobs:
+        if overlay:
+            ingest(overlay, "utf-8")
+
+    out_lines: list[str] = []
+    for sec_name, keys in sections:
+        if not keys:
+            continue
+        out_lines.append(f"[{sec_name}]\r\n")
+        for key, val in keys:
+            out_key = "+" if key.startswith("$PLUS$") else key
+            out_lines.append(f"{out_key}={val}\r\n")
+    return "".join(out_lines).encode(encoding)
+
+
+# ---------------------------------------------------------------------------
+# 3b. Pure-Python 7-Zip (.7z LZMA2) Archive Builder/Extractor & v1.9 Updater
+# ---------------------------------------------------------------------------
+
+SEVENZIP_SIGNATURE = b"7z\xbc\xaf\x27\x1c"
+
+
+def _encode_7z_uint64(val: int) -> bytes:
+    val = int(val)
+    if val < 0 or val >= (1 << 64):
+        raise ValueError(f"7z uint64 out of range: {val}")
+    if val < 0x80:
+        return bytes([val])
+    for extra in range(1, 8):
+        if val < (1 << (7 * (extra + 1))):
+            prefix = (0xFF00 >> extra) & 0xFF
+            high = (val >> (8 * extra)) & ((0x80 >> extra) - 1)
+            tail = bytes((val >> (8 * j)) & 0xFF for j in range(extra))
+            return bytes([prefix | high]) + tail
+    return b"\xff" + struct.pack("<Q", val)
+
+
+def _decode_7z_uint64(buf: bytes, pos: int) -> tuple[int, int]:
+    if pos >= len(buf):
+        raise ValueError("Unexpected EOF reading 7z uint64")
+    first = buf[pos]
+    pos += 1
+    mask = 0x80
+    value = 0
+    for i in range(8):
+        if (first & mask) == 0:
+            high_part = first & (mask - 1)
+            return value | (high_part << (i * 8)), pos
+        if pos >= len(buf):
+            raise ValueError("Truncated 7z uint64")
+        value |= buf[pos] << (i * 8)
+        pos += 1
+        mask >>= 1
+    return value, pos
+
+
+def _encode_7z_bool_vector(flags: list[bool], *, all_defined_flag: bool = False) -> bytes:
+    if all_defined_flag and all(flags):
+        return b"\x01"
+    out = bytearray((len(flags) + 7) // 8)
+    for idx, flg in enumerate(flags):
+        if flg:
+            out[idx // 8] |= 0x80 >> (idx % 8)
+    return (b"\x00" + bytes(out)) if all_defined_flag else bytes(out)
+
+
+def _decode_7z_bool_vector(
+    buf: bytes,
+    pos: int,
+    count: int,
+    *,
+    all_defined_flag: bool = False,
+) -> tuple[list[bool], int]:
+    if count <= 0:
+        return [], pos
+    if all_defined_flag:
+        if pos >= len(buf):
+            raise ValueError("Truncated 7z allDefined byte")
+        all_def = buf[pos]
+        pos += 1
+        if all_def != 0:
+            return [True] * count, pos
+    nbytes = (count + 7) // 8
+    if pos + nbytes > len(buf):
+        raise ValueError("Truncated 7z bool vector")
+    raw = buf[pos : pos + nbytes]
+    pos += nbytes
+    res = [bool(raw[i // 8] & (0x80 >> (i % 8))) for i in range(count)]
+    return res, pos
+
+
+def build_7z_archive(entries: dict[str, bytes]) -> bytes:
+    """Build a valid standard 7-Zip v0.4 solid LZMA2 archive using Python stdlib lzma only."""
+    ordered = [(name.replace("\\", "/").lstrip("/"), bytes(raw)) for name, raw in entries.items()]
+    non_empty = [(name, raw) for name, raw in ordered if len(raw) > 0]
+    empty_flags = [len(raw) == 0 for _, raw in ordered]
+
+    if non_empty:
+        solid_plain = b"".join(raw for _, raw in non_empty)
+        pack_data = lzma.compress(
+            solid_plain,
+            format=lzma.FORMAT_RAW,
+            filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 20}],
+        )
+        solid_crc = zlib.crc32(solid_plain) & 0xFFFFFFFF
+
+        pack_info = (
+            b"\x06"  # kPackInfo
+            + _encode_7z_uint64(0)
+            + _encode_7z_uint64(1)
+            + b"\x09"  # kSize
+            + _encode_7z_uint64(len(pack_data))
+            + b"\x00"  # kEnd
+        )
+        # LZMA2 coder: mainByte=0x21 (idSize=1, hasAttrs=1), methodId=0x21, propLen=1, prop=0x10 (1 MiB dict)
+        unpack_info = (
+            b"\x07"  # kUnpackInfo
+            + b"\x0b"  # kFolder
+            + _encode_7z_uint64(1)
+            + b"\x00"  # external = 0
+            + _encode_7z_uint64(1)
+            + b"\x21\x21\x01\x10"
+            + b"\x0c"  # kCodersUnpackSize
+            + _encode_7z_uint64(len(solid_plain))
+            + b"\x0a"  # kCRC
+            + b"\x01"
+            + struct.pack("<I", solid_crc)
+            + b"\x00"  # kEnd
+        )
+        if len(non_empty) > 1:
+            sub_sizes = b"".join(_encode_7z_uint64(len(raw)) for _, raw in non_empty[:-1])
+            sub_crcs = b"".join(
+                struct.pack("<I", zlib.crc32(raw) & 0xFFFFFFFF) for _, raw in non_empty
+            )
+            substreams_info = (
+                b"\x08"  # kSubStreamsInfo
+                + b"\x0d"  # kNumUnpackStream
+                + _encode_7z_uint64(len(non_empty))
+                + b"\x09"  # kSize
+                + sub_sizes
+                + b"\x0a"  # kCRC
+                + b"\x01"
+                + sub_crcs
+                + b"\x00"  # kEnd
+            )
+        else:
+            substreams_info = b""
+        main_streams = b"\x04" + pack_info + unpack_info + substreams_info + b"\x00"
+    else:
+        pack_data = b""
+        main_streams = b""
+
+    files_props = bytearray()
+    if any(empty_flags):
+        emp_stream_vec = _encode_7z_bool_vector(empty_flags, all_defined_flag=False)
+        files_props += b"\x0e" + _encode_7z_uint64(len(emp_stream_vec)) + emp_stream_vec
+        num_empty = sum(1 for flg in empty_flags if flg)
+        emp_file_vec = _encode_7z_bool_vector([True] * num_empty, all_defined_flag=False)
+        files_props += b"\x0f" + _encode_7z_uint64(len(emp_file_vec)) + emp_file_vec
+
+    names_utf16 = b"\x00" + b"".join(name.encode("utf-16-le") + b"\x00\x00" for name, _ in ordered)
+    files_props += b"\x11" + _encode_7z_uint64(len(names_utf16)) + names_utf16
+
+    files_info = b"\x05" + _encode_7z_uint64(len(ordered)) + bytes(files_props) + b"\x00"
+    header = b"\x01" + main_streams + files_info + b"\x00"
+
+    next_header_offset = len(pack_data)
+    next_header_size = len(header)
+    next_header_crc = zlib.crc32(header) & 0xFFFFFFFF
+    start_header_body = struct.pack("<QQI", next_header_offset, next_header_size, next_header_crc)
+    start_header_crc = zlib.crc32(start_header_body) & 0xFFFFFFFF
+    sig_header = SEVENZIP_SIGNATURE + b"\x00\x04" + struct.pack("<I", start_header_crc) + start_header_body
+    return sig_header + pack_data + header
+
+
+def extract_7z_archive(archive_bytes: bytes) -> dict[str, bytes]:
+    """Pure-Python 7-Zip extractor supporting Copy, LZMA1, LZMA2, kEncodedHeader, and empty files."""
+    if len(archive_bytes) < 32 or archive_bytes[:6] != SEVENZIP_SIGNATURE:
+        raise ValueError("Invalid 7z archive signature")
+    start_crc = struct.unpack_from("<I", archive_bytes, 8)[0]
+    if (zlib.crc32(archive_bytes[12:32]) & 0xFFFFFFFF) != start_crc:
+        raise ValueError("7z StartHeader CRC32 mismatch")
+    next_off, next_sz, next_crc = struct.unpack_from("<QQI", archive_bytes, 12)
+    abs_hdr = 32 + next_off
+    if abs_hdr + next_sz > len(archive_bytes):
+        raise ValueError("7z NextHeader out of bounds")
+    hdr = archive_bytes[abs_hdr : abs_hdr + next_sz]
+    if (zlib.crc32(hdr) & 0xFFFFFFFF) != next_crc:
+        raise ValueError("7z NextHeader CRC32 mismatch")
+
+    def parse_streams_info(buf: bytes, pos: int) -> tuple[dict, int]:
+        pack_pos = 0
+        pack_sizes: list[int] = []
+        folders: list[dict] = []
+        substream_sizes: list[list[int]] = []
+        while True:
+            nid = buf[pos]
+            pos += 1
+            if nid == 0x00:
+                break
+            if nid == 0x06:  # kPackInfo
+                pack_pos, pos = _decode_7z_uint64(buf, pos)
+                num_pack, pos = _decode_7z_uint64(buf, pos)
+                while True:
+                    pid = buf[pos]
+                    pos += 1
+                    if pid == 0x00:
+                        break
+                    if pid == 0x09:
+                        pack_sizes = []
+                        for _ in range(num_pack):
+                            sz, pos = _decode_7z_uint64(buf, pos)
+                            pack_sizes.append(sz)
+                    elif pid == 0x0A:
+                        defs, pos = _decode_7z_bool_vector(buf, pos, num_pack, all_defined_flag=True)
+                        pos += 4 * sum(1 for d in defs if d)
+                    else:
+                        skip, pos = _decode_7z_uint64(buf, pos)
+                        pos += skip
+            elif nid == 0x07:  # kUnpackInfo
+                if buf[pos] != 0x0B:
+                    raise ValueError("Expected kFolder in 7z UnpackInfo")
+                pos += 1
+                num_folders, pos = _decode_7z_uint64(buf, pos)
+                if buf[pos] != 0:
+                    raise ValueError("Unsupported external 7z folder")
+                pos += 1
+                folders = []
+                for _ in range(num_folders):
+                    num_coders, pos = _decode_7z_uint64(buf, pos)
+                    if num_coders != 1:
+                        raise ValueError("Only single-coder 7z folders supported")
+                    mb = buf[pos]
+                    pos += 1
+                    id_sz = mb & 0x0F
+                    method_id = buf[pos : pos + id_sz]
+                    pos += id_sz
+                    if mb & 0x10:
+                        _, pos = _decode_7z_uint64(buf, pos)
+                        _, pos = _decode_7z_uint64(buf, pos)
+                    props = b""
+                    if mb & 0x20:
+                        plen, pos = _decode_7z_uint64(buf, pos)
+                        props = buf[pos : pos + plen]
+                        pos += plen
+                    folders.append({"method_id": method_id, "props": props, "unpack_size": 0, "crc": None})
+                while True:
+                    uid = buf[pos]
+                    pos += 1
+                    if uid == 0x00:
+                        break
+                    if uid == 0x0C:
+                        for f in folders:
+                            f["unpack_size"], pos = _decode_7z_uint64(buf, pos)
+                    elif uid == 0x0A:
+                        defs, pos = _decode_7z_bool_vector(buf, pos, len(folders), all_defined_flag=True)
+                        for idx, d in enumerate(defs):
+                            if d:
+                                folders[idx]["crc"] = struct.unpack_from("<I", buf, pos)[0]
+                                pos += 4
+                    else:
+                        skip, pos = _decode_7z_uint64(buf, pos)
+                        pos += skip
+            elif nid == 0x08:  # kSubStreamsInfo
+                counts = [1] * len(folders)
+                explicit_sizes: list[list[int]] = []
+                while True:
+                    sid = buf[pos]
+                    pos += 1
+                    if sid == 0x00:
+                        break
+                    if sid == 0x0D:
+                        for i in range(len(folders)):
+                            counts[i], pos = _decode_7z_uint64(buf, pos)
+                    elif sid == 0x09:
+                        explicit_sizes = []
+                        for i, cnt in enumerate(counts):
+                            if cnt <= 0:
+                                explicit_sizes.append([])
+                            else:
+                                szs = []
+                                acc = 0
+                                for _ in range(cnt - 1):
+                                    s, pos = _decode_7z_uint64(buf, pos)
+                                    szs.append(s)
+                                    acc += s
+                                szs.append(max(0, folders[i]["unpack_size"] - acc))
+                                explicit_sizes.append(szs)
+                    elif sid == 0x0A:
+                        unk = sum(
+                            cnt for i, cnt in enumerate(counts) if cnt != 1 or folders[i]["crc"] is None
+                        )
+                        defs, pos = _decode_7z_bool_vector(buf, pos, unk, all_defined_flag=True)
+                        pos += 4 * sum(1 for d in defs if d)
+                    else:
+                        skip, pos = _decode_7z_uint64(buf, pos)
+                        pos += skip
+                substream_sizes = explicit_sizes or [[folders[i]["unpack_size"]] for i in range(len(folders))]
+            else:
+                skip, pos = _decode_7z_uint64(buf, pos)
+                pos += skip
+        if not substream_sizes:
+            substream_sizes = [[f["unpack_size"]] for f in folders]
+        return {
+            "pack_pos": pack_pos,
+            "pack_sizes": pack_sizes,
+            "folders": folders,
+            "substream_sizes": substream_sizes,
+        }, pos
+
+    def unpack_streams(spec: dict) -> list[bytes]:
+        cur_off = 32 + spec["pack_pos"]
+        chunks: list[bytes] = []
+        for idx, f in enumerate(spec["folders"]):
+            psz = spec["pack_sizes"][idx]
+            packed = archive_bytes[cur_off : cur_off + psz]
+            cur_off += psz
+            mid = f["method_id"]
+            usz = f["unpack_size"]
+            if mid == b"\x00":
+                raw_folder = packed[:usz]
+            elif mid == b"\x21":
+                raw_folder = lzma.decompress(
+                    packed,
+                    format=lzma.FORMAT_RAW,
+                    filters=[{"id": lzma.FILTER_LZMA2}],
+                )[:usz]
+            elif mid == b"\x03\x01\x01":
+                prop_b = f["props"][0]
+                pb = prop_b // 45
+                rem = prop_b % 45
+                lp = rem // 9
+                lc = rem % 9
+                dict_sz = struct.unpack_from("<I", f["props"], 1)[0] if len(f["props"]) >= 5 else (1 << 23)
+                dec = lzma.LZMADecompressor(
+                    format=lzma.FORMAT_RAW,
+                    filters=[{"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": max(4096, dict_sz)}],
+                )
+                raw_folder = dec.decompress(packed, max_length=usz)
+            else:
+                raise ValueError(f"Unsupported 7z coder {mid.hex()}")
+            if f["crc"] is not None and (zlib.crc32(raw_folder) & 0xFFFFFFFF) != f["crc"]:
+                raise ValueError("7z folder unpacked CRC32 mismatch")
+            soff = 0
+            for ssz in spec["substream_sizes"][idx]:
+                chunks.append(raw_folder[soff : soff + ssz])
+                soff += ssz
+        return chunks
+
+    pos = 0
+    if hdr[pos] == 0x17:  # kEncodedHeader
+        enc_spec, _ = parse_streams_info(hdr, 1)
+        hdr = unpack_streams(enc_spec)[0]
+        pos = 0
+    if hdr[pos] != 0x01:
+        raise ValueError(f"Expected 7z kHeader 0x01, got 0x{hdr[pos]:02x}")
+    pos += 1
+
+    main_spec: dict | None = None
+    num_files = 0
+    empty_streams: list[bool] = []
+    file_names: list[str] = []
+
+    while pos < len(hdr):
+        hid = hdr[pos]
+        pos += 1
+        if hid == 0x00:
+            break
+        if hid == 0x04:
+            main_spec, pos = parse_streams_info(hdr, pos)
+        elif hid == 0x05:
+            num_files, pos = _decode_7z_uint64(hdr, pos)
+            empty_streams = [False] * num_files
+            while True:
+                ptype = hdr[pos]
+                pos += 1
+                if ptype == 0x00:
+                    break
+                psize, pos = _decode_7z_uint64(hdr, pos)
+                pdata = hdr[pos : pos + psize]
+                pos += psize
+                if ptype == 0x0E:
+                    empty_streams, _ = _decode_7z_bool_vector(pdata, 0, num_files, all_defined_flag=False)
+                elif ptype == 0x11:
+                    raw_names = pdata[1:]
+                    file_names = [s for s in raw_names.decode("utf-16-le").split("\x00") if s]
+
+    sub_payloads = unpack_streams(main_spec) if main_spec is not None else []
+    out: dict[str, bytes] = {}
+    sub_idx = 0
+    for i in range(num_files):
+        fname = file_names[i] if i < len(file_names) else f"file_{i}"
+        if i < len(empty_streams) and empty_streams[i]:
+            out[fname] = b""
+        else:
+            out[fname] = sub_payloads[sub_idx] if sub_idx < len(sub_payloads) else b""
+            sub_idx += 1
+    return out
+
+
+def _default_http_get(url: str, timeout_sec: float) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "RA2HTUpdater/1.9"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return int(resp.status), resp.read()
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), b""
+
+
+def _toggle_http_scheme(url: str) -> str | None:
+    if url.startswith("http://"):
+        return "https://" + url[len("http://") :]
+    if url.startswith("https://"):
+        return "http://" + url[len("https://") :]
+    return None
+
+
+def probe_ht_cdn_base_url(
+    primary_url: str,
+    backup_url: str,
+    *,
+    timeout_sec: float = 3.0,
+    try_toggle_scheme: bool = True,
+    http_get=None,
+) -> str:
+    """Replicate CheckUpdateUrl (0x5142ac) / CheckMapUrl (0x514314) -> ProbeURL (0x514e20).
+
+    Probes GET <baseUrl>1.txt (3.0s timeout) requiring HTTP 200 and exact 1-byte body '1',
+    toggling http:// <-> https:// once on failure before probing backup_url.
+    """
+    getter = http_get or _default_http_get
+    candidates: list[str] = []
+    for raw_base, allow_toggle in ((primary_url, try_toggle_scheme), (backup_url, False)):
+        if not raw_base:
+            continue
+        norm = raw_base if raw_base.endswith("/") else (raw_base + "/")
+        candidates.append(norm)
+        if allow_toggle:
+            toggled = _toggle_http_scheme(norm)
+            if toggled and toggled not in candidates:
+                candidates.append(toggled)
+
+    for base in candidates:
+        try:
+            status, body = getter(base + "1.txt", timeout_sec)
+            if status == 200 and body == b"1":
+                return base
+        except Exception:
+            continue
+
+    fallback = backup_url or primary_url
+    return fallback if fallback.endswith("/") else (fallback + "/")
+
+
+def download_with_ht_cdn_failover(
+    rel_path: str,
+    primary_base: str,
+    backup_base: str | None = None,
+    *,
+    timeout_sec: float = 5.0,
+    http_get=None,
+) -> tuple[bytes, str]:
+    """Download rel_path with mandatory per-file failover to backup_base (:90 / :91)."""
+    getter = http_get or _default_http_get
+    clean_rel = rel_path.replace("\\", "/").lstrip("/")
+    bases: list[str] = []
+    for b in (primary_base, backup_base):
+        if b:
+            nb = b if b.endswith("/") else (b + "/")
+            if nb not in bases:
+                bases.append(nb)
+
+    last_err: Exception | None = None
+    for base in bases:
+        url = base + clean_rel
+        try:
+            status, body = getter(url, timeout_sec)
+            if status == 200 and body:
+                return body, url
+            last_err = FileNotFoundError(f"HTTP {status} for {url}")
+        except Exception as exc:
+            last_err = exc
+    raise last_err or FileNotFoundError(f"Failed to download {clean_rel}")
+
+
+def normalize_ht_update_rel_path(raw_path: str) -> str:
+    return (raw_path or "").replace("\\", "/").strip().lstrip("/")
+
+
+def is_ipad_whitelisted_update_path(raw_path: str) -> str | None:
+    """Return 'ini2' for RA2/INI2/*, 'installn' for RA2/Res/InstallN.dat, else None."""
+    norm_lower = normalize_ht_update_rel_path(raw_path).lower()
+    if norm_lower.startswith("ra2/ini2/") and norm_lower.endswith(".ini"):
+        return "ini2"
+    if norm_lower == "ra2/res/installn.dat":
+        return "installn"
+    return None
+
+
+def plan_ht_update_downloads(
+    update_data: dict,
+    local_files: dict[str, bytes | None],
+    *,
+    ipad_whitelist_only: bool = True,
+    local_spawner_xdp_crc32: int | None = None,
+    cached_installn_crc32: int | None = None,
+) -> list[dict]:
+    """Replicate AutoUpdater.UpdateFunc (0x563e50..0x563fd0) IfExistThenUpdate & CRC32_IEEE."""
+    norm_local = {
+        normalize_ht_update_rel_path(k).lower(): v
+        for k, v in (local_files or {}).items()
+    }
+    planned: list[dict] = []
+    for fi in update_data.get("Files", []):
+        raw_path = fi.get("Path", "")
+        norm_rel = normalize_ht_update_rel_path(raw_path)
+        norm_key = norm_rel.lower()
+        target_crc = int(fi.get("CRC", 0)) & 0xFFFFFFFF
+        down_rel = fi.get("Down", "")
+        if_exist = bool(fi.get("IfExistThenUpdate", False))
+
+        kind = is_ipad_whitelisted_update_path(raw_path)
+        if ipad_whitelist_only and kind is None:
+            continue
+
+        if ipad_whitelist_only and kind == "installn":
+            # Skip 2.75 MB InstallN89.7z when server CRC == baseline 0xb3ede000 and local MIX
+            # spawner.xdp already matches 0xc3f6b9bb (or cached InstallN CRC matches target_crc).
+            if cached_installn_crc32 is not None and (int(cached_installn_crc32) & 0xFFFFFFFF) == target_crc:
+                continue
+            if (
+                target_crc == HT_INSTALLN89_CRC32
+                and local_spawner_xdp_crc32 is not None
+                and (int(local_spawner_xdp_crc32) & 0xFFFFFFFF) == HT_SPAWNER_XDP_CRC32
+            ):
+                continue
+
+        existing = norm_local.get(norm_key)
+        if if_exist and existing is None:
+            continue
+        actual_crc = (zlib.crc32(existing) & 0xFFFFFFFF) if existing is not None else 0
+        if existing is None or actual_crc != target_crc:
+            planned.append({
+                "Path": raw_path,
+                " normalized_path": norm_rel,
+                "normalized_path": norm_rel,
+                "CRC": target_crc,
+                "Down": down_rel,
+                "IfExistThenUpdate": if_exist,
+                "kind": kind or "win32",
+            })
+            planned[-1].pop(" normalized_path", None)
+    return planned
+
+
+def sync_ht_dynamic_updates(
+    update_data: dict,
+    app_support_htupdate_dir: str,
+    *,
+    backup_update_url: str = HT_BACKUP_UPDATE_URL,
+    local_spawner_xdp_crc32: int | None = HT_SPAWNER_XDP_CRC32,
+    http_get=None,
+) -> dict:
+    """Reference v1.9 mtype=306 dynamic updater into <Application Support>/RA2/HTUpdate/."""
+    os.makedirs(app_support_htupdate_dir, exist_ok=True)
+    crc_stamp_path = os.path.join(app_support_htupdate_dir, "installn_crc32.txt")
+    cached_spawner_path = os.path.join(app_support_htupdate_dir, "spawner.xdp")
+
+    cached_installn_crc: int | None = None
+    if os.path.isfile(crc_stamp_path) and os.path.isfile(cached_spawner_path):
+        try:
+            with open(crc_stamp_path, "r", encoding="ascii") as sf:
+                cached_installn_crc = int(sf.read().strip(), 0) & 0xFFFFFFFF
+        except ValueError:
+            cached_installn_crc = None
+
+    local_map: dict[str, bytes | None] = {}
+    for fi in update_data.get("Files", []):
+        norm_rel = normalize_ht_update_rel_path(fi.get("Path", ""))
+        disk_p = os.path.join(app_support_htupdate_dir, *norm_rel.split("/"))
+        if os.path.isfile(disk_p):
+            with open(disk_p, "rb") as rf:
+                local_map[norm_rel] = rf.read()
+
+    pending = plan_ht_update_downloads(
+        update_data,
+        local_map,
+        ipad_whitelist_only=True,
+        local_spawner_xdp_crc32=local_spawner_xdp_crc32,
+        cached_installn_crc32=cached_installn_crc,
+    )
+    if not pending:
+        return {"downloaded": [], "extracted_files": []}
+
+    probed_base = probe_ht_cdn_base_url(
+        update_data.get("DownloadURL", HT_PRIMARY_UPDATE_URL),
+        backup_update_url,
+        http_get=http_get,
+    )
+    downloaded_urls: list[str] = []
+    extracted_paths: list[str] = []
+
+    for item in pending:
+        arc_bytes, used_url = download_with_ht_cdn_failover(
+            item["Down"],
+            probed_base,
+            backup_update_url,
+            http_get=http_get,
+        )
+        downloaded_urls.append(used_url)
+        entries = extract_7z_archive(arc_bytes)
+
+        if item["kind"] == "installn":
+            inner_dat = None
+            for ename, eraw in entries.items():
+                if ename.replace("\\", "/").lower().endswith("installn.dat"):
+                    inner_dat = eraw
+                    break
+            if inner_dat is None:
+                raise ValueError("InstallN archive missing InstallN.dat entry")
+            if (zlib.crc32(inner_dat) & 0xFFFFFFFF) != item["CRC"]:
+                raise ValueError("InstallN.dat CRC32 mismatch against UpdateData.Files")
+            nested_entries = extract_7z_archive(inner_dat)
+            spawner_bytes = None
+            for nname, nraw in nested_entries.items():
+                if os.path.basename(nname.replace("\\", "/")).lower() == "spawner.xdp":
+                    spawner_bytes = nraw
+                    break
+            if spawner_bytes is None:
+                raise ValueError("Nested InstallN.dat archive missing spawner.xdp")
+            with open(cached_spawner_path, "wb") as wf:
+                wf.write(spawner_bytes)
+            with open(crc_stamp_path, "w", encoding="ascii") as sf:
+                sf.write(f"0x{item['CRC']:08x}\n")
+            extracted_paths.append(cached_spawner_path)
+        else:
+            for ename, eraw in entries.items():
+                clean_rel = normalize_ht_update_rel_path(ename)
+                if not clean_rel or ".." in clean_rel.split("/"):
+                    continue
+                dst = os.path.join(app_support_htupdate_dir, *clean_rel.split("/"))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst, "wb") as wf:
+                    wf.write(eraw)
+                extracted_paths.append(dst)
+            sentinel_dst = os.path.join(app_support_htupdate_dir, *item["normalized_path"].split("/"))
+            if not os.path.isfile(sentinel_dst):
+                raise ValueError(f"Expected sentinel {item['normalized_path']} missing after 7z extract")
+            with open(sentinel_dst, "rb") as vf:
+                actual_crc = zlib.crc32(vf.read()) & 0xFFFFFFFF
+            if actual_crc != item["CRC"]:
+                raise ValueError(
+                    f"Sentinel {item['normalized_path']} CRC32 0x{actual_crc:08x} != 0x{item['CRC']:08x}"
+                )
+
+    return {"downloaded": downloaded_urls, "extracted_files": extracted_paths}
+
+
+def resolve_ht_official_map_zero_bundled(
+    map_key: str,
+    *,
+    user_game_dir: str | None,
+    cache_dir: str,
+    map_url: str = HT_PRIMARY_MAP_URL,
+    backup_map_url: str = HT_BACKUP_MAP_URL,
+    polluted_mix_sha1s: set[str] | None = None,
+    http_get=None,
+) -> tuple[bytes, str]:
+    """Reference v1.9 zero-bundled 40-char official map resolver (zero .ipa RA2Assets, zero MIX fallback)."""
+    key = (map_key or "").strip().lower()
+    if len(key) != 40 or not all(c in "0123456789abcdef" for c in key):
+        raise ValueError(f"Expected 40-hex official map key, got {map_key!r}")
+    polluted = {h.lower() for h in (polluted_mix_sha1s or set())}
+
+    # 1. User-supplied external game directory (<gameDir>/Map/Official/<key> or <gameDir>/RA2/Map/Official/<key>)
+    if user_game_dir:
+        for rel_dir in (("Map", "Official"), ("RA2", "Map", "Official")):
+            ext_p = os.path.join(user_game_dir, *rel_dir, key)
+            if os.path.isfile(ext_p):
+                with open(ext_p, "rb") as ef:
+                    raw = ef.read()
+                if is_valid_ra2_map_ini(raw) and hashlib.sha1(raw).hexdigest().lower() not in polluted:
+                    return raw, "user_game_dir"
+
+    # 2. Validated sandbox cache Library/Caches/RA2/HTMaps/<key>.map (self-healing eviction)
+    os.makedirs(cache_dir, exist_ok=True)
+    cached_p = os.path.join(cache_dir, f"{key}.map")
+    if os.path.isfile(cached_p):
+        with open(cached_p, "rb") as cf:
+            cached_raw = cf.read()
+        if is_valid_ra2_map_ini(cached_raw) and hashlib.sha1(cached_raw).hexdigest().lower() not in polluted:
+            return cached_raw, "disk_cache"
+        try:
+            os.remove(cached_p)
+        except OSError:
+            pass
+
+    # 3. Online CDN <MapURL><key>.7z with mandatory per-file :91 failover (zero Westwood MIX fallback!)
+    probed_map_base = probe_ht_cdn_base_url(map_url, backup_map_url, http_get=http_get)
+    try:
+        arc_raw, used_url = download_with_ht_cdn_failover(
+            f"{key}.7z",
+            probed_map_base,
+            backup_map_url,
+            http_get=http_get,
+        )
+    except Exception as exc:
+        raise FileNotFoundError(
+            f"Official map {key} is unavailable on HTPlatform CDN (HTTP 404). "
+            f"Copy RA2/Map/Official/{key} from your PC HTEsport client folder into Documents/RA2/Map/Official/."
+        ) from exc
+
+    entries = extract_7z_archive(arc_raw)
+    if not entries:
+        raise ValueError(f"Empty 7z archive returned for official map {key}")
+    raw_map = entries.get(key) or next(iter(entries.values()))
+    if not is_valid_ra2_map_ini(raw_map):
+        raise ValueError(f"Downloaded official map {key} failed RA2 scenario INI validation")
+    with open(cached_p, "wb") as wf:
+        wf.write(raw_map)
+    return raw_map, used_url
 
 
 # ---------------------------------------------------------------------------
@@ -3034,6 +3897,10 @@ class HTPlatformMockCluster:
         self.rooms_by_id: dict[int, MockRoom] = {}
         self.fake_to_room_id: dict[int, int] = {}
         self.maps_catalog: dict[str, dict] = {}
+        self.cdn_404_official_keys: set[str] = set(HT_BUNDLED_OFFICIAL_MAPS.keys())
+        self.update_protocol_version: int = DEFAULT_PROTOCOL_VERSION_INT
+        self.update_bundles: dict[str, bytes] = {}
+        self.update_files: list[dict] = []
         self.qr_tickets: dict[str, dict] = {}
 
         # Start UDP tunnel relay & HTTP map/control server first so URLs/ports are ready
@@ -3042,6 +3909,7 @@ class HTPlatformMockCluster:
         self.http_base_url = f"http://{host}:{self.http_port}"
 
         self._seed_maps()
+        self._seed_update_packages()
         self._seed_accounts()
         if seed_massive_rooms > 0:
             self._seed_rooms(seed_massive_rooms)
@@ -3147,6 +4015,7 @@ class HTPlatformMockCluster:
                 "ra2mp_ver": ra2mp_ver,
                 "map_bytes": raw_map,
                 "ra2mp_bytes": ra2mp,
+                "sevenzip_bytes": build_7z_archive({key: raw_map}) if is_off else b"",
             }
             self.maps_catalog[key] = entry
             if not is_off:
@@ -3156,6 +4025,118 @@ class HTPlatformMockCluster:
                 self.maps_catalog[f"{stem}.ra2mp"] = entry
             elif key != sha1_hex:
                 self.maps_catalog[sha1_hex] = entry
+
+    def _seed_update_packages(
+        self,
+        *,
+        version: int = DEFAULT_PROTOCOL_VERSION_INT,
+        pickbox_down: str = HT_PICKBOX50_DOWN,
+        installn_down: str = HT_INSTALLN89_DOWN,
+        pickbox_extra_rule: str = "",
+        spawner_override_bytes: bytes | None = None,
+    ) -> None:
+        """Seed authentic .7z mtype=306 UpdateData packages (19-file INI2 PickBox.7z + nested InstallN.7z)."""
+        nmap_lines = ["[Maps]"]
+        off_idx = 0
+        for m in self.maps_catalog.values():
+            if m.get("is_official"):
+                nmap_lines.append(f"{off_idx}={m['key']}")
+                off_idx += 1
+        nmap_raw = ("\r\n".join(nmap_lines) + "\r\n").encode("utf-8")
+
+        ini2_entries: dict[str, bytes] = {}
+        for fn in HT_INI2_BUNDLE_FILENAMES:
+            if fn == "Standard.ini":
+                ini2_entries[f"RA2/INI2/{fn}"] = b""
+            elif fn == "nmap.ini":
+                ini2_entries[f"RA2/INI2/{fn}"] = nmap_raw
+            elif fn == "PickBox.ini":
+                extra = (pickbox_extra_rule.strip() + "\r\n") if pickbox_extra_rule.strip() else ""
+                ini2_entries[f"RA2/INI2/{fn}"] = (
+                    f"[General]\r\nCrateMinimum=1\r\nCrateMaximum=20\r\n{extra}"
+                ).encode("utf-8")
+            elif fn == "Team Alliance.ini":
+                ini2_entries[f"RA2/INI2/{fn}"] = b"[MultiplayerDialogSettings]\r\nAlliesAllowed=yes\r\n"
+            elif fn == "Allies Allowed.ini":
+                ini2_entries[f"RA2/INI2/{fn}"] = b"[MultiplayerDialogSettings]\r\nAlliesAllowed=yes\r\n"
+            elif fn == "No_France.ini":
+                ini2_entries[f"RA2/INI2/{fn}"] = b"[GAPILE]\r\nTechLevel=11\r\n"
+            else:
+                sec = fn[:-4].replace(" ", "")
+                ini2_entries[f"RA2/INI2/{fn}"] = f"; synthetic {fn}\r\n[{sec}]\r\nEnabled=yes\r\n".encode("utf-8")
+
+        pickbox_raw = ini2_entries["RA2/INI2/PickBox.ini"]
+        pickbox_crc = zlib.crc32(pickbox_raw) & 0xFFFFFFFF
+        pickbox_7z = build_7z_archive(ini2_entries)
+
+        spawner_raw = (
+            spawner_override_bytes
+            if spawner_override_bytes is not None
+            else b"; synthetic spawner.xdp rules override\r\n[General]\r\nName=RA2HTMockSpawner\r\n"
+        )
+        nested_installn_dat = build_7z_archive({"spawner.xdp": spawner_raw})
+        installn_crc = zlib.crc32(nested_installn_dat) & 0xFFFFFFFF
+        installn_7z = build_7z_archive({"RA2/Res/InstallN.dat": nested_installn_dat})
+
+        win_dll_stub = b"MZ_SYNTHETIC_WIN32_STUB_IGNORED_ON_IPAD"
+        win_dll_crc = zlib.crc32(win_dll_stub) & 0xFFFFFFFF
+        win_dll_7z = build_7z_archive({"RA2/Res/InstallMN2.dat": win_dll_stub})
+
+        opt_avatar = b"PNG_SYNTHETIC_AVATAR_IF_EXIST_ONLY"
+        opt_avatar_crc = zlib.crc32(opt_avatar) & 0xFFFFFFFF
+        opt_avatar_7z = build_7z_archive({"Res/Headata/0.png": opt_avatar})
+
+        with self.lock:
+            self.update_protocol_version = int(version)
+            self.update_bundles[pickbox_down] = pickbox_7z
+            self.update_bundles[installn_down] = installn_7z
+            self.update_bundles["50/InstallMN271.7z"] = win_dll_7z
+            self.update_bundles["14/041.7z"] = opt_avatar_7z
+            self.update_files = [
+                {
+                    "Path": "\\Res\\Headata\\0.png",
+                    "CRC": opt_avatar_crc,
+                    "Down": "14/041.7z",
+                    "IfExistThenUpdate": True,
+                },
+                {
+                    "Path": HT_INSTALLN_SENTINEL_PATH,
+                    "CRC": installn_crc,
+                    "Down": installn_down,
+                    "IfExistThenUpdate": False,
+                },
+                {
+                    "Path": HT_PICKBOX_SENTINEL_PATH,
+                    "CRC": pickbox_crc,
+                    "Down": pickbox_down,
+                    "IfExistThenUpdate": False,
+                },
+                {
+                    "Path": "\\RA2\\Res\\InstallMN2.dat",
+                    "CRC": win_dll_crc,
+                    "Down": "50/InstallMN271.7z",
+                    "IfExistThenUpdate": False,
+                },
+            ]
+
+    def bump_pickbox_update(
+        self,
+        *,
+        version: int = 51,
+        pickbox_down: str = "31/PickBox51.7z",
+        pickbox_extra_rule: str = "CrateRegen=3",
+        spawner_override_bytes: bytes | None = None,
+        installn_down: str = HT_INSTALLN89_DOWN,
+    ) -> dict:
+        """Simulate a live server hotfix rotating PickBox50.7z -> PickBox51.7z (and optional InstallN)."""
+        self._seed_update_packages(
+            version=version,
+            pickbox_down=pickbox_down,
+            installn_down=installn_down,
+            pickbox_extra_rule=pickbox_extra_rule,
+            spawner_override_bytes=spawner_override_bytes,
+        )
+        return decode_update_data(self._build_update_data_payload())
 
     def _seed_accounts(self) -> None:
         # Pure synthetic test accounts; zero real credentials.
@@ -3472,13 +4453,16 @@ class HTPlatformMockCluster:
             return None
 
     def _build_update_data_payload(self) -> bytes:
+        with self.lock:
+            ver = self.update_protocol_version
+            files = list(self.update_files)
         return encode_update_data({
-            "Version": DEFAULT_PROTOCOL_VERSION_INT,
+            "Version": ver,
             "VerText": "1",
             "DownloadURL": f"{self.http_base_url}/update/",
             "MapURL": f"{self.http_base_url}/maps/",
-            "Files": [],
-            "MainexeDown": f"{DEFAULT_PROTOCOL_VERSION_INT}/HTEsport.Client17.7z",
+            "Files": files,
+            "MainexeDown": f"{ver}/HTEsport.Client17.7z",
         })
 
     def send_update_data_greeting(self, conn: _GatewayClientConn) -> None:
@@ -4843,6 +5827,19 @@ class HTPlatformMockCluster:
                     trap_body = html_head + (b"X" * max(0, pad_len)) + html_tail
                     self._send_bytes(200, trap_body, ctype="text/html; charset=utf-8")
                     return
+                if path in ("/1.txt", "/update/1.txt", "/maps/1.txt"):
+                    # Authentic ProbeURL (@ 0x514e20) health endpoint: HTTP 200 + exact 1-byte '1'
+                    self._send_bytes(200, b"1", ctype="text/plain; charset=utf-8")
+                    return
+                if path.startswith("/update/"):
+                    rel_down = urllib.parse.unquote(path[len("/update/") :]).lstrip("/")
+                    with cluster.lock:
+                        bundle = cluster.update_bundles.get(rel_down)
+                    if bundle is not None:
+                        self._send_bytes(200, bundle, ctype="application/x-7z-compressed")
+                        return
+                    self._send_json(404, {"error": "update_package_not_found"})
+                    return
                 if path.startswith("/maps/"):
                     fname = urllib.parse.unquote(path[len("/maps/") :])
                     lower_fn = fname.lower()
@@ -4850,19 +5847,34 @@ class HTPlatformMockCluster:
                     if lower_fn.endswith((".ra2mp.ra2mp", ".ra2mp.map", ".yrm.map", ".yrm.ra2mp", ".7z.map")):
                         self._send_json(404, {"error": "double_extension_invalid"})
                         return
-                    if lower_fn.endswith(".ra2mp"):
+                    if lower_fn.endswith(".7z"):
+                        key = fname[:-3]
+                        if key.lower() in cluster.cdn_404_official_keys:
+                            self._send_json(404, {"error": "installer_only_official_map_not_on_cdn"})
+                            return
+                        meta = cluster.maps_catalog.get(key)
+                        if meta is not None and meta.get("is_official") and meta.get("sevenzip_bytes"):
+                            self._send_bytes(200, meta["sevenzip_bytes"], ctype="application/x-7z-compressed")
+                            return
+                    elif lower_fn.endswith(".ra2mp"):
                         meta = cluster.maps_catalog.get(fname) or cluster.maps_catalog.get(fname[:-6])
                         if meta is not None:
                             self._send_bytes(200, meta["ra2mp_bytes"])
                             return
                     elif lower_fn.endswith(".map"):
                         key = fname[:-4]
+                        if key.lower() in cluster.cdn_404_official_keys:
+                            self._send_json(404, {"error": "installer_only_official_map_not_on_cdn"})
+                            return
                         meta = cluster.maps_catalog.get(key)
                         # Serve raw .map ONLY for official maps so custom .ra2mp maps never bypass DES-ECB unpacking!
                         if meta is not None and meta.get("is_official"):
                             self._send_bytes(200, meta["map_bytes"])
                             return
                     elif len(fname) == 40:
+                        if lower_fn in cluster.cdn_404_official_keys:
+                            self._send_json(404, {"error": "installer_only_official_map_not_on_cdn"})
+                            return
                         meta = cluster.maps_catalog.get(fname)
                         if meta is not None and meta.get("is_official"):
                             self._send_bytes(200, meta["map_bytes"])
@@ -4928,6 +5940,17 @@ class HTPlatformMockCluster:
                         ticks=ticks, interval_ms=interval_ms, shard_id=shard_id
                     )
                     self._send_json(200, {"ok": True, "emitted": n})
+                    return
+                if self.path == "/mock/bump_update":
+                    ver = int(body.get("version", 51))
+                    pdown = str(body.get("pickbox_down", f"31/PickBox{ver}.7z"))
+                    extra_rule = str(body.get("pickbox_extra_rule", "CrateRegen=3"))
+                    updated = cluster.bump_pickbox_update(
+                        version=ver,
+                        pickbox_down=pdown,
+                        pickbox_extra_rule=extra_rule,
+                    )
+                    self._send_json(200, {"ok": True, "updateData": updated})
                     return
                 if self.path == "/mock/room_delta":
                     room_id = int(body.get("room_id", 0))
