@@ -123,7 +123,26 @@ protocol RA2LobbyProtocolAdapter: AnyObject {
         completion: @escaping (RA2DecodedMapPreview?) -> Void
     )
 
+    func sendRoomChatMessage(
+        _ text: String,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    )
+
     func leaveOrCloseRoom(completion: (() -> Void)?)
+}
+
+extension RA2LobbyProtocolAdapter {
+    func sendRoomChatMessage(
+        _ text: String,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            completion(.failure(.invalidConfiguration("Message cannot be empty.")))
+            return
+        }
+        completion(.failure(.adapterUnavailable("Room chat is not supported by this adapter.")))
+    }
 }
 
 /// Registry managing the two supported multiplayer lobby protocols on iPadOS:

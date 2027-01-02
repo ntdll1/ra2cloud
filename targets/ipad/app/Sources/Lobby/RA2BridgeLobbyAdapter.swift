@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -368,6 +371,8 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
     private var directPollReportedError = false
     private var matchInProgress = false
     private var latestSnapshot: RA2RoomStateSnapshot?
+    private var localRoomChatMessages: [RA2RoomChatMessage] = []
+    private var localRoomChatSeq: UInt64 = 1
     private var decodedPreviewCache: [String: RA2DecodedMapPreview] = [:]
     private var decodedPreviewOrder: [String] = []
     private var pendingRemotePreviewCallbacks: [String: [(RA2DecodedMapPreview?) -> Void]] = [:]
@@ -844,15 +849,17 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                 let server = RA2EmbeddedBridgeServer(config: srvCfg)
                 server.onStateChanged = { [weak self] snap in
                     guard let self = self else { return }
+                    var enriched = snap
                     self.stateLock.lock()
                     let stillHost = (self.embeddedServer === server)
                     if stillHost {
-                        self.latestSnapshot = snap
+                        enriched = self.attachingLocalChatLocked(to: snap)
+                        self.latestSnapshot = enriched
                     }
                     self.stateLock.unlock()
                     if stillHost {
                         DispatchQueue.main.async {
-                            self.onRoomStateChanged?(snap)
+                            self.onRoomStateChanged?(enriched)
                         }
                     }
                 }
@@ -863,6 +870,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     self.embeddedServer = server
                     self.guestConnection = nil
                     self.matchInProgress = false
+                    self.localRoomChatMessages.removeAll()
                     self.latestSnapshot = initialSnap
                     self.stateLock.unlock()
 
@@ -963,6 +971,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     self.guestLastRev = snap.rev
                     self.guestClaimingLaunch = false
                     self.matchInProgress = false
+                    self.localRoomChatMessages.removeAll()
                     self.latestSnapshot = snap
                     self.stateLock.unlock()
 
@@ -1050,6 +1059,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                 self.activeDirectPollTask = nil
                 self.directPollReportedError = false
                 self.matchInProgress = false
+                self.localRoomChatMessages.removeAll()
                 self.latestSnapshot = snap
                 self.stateLock.unlock()
 
@@ -1071,8 +1081,9 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         stateLock.unlock()
 
         if let server = hostServer {
-            let snap = server.updateRoomLocal(mutation)
+            let rawSnap = server.updateRoomLocal(mutation)
             stateLock.lock()
+            let snap = attachingLocalChatLocked(to: rawSnap)
             latestSnapshot = snap
             stateLock.unlock()
             DispatchQueue.main.async {
@@ -1132,12 +1143,13 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     return
                 }
                 self.stateLock.lock()
-                self.latestSnapshot = snap
-                self.guestLastRev = max(self.guestLastRev, snap.rev)
+                let enriched = self.attachingLocalChatLocked(to: snap)
+                self.latestSnapshot = enriched
+                self.guestLastRev = max(self.guestLastRev, enriched.rev)
                 self.stateLock.unlock()
                 DispatchQueue.main.async {
-                    self.onRoomStateChanged?(snap)
-                    completion(.success(snap))
+                    self.onRoomStateChanged?(enriched)
+                    completion(.success(enriched))
                 }
             }
         }
@@ -1184,16 +1196,18 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             guestLastRev += 1
             let nextRev = guestLastRev
             directPollReportedError = false
-            let snap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
-                rev: nextRev,
-                clientId: clientId,
-                nickname: conn.nickname,
-                host: conn.host,
-                port: conn.port,
-                useHTTPS: conn.useHTTPS,
-                requiresToken: conn.requiresToken,
-                ready: ready,
-                status: .waiting
+            let snap = attachingLocalChatLocked(
+                to: RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+                    rev: nextRev,
+                    clientId: clientId,
+                    nickname: conn.nickname,
+                    host: conn.host,
+                    port: conn.port,
+                    useHTTPS: conn.useHTTPS,
+                    requiresToken: conn.requiresToken,
+                    ready: ready,
+                    status: .waiting
+                )
             )
             latestSnapshot = snap
             stateLock.unlock()
@@ -1241,12 +1255,13 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     return
                 }
                 self.stateLock.lock()
-                self.latestSnapshot = snap
-                self.guestLastRev = max(self.guestLastRev, snap.rev)
+                let enriched = self.attachingLocalChatLocked(to: snap)
+                self.latestSnapshot = enriched
+                self.guestLastRev = max(self.guestLastRev, enriched.rev)
                 self.stateLock.unlock()
                 DispatchQueue.main.async {
-                    self.onRoomStateChanged?(snap)
-                    completion(.success(snap))
+                    self.onRoomStateChanged?(enriched)
+                    completion(.success(enriched))
                 }
             }
         }
@@ -1289,7 +1304,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     return
                 }
 
-                let snap = server.snapshot(forClientId: self.clientId)
+                let snap = attachingLocalChatLocked(to: server.snapshot(forClientId: self.clientId))
                 let launchCtx = RA2LobbyLaunchContext(
                     job: RA2BridgeSession.LaunchJob(
                         jobId: hostJob.jobId,
@@ -1336,8 +1351,9 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             ioQueue.async { [weak self] in
                 guard let self = self else { return }
                 server.recordHostMatchDoneLocal(jobId: jobId, exitCode: exitCode, userDir: userDir)
-                let snap = server.snapshot(forClientId: self.clientId)
+                let rawSnap = server.snapshot(forClientId: self.clientId)
                 self.stateLock.lock()
+                let snap = self.attachingLocalChatLocked(to: rawSnap)
                 self.matchInProgress = false
                 self.latestSnapshot = snap
                 self.stateLock.unlock()
@@ -1554,6 +1570,77 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         return RA2MixCatalog.shared.extractMapData(named: mapName, in: assetDirs)
     }
 
+    private func attachingLocalChatLocked(to snap: RA2RoomStateSnapshot) -> RA2RoomStateSnapshot {
+        guard !localRoomChatMessages.isEmpty else { return snap }
+        var copy = snap
+        copy.roomChatMessages = localRoomChatMessages
+        return copy
+    }
+
+    func sendRoomChatMessage(
+        _ text: String,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    ) {
+        let cleaned = text
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            DispatchQueue.main.async {
+                completion(.failure(.invalidConfiguration("Message cannot be empty.")))
+            }
+            return
+        }
+
+        stateLock.lock()
+        guard (embeddedServer != nil || guestConnection != nil),
+              var snap = latestSnapshot
+        else {
+            stateLock.unlock()
+            DispatchQueue.main.async {
+                completion(.failure(.notReady("Not currently connected to a room.")))
+            }
+            return
+        }
+
+        let slotSender = snap.slots.first(where: {
+            $0.kind == .human && $0.clientId == self.clientId
+        })?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let guestNick = guestConnection?.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSender: String
+        if let s = slotSender, !s.isEmpty {
+            resolvedSender = s
+        } else if let g = guestNick, !g.isEmpty {
+            resolvedSender = g
+        } else if !snap.hostName.isEmpty {
+            resolvedSender = snap.hostName
+        } else {
+            resolvedSender = "Commander"
+        }
+
+        let msg = RA2RoomChatMessage(
+            id: "bridge-chat-\(localRoomChatSeq)",
+            senderName: resolvedSender,
+            text: String(cleaned.prefix(120)),
+            sentAt: Date(),
+            isSystem: false
+        )
+        localRoomChatSeq &+= 1
+        localRoomChatMessages.append(msg)
+        if localRoomChatMessages.count > 200 {
+            localRoomChatMessages.removeFirst(localRoomChatMessages.count - 200)
+        }
+        snap.rev += 1
+        snap.roomChatMessages = localRoomChatMessages
+        latestSnapshot = snap
+        stateLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.onRoomStateChanged?(snap)
+            completion(.success(()))
+        }
+    }
+
     func leaveOrCloseRoom(completion: (() -> Void)?) {
         stateLock.lock()
         let oldServer = embeddedServer
@@ -1567,6 +1654,7 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         guestLastRev = 0
         guestClaimingLaunch = false
         matchInProgress = false
+        localRoomChatMessages.removeAll()
         latestSnapshot = nil
         let orphanPreviewCallbacks = pendingRemotePreviewCallbacks
         pendingRemotePreviewCallbacks.removeAll()
@@ -1722,16 +1810,18 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                     self.matchInProgress = true
                     self.directPollReportedError = false
                     self.guestLastRev += 1
-                    let inGameSnap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
-                        rev: self.guestLastRev,
-                        clientId: self.clientId,
-                        nickname: curConn.nickname,
-                        host: curConn.host,
-                        port: curConn.port,
-                        useHTTPS: curConn.useHTTPS,
-                        requiresToken: curConn.requiresToken,
-                        ready: false,
-                        status: .inGame
+                    let inGameSnap = self.attachingLocalChatLocked(
+                        to: RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+                            rev: self.guestLastRev,
+                            clientId: self.clientId,
+                            nickname: curConn.nickname,
+                            host: curConn.host,
+                            port: curConn.port,
+                            useHTTPS: curConn.useHTTPS,
+                            requiresToken: curConn.requiresToken,
+                            ready: false,
+                            status: .inGame
+                        )
                     )
                     self.latestSnapshot = inGameSnap
                     self.stateLock.unlock()
@@ -1794,16 +1884,18 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
         guestConnection = conn
         guestPollGeneration &+= 1
         guestLastRev += 1
-        let snap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
-            rev: guestLastRev,
-            clientId: clientId,
-            nickname: conn.nickname,
-            host: conn.host,
-            port: conn.port,
-            useHTTPS: conn.useHTTPS,
-            requiresToken: conn.requiresToken,
-            ready: false,
-            status: .waiting
+        let snap = attachingLocalChatLocked(
+            to: RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+                rev: guestLastRev,
+                clientId: clientId,
+                nickname: conn.nickname,
+                host: conn.host,
+                port: conn.port,
+                useHTTPS: conn.useHTTPS,
+                requiresToken: conn.requiresToken,
+                ready: false,
+                status: .waiting
+            )
         )
         latestSnapshot = snap
         stateLock.unlock()
@@ -1879,14 +1971,15 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
                    )
                 {
                     self.stateLock.lock()
-                    let changed = (self.latestSnapshot != snap)
-                    self.latestSnapshot = snap
-                    self.guestLastRev = snap.rev
+                    let enriched = self.attachingLocalChatLocked(to: snap)
+                    let changed = (self.latestSnapshot != enriched)
+                    self.latestSnapshot = enriched
+                    self.guestLastRev = enriched.rev
                     self.stateLock.unlock()
 
                     if changed {
                         DispatchQueue.main.async {
-                            self.onRoomStateChanged?(snap)
+                            self.onRoomStateChanged?(enriched)
                         }
                     }
                     if snap.pendingLaunchForClient {
@@ -2024,16 +2117,18 @@ final class RA2BridgeLobbyAdapter: NSObject, RA2LobbyProtocolAdapter, NetService
             guestConnection = liveConn
             guestPollGeneration &+= 1
             guestLastRev += 1
-            let resetSnap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
-                rev: guestLastRev,
-                clientId: clientId,
-                nickname: liveConn.nickname,
-                host: liveConn.host,
-                port: liveConn.port,
-                useHTTPS: liveConn.useHTTPS,
-                requiresToken: liveConn.requiresToken,
-                ready: false,
-                status: .waiting
+            let resetSnap = attachingLocalChatLocked(
+                to: RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+                    rev: guestLastRev,
+                    clientId: clientId,
+                    nickname: liveConn.nickname,
+                    host: liveConn.host,
+                    port: liveConn.port,
+                    useHTTPS: liveConn.useHTTPS,
+                    requiresToken: liveConn.requiresToken,
+                    ready: false,
+                    status: .waiting
+                )
             )
             latestSnapshot = resetSnap
             stateLock.unlock()

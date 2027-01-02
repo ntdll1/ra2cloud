@@ -17,6 +17,18 @@ struct RA2HTCredentials: Equatable {
     var password: String
     var verificationCode: String?
     var rememberInKeychain: Bool
+
+    init(
+        username: String,
+        password: String,
+        verificationCode: String? = nil,
+        rememberInKeychain: Bool = true
+    ) {
+        self.username = username
+        self.password = password
+        self.verificationCode = verificationCode
+        self.rememberInKeychain = rememberInKeychain
+    }
 }
 
 struct RA2HTUserProfile: Equatable {
@@ -157,6 +169,7 @@ protocol RA2HTPlatformLobbyService: RA2LobbyProtocolAdapter {
     var onRoomInviteReceived: ((RA2HTRoomInvite) -> Void)? { get set }
 
     // 1. Account & Session
+    func readSavedCredentials() -> RA2HTCredentials?
     func login(
         with credentials: RA2HTCredentials,
         completion: @escaping (Result<RA2HTUserProfile, RA2LobbyError>) -> Void
@@ -212,4 +225,10 @@ protocol RA2HTPlatformLobbyService: RA2LobbyProtocolAdapter {
         completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
     )
     func dismissRoomInvite(id: String)
+}
+
+extension RA2HTPlatformLobbyService {
+    func readSavedCredentials() -> RA2HTCredentials? {
+        nil
+    }
 }

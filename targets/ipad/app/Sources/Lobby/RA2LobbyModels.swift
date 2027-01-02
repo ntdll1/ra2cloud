@@ -701,6 +701,28 @@ struct RA2LANInterfaceAddress: Equatable {
     var score: Int
 }
 
+struct RA2RoomChatMessage: Equatable, Identifiable {
+    let id: String
+    let senderName: String
+    let text: String
+    let sentAt: Date
+    var isSystem: Bool = false
+
+    init(
+        id: String,
+        senderName: String,
+        text: String,
+        sentAt: Date = Date(),
+        isSystem: Bool = false
+    ) {
+        self.id = id
+        self.senderName = senderName
+        self.text = text
+        self.sentAt = sentAt
+        self.isSystem = isSystem
+    }
+}
+
 struct RA2RoomStateSnapshot: Equatable {
     var rev: Int
     var roomId: String
@@ -723,6 +745,8 @@ struct RA2RoomStateSnapshot: Equatable {
     var serverHostAddress: String
     /// True when connected to a Launch-Only legacy/cloud HTTP(S) Bridge (`/api/room/join` returned 404).
     var isDirectBridgeMode: Bool = false
+    var roomAnnouncement: String? = nil
+    var roomChatMessages: [RA2RoomChatMessage] = []
 
     var humanCount: Int {
         slots.filter { $0.kind == .human }.count

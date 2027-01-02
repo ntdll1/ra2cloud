@@ -85,6 +85,245 @@ final class RA2HTInMemoryKeychainStore: RA2HTKeychainStore {
     }
 }
 
+/// Pure-Foundation authenticated encrypted file vault (`SHA-256` CTR stream + `HMAC-SHA256` tag,
+/// POSIX `0600` permissions, and `completeUntilFirstUserAuthentication` on iOS/iPadOS) used as an
+/// automatic sandbox fallback when sideloaded IPAs lack Keychain entitlements (`errSecMissingEntitlement = -34018`).
+/// Never writes plaintext secrets to disk or `UserDefaults`.
+final class RA2HTEncryptedFileKeychainStore: RA2HTKeychainStore {
+    private static let magicBytes: [UInt8] = [0x48, 0x54, 0x56, 0x31] // "HTV1"
+    private let lock = NSLock()
+    private let directoryURL: URL
+    private let service: String
+    private let credentialsFile = "ht_creds.vault"
+    private let sessionFile = "ht_session.vault"
+
+    init(directoryURL: URL, service: String = "com.ra2ipad.client.htplatform") {
+        self.directoryURL = directoryURL
+        self.service = service
+    }
+
+    func readCredentials() -> RA2HTStoredCredentials? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let plain = readDecryptedLocked(fileName: credentialsFile, account: "htplatform_credentials") else {
+            return nil
+        }
+        return try? JSONDecoder().decode(RA2HTStoredCredentials.self, from: plain)
+    }
+
+    @discardableResult
+    func writeCredentials(_ credentials: RA2HTStoredCredentials) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let plain = try? JSONEncoder().encode(credentials) else { return false }
+        return writeEncryptedLocked(plain, fileName: credentialsFile, account: "htplatform_credentials")
+    }
+
+    @discardableResult
+    func deleteCredentials() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return deleteFileLocked(fileName: credentialsFile)
+    }
+
+    func readSession() -> RA2HTStoredSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let plain = readDecryptedLocked(fileName: sessionFile, account: "htplatform_session") else {
+            return nil
+        }
+        return try? JSONDecoder().decode(RA2HTStoredSession.self, from: plain)
+    }
+
+    @discardableResult
+    func writeSession(_ session: RA2HTStoredSession) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let plain = try? JSONEncoder().encode(session) else { return false }
+        return writeEncryptedLocked(plain, fileName: sessionFile, account: "htplatform_session")
+    }
+
+    @discardableResult
+    func deleteSession() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return deleteFileLocked(fileName: sessionFile)
+    }
+
+    private func deriveKeys(account: String) -> (encKey: Data, macKey: Data) {
+        let context = "RA2HTSandboxVault-v1|\(service)|\(account)|\(directoryURL.standardizedFileURL.path)"
+        let master = RA2HTCrypto.sha256(Data(context.utf8))
+        var encSeed = master
+        encSeed.append(0x01)
+        var macSeed = master
+        macSeed.append(0x02)
+        return (RA2HTCrypto.sha256(encSeed), RA2HTCrypto.sha256(macSeed))
+    }
+
+    private static func xorKeystream(_ input: Data, encKey: Data, nonce: Data) -> Data {
+        let src = [UInt8](input)
+        var out = [UInt8](repeating: 0, count: src.count)
+        var blockIndex: UInt32 = 0
+        var offset = 0
+        while offset < src.count {
+            var blockInput = encKey
+            blockInput.append(nonce)
+            blockInput.append(UInt8(blockIndex & 0xFF))
+            blockInput.append(UInt8((blockIndex >> 8) & 0xFF))
+            blockInput.append(UInt8((blockIndex >> 16) & 0xFF))
+            blockInput.append(UInt8((blockIndex >> 24) & 0xFF))
+            let ks = [UInt8](RA2HTCrypto.sha256(blockInput))
+            let chunk = min(32, src.count - offset)
+            for i in 0..<chunk {
+                out[offset + i] = src[offset + i] ^ ks[i]
+            }
+            offset += chunk
+            blockIndex &+= 1
+        }
+        return Data(out)
+    }
+
+    private func writeEncryptedLocked(_ plaintext: Data, fileName: String, account: String) -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            _ = directoryURL.path.withCString { chmod($0, 0o700) }
+        } catch {
+            return false
+        }
+
+        let keys = deriveKeys(account: account)
+        var nonceBytes = [UInt8](repeating: 0, count: 16)
+        let r0 = UInt64.random(in: 0...UInt64.max)
+        let r1 = UInt64.random(in: 0...UInt64.max)
+        for i in 0..<8 {
+            nonceBytes[i] = UInt8((r0 >> (UInt64(i) * 8)) & 0xFF)
+            nonceBytes[8 + i] = UInt8((r1 >> (UInt64(i) * 8)) & 0xFF)
+        }
+        let nonce = Data(nonceBytes)
+        let ciphertext = Self.xorKeystream(plaintext, encKey: keys.encKey, nonce: nonce)
+
+        var authenticated = Data(Self.magicBytes)
+        authenticated.append(nonce)
+        authenticated.append(ciphertext)
+        let tag = RA2HTCrypto.hmacSHA256(key: keys.macKey, message: authenticated)
+
+        var blob = authenticated
+        blob.append(tag)
+
+        let targetURL = directoryURL.appendingPathComponent(fileName, isDirectory: false)
+        do {
+            #if os(iOS) || os(tvOS) || os(watchOS)
+            try blob.write(to: targetURL, options: [.atomic, .completeUntilFirstUserAuthentication])
+            #else
+            try blob.write(to: targetURL, options: [.atomic])
+            #endif
+            _ = targetURL.path.withCString { chmod($0, 0o600) }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func readDecryptedLocked(fileName: String, account: String) -> Data? {
+        let targetURL = directoryURL.appendingPathComponent(fileName, isDirectory: false)
+        guard let blob = try? Data(contentsOf: targetURL),
+              blob.count >= 4 + 16 + 32
+        else {
+            return nil
+        }
+        let raw = [UInt8](blob)
+        guard Array(raw[0..<4]) == Self.magicBytes else {
+            return nil
+        }
+        let tagStart = raw.count - 32
+        let authenticated = Data(raw[0..<tagStart])
+        let storedTag = Array(raw[tagStart..<raw.count])
+
+        let keys = deriveKeys(account: account)
+        let expectedTag = [UInt8](RA2HTCrypto.hmacSHA256(key: keys.macKey, message: authenticated))
+        var diff: UInt8 = 0
+        for i in 0..<32 {
+            diff |= (storedTag[i] ^ expectedTag[i])
+        }
+        guard diff == 0 else {
+            return nil
+        }
+        let nonce = Data(raw[4..<20])
+        let ciphertext = Data(raw[20..<tagStart])
+        return Self.xorKeystream(ciphertext, encKey: keys.encKey, nonce: nonce)
+    }
+
+    private func deleteFileLocked(fileName: String) -> Bool {
+        let fm = FileManager.default
+        let targetURL = directoryURL.appendingPathComponent(fileName, isDirectory: false)
+        guard fm.fileExists(atPath: targetURL.path) else {
+            return true
+        }
+        do {
+            try fm.removeItem(at: targetURL)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Composite credential store pairing a primary Keychain backend with `RA2HTEncryptedFileKeychainStore`
+/// so sideloaded real-device IPAs (`errSecMissingEntitlement = -34018`) still persist and auto-fill
+/// saved credentials securely while `deleteCredentials()` wipes both stores atomically.
+final class RA2HTResilientKeychainStore: RA2HTKeychainStore {
+    private let primary: RA2HTKeychainStore
+    private let fallback: RA2HTKeychainStore
+
+    init(primary: RA2HTKeychainStore, fallback: RA2HTKeychainStore) {
+        self.primary = primary
+        self.fallback = fallback
+    }
+
+    func readCredentials() -> RA2HTStoredCredentials? {
+        if let hit = primary.readCredentials() {
+            return hit
+        }
+        return fallback.readCredentials()
+    }
+
+    @discardableResult
+    func writeCredentials(_ credentials: RA2HTStoredCredentials) -> Bool {
+        let primaryOK = primary.writeCredentials(credentials)
+        let fallbackOK = fallback.writeCredentials(credentials)
+        return primaryOK || fallbackOK
+    }
+
+    @discardableResult
+    func deleteCredentials() -> Bool {
+        let primaryOK = primary.deleteCredentials()
+        let fallbackOK = fallback.deleteCredentials()
+        return primaryOK && fallbackOK
+    }
+
+    func readSession() -> RA2HTStoredSession? {
+        if let hit = primary.readSession() {
+            return hit
+        }
+        return fallback.readSession()
+    }
+
+    @discardableResult
+    func writeSession(_ session: RA2HTStoredSession) -> Bool {
+        let primaryOK = primary.writeSession(session)
+        let fallbackOK = fallback.writeSession(session)
+        return primaryOK || fallbackOK
+    }
+
+    @discardableResult
+    func deleteSession() -> Bool {
+        let primaryOK = primary.deleteSession()
+        let fallbackOK = fallback.deleteSession()
+        return primaryOK && fallbackOK
+    }
+}
+
 #if canImport(Security)
 final class RA2HTSystemKeychainStore: RA2HTKeychainStore {
     private let service: String
@@ -170,48 +409,456 @@ final class RA2HTSystemKeychainStore: RA2HTKeychainStore {
 }
 #endif
 
-// MARK: - 2. Custom .ra2mp Encrypted Map Package Unpacker & Packer
+// MARK: - 2. Authentic HTPlatform .ra2mp / .7z / .zip Map Package Unpacker & Packer
 
 enum RA2HTRA2MPArchiveCodec {
-    private static let magicHeader = Data([0x52, 0x41, 0x32, 0x4D, 0x50, 0x31, 0x00, 0x00]) // "RA2MP1\0\0"
+    private static let legacyMagicHeader = Data([0x52, 0x41, 0x32, 0x4D, 0x50, 0x31, 0x00, 0x00]) // "RA2MP1\0\0"
 
-    static func deriveKey(mapId: String) -> [UInt8] {
-        let seed = Data((RA2HTProtocolDefaults.ra2mpKeyPrefix + mapId).utf8)
-        return [UInt8](RA2HTCrypto.sha256(seed))
+    static func isArchivePayload(_ data: Data) -> Bool {
+        guard data.count >= 6 else { return false }
+        let s = data.startIndex
+        let b0 = data[s]
+        let b1 = data[data.index(s, offsetBy: 1)]
+        let b2 = data[data.index(s, offsetBy: 2)]
+        let b3 = data[data.index(s, offsetBy: 3)]
+        if b0 == 0x50 && b1 == 0x4B && (b2 == 0x03 || b2 == 0x05) && (b3 == 0x04 || b3 == 0x06) {
+            return true
+        }
+        if RA2HTSevenZipExtractor.isSevenZipArchive(data) {
+            return true
+        }
+        if data.count >= legacyMagicHeader.count && data.prefix(legacyMagicHeader.count) == legacyMagicHeader {
+            return true
+        }
+        return false
+    }
+
+    static func deriveInnerDESKey(password: String = RA2HTProtocolDefaults.ra2mpInnerDecryptPassword) -> [UInt8] {
+        RA2HTCrypto.deriveRa2mpDESKey(password: password)
+    }
+
+    /// Decrypts `.ra2mp` inner `1.txt` according to `HTEsport.Client.exe` `0x522bf4` (`V2`) and `0x522d70` (`V3`):
+    /// - DES-ECB decrypts `cipherData` using the 8-byte bit-reversed XOR-folded `"Ra2mpMAP!"` key (`CE 86 4C B6 0E B2 82 0A`).
+    /// - Strips the 4-byte little-endian `L1` header (`stage1 = dec[4 ..< 4 + L1]`).
+    /// - For `"V3"`, reads 4-byte little-endian `uncompLen = stage1[4..<8]` and inflates `stage1[8...]` (`0x78 0x9C` / `0x78 0xDA`).
+    static func decryptInnerMapPayload(
+        _ cipherData: Data,
+        version: String = "V2",
+        password: String = RA2HTProtocolDefaults.ra2mpInnerDecryptPassword
+    ) throws -> Data {
+        let verUpper = version.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard verUpper == "V2" || verUpper == "V3" else {
+            return cipherData
+        }
+        let key8 = deriveInnerDESKey(password: password)
+        guard let dec = RA2HTCrypto.desECBDecrypt(cipherData, key: key8), dec.count > 4 else {
+            throw RA2LobbyError.assetsUnavailable("Failed to DES-ECB decrypt .ra2mp inner map stream.")
+        }
+        let decBytes = [UInt8](dec)
+        let l1 = Int(UInt32(decBytes[0])
+            | (UInt32(decBytes[1]) << 8)
+            | (UInt32(decBytes[2]) << 16)
+            | (UInt32(decBytes[3]) << 24))
+        guard l1 > 0, 4 + l1 <= decBytes.count else {
+            throw RA2LobbyError.assetsUnavailable("Corrupt length header inside DES-ECB decrypted .ra2mp payload.")
+        }
+        let stage1 = Array(decBytes[4..<(4 + l1)])
+
+        if verUpper == "V2" {
+            return Data(stage1)
+        }
+
+        // V3 second-layer ZLIB decompression (`0x522d70 -> 0x522c98`)
+        guard stage1.count >= 8 else {
+            throw RA2LobbyError.assetsUnavailable("Truncated V3 compression header inside .ra2mp payload.")
+        }
+        let uncompLen = Int(UInt32(stage1[4])
+            | (UInt32(stage1[5]) << 8)
+            | (UInt32(stage1[6]) << 16)
+            | (UInt32(stage1[7]) << 24))
+        guard uncompLen > 0 && uncompLen <= 64 * 1024 * 1024 else {
+            throw RA2LobbyError.assetsUnavailable("Invalid V3 uncompressed length \(uncompLen) inside .ra2mp payload.")
+        }
+        let zstream = Data(stage1[8..<stage1.count])
+        let inflated: Data
+        if zstream.count >= 2
+            && zstream[zstream.startIndex] == 0x78
+            && (zstream[zstream.index(after: zstream.startIndex)] == 0x9C
+                || zstream[zstream.index(after: zstream.startIndex)] == 0xDA
+                || RA2HTZlibDecompressor.isRFC1950ZlibHeader(zstream))
+        {
+            do {
+                inflated = try RA2HTZlibDecompressor.inflateZlibOrHeaderPrefixedDeflate(
+                    zstream,
+                    maxOutputBytes: 64 * 1024 * 1024
+                )
+            } catch {
+                throw RA2LobbyError.assetsUnavailable("Failed to inflate V3 ZLIB map stream in .ra2mp package.")
+            }
+        } else {
+            inflated = zstream
+        }
+        guard inflated.count == uncompLen else {
+            throw RA2LobbyError.assetsUnavailable(
+                "V3 .ra2mp inflated length mismatch (\(inflated.count) != \(uncompLen))."
+            )
+        }
+        return inflated
+    }
+
+    /// Encrypts plaintext map bytes into `.ra2mp` `1.txt` format (`V2` DES-ECB, `V3` ZLIB + DES-ECB, or `V1` plaintext).
+    static func encryptInnerMapPayload(
+        _ plainData: Data,
+        version: String = "V2",
+        password: String = RA2HTProtocolDefaults.ra2mpInnerDecryptPassword
+    ) -> Data {
+        let verUpper = version.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard verUpper == "V2" || verUpper == "V3" else {
+            return plainData
+        }
+
+        let stage1: Data
+        if verUpper == "V3" {
+            let zstream = RA2HTZlibDecompressor.compressZlibStored(plainData)
+            var v3 = Data(capacity: 8 + zstream.count)
+            let crc = RA2HTCrypto.crc32(plainData)
+            let uLen = UInt32(plainData.count)
+            v3.append(UInt8(crc & 0xFF))
+            v3.append(UInt8((crc >> 8) & 0xFF))
+            v3.append(UInt8((crc >> 16) & 0xFF))
+            v3.append(UInt8((crc >> 24) & 0xFF))
+            v3.append(UInt8(uLen & 0xFF))
+            v3.append(UInt8((uLen >> 8) & 0xFF))
+            v3.append(UInt8((uLen >> 16) & 0xFF))
+            v3.append(UInt8((uLen >> 24) & 0xFF))
+            v3.append(zstream)
+            stage1 = v3
+        } else {
+            stage1 = plainData
+        }
+
+        var framed = Data(capacity: 4 + stage1.count)
+        let l1 = UInt32(stage1.count)
+        framed.append(UInt8(l1 & 0xFF))
+        framed.append(UInt8((l1 >> 8) & 0xFF))
+        framed.append(UInt8((l1 >> 16) & 0xFF))
+        framed.append(UInt8((l1 >> 24) & 0xFF))
+        framed.append(stage1)
+
+        let key8 = deriveInnerDESKey(password: password)
+        return RA2HTCrypto.desECBEncrypt(framed, key: key8) ?? framed
     }
 
     static func unpackArchive(mapId: String, archiveData: Data) throws -> [String: Data] {
-        let zipData: Data
-        if archiveData.count >= magicHeader.count && archiveData.prefix(magicHeader.count) == magicHeader {
-            let key = deriveKey(mapId: mapId)
-            let encBytes = [UInt8](archiveData.dropFirst(magicHeader.count))
+        if RA2HTSevenZipExtractor.isSevenZipArchive(archiveData) {
+            do {
+                return try RA2HTSevenZipExtractor.extractEntries(archiveData)
+            } catch {
+                throw RA2LobbyError.assetsUnavailable("Failed to unpack 7z map archive (\(mapId)): \(error.localizedDescription)")
+            }
+        }
+        if archiveData.count >= legacyMagicHeader.count && archiveData.prefix(legacyMagicHeader.count) == legacyMagicHeader {
+            let seed = Data((RA2HTProtocolDefaults.ra2mpKeyPrefix + mapId).utf8)
+            let key = [UInt8](RA2HTCrypto.sha256(seed))
+            let encBytes = [UInt8](archiveData.dropFirst(legacyMagicHeader.count))
             var plain = [UInt8](repeating: 0, count: encBytes.count)
             for idx in 0..<encBytes.count {
                 plain[idx] = encBytes[idx] ^ key[idx % key.count]
             }
-            zipData = Data(plain)
-        } else {
-            zipData = archiveData
+            return try parseZipEntries(Data(plain))
         }
-        return try parseZipEntries(zipData)
+        return try parseZipEntries(archiveData)
     }
 
-    static func packArchive(mapId: String, mapData: Data, mapTitle: String) -> Data {
-        let sha1Hex = RA2HTCrypto.sha1Hex(mapData)
-        let infoText = "[Map]\r\nName=\(mapTitle)\r\nMaxPlayers=8\r\nSHA1=\(sha1Hex)\r\n"
-        let entries: [(name: String, data: Data)] = [
-            ("\(mapId).map", mapData),
-            ("info.ini", Data(infoText.utf8))
-        ]
-        let zipRaw = buildStoredZip(entries: entries)
-        let key = deriveKey(mapId: mapId)
-        let zipBytes = [UInt8](zipRaw)
-        var out = Data(capacity: magicHeader.count + zipBytes.count)
-        out.append(magicHeader)
-        for idx in 0..<zipBytes.count {
-            out.append(zipBytes[idx] ^ key[idx % key.count])
+    /// Unpacks an authentic HTPlatform `.ra2mp`, `.7z`, or `.zip` map archive into validated plaintext Red Alert 2 INI bytes:
+    /// - Parses `3.txt` (`[basic]` -> `Ra2mpVer` default `"V2"`, and `Ares` -> rejects Ares DLL maps in clear English).
+    /// - Decrypts `1.txt` via DES-ECB (`"Ra2mpMAP!"` -> `CE 86 4C B6 0E B2 82 0A`) and optional `V3` ZLIB.
+    /// - Strips `FF FE` / UTF-8 BOMs (`RA2HTMapValidator.normalizeMapData`).
+    /// - Merges active optional rule INI overlays (`ck1i.txt` when `params[18] % 2 == 1`, `ck2i.txt` when `params[19] % 2 == 1`,
+    ///   and `i<params[24]+1>.ini` when `i1.ini` is present).
+    static func unpackMapData(
+        mapId: String,
+        archiveData: Data,
+        matchParams: [Int32] = [],
+        mergePackageRuleFragments: Bool = true
+    ) throws -> Data {
+        let entries = try unpackArchive(mapId: mapId, archiveData: archiveData)
+        guard !entries.isEmpty else {
+            throw RA2LobbyError.assetsUnavailable("Map archive \(mapId) contains no files.")
         }
-        return out
+
+        var byLowerBasename: [String: Data] = [:]
+        for (rawPath, content) in entries {
+            let norm = rawPath.replacingOccurrences(of: "\\", with: "/")
+            guard !norm.hasSuffix("/") else { continue }
+            let base = ((norm as NSString).lastPathComponent).lowercased()
+            if !base.isEmpty {
+                byLowerBasename[base] = content
+            }
+        }
+
+        var ra2mpVersion = "V2"
+        if let threeTxt = byLowerBasename["3.txt"] {
+            let infoText = RA2HTGB18030Codec.decode(RA2HTMapValidator.normalizeMapData(threeTxt))
+            let basicValues = parseINISectionValues(text: infoText, targetSectionLower: "basic")
+            if let rawAres = basicValues["ares"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawAres.isEmpty
+            {
+                let lowAres = rawAres.lowercased()
+                let aresInt = Int(rawAres) ?? 0
+                if aresInt != 0 || lowAres == "yes" || lowAres == "true" {
+                    throw RA2LobbyError.invalidConfiguration(
+                        "Unsupported mod map: this .ra2mp package requires the Ares DLL mod, which is not supported on the native iPadOS Yuri's Revenge 1.001 engine."
+                    )
+                }
+            }
+            if let rawVer = basicValues["ra2mpver"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawVer.isEmpty
+            {
+                ra2mpVersion = rawVer
+            }
+        }
+
+        let rawMapBytes: Data
+        if let oneTxt = byLowerBasename["1.txt"], !oneTxt.isEmpty {
+            let verUpper = ra2mpVersion.uppercased()
+            if verUpper == "V2" || verUpper == "V3" {
+                rawMapBytes = try decryptInnerMapPayload(oneTxt, version: verUpper)
+            } else {
+                rawMapBytes = oneTxt
+            }
+        } else if let namedMap = entries.first(where: {
+            let low = $0.key.lowercased()
+            return (low.hasSuffix(".map") || low.hasSuffix(".yrm")) && !$0.value.isEmpty
+        })?.value {
+            rawMapBytes = namedMap
+        } else if byLowerBasename.count == 1, let singleEntry = byLowerBasename.values.first, !singleEntry.isEmpty {
+            // Official 40-char SHA-1 `.7z` archives store a single extensionless `<sha1>` map file.
+            rawMapBytes = singleEntry
+        } else if let validCandidate = byLowerBasename.values.first(where: { RA2HTMapValidator.isValidRA2MapINI($0) }) {
+            rawMapBytes = validCandidate
+        } else {
+            throw RA2LobbyError.assetsUnavailable("Archive \(mapId) does not contain a recognizable Red Alert 2 map entry.")
+        }
+
+        var normalized = RA2HTMapValidator.normalizeMapData(rawMapBytes)
+        guard mergePackageRuleFragments else {
+            return normalized
+        }
+
+        // Optional `.ra2mp` rule INI overlays (`0x5270a2..0x527302` & `0x528a34..0x528c0f`)
+        var overlays: [Data] = []
+        if matchParams.count > 18 && ((matchParams[18] % 2) == 1),
+           let ck1 = byLowerBasename["ck1i.txt"], !ck1.isEmpty
+        {
+            overlays.append(ck1)
+        }
+        if matchParams.count > 19 && ((matchParams[19] % 2) == 1),
+           let ck2 = byLowerBasename["ck2i.txt"], !ck2.isEmpty
+        {
+            overlays.append(ck2)
+        }
+        if byLowerBasename["i1.ini"] != nil {
+            let modeOffset = (matchParams.count > 24 && matchParams[24] >= 0) ? Int(matchParams[24]) : 0
+            let modeFile = "i\(modeOffset + 1).ini"
+            if let modeINI = byLowerBasename[modeFile], !modeINI.isEmpty {
+                overlays.append(modeINI)
+            }
+        }
+
+        if !overlays.isEmpty {
+            for ov in overlays {
+                normalized = mergeINISections(baseData: normalized, overlayData: ov)
+            }
+        }
+        return normalized
+    }
+
+    static func packArchive(
+        mapId: String,
+        mapData: Data,
+        mapTitle: String,
+        version: String = "V2",
+        ares: Int = 0,
+        extraEntries: [(name: String, data: Data)] = []
+    ) -> Data {
+        _ = mapId
+        let verClean = version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "V2" : version
+        var threeLines = [
+            "[basic]",
+            "Name=\(mapTitle)",
+            "MaxPlayer=8",
+            "Ra2mpVer=\(verClean)"
+        ]
+        if ares != 0 {
+            threeLines.append("Ares=\(ares)")
+        }
+        let threeTxt = Data((threeLines.joined(separator: "\r\n") + "\r\n").utf8)
+        let oneTxt = encryptInnerMapPayload(mapData, version: verClean)
+        var entries: [(name: String, data: Data)] = [
+            ("1.txt", oneTxt),
+            ("3.txt", threeTxt)
+        ]
+        entries.append(contentsOf: extraEntries)
+        return buildStoredZip(entries: entries)
+    }
+
+    static func parseINISectionValues(text: String, targetSectionLower: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var activeSection = ""
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix(";") {
+                continue
+            }
+            if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
+                let secName = trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx]
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                activeSection = secName
+                continue
+            }
+            guard activeSection == targetSectionLower,
+                  let eqIdx = trimmed.firstIndex(of: "=")
+            else {
+                continue
+            }
+            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces).lowercased()
+            var val = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+            if let semi = val.firstIndex(of: ";") {
+                val = String(val[..<semi]).trimmingCharacters(in: .whitespaces)
+            }
+            if !key.isEmpty {
+                result[key] = val
+            }
+        }
+        return result
+    }
+
+    static func mergeINISections(baseData: Data, overlayData: Data) -> Data {
+        let baseText = RA2HTGB18030Codec.decode(RA2HTMapValidator.normalizeMapData(baseData))
+        let overlayText = RA2HTGB18030Codec.decode(RA2HTMapValidator.normalizeMapData(overlayData))
+
+        struct OverlaySection {
+            var name: String
+            var lowerName: String
+            var entries: [(lowerKey: String, line: String)]
+        }
+
+        var overlaySections: [OverlaySection] = []
+        var overlayIndexByLower: [String: Int] = [:]
+        var currentOvIdx: Int?
+
+        for rawLine in overlayText.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix(";") {
+                continue
+            }
+            if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
+                let sec = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+                    .trimmingCharacters(in: .whitespaces)
+                let low = sec.lowercased()
+                if let existing = overlayIndexByLower[low] {
+                    currentOvIdx = existing
+                } else {
+                    let idx = overlaySections.count
+                    overlaySections.append(OverlaySection(name: sec, lowerName: low, entries: []))
+                    overlayIndexByLower[low] = idx
+                    currentOvIdx = idx
+                }
+                continue
+            }
+            guard let sIdx = currentOvIdx, let eqIdx = trimmed.firstIndex(of: "=") else {
+                continue
+            }
+            let keyLow = trimmed[..<eqIdx].trimmingCharacters(in: .whitespaces).lowercased()
+            guard !keyLow.isEmpty else { continue }
+            if let kPos = overlaySections[sIdx].entries.firstIndex(where: { $0.lowerKey == keyLow }) {
+                overlaySections[sIdx].entries[kPos] = (keyLow, trimmed)
+            } else {
+                overlaySections[sIdx].entries.append((keyLow, trimmed))
+            }
+        }
+
+        guard !overlaySections.isEmpty else { return baseData }
+
+        struct BaseBlock {
+            var headerLine: String?
+            var lowerName: String
+            var lines: [String]
+        }
+
+        let normalizedBaseLines = baseText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
+        var blocks: [BaseBlock] = [BaseBlock(headerLine: nil, lowerName: "", lines: [])]
+        var blockIdxByLower: [String: Int] = [:]
+
+        for line in normalizedBaseLines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("["),
+               !trimmed.hasPrefix("[;"),
+               let closeIdx = trimmed.firstIndex(of: "]")
+            {
+                let sec = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx])
+                    .trimmingCharacters(in: .whitespaces)
+                let low = sec.lowercased()
+                let bIdx = blocks.count
+                blocks.append(BaseBlock(headerLine: line, lowerName: low, lines: []))
+                if blockIdxByLower[low] == nil {
+                    blockIdxByLower[low] = bIdx
+                }
+            } else {
+                blocks[blocks.count - 1].lines.append(line)
+            }
+        }
+
+        for ovSec in overlaySections where !ovSec.entries.isEmpty {
+            if let bIdx = blockIdxByLower[ovSec.lowerName] {
+                for (keyLow, newLine) in ovSec.entries {
+                    var replaced = false
+                    for lIdx in 0..<blocks[bIdx].lines.count {
+                        let candidate = blocks[bIdx].lines[lIdx].trimmingCharacters(in: .whitespaces)
+                        if candidate.isEmpty || candidate.hasPrefix(";") { continue }
+                        if let eqIdx = candidate.firstIndex(of: "=") {
+                            let existingKey = candidate[..<eqIdx].trimmingCharacters(in: .whitespaces).lowercased()
+                            if existingKey == keyLow {
+                                blocks[bIdx].lines[lIdx] = newLine
+                                replaced = true
+                                break
+                            }
+                        }
+                    }
+                    if !replaced {
+                        var insertPos = blocks[bIdx].lines.count
+                        while insertPos > 0
+                            && blocks[bIdx].lines[insertPos - 1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        {
+                            insertPos -= 1
+                        }
+                        blocks[bIdx].lines.insert(newLine, at: insertPos)
+                    }
+                }
+            } else {
+                let newIdx = blocks.count
+                var secLines = ovSec.entries.map { $0.line }
+                secLines.append("")
+                blocks.append(BaseBlock(headerLine: "[\(ovSec.name)]", lowerName: ovSec.lowerName, lines: secLines))
+                blockIdxByLower[ovSec.lowerName] = newIdx
+            }
+        }
+
+        var outLines: [String] = []
+        for blk in blocks {
+            if let hdr = blk.headerLine {
+                outLines.append(hdr)
+            }
+            outLines.append(contentsOf: blk.lines)
+        }
+        let joined = outLines.joined(separator: "\r\n")
+        return Data(joined.utf8)
     }
 
     private static func parseZipEntries(_ zipData: Data) throws -> [String: Data] {
@@ -396,6 +1043,432 @@ enum RA2HTRA2MPArchiveCodec {
     }
 }
 
+// MARK: - 2B. Byte-Exact HTEsport.Client IniFile (0x5ed740..0x5eecc0) & MakeMap (0x526f4c..0x528f03)
+
+/// Byte-exact replica of `HTEsport.Client.exe` `IniFile` (`0x5ed740..0x5eecc0`) so `mp.dat`
+/// generated on iOS/iPadOS/Linux matches Windows PC `CRC32_IEEE(mp.dat)` bit-for-bit,
+/// guaranteeing CnCNet `[Tunnel]` payload XOR key parity (`gamemd-spawn.exe` `0x00b7ba6c..0x00b7bb8f`).
+final class RA2HTIniFile {
+    enum DefaultEncoding {
+        case cp936
+        case utf8
+    }
+
+    struct Section {
+        var name: String
+        var keys: [(key: String, value: String)]
+        fileprivate var keyIndexByOrdinal: [Data: Int]
+    }
+
+    private(set) var sections: [Section] = []
+    private var sectionIndexByOrdinal: [Data: Int] = [:]
+    private var baCounter: Int = 10_000_000
+
+    init() {}
+
+    @discardableResult
+    private func ensureSectionIndex(_ sectionName: String) -> Int {
+        let ord = Data(sectionName.utf8)
+        if let existing = sectionIndexByOrdinal[ord] {
+            return existing
+        }
+        let idx = sections.count
+        sections.append(Section(name: sectionName, keys: [], keyIndexByOrdinal: [:]))
+        sectionIndexByOrdinal[ord] = idx
+        return idx
+    }
+
+    private func setStringValueAtSection(_ sIdx: Int, key: String, value: String) {
+        guard !key.isEmpty else { return }
+        let keyOrd = Data(key.utf8)
+        if let kIdx = sections[sIdx].keyIndexByOrdinal[keyOrd] {
+            sections[sIdx].keys[kIdx] = (key: key, value: value)
+        } else {
+            let newIdx = sections[sIdx].keys.count
+            sections[sIdx].keys.append((key: key, value: value))
+            sections[sIdx].keyIndexByOrdinal[keyOrd] = newIdx
+        }
+    }
+
+    func setStringValue(sectionName: String, key: String, value: String) {
+        guard !key.isEmpty else { return }
+        let sIdx = ensureSectionIndex(sectionName)
+        setStringValueAtSection(sIdx, key: key, value: value)
+    }
+
+    @discardableResult
+    func parseBytes(
+        _ rawData: Data,
+        defaultEncoding: DefaultEncoding = .cp936,
+        baseDirectory: URL? = nil
+    ) -> RA2HTIniFile {
+        let rawBytes = [UInt8](rawData)
+        let text: String
+        if rawBytes.count >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF {
+            text = String(decoding: rawBytes.dropFirst(3), as: UTF8.self)
+        } else if rawBytes.count >= 2 && rawBytes[0] == 0xFF && rawBytes[1] == 0xFE {
+            text = Self.decodeUTF16(Array(rawBytes.dropFirst(2)), littleEndian: true)
+        } else if rawBytes.count >= 2 && rawBytes[0] == 0xFE && rawBytes[1] == 0xFF {
+            text = Self.decodeUTF16(Array(rawBytes.dropFirst(2)), littleEndian: false)
+        } else {
+            switch defaultEncoding {
+            case .cp936:
+                text = RA2HTGB18030Codec.decodeCP936(rawData)
+            case .utf8:
+                text = String(decoding: rawBytes, as: UTF8.self)
+            }
+        }
+
+        let utf8 = Array(text.utf8)
+        let lineRanges = Self.dotnetReadLineRanges(utf8)
+        var curSIdx = -1
+        var li = 0
+
+        while li < lineRanges.count {
+            let r = lineRanges[li]
+            li += 1
+            var slice = utf8[r]
+
+            // 0x5edab4..0x5edaf4: strip comment at first ';' BEFORE any trimming.
+            if let semiIdx = slice.firstIndex(of: 0x3B) {
+                slice = slice[slice.startIndex..<semiIdx]
+            }
+            if Self.dotnetIsNullOrWhitespace(slice) {
+                continue
+            }
+
+            // 0x5edaf5..0x5edd0e: section header checked on UNTRIMMED line[0] == '['.
+            if slice[slice.startIndex] == 0x5B {
+                let afterOpen = slice.index(after: slice.startIndex)
+                guard let closeIdx = slice[afterOpen...].firstIndex(of: 0x5D) else {
+                    continue
+                }
+                let secName = String(decoding: slice[afterOpen..<closeIdx], as: UTF8.self)
+                curSIdx = ensureSectionIndex(secName)
+                continue
+            }
+
+            if curSIdx < 0 {
+                continue
+            }
+
+            // 0x5edb00..0x5edc25: key=value or bare key (serialized as key=).
+            if let eqIdx = slice.firstIndex(of: 0x3D) {
+                var key = Self.dotnetTrim(slice[slice.startIndex..<eqIdx])
+                var val = Self.dotnetTrim(slice[slice.index(after: eqIdx)...])
+                guard !key.isEmpty else { continue }
+                if key == "+" {
+                    key = String(format: "$BA$%08d", baCounter)
+                    baCounter += 1
+                }
+                if val == "$$$TextBlockBegin$$$" {
+                    var tbLines: [String] = []
+                    while li < lineRanges.count {
+                        let tr = lineRanges[li]
+                        li += 1
+                        let tline = Self.dotnetTrim(utf8[tr])
+                        if tline == "$$$TextBlockEnd$$$" {
+                            break
+                        }
+                        tbLines.append(tline)
+                    }
+                    val = tbLines.joined(separator: "\r\n")
+                }
+                setStringValueAtSection(curSIdx, key: key, value: val)
+            } else {
+                let key = Self.dotnetTrim(slice)
+                if !key.isEmpty {
+                    setStringValueAtSection(curSIdx, key: key, value: "")
+                }
+            }
+        }
+
+        // 0x5ede30: optional [INISystem] BasedOn=<filename> inheritance.
+        if let baseDir = baseDirectory,
+           let sysIdx = sectionIndexByOrdinal[Data("INISystem".utf8)],
+           let basedOn = sections[sysIdx].keys.first(where: { $0.key == "BasedOn" })?.value,
+           !basedOn.isEmpty
+        {
+            let parentURL = baseDir.appendingPathComponent(basedOn)
+            if let parentData = try? Data(contentsOf: parentURL) {
+                let parent = RA2HTIniFile().parseBytes(
+                    parentData,
+                    defaultEncoding: .utf8,
+                    baseDirectory: parentURL.deletingLastPathComponent()
+                )
+                parent.mergeWith(self)
+                self.sections = parent.sections
+                self.sectionIndexByOrdinal = parent.sectionIndexByOrdinal
+            }
+        }
+        return self
+    }
+
+    @discardableResult
+    func mergeWith(_ overlay: RA2HTIniFile) -> RA2HTIniFile {
+        for sec in overlay.sections {
+            for (k, v) in sec.keys {
+                setStringValue(sectionName: sec.name, key: k, value: v)
+            }
+        }
+        return self
+    }
+
+    /// Replicates `IniFile.WriteToStream` (`0x5edf00..0x5edfae`):
+    /// writes CP936 (GB2312, no BOM) with `\r\n` after every section PLUS an extra final `\r\n` at EOF.
+    func toCP936Data() -> Data {
+        var totalCap = 4
+        for sec in sections {
+            totalCap += sec.name.utf8.count + 6
+            for (k, v) in sec.keys {
+                totalCap += k.utf8.count + v.utf8.count + 3
+            }
+        }
+        var out = ""
+        out.reserveCapacity(totalCap)
+        for sec in sections {
+            out.append("[")
+            out.append(sec.name)
+            out.append("]\r\n")
+            for (k, v) in sec.keys {
+                let outKey = (k.utf8.count == 12 && k.hasPrefix("$BA$")) ? "+" : k
+                out.append(outKey)
+                out.append("=")
+                out.append(v)
+                out.append("\r\n")
+            }
+            out.append("\r\n")
+        }
+        out.append("\r\n")
+        return RA2HTGB18030Codec.encodeCP936(out)
+    }
+
+    private static func decodeUTF16(_ body: [UInt8], littleEndian: Bool) -> String {
+        var u16 = [UInt16]()
+        u16.reserveCapacity((body.count + 1) / 2)
+        var i = 0
+        while i + 1 < body.count {
+            let word = littleEndian
+                ? (UInt16(body[i]) | (UInt16(body[i + 1]) << 8))
+                : ((UInt16(body[i]) << 8) | UInt16(body[i + 1]))
+            u16.append(word)
+            i += 2
+        }
+        if i < body.count {
+            u16.append(0xFFFD)
+        }
+        return String(decoding: u16, as: UTF16.self)
+    }
+
+    private static func dotnetReadLineRanges(_ utf8: [UInt8]) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(max(16, utf8.count / 24))
+        var i = 0
+        let n = utf8.count
+        var start = 0
+        while i < n {
+            let b = utf8[i]
+            if b == 0x0D || b == 0x0A {
+                ranges.append(start..<i)
+                if b == 0x0D && i + 1 < n && utf8[i + 1] == 0x0A {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                start = i
+            } else {
+                i += 1
+            }
+        }
+        if start < n {
+            ranges.append(start..<n)
+        }
+        return ranges
+    }
+
+    @inline(__always)
+    private static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || (b >= 0x09 && b <= 0x0D)
+    }
+
+    @inline(__always)
+    private static func isDotNetWhitespaceScalar(_ v: UInt32) -> Bool {
+        switch v {
+        case 0x0009...0x000D, 0x0020, 0x0085, 0x00A0, 0x1680,
+             0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func dotnetIsNullOrWhitespace(_ slice: ArraySlice<UInt8>) -> Bool {
+        if slice.isEmpty { return true }
+        var hasHighByte = false
+        for b in slice {
+            if b >= 0x80 {
+                hasHighByte = true
+                break
+            }
+            if !isASCIIWhitespace(b) {
+                return false
+            }
+        }
+        if !hasHighByte {
+            return true
+        }
+        let s = String(decoding: slice, as: UTF8.self)
+        return s.unicodeScalars.allSatisfy { isDotNetWhitespaceScalar($0.value) }
+    }
+
+    private static func dotnetTrim(_ slice: ArraySlice<UInt8>) -> String {
+        if slice.isEmpty { return "" }
+        var lo = slice.startIndex
+        var hi = slice.endIndex
+        while lo < hi && slice[lo] < 0x80 && isASCIIWhitespace(slice[lo]) {
+            lo += 1
+        }
+        while hi > lo && slice[hi - 1] < 0x80 && isASCIIWhitespace(slice[hi - 1]) {
+            hi -= 1
+        }
+        if lo == hi { return "" }
+        if slice[lo] < 0x80 && slice[hi - 1] < 0x80 {
+            return String(decoding: slice[lo..<hi], as: UTF8.self)
+        }
+        let s = String(decoding: slice[lo..<hi], as: UTF8.self)
+        let scalars = Array(s.unicodeScalars)
+        var sLo = 0
+        var sHi = scalars.count
+        while sLo < sHi && isDotNetWhitespaceScalar(scalars[sLo].value) {
+            sLo += 1
+        }
+        while sHi > sLo && isDotNetWhitespaceScalar(scalars[sHi - 1].value) {
+            sHi -= 1
+        }
+        if sLo == 0 && sHi == scalars.count {
+            return s
+        }
+        var trimmed = String.UnicodeScalarView()
+        trimmed.append(contentsOf: scalars[sLo..<sHi])
+        return String(trimmed)
+    }
+}
+
+/// Replicates `HTEsport.Client.exe` `MakeMap` (`0x526f4c..0x528f03`, `BuildIniList` @ `0x52871c`,
+/// `MapModeGetFileName` @ `0x528e28`, `ParamsGetIniFileName` @ `0x528e8c`).
+enum RA2HTMakeMapSynthesizer {
+    static let paramIniChecks: [(index: Int, fileName: String)] = [
+        (15, "Standard.ini"),
+        (20, "Standard.ini"),
+        (16, "Standard.ini"),
+        (9, "No Spawn Previews.ini"),
+        (4, "Brutal AI.ini"),
+        (8, "Allies Allowed.ini"),
+        (10, "No Dog Engi Eat.ini"),
+        (17, "No_France.ini")
+    ]
+
+    static func modeIniFileName(for mode: Int32) -> String {
+        switch mode {
+        case 1, 2, 10: return "Standard.ini"
+        case 3: return "Cooperative.ini"
+        case 4: return "Unholy Alliance.ini"
+        case 5: return "Megawealth.ini"
+        case 6: return "Land Rush.ini"
+        case 7: return "Meat Grinder.ini"
+        case 8: return "Naval War.ini"
+        case 9: return "Team Alliance.ini"
+        case 11: return "PickBox.ini"
+        case 12: return "Weeder.ini"
+        default: return "Standard.ini"
+        }
+    }
+
+    static func buildIniList(params: [Int32], mode: Int32) -> [String] {
+        var selected: [String] = []
+        for item in paramIniChecks where item.index < params.count {
+            if (params[item.index] % 2) == 1 {
+                selected.append(item.fileName)
+            }
+        }
+        selected.append(modeIniFileName(for: mode))
+        return selected
+    }
+
+    static func resolveINI2Directory(in assetDirectories: [URL]) -> URL? {
+        let fm = FileManager.default
+        func hasINI2RuleFiles(_ candidate: URL) -> Bool {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue else {
+                return false
+            }
+            return fm.fileExists(atPath: candidate.appendingPathComponent("Allies Allowed.ini").path)
+                || fm.fileExists(atPath: candidate.appendingPathComponent("Standard.ini").path)
+                || fm.fileExists(atPath: candidate.appendingPathComponent("PickBox.ini").path)
+        }
+
+        for dir in assetDirectories {
+            let candidates = [
+                dir.appendingPathComponent("INI2", isDirectory: true),
+                dir.appendingPathComponent("RA2/INI2", isDirectory: true),
+                dir,
+                dir.deletingLastPathComponent().appendingPathComponent("INI2", isDirectory: true)
+            ]
+            for cand in candidates where hasINI2RuleFiles(cand) {
+                return cand
+            }
+        }
+        return nil
+    }
+
+    static func synthesizeMpDat(
+        baseMapData: Data,
+        params: [Int32],
+        mode: Int32 = 1,
+        ini2Directory: URL? = nil,
+        ini2Overrides: [String: Data]? = nil
+    ) -> Data {
+        var src = baseMapData
+        if src.count > 2 {
+            let prefix2 = [UInt8](src.prefix(2))
+            if prefix2[0] == 0xFF && prefix2[1] == 0xFE {
+                let sample = [UInt8](src.dropFirst(2).prefix(64))
+                if !sample.contains(0x00) {
+                    src = RA2HTMapValidator.stripRa2mpFakeFFFEAndComments(src)
+                }
+            }
+        }
+
+        let baseIni = RA2HTIniFile().parseBytes(src, defaultEncoding: .cp936)
+        let fm = FileManager.default
+
+        for iniName in buildIniList(params: params, mode: mode) {
+            var rawRule: Data?
+            var ruleBaseDir: URL?
+            if let overrideData = ini2Overrides?[iniName] {
+                rawRule = overrideData
+            } else if let ini2Dir = ini2Directory {
+                let candidateURL = ini2Dir.appendingPathComponent(iniName)
+                if fm.fileExists(atPath: candidateURL.path),
+                   let diskRule = try? Data(contentsOf: candidateURL)
+                {
+                    rawRule = diskRule
+                    ruleBaseDir = ini2Dir
+                }
+            }
+            if let ruleData = rawRule {
+                let overlayIni = RA2HTIniFile().parseBytes(
+                    ruleData,
+                    defaultEncoding: .utf8,
+                    baseDirectory: ruleBaseDir
+                )
+                baseIni.mergeWith(overlayIni)
+            }
+        }
+        return baseIni.toCP936Data()
+    }
+}
+
 // MARK: - 3. Perspective-Rotated spawn.ini Synthesizer (Dotted-Quad [Tunnel] Ip)
 
 enum RA2HTSpawnSynthesizer {
@@ -429,7 +1502,8 @@ enum RA2HTSpawnSynthesizer {
 
     static func synthesizeSpawnIni(
         gameStart: RA2HTWireGameStart,
-        localUid: Int32
+        localUid: Int32,
+        roomPlayersHint: [RA2HTWireRoomPlayerInfo]? = nil
     ) throws -> String {
         if gameStart.ares != 0 || gameStart.mapMode == 2 {
             throw RA2LobbyError.invalidConfiguration(
@@ -448,7 +1522,75 @@ enum RA2HTSpawnSynthesizer {
             let team: Int32
         }
 
-        let players = gameStart.players
+        // Partition and bound `gameStart.players` against top-level `playerCount` (tag 8) and
+        // `aiPlayers` (tag 9) + `_302RoomInfo.occupied` hints so unoccupied/closed Protobuf v3
+        // default entries (`uid == 0, isai == 0`) are NEVER misclassified as an extra Hard AI.
+        let rawPlayers = gameStart.players
+        let hasTopLevelCounts = (gameStart.playerCount > 0 || gameStart.aiPlayers > 0)
+        let maxHumanCount = (gameStart.playerCount > 0) ? Int(gameStart.playerCount) : 8
+        let maxAICount = hasTopLevelCounts ? max(0, Int(gameStart.aiPlayers)) : 8
+        let hintMatchesRaw = (roomPlayersHint?.count == rawPlayers.count)
+
+        var humanEntries: [(idx: Int, player: RA2HTWireGameStartPlayer)] = []
+        var aiCandidates: [(idx: Int, player: RA2HTWireGameStartPlayer, isAllZeroDefault: Bool)] = []
+
+        for (rawIdx, p) in rawPlayers.enumerated() {
+            if hintMatchesRaw, let hintSlot = roomPlayersHint?[rawIdx] {
+                if hintSlot.occupied != RA2HTWireSlotState.occupiedActive && p.uid <= 0 {
+                    continue
+                }
+            }
+            let isHuman = (p.uid > 0 || p.isai < 0)
+            if isHuman {
+                if p.uid <= 0 && p.nick.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    continue
+                }
+                humanEntries.append((rawIdx, p))
+            } else if p.uid == 0 && p.isai >= 0 && p.isai <= 2 {
+                let isDefaultZero = p.nick.isEmpty
+                    && p.side == 0
+                    && p.color == 0
+                    && p.location <= 0
+                    && p.team == 0
+                    && p.isai == 0
+                    && p.port == 0
+                    && p.acco.isEmpty
+                aiCandidates.append((rawIdx, p, isDefaultZero))
+            }
+        }
+
+        if humanEntries.count > maxHumanCount {
+            var keptHumans: [(idx: Int, player: RA2HTWireGameStartPlayer)] = []
+            for h in humanEntries {
+                if keptHumans.count < maxHumanCount || h.player.uid == localUid {
+                    if keptHumans.count == maxHumanCount,
+                       let dropIdx = keptHumans.lastIndex(where: { $0.player.uid != localUid })
+                    {
+                        keptHumans.remove(at: dropIdx)
+                    }
+                    keptHumans.append(h)
+                }
+            }
+            humanEntries = keptHumans
+        }
+
+        if aiCandidates.count > maxAICount {
+            // Drop unconfigured all-zero Protobuf3 default trailing/middle slots first before truncating.
+            while aiCandidates.count > maxAICount,
+                  let defaultIdx = aiCandidates.lastIndex(where: { $0.isAllZeroDefault })
+            {
+                aiCandidates.remove(at: defaultIdx)
+            }
+            if aiCandidates.count > maxAICount {
+                aiCandidates = Array(aiCandidates.prefix(maxAICount))
+            }
+        }
+
+        let mergedActive: [(idx: Int, player: RA2HTWireGameStartPlayer)] = (
+            humanEntries + aiCandidates.map { ($0.idx, $0.player) }
+        ).sorted { $0.idx < $1.idx }
+
+        let players = mergedActive.map { $0.player }
         guard let localIdx = players.firstIndex(where: { ($0.uid > 0 || $0.isai < 0) && $0.uid == localUid }) else {
             throw RA2LobbyError.invalidConfiguration(
                 "Local player UID \(localUid) is missing from the match launch roster."
@@ -544,10 +1686,14 @@ enum RA2HTSpawnSynthesizer {
             params.append(RA2HTProtocolDefaults.defaultParams29[params.count])
         }
 
-        func yn(_ v: Int32) -> String { v != 0 ? "Yes" : "No" }
+        // Verified in MakeSpawn (0x52972c..0x52974a): boolean rules are active only for 1 (on) or 3 (locked-on);
+        // value 2 means map-locked off and MUST render "No", never "Yes".
+        func yn(_ v: Int32) -> String { (v == 1 || v == 3) ? "Yes" : "No" }
 
         let isSingle = gameStart.isSinglePlayer || normHumans.count <= 1
         let sanitizedLocalName = sanitizeIniPlayerName(localPlayer.nick, fallback: "Player\(localIdx + 1)")
+        let resolvedGameMode: Int32 = gameStart.gameMode > 0 ? gameStart.gameMode : 1
+        let resolvedGameVersion: Int32 = (params[24] == 1) ? 1 : 0
 
         var lines: [String] = [
             "[Settings]",
@@ -561,7 +1707,7 @@ enum RA2HTSpawnSynthesizer {
             "PlayerCount=\(normHumans.count)",
             "Seed=\(gameStart.seed)",
             "Ra2Mode=\(gameStart.mapMode == 1 ? "Yes" : "No")",
-            "GameMode=1",
+            "GameMode=\(resolvedGameMode)",
             "Bases=Yes",
             "FogOfWar=No",
             "SidebarHack=Yes",
@@ -573,13 +1719,13 @@ enum RA2HTSpawnSynthesizer {
             "MultiEngineer=\(yn(params[6]))",
             "BridgeDestroy=\(yn(params[7]))",
             "AlliesAllowed=\(yn(params[8]))",
-            "ally_repair=\(params[25] != 0 ? "true" : "false")",
+            "ally_repair=\(params[25] == 1 ? "true" : "false")",
             "UnitCount=\(params[26])",
             "Credits=\(params[27])",
             "GameSpeed=\(params[28])",
             "Port=\(localPlayer.port > 0 ? localPlayer.port : 28581)",
             "GameID=\(gameStart.gameID)",
-            "game_version=0",
+            "game_version=\(resolvedGameVersion)",
             ""
         ]
 
@@ -643,6 +1789,16 @@ enum RA2HTSpawnSynthesizer {
             colors.append("Multi\(multiIdx)=\(aiHouse.resolvedColor)")
         }
 
+        // Verified in MakeSpawn (0x529c75..0x529cce): any spectator slot (Side == 10) must also emit
+        // Multi<k>=Yes under a dedicated [IsSpectator] section using the global orderedHouses index.
+        var spectatorEntries: [String] = []
+        for (hidx, house) in orderedHouses.enumerated() where house.isSpectator {
+            spectatorEntries.append("Multi\(hidx + 1)=Yes")
+        }
+
+        if !spectatorEntries.isEmpty {
+            lines += ["[IsSpectator]"] + spectatorEntries + [""]
+        }
         if !spawnLocs.isEmpty {
             lines += ["[SpawnLocations]"] + spawnLocs + [""]
         }
@@ -1223,6 +2379,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         var mapCacheDirectoryProvider: () -> URL
         var mapMirrorBaseURLs: [String]
         var roomListCoalesceInterval: TimeInterval
+        var roomChatCooldownSec: TimeInterval
         var connectTimeoutMs: Int
         var probeTimeoutMs: Int
         var rpcTimeoutSec: TimeInterval
@@ -1244,10 +2401,10 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             mapMirrorBaseURLs: [String] = [
                 "https://mapdown.htplat.com/",
                 "http://nmap.ra2ol.com/",
-                "http://8.140.28.142:91/",
-                "https://map.ra2ol.com/"
+                "http://8.140.28.142:91/"
             ],
             roomListCoalesceInterval: TimeInterval = 0.5,
+            roomChatCooldownSec: TimeInterval = 2.0,
             connectTimeoutMs: Int = 4000,
             probeTimeoutMs: Int = 800,
             rpcTimeoutSec: TimeInterval = 8.0,
@@ -1261,7 +2418,15 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             self.initialServerNodes = initialServerNodes
             self.initialActiveServerId = initialActiveServerId
             #if canImport(Security)
-            self.keychainStore = keychainStore ?? RA2HTSystemKeychainStore()
+            if let providedStore = keychainStore {
+                self.keychainStore = providedStore
+            } else {
+                let vaultDir = userDirectoryProvider().appendingPathComponent(".ht_vault", isDirectory: true)
+                self.keychainStore = RA2HTResilientKeychainStore(
+                    primary: RA2HTSystemKeychainStore(),
+                    fallback: RA2HTEncryptedFileKeychainStore(directoryURL: vaultDir)
+                )
+            }
             #else
             self.keychainStore = keychainStore ?? RA2HTInMemoryKeychainStore()
             #endif
@@ -1271,6 +2436,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             self.mapCacheDirectoryProvider = mapCacheDirectoryProvider
             self.mapMirrorBaseURLs = mapMirrorBaseURLs
             self.roomListCoalesceInterval = max(0.05, roomListCoalesceInterval)
+            self.roomChatCooldownSec = max(0.0, roomChatCooldownSec)
             self.connectTimeoutMs = max(200, connectTimeoutMs)
             self.probeTimeoutMs = max(100, probeTimeoutMs)
             self.rpcTimeoutSec = max(1.0, rpcTimeoutSec)
@@ -1285,6 +2451,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private struct InviteMetadata {
         var passwordHint: String?
         var isPublic: Bool
+    }
+
+    private struct PendingRoomUpdateWaiter {
+        let id: UUID
+        let predicate: ((RA2HTWireRoomInfo) -> Bool)?
+        let completion: (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
     }
 
     let descriptor = RA2LobbyAdapterDescriptor(
@@ -1339,11 +2511,16 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     private var latestWireRoomInfo: RA2HTWireRoomInfo?
     private var roomSnapshotRev: Int = 0
+    private var activeRoomIdForChat: Int32 = 0
+    private var activeRoomAnnouncement: String?
+    private var activeRoomChatMessages: [RA2RoomChatMessage] = []
+    private var lastRoomChatSentUptimeNs: UInt64 = 0
     private var pendingRoomEntryIsHost: Bool?
     private var pendingRoomEntryPassword: String = ""
     private var pendingRoomEntryIsPublic: Bool?
     private var localMapSHA1Index: [String: Data] = [:]
     private var localMapItemsCache: [RA2LobbyMapItem] = []
+    private var remoteCatalogMapItems: [RA2LobbyMapItem] = []
     private var localMapsIndexed = false
 
     // Pending RPC completions (stateQueue)
@@ -1354,7 +2531,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private var pendingNicknameCompletion: ((Result<RA2HTUserProfile, RA2LobbyError>) -> Void)?
     private var pendingRebindCompletion: ((Bool) -> Void)?
     private var pendingRoomEntryCompletion: ((Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void)?
-    private var pendingRoomUpdateCompletions: [((Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void)] = []
+    private var pendingRoomUpdateWaiters: [PendingRoomUpdateWaiter] = []
     private var pendingStartMatchCompletion: ((Result<Void, RA2LobbyError>) -> Void)?
     private var pendingStartMatchGeneration: UInt64 = 0
     private var reconnectInFlight = false
@@ -1498,6 +2675,45 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     /// Exposes remembered Keychain username (if saved) so login forms can pre-populate safely.
     var rememberedCredentials: RA2HTStoredCredentials? {
         config.keychainStore.readCredentials()
+    }
+
+    func readSavedCredentials() -> RA2HTCredentials? {
+        guard let stored = config.keychainStore.readCredentials() else {
+            return nil
+        }
+        let cleanUser = stored.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, !stored.password.isEmpty else {
+            return nil
+        }
+        return RA2HTCredentials(
+            username: cleanUser,
+            password: stored.password,
+            verificationCode: nil,
+            rememberInKeychain: true
+        )
+    }
+
+    var remoteCatalogMapKeys: [String] {
+        if Thread.isMainThread {
+            return stateQueue.sync { remoteCatalogMapItems.map { $0.id } }
+        }
+        var keys: [String] = []
+        stateQueue.sync { keys = remoteCatalogMapItems.map { $0.id } }
+        return keys
+    }
+
+    func fetchAndValidateMapData(
+        mapKey: String,
+        allowRemoteDownload: Bool = true,
+        completion: @escaping (Result<Data, RA2LobbyError>) -> Void
+    ) {
+        resolveMapDataAsync(
+            mapKey: mapKey,
+            matchParams: [],
+            allowRemoteDownload: allowRemoteDownload,
+            mergePackageRuleFragments: false,
+            completion: completion
+        )
     }
 
     // MARK: - 1. Account Login, Nickname Setup, Reconnect Re-Bind & Logout
@@ -2062,7 +3278,10 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
             let pwd = password ?? ""
-            let isPublicHint = (known != nil) && pwd.isEmpty
+            // A room listed in the public room directory (`known != nil`) belongs to HTPlatform's
+            // public room shard (`isPublic == true`) even when password-protected (`isLocked == true`);
+            // only unlisted private rooms joined by secret room number with a password default to `false`.
+            let isPublicHint = (known != nil) ? true : pwd.isEmpty
             let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 15))
 
             let req = RA2HTWireJoinRoomRequest(
@@ -2205,7 +3424,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 return
             }
 
-            self.pendingRoomUpdateCompletions.append(completion)
+            let waiterId = UUID()
+            self.pendingRoomUpdateWaiters.append(PendingRoomUpdateWaiter(
+                id: waiterId,
+                predicate: nil,
+                completion: completion
+            ))
             for cmd in commands {
                 if !self.sendAuthenticatedBagOnQueue(
                     conn: conn,
@@ -2213,11 +3437,11 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     anyType: "c2g_ChangeParam",
                     payload: cmd.encode()
                 ) {
-                    let waiters = self.pendingRoomUpdateCompletions
-                    self.pendingRoomUpdateCompletions.removeAll()
+                    let waiters = self.pendingRoomUpdateWaiters
+                    self.pendingRoomUpdateWaiters.removeAll()
                     self.deliverMain {
-                        for cb in waiters {
-                            cb(.failure(.networkError("Failed to send room parameter mutation.")))
+                        for w in waiters {
+                            w.completion(.failure(.networkError("Failed to send room parameter mutation.")))
                         }
                     }
                     return
@@ -2225,18 +3449,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
 
             self.stateQueue.asyncAfter(deadline: .now() + self.config.rpcTimeoutSec) { [weak self] in
-                guard let self = self, !self.pendingRoomUpdateCompletions.isEmpty else { return }
-                let waiters = self.pendingRoomUpdateCompletions
-                self.pendingRoomUpdateCompletions.removeAll()
-                let snap = self.currentRoomSnapshot
+                guard let self = self,
+                      let idx = self.pendingRoomUpdateWaiters.firstIndex(where: { $0.id == waiterId })
+                else { return }
+                let waiter = self.pendingRoomUpdateWaiters.remove(at: idx)
                 self.deliverMain {
-                    for cb in waiters {
-                        if let snap = snap {
-                            cb(.success(snap))
-                        } else {
-                            cb(.failure(.networkError("Timed out waiting for room update confirmation.")))
-                        }
-                    }
+                    waiter.completion(.failure(.networkError("Timed out waiting for room update confirmation.")))
                 }
             }
         }
@@ -2279,7 +3497,20 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     }
                     return
                 }
-                self.pendingRoomUpdateCompletions.append(completion)
+                let waiterId = UUID()
+                let expectedUid = self.sessionUid
+                self.pendingRoomUpdateWaiters.append(PendingRoomUpdateWaiter(
+                    id: waiterId,
+                    predicate: { mergedInfo in
+                        guard let idx = mergedInfo.players.firstIndex(where: {
+                            $0.occupied == RA2HTWireSlotState.occupiedActive && $0.uid == expectedUid
+                        }) else {
+                            return false
+                        }
+                        return (mergedInfo.players[idx].isready == 1) == ready
+                    },
+                    completion: completion
+                ))
                 // Verified at 0x51b909: key = 35, valint1 = mySlotIndex(0..7), valint2 = 1 toggles Ready/Unready.
                 let cmd = RA2HTWireChangeParam(
                     key: RA2HTRoomMutationKey.guestReady,
@@ -2294,40 +3525,84 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     anyType: "c2g_ChangeParam",
                     payload: cmd.encode()
                 ) {
-                    let waiters = self.pendingRoomUpdateCompletions
-                    self.pendingRoomUpdateCompletions.removeAll()
-                    self.deliverMain {
-                        for cb in waiters {
-                            cb(.failure(.networkError("Failed to transmit Ready command.")))
+                    if let idx = self.pendingRoomUpdateWaiters.firstIndex(where: { $0.id == waiterId }) {
+                        let waiter = self.pendingRoomUpdateWaiters.remove(at: idx)
+                        self.deliverMain {
+                            waiter.completion(.failure(.networkError("Failed to transmit Ready command.")))
                         }
                     }
                     return
                 }
+                if self.config.rpcTimeoutSec >= 4.0 {
+                    for retryDelay in [2.5, 5.5] {
+                        self.stateQueue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
+                            guard let self = self,
+                                  self.pendingRoomUpdateWaiters.contains(where: { $0.id == waiterId }),
+                                  let retryConn = self.activeConnection,
+                                  let retryInfo = self.latestWireRoomInfo,
+                                  let retryIdx = retryInfo.players.firstIndex(where: {
+                                      $0.occupied == RA2HTWireSlotState.occupiedActive && $0.uid == expectedUid
+                                  }),
+                                  ((retryInfo.players[retryIdx].isready == 1) != ready)
+                            else { return }
+                            let retryCmd = RA2HTWireChangeParam(
+                                key: RA2HTRoomMutationKey.guestReady,
+                                valint1: Int32(retryIdx),
+                                valint2: 1,
+                                isPublic: retryInfo.isPublic,
+                                isStarted: retryInfo.isStarted
+                            )
+                            _ = self.sendAuthenticatedBagOnQueue(
+                                conn: retryConn,
+                                mtype: RA2HTOpcode.c2gChangeParamRoom,
+                                anyType: "c2g_ChangeParam",
+                                payload: retryCmd.encode()
+                            )
+                        }
+                    }
+                }
                 self.stateQueue.asyncAfter(deadline: .now() + self.config.rpcTimeoutSec) { [weak self] in
-                    guard let self = self, !self.pendingRoomUpdateCompletions.isEmpty else { return }
-                    let waiters = self.pendingRoomUpdateCompletions
-                    self.pendingRoomUpdateCompletions.removeAll()
-                    let snap = self.currentRoomSnapshot
-                    self.deliverMain {
-                        for cb in waiters {
-                            if let snap = snap {
-                                cb(.success(snap))
-                            } else {
-                                cb(.failure(.networkError("Timed out waiting for Ready confirmation.")))
-                            }
+                    guard let self = self,
+                          let idx = self.pendingRoomUpdateWaiters.firstIndex(where: { $0.id == waiterId })
+                    else { return }
+                    let waiter = self.pendingRoomUpdateWaiters.remove(at: idx)
+                    if let infoNow = self.latestWireRoomInfo,
+                       let myNowIdx = infoNow.players.firstIndex(where: {
+                           $0.occupied == RA2HTWireSlotState.occupiedActive && $0.uid == self.sessionUid
+                       }),
+                       ((infoNow.players[myNowIdx].isready == 1) == ready),
+                       let snap = self.currentRoomSnapshot
+                    {
+                        self.deliverMain {
+                            waiter.completion(.success(snap))
+                        }
+                    } else {
+                        let err = RA2LobbyError.networkError("Timed out waiting for HTPlatform Ready state confirmation.")
+                        self.deliverMain {
+                            waiter.completion(.failure(err))
+                            self.onRoomError?(err.localizedDescription)
                         }
                     }
                 }
             }
 
             if ready && !info.map.isEmpty {
-                self.resolveMapDataAsync(mapKey: info.map, allowRemoteDownload: true) { res in
+                self.resolveMapDataAsync(mapKey: info.map, matchParams: info.params, allowRemoteDownload: true) { res in
                     switch res {
                     case .success:
                         self.stateQueue.async { finishToggle() }
-                    case .failure:
-                        // Proceed if server uses an internal catalog key resolved at launch.
-                        self.stateQueue.async { finishToggle() }
+                    case .failure(let err):
+                        if case .invalidConfiguration = err {
+                            self.stateQueue.async {
+                                self.deliverMain {
+                                    completion(.failure(err))
+                                    self.onRoomError?(err.localizedDescription)
+                                }
+                            }
+                        } else {
+                            // Proceed if server uses an internal catalog key resolved at launch.
+                            self.stateQueue.async { finishToggle() }
+                        }
                     }
                 }
             } else {
@@ -2470,6 +3745,72 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
             self?.deliverMain {
                 completion(preview)
+            }
+        }
+    }
+
+    func sendRoomChatMessage(
+        _ text: String,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    ) {
+        let cleaned = text
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            deliverMain {
+                completion(.failure(.invalidConfiguration("Message cannot be empty.")))
+            }
+            return
+        }
+        // Verified at 0x5181e7..0x51827c: HTPlatform room chat truncates at 30 characters with a 2.0s anti-flood cooldown.
+        let clipped = String(cleaned.prefix(30))
+
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let conn = self.activeConnection,
+                  self.sessionUid > 0,
+                  let info = self.latestWireRoomInfo
+            else {
+                self.deliverMain {
+                    completion(.failure(.notReady("Not currently inside an HTPlatform room.")))
+                }
+                return
+            }
+
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let cooldownNs = UInt64(self.config.roomChatCooldownSec * 1_000_000_000)
+            if cooldownNs > 0 && self.lastRoomChatSentUptimeNs > 0 && nowNs > self.lastRoomChatSentUptimeNs {
+                let elapsedNs = nowNs - self.lastRoomChatSentUptimeNs
+                if elapsedNs < cooldownNs {
+                    self.deliverMain {
+                        completion(.failure(.notReady("Please wait a moment before sending another room chat message.")))
+                    }
+                    return
+                }
+            }
+
+            let chatCmd = RA2HTWireChangeParam(
+                key: RA2HTRoomMutationKey.chat,
+                valstr: clipped,
+                isPublic: info.isPublic,
+                isStarted: info.isStarted
+            )
+            guard self.sendAuthenticatedBagOnQueue(
+                conn: conn,
+                mtype: RA2HTOpcode.c2gChangeParamRoom,
+                anyType: "c2g_ChangeParam",
+                payload: chatCmd.encode()
+            ) else {
+                self.deliverMain {
+                    completion(.failure(.networkError("Failed to transmit room chat message.")))
+                }
+                return
+            }
+
+            self.lastRoomChatSentUptimeNs = nowNs
+            self.deliverMain {
+                completion(.success(()))
             }
         }
     }
@@ -2919,6 +4260,32 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 let dyn = try RA2HTWireDynamicData.decode(bagRet.anyPayload)
                 ingestDynamicDataOnQueue(dyn)
 
+            case RA2HTOpcode.g2cMapData:
+                let mapData = try RA2HTWireMapData.decode(bagRet.anyPayload)
+                var catalogItems: [RA2LobbyMapItem] = []
+                for entry in mapData.mapLists {
+                    let key = entry.mapFile.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty else { continue }
+                    let label = entry.mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let maxP = Self.inferMapMaxPlayers(fromIdentifierOrTitle: label)
+                        ?? Self.inferMapMaxPlayers(fromIdentifierOrTitle: key)
+                        ?? 8
+                    catalogItems.append(RA2LobbyMapItem(
+                        id: key,
+                        label: label.isEmpty ? key : label,
+                        minPlayers: 2,
+                        maxPlayers: min(max(maxP, 2), 8),
+                        gameMode: "HTPlatform",
+                        isClassicRA2: false
+                    ))
+                }
+                if !catalogItems.isEmpty {
+                    remoteCatalogMapItems = catalogItems
+                    if latestWireRoomInfo != nil {
+                        publishActiveRoomSnapshotOnQueue()
+                    }
+                }
+
             case RA2HTOpcode.g2cMyInfo:
                 let info = try RA2HTWireMyInfo.decode(bagRet.anyPayload)
                 if var prof = activeUserProfile {
@@ -2952,10 +4319,14 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             sessionTokenBytes = ret.tokenBytes
             ingestDynamicDataOnQueue(ret.dynamicData)
 
-            if let creds = cachedLoginCredentials, creds.rememberInKeychain {
-                config.keychainStore.writeCredentials(
-                    RA2HTStoredCredentials(username: creds.username, password: creds.password)
-                )
+            if let creds = cachedLoginCredentials {
+                if creds.rememberInKeychain {
+                    config.keychainStore.writeCredentials(
+                        RA2HTStoredCredentials(username: creds.username, password: creds.password)
+                    )
+                } else {
+                    config.keychainStore.deleteCredentials()
+                }
             }
             let trimmedNick = ret.nick.trimmingCharacters(in: .whitespacesAndNewlines)
             let isMuted = ret.muteRemainMatch > 0
@@ -3228,6 +4599,14 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         }
 
         var merged = mergeIncomingRoomInfoOnQueue(incoming, isNewRoomEntry: isNewRoomEntry)
+        if isNewRoomEntry && merged.roomid != activeRoomIdForChat {
+            activeRoomIdForChat = merged.roomid
+            activeRoomChatMessages.removeAll()
+            activeRoomAnnouncement = nil
+            lastRoomChatSentUptimeNs = 0
+        }
+        let trimmedAnnounce = merged.announce.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeRoomAnnouncement = trimmedAnnounce.isEmpty ? nil : trimmedAnnounce
 
         if incoming.isInit, let conn = activeConnection, sessionUid > 0 {
             let inRoomStatus = RA2HTWireStatusChanged(
@@ -3289,7 +4668,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
         // Warm map cache in background whenever entering or switching maps in a room.
         if !merged.map.isEmpty && (isNewRoomEntry || incoming.datatype == RA2HTRoomInfoDataType.mapAndModeOnly || incoming.datatype == RA2HTRoomInfoDataType.fullSnapshot) {
-            resolveMapDataAsync(mapKey: merged.map, allowRemoteDownload: true) { _ in }
+            resolveMapDataAsync(mapKey: merged.map, matchParams: merged.params, allowRemoteDownload: true) { _ in }
         }
 
         if let entryCB = pendingRoomEntryCompletion {
@@ -3301,12 +4680,20 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             return
         }
 
-        let updateWaiters = pendingRoomUpdateCompletions
-        pendingRoomUpdateCompletions.removeAll()
+        var matchedWaiters: [PendingRoomUpdateWaiter] = []
+        var remainingWaiters: [PendingRoomUpdateWaiter] = []
+        for w in pendingRoomUpdateWaiters {
+            if w.predicate?(merged) ?? true {
+                matchedWaiters.append(w)
+            } else {
+                remainingWaiters.append(w)
+            }
+        }
+        pendingRoomUpdateWaiters = remainingWaiters
         deliverMain {
             self.onRoomStateChanged?(snapshot)
-            for cb in updateWaiters {
-                cb(.success(snapshot))
+            for w in matchedWaiters {
+                w.completion(.success(snapshot))
             }
         }
     }
@@ -3358,13 +4745,20 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 if next.mapname.isEmpty { next.mapname = prev.mapname }
                 if next.params.isEmpty { next.params = prev.params }
                 if next.mapmaxplayers <= 0 { next.mapmaxplayers = prev.mapmaxplayers }
+                if !incoming.isInit {
+                    next.isPublic = prev.isPublic
+                }
+                if next.announce.isEmpty {
+                    next.announce = prev.announce
+                }
             } else if isNewRoomEntry {
                 if next.password.isEmpty && !pendingRoomEntryPassword.isEmpty {
                     next.password = pendingRoomEntryPassword
                 }
-                if let entryPub = pendingRoomEntryIsPublic, !next.password.isEmpty && !entryPub {
-                    next.isPublic = false
-                }
+                // Never overwrite `next.isPublic` from client join hints: on `isInit == true`,
+                // `incoming.isPublic` (tag 14) is authoritative (`true` for public rooms even with
+                // a password, `false` only for private rooms). Overwriting it causes HTPlatform
+                // to silently drop subsequent `mtype = 102` mutations such as Guest Unready (`key = 35`).
                 pendingRoomEntryPassword = ""
                 pendingRoomEntryIsPublic = nil
             }
@@ -3428,6 +4822,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             if incoming.mapmaxplayers > 0 {
                 next.mapmaxplayers = incoming.mapmaxplayers
             }
+            if !incoming.announce.isEmpty {
+                next.announce = incoming.announce
+            }
         }
         return next
     }
@@ -3436,40 +4833,54 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         for info: RA2HTWireRoomInfo,
         explicitHint: Int32 = 0
     ) -> Int {
+        let highestActiveSlotCap: Int = {
+            var hi = 2
+            for (idx, p) in info.players.prefix(8).enumerated()
+                where p.occupied == RA2HTWireSlotState.occupiedActive
+            {
+                hi = max(hi, idx + 1)
+            }
+            return hi
+        }()
+
+        func clampCap(_ n: Int) -> Int {
+            min(max(max(n, highestActiveSlotCap), 2), 8)
+        }
+
         if explicitHint >= 2 && explicitHint <= 8 {
-            return Int(explicitHint)
+            return clampCap(Int(explicitHint))
         }
         if !info.map.isEmpty,
            let exactSHA1Match = localMapItemsCache.first(where: {
                $0.id.caseInsensitiveCompare(info.map) == .orderedSame
            })
         {
-            return min(max(exactSHA1Match.maxPlayers, 2), 8)
+            return clampCap(exactSHA1Match.maxPlayers)
         }
         if info.mapmaxplayers >= 2 && info.mapmaxplayers <= 8 {
-            return Int(info.mapmaxplayers)
+            return clampCap(Int(info.mapmaxplayers))
         }
         if !info.mapname.isEmpty,
            let titleMatch = localMapItemsCache.first(where: {
                $0.label.caseInsensitiveCompare(info.mapname) == .orderedSame
            })
         {
-            return min(max(titleMatch.maxPlayers, 2), 8)
+            return clampCap(titleMatch.maxPlayers)
         }
         if let inferred = Self.inferMapMaxPlayers(fromIdentifierOrTitle: info.mapname)
             ?? Self.inferMapMaxPlayers(fromIdentifierOrTitle: info.map)
         {
-            return inferred
+            return clampCap(inferred)
         }
         if info.players.count == 8 && info.players.contains(where: { $0.occupied == RA2HTWireSlotState.occupiedClosed }) {
             let nonClosed = info.players.filter {
                 $0.occupied != RA2HTWireSlotState.occupiedClosed && $0.occupied >= 0
             }.count
             if nonClosed >= 2 && nonClosed <= 8 {
-                return nonClosed
+                return clampCap(nonClosed)
             }
         }
-        return 8
+        return clampCap(8)
     }
 
     private static func inferMapMaxPlayers(fromIdentifierOrTitle raw: String) -> Int? {
@@ -3589,9 +5000,49 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 deliverMain { startCB(.success(())) }
             }
 
+        case RA2HTRoomEventCode.announcement:
+            guard var info = latestWireRoomInfo else { break }
+            info.announce = evt.eventtext
+            latestWireRoomInfo = info
+            let trimmedAnnounce = evt.eventtext.trimmingCharacters(in: .whitespacesAndNewlines)
+            activeRoomAnnouncement = trimmedAnnounce.isEmpty ? nil : trimmedAnnounce
+            publishActiveRoomSnapshotOnQueue()
+
         case RA2HTRoomEventCode.chat:
-            // Detect public hall broadcast invites (`eventint > 0 && eventint3 > 0`)
-            if !isInRoom && evt.eventint > 0 && evt.eventint3 > 0 {
+            // Verified at 0x52b289..0x52b2fc -> AddChatMessage (0x51c6c0):
+            // Inside an active room, eventid = 16 delivers room chat where `eventtext` (tag 2)
+            // is the UTF-8 message body and `eventtext2` (tag 4) is the sender nickname
+            // (empty `eventtext2` indicates an in-room system notice).
+            if latestWireRoomInfo != nil {
+                let rawSender = evt.eventtext2.trimmingCharacters(in: .whitespacesAndNewlines)
+                var body = evt.eventtext.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawSender.isEmpty {
+                    let colonPrefix = rawSender + ":"
+                    if body.hasPrefix(colonPrefix) {
+                        let stripped = String(body.dropFirst(colonPrefix.count))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !stripped.isEmpty {
+                            body = stripped
+                        }
+                    }
+                }
+                guard !body.isEmpty else { break }
+                let isSys = rawSender.isEmpty
+                let msg = RA2RoomChatMessage(
+                    id: "ht-rchat-\(nextMessageSeq)",
+                    senderName: isSys ? "System" : rawSender,
+                    text: body,
+                    sentAt: Date(),
+                    isSystem: isSys
+                )
+                nextMessageSeq &+= 1
+                activeRoomChatMessages.append(msg)
+                if activeRoomChatMessages.count > 200 {
+                    activeRoomChatMessages.removeFirst(activeRoomChatMessages.count - 200)
+                }
+                publishActiveRoomSnapshotOnQueue()
+            } else if !isInRoom && evt.eventint > 0 && evt.eventint3 > 0 {
+                // Detect public hall broadcast invites (`eventint > 0 && eventint3 > 0`)
                 let invite = RA2HTRoomInvite(
                     id: "hall-\(evt.eventint)-\(nextMessageSeq)",
                     senderUid: 0,
@@ -3819,7 +5270,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         do {
             spawnIniText = try RA2HTSpawnSynthesizer.synthesizeSpawnIni(
                 gameStart: gameStart,
-                localUid: sessionUid
+                localUid: sessionUid,
+                roomPlayersHint: latestWireRoomInfo?.players
             )
         } catch let lobbyErr as RA2LobbyError {
             if let startCB = pendingStartMatchCompletion {
@@ -3844,14 +5296,45 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         let displayRoomId = self.currentRoomSnapshot?.roomId ?? String(latestWireRoomInfo?.roomid ?? 0)
         let wireRoomId = latestWireRoomInfo?.roomid ?? 0
 
-        // 2. Resolve map (`mp.dat`) + rules (`spawner.xdp`), write launch files, and emit launch context.
-        resolveMapDataAsync(mapKey: gameStart.map, allowRemoteDownload: true) { [weak self] mapResult in
+        // 2. Resolve raw base map, run 1:1 HTEsport.Client MakeMap + IniFile GB2312/INI2 rule merge
+        //    so CRC32_IEEE(mp.dat) + SPAWNER.XDP matches Windows PC peers byte-for-byte, validate
+        //    RA2 scenario INI, write launch files, and emit launch context.
+        resolveMapDataAsync(
+            mapKey: gameStart.map,
+            matchParams: [],
+            allowRemoteDownload: true,
+            mergePackageRuleFragments: false
+        ) { [weak self] mapResult in
             guard let self = self else { return }
-            let mpDatBytes: Data
+            let rawBaseMapBytes: Data
             switch mapResult {
             case .success(let bytes):
-                mpDatBytes = bytes
+                rawBaseMapBytes = bytes
             case .failure(let err):
+                self.deliverMain {
+                    startCB?(.failure(err))
+                    self.onRoomError?(err.localizedDescription)
+                }
+                return
+            }
+
+            let effectiveModeId: Int32 = (gameStart.gameMode > 0)
+                ? gameStart.gameMode
+                : ((gameStart.mapMode >= 3) ? gameStart.mapMode : 1)
+            let ini2Dir = RA2HTMakeMapSynthesizer.resolveINI2Directory(
+                in: self.config.assetDirectoriesProvider()
+            )
+            let mpDatBytes = RA2HTMakeMapSynthesizer.synthesizeMpDat(
+                baseMapData: rawBaseMapBytes,
+                params: gameStart.params,
+                mode: effectiveModeId,
+                ini2Directory: ini2Dir
+            )
+
+            guard RA2HTMapValidator.isValidRA2MapINI(mpDatBytes) else {
+                let err = RA2LobbyError.assetsUnavailable(
+                    "Downloaded map \(gameStart.map) is corrupt or missing required Red Alert 2 scenario sections."
+                )
                 self.deliverMain {
                     startCB?(.failure(err))
                     self.onRoomError?(err.localizedDescription)
@@ -4332,18 +5815,57 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         localMapsIndexed = true
 
         let assetDirs = config.assetDirectoriesProvider()
-        let mixMaps = RA2MixCatalog.shared.officialMaps(in: assetDirs)
         var items: [RA2LobbyMapItem] = []
         var shaIndex: [String: Data] = [:]
+        var seenIds = Set<String>()
 
+        // 1. Authoritative HTPlatform official map catalog (`RA2/INI2/nmap.ini` from PickBox50.7z),
+        //    ensuring `c2g_CreateRoom.map` and the room map selector use genuine 40-char HTPlatform map IDs.
+        if let ini2Dir = RA2HTMakeMapSynthesizer.resolveINI2Directory(in: assetDirs) {
+            let nmapURL = ini2Dir.appendingPathComponent("nmap.ini")
+            if let nmapBytes = try? Data(contentsOf: nmapURL), !nmapBytes.isEmpty {
+                let parsed = RA2HTIniFile().parseBytes(nmapBytes, defaultEncoding: .cp936)
+                for sec in parsed.sections where RA2HTCrypto.is40CharHexSHA1(sec.name) {
+                    let mapId = sec.name.lowercased()
+                    guard !seenIds.contains(mapId) else { continue }
+                    var maxP = 4
+                    var desc = ""
+                    var modes = "Standard"
+                    for (k, v) in sec.keys {
+                        if k.caseInsensitiveCompare("MaxPlayers") == .orderedSame, let n = Int(v) {
+                            maxP = min(max(n, 2), 8)
+                        } else if k.caseInsensitiveCompare("Description") == .orderedSame {
+                            desc = v
+                        } else if k.caseInsensitiveCompare("GameModes") == .orderedSame && !v.isEmpty {
+                            modes = v
+                        }
+                    }
+                    seenIds.insert(mapId)
+                    items.append(RA2LobbyMapItem(
+                        id: mapId,
+                        label: desc.isEmpty ? mapId : desc,
+                        minPlayers: 2,
+                        maxPlayers: maxP,
+                        gameMode: modes,
+                        isClassicRA2: false
+                    ))
+                }
+            }
+        }
+
+        // 2. Local MIX scenario archive fallback / raw byte index
+        let mixMaps = RA2MixCatalog.shared.officialMaps(in: assetDirs)
         for item in mixMaps {
             if let raw = RA2MixCatalog.shared.extractMapData(named: item.id, in: assetDirs) {
                 let sha = RA2HTCrypto.sha1Hex(raw)
                 shaIndex[sha] = raw
                 shaIndex[item.id.lowercased()] = raw
-                var shaItem = item
-                shaItem.id = sha
-                items.append(shaItem)
+                if !seenIds.contains(sha) {
+                    seenIds.insert(sha)
+                    var shaItem = item
+                    shaItem.id = sha
+                    items.append(shaItem)
+                }
             }
         }
         localMapSHA1Index = shaIndex
@@ -4363,9 +5885,21 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         defaultCreateRoomMapItemOnQueue()?.id ?? ""
     }
 
+    private static func mapOverlayCacheSuffix(for matchParams: [Int32]) -> String {
+        let ck1 = (matchParams.count > 18 && ((matchParams[18] & 1) == 1)) ? 1 : 0
+        let ck2 = (matchParams.count > 19 && ((matchParams[19] & 1) == 1)) ? 1 : 0
+        let modeIdx = (matchParams.count > 24 && matchParams[24] > 0) ? Int(matchParams[24]) : 0
+        if ck1 == 0 && ck2 == 0 && modeIdx == 0 {
+            return ""
+        }
+        return "_ov\(ck1)_\(ck2)_\(modeIdx)"
+    }
+
     private func resolveMapDataAsync(
         mapKey: String,
+        matchParams: [Int32] = [],
         allowRemoteDownload: Bool,
+        mergePackageRuleFragments: Bool = false,
         completion: @escaping (Result<Data, RA2LobbyError>) -> Void
     ) {
         let trimmedKey = mapKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4374,11 +5908,16 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             return
         }
 
+        let isSHA1Key = RA2HTCrypto.is40CharHexSHA1(trimmedKey)
+        let overlaySuffix = (!mergePackageRuleFragments || isSHA1Key) ? "" : Self.mapOverlayCacheSuffix(for: matchParams)
+
         stateQueue.async { [weak self] in
             guard let self = self else { return }
             self.ensureLocalMapsIndexedOnQueue()
-            let lowerKey = trimmedKey.lowercased()
-            if let memHit = self.localMapSHA1Index[lowerKey] {
+            let lowerKey = trimmedKey.lowercased() + overlaySuffix
+            if let memHit = self.localMapSHA1Index[lowerKey],
+               RA2HTMapValidator.isValidRA2MapINI(memHit)
+            {
                 completion(.success(memHit))
                 return
             }
@@ -4390,30 +5929,83 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
             self.ioQueue.async { [weak self] in
                 guard let self = self else { return }
+                let fm = FileManager.default
 
-                // 1. Check disk cache (`Library/Caches/RA2/HTMaps/<key>.map`)
+                // 1. Check disk cache (`Library/Caches/RA2/HTMaps/<key>.map`) and automatically
+                // purge any corrupt/unextracted/HTML files (such as historical 3,647 B Map.aspx responses).
                 let safeStem = Self.sanitizeCacheFileStem(trimmedKey)
-                let cachedMapURL = cacheDir.appendingPathComponent("\(safeStem).map")
-                if let diskData = try? Data(contentsOf: cachedMapURL), !diskData.isEmpty {
-                    self.cacheResolvedMapInMemory(key: lowerKey, data: diskData)
-                    completion(.success(diskData))
-                    return
+                let baseCachedMapURL = cacheDir.appendingPathComponent("\(safeStem).map")
+                let targetCachedMapURL = overlaySuffix.isEmpty
+                    ? baseCachedMapURL
+                    : cacheDir.appendingPathComponent("\(safeStem)\(overlaySuffix).map")
+
+                if !overlaySuffix.isEmpty && fm.fileExists(atPath: baseCachedMapURL.path) {
+                    if let rawBase = try? Data(contentsOf: baseCachedMapURL) {
+                        let normBase = RA2HTMapValidator.normalizeMapData(rawBase)
+                        if !RA2HTMapValidator.isValidRA2MapINI(normBase) {
+                            try? fm.removeItem(at: baseCachedMapURL)
+                        }
+                    } else {
+                        try? fm.removeItem(at: baseCachedMapURL)
+                    }
+                }
+
+                if fm.fileExists(atPath: targetCachedMapURL.path) {
+                    if let diskData = try? Data(contentsOf: targetCachedMapURL), !diskData.isEmpty {
+                        let normalizedDisk = RA2HTMapValidator.normalizeMapData(diskData)
+                        if RA2HTMapValidator.isValidRA2MapINI(normalizedDisk) {
+                            self.cacheResolvedMapInMemory(key: lowerKey, data: normalizedDisk, indexBySHA1: overlaySuffix.isEmpty)
+                            completion(.success(normalizedDisk))
+                            return
+                        }
+                    }
+                    // Self-heal dirty disk cache before falling through to MIX / CDN download.
+                    try? fm.removeItem(at: targetCachedMapURL)
                 }
 
                 // 2. Check MIX archives or loose files in asset directories directly by name
                 if let mixData = RA2MixCatalog.shared.extractMapData(named: trimmedKey, in: assetDirs),
-                   !mixData.isEmpty
+                   RA2HTMapValidator.isValidRA2MapINI(mixData)
                 {
-                    self.cacheResolvedMapInMemory(key: lowerKey, data: mixData)
-                    completion(.success(mixData))
+                    let normMix = RA2HTMapValidator.normalizeMapData(mixData)
+                    self.cacheResolvedMapInMemory(key: lowerKey, data: normMix, indexBySHA1: true)
+                    completion(.success(normMix))
                     return
                 }
                 for dir in assetDirs {
-                    for candidate in [trimmedKey, "\(trimmedKey).map", "\(trimmedKey).yrm"] {
+                    for candidate in [
+                        trimmedKey,
+                        "\(trimmedKey).map",
+                        "\(trimmedKey).yrm",
+                        "Map/Official/\(trimmedKey)",
+                        "RA2/Map/Official/\(trimmedKey)"
+                    ] {
                         let fileURL = dir.appendingPathComponent(candidate)
-                        if let data = try? Data(contentsOf: fileURL), !data.isEmpty {
-                            self.cacheResolvedMapInMemory(key: lowerKey, data: data)
-                            completion(.success(data))
+                        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { continue }
+                        let resolved: Data
+                        if RA2HTRA2MPArchiveCodec.isArchivePayload(data) || candidate.lowercased().hasSuffix(".ra2mp") {
+                            do {
+                                resolved = try RA2HTRA2MPArchiveCodec.unpackMapData(
+                                    mapId: trimmedKey,
+                                    archiveData: data,
+                                    matchParams: matchParams,
+                                    mergePackageRuleFragments: mergePackageRuleFragments
+                                )
+                            } catch let lobbyErr as RA2LobbyError {
+                                if case .invalidConfiguration = lobbyErr {
+                                    completion(.failure(lobbyErr))
+                                    return
+                                }
+                                continue
+                            } catch {
+                                continue
+                            }
+                        } else {
+                            resolved = RA2HTMapValidator.normalizeMapData(data)
+                        }
+                        if RA2HTMapValidator.isValidRA2MapINI(resolved) {
+                            self.cacheResolvedMapInMemory(key: lowerKey, data: resolved, indexBySHA1: overlaySuffix.isEmpty)
+                            completion(.success(resolved))
                             return
                         }
                     }
@@ -4424,7 +6016,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     return
                 }
 
-                // 3. Download from dynamic MapURL / official HTPlatform CDN mirrors (.map or .ra2mp)
+                // 3. Download from dynamic MapURL / official HTPlatform CDN mirrors (.7z, .ra2mp, .yrm, or .map)
                 var baseList: [String] = []
                 if let dyn = dynBase, !dyn.isEmpty {
                     baseList.append(dyn)
@@ -4440,58 +6032,72 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                         continue
                     }
 
-                    let isRA2MP = url.path.lowercased().hasSuffix(".ra2mp")
-                        || (body.count >= 8 && body.prefix(6) == Data("RA2MP1".utf8))
+                    let lowerPath = url.path.lowercased()
+                    let shouldUnpackArchive = RA2HTRA2MPArchiveCodec.isArchivePayload(body)
+                        || lowerPath.hasSuffix(".ra2mp")
+                        || lowerPath.hasSuffix(".7z")
+                        || lowerPath.hasSuffix(".zip")
+
                     let resolvedMapBytes: Data
-                    if isRA2MP {
-                        guard let unpacked = try? RA2HTRA2MPArchiveCodec.unpackArchive(
-                            mapId: trimmedKey,
-                            archiveData: body
-                        ),
-                        let mapEntry = unpacked.first(where: {
-                            let low = $0.key.lowercased()
-                            return low.hasSuffix(".map") || low.hasSuffix(".yrm")
-                        })?.value,
-                        !mapEntry.isEmpty
-                        else {
+                    if shouldUnpackArchive {
+                        do {
+                            resolvedMapBytes = try RA2HTRA2MPArchiveCodec.unpackMapData(
+                                mapId: trimmedKey,
+                                archiveData: body,
+                                matchParams: matchParams,
+                                mergePackageRuleFragments: mergePackageRuleFragments
+                            )
+                        } catch let lobbyErr as RA2LobbyError {
+                            if case .invalidConfiguration = lobbyErr {
+                                completion(.failure(lobbyErr))
+                                return
+                            }
+                            continue
+                        } catch {
                             continue
                         }
-                        resolvedMapBytes = mapEntry
                     } else {
-                        resolvedMapBytes = body
+                        resolvedMapBytes = RA2HTMapValidator.normalizeMapData(body)
                     }
 
-                    // Verify SHA-1 integrity when the map key is an official 40-char SHA-1 digest.
-                    if RA2HTCrypto.is40CharHexSHA1(trimmedKey) {
-                        let actualSHA1 = RA2HTCrypto.sha1Hex(resolvedMapBytes)
-                        if actualSHA1.caseInsensitiveCompare(trimmedKey) != .orderedSame {
-                            continue
-                        }
+                    // Enforce valid Red Alert 2 scenario INI structure ([Map]+[IsoMapPack5] or [Basic]+[Waypoints]).
+                    // Note: 40-char hex official HTPlatform map keys (e.g. nmap.ini entries and aaaa... / e9536a...)
+                    // are CnCNet catalog IDs rather than raw-file SHA-1 digests; archive integrity is already
+                    // verified by 7z/ZIP CRC-32 during extraction.
+                    guard RA2HTMapValidator.isValidRA2MapINI(resolvedMapBytes) else {
+                        continue
                     }
 
-                    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-                    try? resolvedMapBytes.write(to: cachedMapURL, options: .atomic)
-                    self.cacheResolvedMapInMemory(key: lowerKey, data: resolvedMapBytes)
+                    try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                    try? resolvedMapBytes.write(to: targetCachedMapURL, options: .atomic)
+                    self.cacheResolvedMapInMemory(
+                        key: lowerKey,
+                        data: resolvedMapBytes,
+                        indexBySHA1: overlaySuffix.isEmpty
+                    )
                     completion(.success(resolvedMapBytes))
                     return
                 }
 
                 completion(.failure(.assetsUnavailable(
-                    "Could not download map \(trimmedKey) from HTPlatform map servers."
+                    "Could not download a valid Red Alert 2 map (\(trimmedKey)) from HTPlatform map servers."
                 )))
             }
         }
     }
 
-    private func cacheResolvedMapInMemory(key: String, data: Data) {
+    private func cacheResolvedMapInMemory(key: String, data: Data, indexBySHA1: Bool = true) {
+        guard RA2HTMapValidator.isValidRA2MapINI(data) else { return }
         let sha = RA2HTCrypto.sha1Hex(data)
         stateQueue.async { [weak self] in
             self?.localMapSHA1Index[key] = data
-            self?.localMapSHA1Index[sha] = data
+            if indexBySHA1 {
+                self?.localMapSHA1Index[sha] = data
+            }
         }
     }
 
-    private func fetchHTTPResourceSync(url: URL, timeoutSec: Int = 12) -> Result<(Int, Data), RA2LobbyError> {
+    private func fetchHTTPResourceSync(url: URL, timeoutSec: Int = 6) -> Result<(Int, Data), RA2LobbyError> {
         if let customFetcher = config.httpFetcher {
             return customFetcher(url)
         }
@@ -4515,7 +6121,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 sem.signal()
             }
             task.resume()
-            _ = sem.wait(timeout: .now() + timeoutInterval + 1.0)
+            if sem.wait(timeout: .now() + timeoutInterval + 0.5) == .timedOut {
+                task.cancel()
+            }
             return outcome
         } else {
             guard let host = url.host, !host.isEmpty else {
@@ -4541,18 +6149,16 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         }
     }
 
+    /// Replicates `HTEsport.Client.exe` `CopySpawner` (`0x5283d0`) + `gamemd-spawn.exe` (`0x00b7bb56`):
+    /// for all supported HTPlatform rooms (covering both Yuri's Revenge `Ra2Mode=No` and Classic RA2 `Ra2Mode=Yes`),
+    /// always writes `spawner.xdp` (`743,207 B`, `CRC32_IEEE = 0xc3f6b9bb`) and never substitutes `spawner2.xdp`.
     private func resolveSpawnerXDPData(mapMode: Int32) -> Data? {
+        _ = mapMode
         let assetDirs = config.assetDirectoriesProvider()
-        let preferredNames = (mapMode == 1)
-            ? ["spawner2.xdp", "spawner.xdp"]
-            : ["spawner.xdp"]
-
         for dir in assetDirs {
-            for fname in preferredNames {
-                let fURL = dir.appendingPathComponent(fname)
-                if let raw = try? Data(contentsOf: fURL), !raw.isEmpty {
-                    return raw
-                }
+            let fURL = dir.appendingPathComponent("spawner.xdp")
+            if let raw = try? Data(contentsOf: fURL), !raw.isEmpty {
+                return raw
             }
         }
         if let assembled = RA2MixCatalog.shared.assembledSpawnerXDP(in: assetDirs), !assembled.isEmpty {
@@ -4710,6 +6316,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 ai.pos = Self.wireLocationToUIPos(p.location)
                 ai.team = Int(min(max(p.team, 0), 4))
                 slots[idx] = ai
+            } else if p.uid <= 0 && p.isai < 0 && p.nick.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                slots[idx] = RA2RoomSlot.emptySlot(number: idx + 1)
             } else {
                 let isLocalPlayer = (p.uid == sessionUid && sessionUid > 0)
                 let isSlotHost = (p.uid == hostUid && hostUid > 0) || (isLocalPlayer && isLocalHost)
@@ -4761,6 +6369,11 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         settings.rules = rules
 
         var roomMaps = localMapItemsCache
+        for remoteItem in remoteCatalogMapItems where !roomMaps.contains(where: {
+            $0.id.caseInsensitiveCompare(remoteItem.id) == .orderedSame
+        }) {
+            roomMaps.append(remoteItem)
+        }
         let activeMapId = settings.mapName
         let activeMapLabel = info.mapname.isEmpty ? activeMapId : info.mapname
         if !roomMaps.contains(where: { $0.id.caseInsensitiveCompare(activeMapId) == .orderedSame }) {
@@ -4799,8 +6412,27 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             slots: slots,
             pendingLaunchForClient: false,
             serverHostAddress: gwNode?.host ?? "svr.htplat.com",
-            isDirectBridgeMode: false
+            isDirectBridgeMode: false,
+            roomAnnouncement: activeRoomAnnouncement,
+            roomChatMessages: activeRoomChatMessages
         )
+    }
+
+    private func publishActiveRoomSnapshotOnQueue() {
+        guard let info = latestWireRoomInfo else { return }
+        roomSnapshotRev += 1
+        let hostFlag = self.isHosting
+        let snapshot = buildRoomStateSnapshotOnQueue(
+            from: info,
+            rev: roomSnapshotRev,
+            isLocalHost: hostFlag
+        )
+        snapshotLock.lock()
+        _currentRoomSnapshot = snapshot
+        snapshotLock.unlock()
+        deliverMain {
+            self.onRoomStateChanged?(snapshot)
+        }
     }
 
     private func buildRoomMutationCommandsOnQueue(
@@ -5115,6 +6747,10 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
     private func clearActiveRoomOnQueue() {
         latestWireRoomInfo = nil
+        activeRoomIdForChat = 0
+        activeRoomAnnouncement = nil
+        activeRoomChatMessages.removeAll()
+        lastRoomChatSentUptimeNs = 0
         pendingRoomEntryIsHost = nil
         pendingRoomEntryPassword = ""
         pendingRoomEntryIsPublic = nil
@@ -5125,8 +6761,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         _isHosting = false
         snapshotLock.unlock()
 
-        let waiters = pendingRoomUpdateCompletions
-        pendingRoomUpdateCompletions.removeAll()
+        let waiters = pendingRoomUpdateWaiters
+        pendingRoomUpdateWaiters.removeAll()
         let startWaiter = pendingStartMatchCompletion
         pendingStartMatchCompletion = nil
 
@@ -5134,8 +6770,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             if hadRoom {
                 self.onRoomStateChanged?(nil)
             }
-            for cb in waiters {
-                cb(.failure(.notReady("Left the room.")))
+            for w in waiters {
+                w.completion(.failure(.notReady("Left the room.")))
             }
             startWaiter?(.failure(.notReady("Left the room.")))
         }
@@ -5398,9 +7034,24 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         return str.isEmpty ? "map" : str
     }
 
-    private static func buildMapDownloadURLs(mapKey: String, bases: [String]) -> [URL] {
-        let cleanKey = mapKey.hasSuffix(".map") ? String(mapKey.dropLast(4)) : mapKey
-        let encKey = cleanKey.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanKey
+    private static func percentEncodeMapPathSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~()")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    /// Replicates `HTEsport.Client.exe` `RA2MapDownloader` (`0x5622e0..0x562768`):
+    /// - 40-char SHA-1 official maps: `<root><sha1>.7z` primary, followed by `<root><sha1>` and `<root><sha1>.map` fallbacks.
+    /// - Explicit `.ra2mp`, `.yrm`, or `.map` keys: `<root><encodedMapKey>` directly without appending `.map` or doubling `.ra2mp`.
+    /// - Extensionless non-SHA1 keys (e.g. offline mock catalog keys): `<root><encodedKey>.ra2mp`, `.map`, `.yrm`.
+    /// - Never emits `/Map.aspx?fn=...` fallback URLs that return 3,647-byte non-INI HTML responses.
+    static func buildMapDownloadURLs(mapKey: String, bases: [String]) -> [URL] {
+        let trimmed = mapKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let lower = trimmed.lowercased()
+        let isSHA1 = RA2HTCrypto.is40CharHexSHA1(trimmed)
+        let hasExplicitExt = lower.hasSuffix(".ra2mp") || lower.hasSuffix(".yrm") || lower.hasSuffix(".map") || lower.hasSuffix(".7z")
+
         var urls: [URL] = []
         var seen: Set<String> = []
 
@@ -5410,25 +7061,52 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             urls.append(u)
         }
 
+        var normalizedRoots: [(root: String, hasMapsSubdir: Bool)] = []
         for base in bases {
             var root = base.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !root.isEmpty else { continue }
             if !root.hasSuffix("/") {
                 root += "/"
             }
-            add("\(root)\(encKey).map")
-            add("\(root)\(encKey).ra2mp")
-            if !root.lowercased().hasSuffix("/maps/") {
-                add("\(root)maps/\(encKey).map")
-                add("\(root)maps/\(encKey).ra2mp")
+            normalizedRoots.append((root, root.lowercased().hasSuffix("/maps/")))
+        }
+
+        // Pass 1: Primary exact CDN URL across all mirrors first so an unreachable primary host
+        // immediately fails over to healthy mirrors on the first attempt.
+        for item in normalizedRoots {
+            if isSHA1 {
+                add("\(item.root)\(lower).7z")
+            } else if hasExplicitExt {
+                let encExact = percentEncodeMapPathSegment(trimmed)
+                add("\(item.root)\(encExact)")
+            } else {
+                let encStem = percentEncodeMapPathSegment(trimmed)
+                add("\(item.root)\(encStem).ra2mp")
             }
-            if let comps = URLComponents(string: root),
-               let scheme = comps.scheme,
-               let host = comps.host
-            {
-                let portPart = comps.port.map { ":\($0)" } ?? ""
-                let encQ = cleanKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanKey
-                add("\(scheme)://\(host)\(portPart)/Map.aspx?fn=\(encQ)")
+        }
+
+        // Pass 2: Secondary extension / subdirectory fallbacks across all mirrors (zero Map.aspx fallback).
+        for item in normalizedRoots {
+            if isSHA1 {
+                add("\(item.root)\(lower)")
+                add("\(item.root)\(lower).map")
+                if !item.hasMapsSubdir {
+                    add("\(item.root)maps/\(lower).7z")
+                    add("\(item.root)maps/\(lower).map")
+                }
+            } else if hasExplicitExt {
+                let encExact = percentEncodeMapPathSegment(trimmed)
+                if !item.hasMapsSubdir {
+                    add("\(item.root)maps/\(encExact)")
+                }
+            } else {
+                let encStem = percentEncodeMapPathSegment(trimmed)
+                add("\(item.root)\(encStem).map")
+                add("\(item.root)\(encStem).yrm")
+                if !item.hasMapsSubdir {
+                    add("\(item.root)maps/\(encStem).ra2mp")
+                    add("\(item.root)maps/\(encStem).map")
+                }
             }
         }
         return urls

@@ -684,6 +684,68 @@ jobs:
           PY
           fi
 
+      - name: Fetch HTPlatform INI2 rule overlays from PickBox50.7z (full mode)
+        if: ${{ env.BUILD_MODE == 'full' }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          INPUT_PROXY: ${{ inputs.proxy }}
+          RA2OL_PROXY_SECRET: ${{ secrets.RA2OL_PROXY }}
+        run: |
+          set -euo pipefail
+          INI2_STAGE="$RUNNER_TEMP/ht-ini2-stage"
+          rm -rf "$INI2_STAGE"
+          mkdir -p "$INI2_STAGE"
+
+          # Reuse already-extracted PickBox50.7z from Fetch game binaries when available;
+          # otherwise fetch PickBox50.7z (22 KB) independently so lifted-cache HIT runs still bundle RA2/INI2/.
+          if [ -d "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2" ] && [ -f "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2/PickBox.ini" ]; then
+            cp -R "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2" "$INI2_STAGE/INI2"
+          else
+            command -v 7z >/dev/null 2>&1 || brew install p7zip
+            PICKBOX_ARCHIVE="$INI2_STAGE/PickBox50.7z"
+            FETCHED=0
+            if curl -fSL --retry 3 --connect-timeout 15 --max-time 120 \
+                 "http://update.htplat.com/30/PickBox50.7z" -o "$PICKBOX_ARCHIVE"; then
+              FETCHED=1
+            else
+              PROXY_LIST="${INPUT_PROXY:-${RA2OL_PROXY_SECRET:-}}"
+              if [ -z "$PROXY_LIST" ]; then
+                PROXY_LIST="$(python3 docker/find_free_cn_proxy.py --limit 6 || true)"
+              fi
+              PROXY_LIST="$(printf '%s' "$PROXY_LIST" | tr -d '\r\n ')"
+              if [ -n "$PROXY_LIST" ]; then
+                IFS=','
+                for p in $PROXY_LIST; do
+                  [ -n "$p" ] || continue
+                  if curl -fSL -x "$p" --retry 2 --connect-timeout 15 --max-time 120 \
+                       "http://update.htplat.com/30/PickBox50.7z" -o "$PICKBOX_ARCHIVE"; then
+                    FETCHED=1
+                    break
+                  fi
+                  rm -f "$PICKBOX_ARCHIVE"
+                done
+                unset IFS
+              fi
+            fi
+            if [ "$FETCHED" -ne 1 ] || [ ! -s "$PICKBOX_ARCHIVE" ]; then
+              echo "::error::Failed to fetch PickBox50.7z for HTPlatform RA2/INI2 rule overlays"
+              exit 1
+            fi
+            7z x -y -o"$INI2_STAGE/extracted" "$PICKBOX_ARCHIVE" >/dev/null
+            rm -f "$PICKBOX_ARCHIVE"
+            cp -R "$INI2_STAGE/extracted/RA2/INI2" "$INI2_STAGE/INI2"
+            rm -rf "$INI2_STAGE/extracted"
+          fi
+
+          for req_ini in "Standard.ini" "Allies Allowed.ini" "Brutal AI.ini" "PickBox.ini" "Meat Grinder.ini"; do
+            if [ ! -e "$INI2_STAGE/INI2/$req_ini" ]; then
+              echo "::error::Missing required HTPlatform rule overlay: INI2/$req_ini"
+              exit 1
+            fi
+          done
+          echo "Staged $(ls -1 "$INI2_STAGE/INI2" | wc -l | tr -d ' ') HTPlatform INI2 rule files from PickBox50.7z"
+
       - name: Build Universal iOS/iPadOS device app (unsigned) and package IPA
         run: |
           set -euo pipefail
@@ -710,6 +772,15 @@ jobs:
           rm -rf "$ART_DIR" "$PKG_DIR"
           mkdir -p "$ART_DIR" "$PKG_DIR/Payload"
           cp -R "$APP_PATH" "$PKG_DIR/Payload/RA2iPad.app"
+          if [ "${{ env.BUILD_MODE }}" = "full" ]; then
+            mkdir -p "$PKG_DIR/Payload/RA2iPad.app/RA2Assets"
+            rm -rf "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2"
+            cp -R "$RUNNER_TEMP/ht-ini2-stage/INI2" "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2"
+            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/Allies Allowed.ini"
+            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/Brutal AI.ini"
+            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/PickBox.ini"
+            echo "Bundled RA2Assets/INI2 into Payload/RA2iPad.app prior to codesign"
+          fi
           # Ad-hoc sign with RA2iPad.entitlements so TrollStore preserves extended-virtual-addressing
           codesign --force --sign - \
             --entitlements targets/ipad/app/RA2iPad.entitlements \
@@ -733,7 +804,18 @@ jobs:
           with open(staged_plist_path, "rb") as f:
               staged_pl = plistlib.load(f)
           with zipfile.ZipFile(ipa_path, "r") as zf:
+              ipa_names = set(zf.namelist())
               ipa_pl = plistlib.loads(zf.read("Payload/RA2iPad.app/Info.plist"))
+
+          import os
+          if os.environ.get("BUILD_MODE") == "full":
+              for req_entry in (
+                  "Payload/RA2iPad.app/RA2Assets/INI2/Allies Allowed.ini",
+                  "Payload/RA2iPad.app/RA2Assets/INI2/Brutal AI.ini",
+                  "Payload/RA2iPad.app/RA2Assets/INI2/PickBox.ini",
+              ):
+                  if req_entry not in ipa_names:
+                      sys.exit(f"::error::Full-mode IPA missing bundled HTPlatform rule overlay: {req_entry}")
 
           for label, pl in (("staged Payload/RA2iPad.app/Info.plist", staged_pl), ("IPA Payload/RA2iPad.app/Info.plist", ipa_pl)):
               families = [int(x) for x in pl.get("UIDeviceFamily", [])]
