@@ -87,10 +87,6 @@ jobs:
         run: |
           swift targets/ipad/tests/test_htplatform_adapter.swift
 
-      - name: Smoke-verify Darwin URLSession HTTP 206 Range official map extraction
-        run: |
-          RA2_SMOKE_NDOWN_RANGE_ONLY=1 swift targets/ipad/tests/test_htplatform_adapter.swift
-
       - name: Install XcodeGen
         env:
           XCODEGEN_VERSION: "2.49.1"

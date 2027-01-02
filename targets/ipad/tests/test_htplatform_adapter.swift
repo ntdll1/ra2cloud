@@ -5305,6 +5305,395 @@ func testV21FriendInvitePasswordRangeAndNonblockingHTTP() {
         totalCoalFetches == 1 && resWarm == validIceMap && resLaunch == validIceMap,
         "Concurrent _302 warm-up and _305 cold-start map resolutions share inFlightMapResolutions with 1 HTTP 206 Range transfer"
     )
+
+    // 7.4 Deterministic >2 MiB multi-chunk URLSession HTTP 206 Range + extractInnoLZMA1RangeSlices & sibling-abort cancellation
+    #if canImport(Darwin)
+    _ = Darwin.signal(SIGPIPE, SIG_IGN)
+    #else
+    _ = Glibc.signal(SIGPIPE, SIG_IGN)
+    #endif
+
+    final class LocalHTTP206RangeTestServer {
+        let listenFD: Int32
+        let port: Int32
+        private let backingFile: Data
+        private let abortFirstChunkAndStallSiblings: Bool
+        private let lock = NSLock()
+        private var stopped = false
+        private(set) var served206Count: Int = 0
+        private(set) var maxRequestedSliceBytes: Int = 0
+        private(set) var acceptedSocketsCount: Int = 0
+        private(set) var reusedKeepAliveRequestsCount: Int = 0
+        private var activeClientFDs: Set<Int32> = []
+
+        init(backingFile: Data, abortFirstChunkAndStallSiblings: Bool = false) {
+            self.backingFile = backingFile
+            self.abortFirstChunkAndStallSiblings = abortFirstChunkAndStallSiblings
+            #if canImport(Glibc)
+            let sockType = Int32(SOCK_STREAM.rawValue)
+            #else
+            let sockType = SOCK_STREAM
+            #endif
+            let fd = socket(AF_INET, sockType, 0)
+            var yes: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            #if canImport(Darwin)
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            #endif
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr.s_addr = UInt32(0x7F00_0001).bigEndian
+            _ = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            _ = listen(fd, 32)
+            var bound = sockaddr_in()
+            var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &bound) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &boundLen)
+                }
+            }
+            self.listenFD = fd
+            self.port = Int32(UInt16(bigEndian: bound.sin_port))
+        }
+
+        func start() {
+            Thread.detachNewThread { [weak self] in
+                guard let self = self else { return }
+                while true {
+                    self.lock.lock()
+                    let isStopped = self.stopped
+                    self.lock.unlock()
+                    if isStopped { break }
+
+                    var caddr = sockaddr_in()
+                    var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let cfd = withUnsafeMutablePointer(to: &caddr) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            accept(self.listenFD, $0, &clen)
+                        }
+                    }
+                    if cfd < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    #if canImport(Darwin)
+                    var noSigPipe: Int32 = 1
+                    _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    #endif
+                    var rcvTv = timeval(tv_sec: 15, tv_usec: 0)
+                    _ = setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
+
+                    self.lock.lock()
+                    self.acceptedSocketsCount += 1
+                    self.activeClientFDs.insert(cfd)
+                    self.lock.unlock()
+
+                    Thread.detachNewThread { [weak self] in
+                        self?.handleClient(cfd)
+                    }
+                }
+            }
+        }
+
+        private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+            #if canImport(Glibc)
+            let flags = Int32(MSG_NOSIGNAL)
+            #else
+            let flags: Int32 = 0
+            #endif
+            return data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return true }
+                var sent = 0
+                while sent < raw.count {
+                    let n = send(fd, base.advanced(by: sent), raw.count - sent, flags)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    sent += n
+                }
+                return true
+            }
+        }
+
+        private func handleClient(_ cfd: Int32) {
+            defer {
+                self.lock.lock()
+                self.activeClientFDs.remove(cfd)
+                self.lock.unlock()
+                _ = close(cfd)
+            }
+            let crlf2 = Data([0x0D, 0x0A, 0x0D, 0x0A])
+            var pending = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            var requestsOnThisSocket = 0
+
+            while true {
+                while pending.range(of: crlf2) == nil {
+                    let n = recv(cfd, &buf, buf.count, 0)
+                    if n <= 0 { return }
+                    pending.append(buf, count: n)
+                    if pending.count > 32_768 { return }
+                }
+                guard let hdrEnd = pending.range(of: crlf2) else { return }
+                let hdrData = pending.subdata(in: 0..<hdrEnd.lowerBound)
+                pending.removeSubrange(0..<hdrEnd.upperBound)
+                let hdrStr = String(decoding: hdrData, as: UTF8.self)
+
+                var parsedRange: (lo: Int, hi: Int)?
+                var wantsClose = false
+                for line in hdrStr.components(separatedBy: "\r\n").dropFirst() {
+                    guard let colon = line.firstIndex(of: ":") else { continue }
+                    let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    if k == "connection" && v.lowercased().contains("close") {
+                        wantsClose = true
+                    } else if k == "range", v.lowercased().hasPrefix("bytes=") {
+                        let spec = v.dropFirst("bytes=".count)
+                        let parts = spec.split(separator: "-", maxSplits: 1)
+                        if parts.count == 2, let lo = Int(parts[0]), let hi = Int(parts[1]), lo >= 0, hi >= lo {
+                            parsedRange = (lo, hi)
+                        }
+                    }
+                }
+
+                requestsOnThisSocket += 1
+                if requestsOnThisSocket > 1 {
+                    self.lock.lock()
+                    self.reusedKeepAliveRequestsCount += 1
+                    self.lock.unlock()
+                }
+
+                if self.abortFirstChunkAndStallSiblings {
+                    if let r = parsedRange, r.lo == 845_824 {
+                        let notFound = Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                        _ = self.sendAll(cfd, notFound)
+                        return
+                    } else {
+                        for _ in 0..<120 {
+                            self.lock.lock()
+                            let done = self.stopped
+                            self.lock.unlock()
+                            if done { return }
+                            Thread.sleep(forTimeInterval: 0.1)
+                        }
+                        return
+                    }
+                }
+
+                guard let r = parsedRange, r.hi < self.backingFile.count else {
+                    let bad = Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                    _ = self.sendAll(cfd, bad)
+                    return
+                }
+                let slice = self.backingFile.subdata(in: r.lo..<(r.hi + 1))
+                self.lock.lock()
+                self.served206Count += 1
+                if slice.count > self.maxRequestedSliceBytes {
+                    self.maxRequestedSliceBytes = slice.count
+                }
+                self.lock.unlock()
+
+                let connHdr = wantsClose ? "close" : "keep-alive"
+                let respHdr = "HTTP/1.1 206 Partial Content\r\n"
+                    + "Content-Type: application/octet-stream\r\n"
+                    + "Accept-Ranges: bytes\r\n"
+                    + "Content-Range: bytes \(r.lo)-\(r.hi)/\(self.backingFile.count)\r\n"
+                    + "Content-Length: \(slice.count)\r\n"
+                    + "Connection: \(connHdr)\r\n\r\n"
+                if !self.sendAll(cfd, Data(respHdr.utf8)) || !self.sendAll(cfd, slice) {
+                    return
+                }
+                if wantsClose { return }
+            }
+        }
+
+        func stop() {
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                return
+            }
+            stopped = true
+            let clients = Array(activeClientFDs)
+            activeClientFDs.removeAll()
+            lock.unlock()
+
+            #if canImport(Darwin)
+            _ = Darwin.shutdown(listenFD, Int32(SHUT_RDWR))
+            #else
+            _ = Glibc.shutdown(listenFD, Int32(SHUT_RDWR))
+            #endif
+            _ = close(listenFD)
+            for cfd in clients {
+                #if canImport(Darwin)
+                _ = Darwin.shutdown(cfd, Int32(SHUT_RDWR))
+                #else
+                _ = Glibc.shutdown(cfd, Int32(SHUT_RDWR))
+                #endif
+                _ = close(cfd)
+            }
+        }
+    }
+
+    // Build a >2 MiB zlb+LZMA1 stream placing sibling map near start and ice map at the VERY END (>2.05 MiB offset),
+    // proving all 9 x 256 KiB HTTP 206 chunks fetched through real `self.urlSession` reassemble in exact byte order.
+    let mapKeySibling = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let validSiblingMap = Data((
+        "[Basic]\r\nName=Alamo MultiChunk\r\nPlayer=2\r\nMultiplayerOnly=1\r\n"
+        + "[Header]\r\nWidth=60\r\nHeight=60\r\n"
+        + "[Waypoints]\r\n0=22020\r\n1=33030\r\n"
+    ).utf8)
+    let sibExpectedCRC = RA2HTCrypto.crc32(validSiblingMap)
+    let iceExpectedCRC = RA2HTCrypto.crc32(validIceMap)
+
+    let fillerCount = 2_300_000
+    var largePlain = [UInt8]()
+    largePlain.reserveCapacity(256 + validSiblingMap.count + fillerCount + validIceMap.count)
+    largePlain.append(contentsOf: repeatElement(UInt8(0x3B), count: 256))
+    let sibOffset = largePlain.count
+    largePlain.append(contentsOf: validSiblingMap)
+    var prng: UInt32 = 0x9E37_79B9
+    for _ in 0..<fillerCount {
+        prng ^= prng << 13
+        prng ^= prng >> 17
+        prng ^= prng << 5
+        largePlain.append(UInt8(truncatingIfNeeded: prng))
+    }
+    let iceOffset = largePlain.count
+    largePlain.append(contentsOf: validIceMap)
+
+    let largeZlbPayload = encodeSyntheticInnoZlbLZMA1Literals(largePlain)
+    check(
+        largeZlbPayload.count > 2 * 1024 * 1024,
+        "Synthetic zlb+LZMA1 multi-chunk payload exceeds 2 MiB threshold (\(largeZlbPayload.count) B)"
+    )
+
+    let archivePrefixOffset = 845_824
+    var simulatedExe = Data(repeating: 0x4D, count: archivePrefixOffset)
+    simulatedExe.append(largeZlbPayload)
+    simulatedExe.append(Data(repeating: 0x90, count: 4096))
+    let multiRangeHeader = "bytes=\(archivePrefixOffset)-\(archivePrefixOffset + largeZlbPayload.count - 1)"
+
+    let local206Server = LocalHTTP206RangeTestServer(backingFile: simulatedExe)
+    local206Server.start()
+    defer { local206Server.stop() }
+
+    let mcRoot = fm.temporaryDirectory.appendingPathComponent("ra2-ht-v21-mc206-\(UUID().uuidString)", isDirectory: true)
+    let mcDocs = mcRoot.appendingPathComponent("Docs/RA2", isDirectory: true)
+    let mcUser = mcRoot.appendingPathComponent("User/RA2", isDirectory: true)
+    let mcCache = mcRoot.appendingPathComponent("Caches/HTMaps", isDirectory: true)
+    for d in [mcDocs, mcUser, mcCache] {
+        try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    defer { try? fm.removeItem(at: mcRoot) }
+
+    let mcSpecs: [String: RA2HTSevenZipExtractor.InnoRangeSliceSpec] = [
+        mapKeySibling: RA2HTSevenZipExtractor.InnoRangeSliceSpec(
+            key: mapKeySibling,
+            offset: sibOffset,
+            length: validSiblingMap.count,
+            expectedCRC32: sibExpectedCRC
+        ),
+        mapKeyIce: RA2HTSevenZipExtractor.InnoRangeSliceSpec(
+            key: mapKeyIce,
+            offset: iceOffset,
+            length: validIceMap.count,
+            expectedCRC32: iceExpectedCRC
+        )
+    ]
+
+    // Explicitly pass nil for httpFetcher & httpRangeFetcher so 100% real `self.urlSession` work-stealing runs!
+    let mcAdapter = RA2HTPlatformLobbyAdapter(configuration: RA2HTPlatformLobbyAdapter.Configuration(
+        clientId: "v21-real-urlsession-206",
+        keychainStore: RA2HTInMemoryKeychainStore(),
+        userDefaults: UserDefaults(suiteName: "com.ra2ipad.v21.mc206.\(UUID().uuidString)")!,
+        assetDirectoriesProvider: { [mcDocs] },
+        userDirectoryProvider: { mcUser },
+        mapCacheDirectoryProvider: { mcCache },
+        mapMirrorBaseURLs: [],
+        installerArchiveURLs: ["http://127.0.0.1:\(local206Server.port)/htesport.beta.1.0.1.1.exe"],
+        installerRangeHeader: multiRangeHeader,
+        installerSliceSpecs: mcSpecs,
+        httpFetcher: nil,
+        httpRangeFetcher: nil
+    ))
+
+    let mcSem = DispatchSemaphore(value: 0)
+    var mcIceOut: Data?
+    var mcErrOut: RA2LobbyError?
+    mcAdapter.fetchAndValidateMapData(mapKey: mapKeyIce, allowRemoteDownload: true) { res in
+        switch res {
+        case .success(let d):
+            mcIceOut = d
+        case .failure(let e):
+            mcErrOut = e
+        }
+        mcSem.signal()
+    }
+    let mcCompleted = (mcSem.wait(timeout: .now() + 15.0) == .success)
+    let mcCachedSibling = (try? Data(contentsOf: mcCache.appendingPathComponent("\(mapKeySibling).map"))) ?? Data()
+    let mcMetrics = mcAdapter.lastInstallerRangeMetrics
+    let expectedChunks = (largeZlbPayload.count + 262_144 - 1) / 262_144
+
+    check(
+        mcCompleted && mcErrOut == nil && mcIceOut == validIceMap && mcCachedSibling == validSiblingMap,
+        "Real URLSession >2 MiB multi-chunk HTTP 206 Range extracts tail & sibling LZMA1 map slices with exact CRC32"
+    )
+    check(
+        local206Server.served206Count == expectedChunks
+            && expectedChunks >= 9
+            && local206Server.maxRequestedSliceBytes <= 262_144
+            && mcMetrics?.chunkCount == expectedChunks
+            && mcMetrics?.workerCount == 8
+            && mcMetrics?.payloadBytes == largeZlbPayload.count,
+        "Real URLSession splits >2 MiB payload into \(expectedChunks) x <=256 KiB HTTP 206 chunks across 8 workers (served=\(local206Server.served206Count), maxSlice=\(local206Server.maxRequestedSliceBytes))"
+    )
+    local206Server.stop()
+
+    // Verify terminal failure on chunk 0 immediately cancels stalled sibling URLSessionDataTasks (<< 12s stall)
+    let abortBacking = Data(repeating: 0x00, count: archivePrefixOffset + 4 * 1024 * 1024)
+    let abort206Server = LocalHTTP206RangeTestServer(
+        backingFile: abortBacking,
+        abortFirstChunkAndStallSiblings: true
+    )
+    abort206Server.start()
+    defer { abort206Server.stop() }
+
+    let abAdapter = RA2HTPlatformLobbyAdapter(configuration: RA2HTPlatformLobbyAdapter.Configuration(
+        clientId: "v21-abort-siblings",
+        keychainStore: RA2HTInMemoryKeychainStore(),
+        userDefaults: UserDefaults(suiteName: "com.ra2ipad.v21.ab206.\(UUID().uuidString)")!,
+        assetDirectoriesProvider: { [mcDocs] },
+        userDirectoryProvider: { mcUser },
+        mapCacheDirectoryProvider: { mcRoot.appendingPathComponent("Caches/AbortMaps", isDirectory: true) },
+        mapMirrorBaseURLs: [],
+        installerArchiveURLs: ["http://127.0.0.1:\(abort206Server.port)/htesport.beta.1.0.1.1.exe"],
+        installerRangeHeader: "bytes=\(archivePrefixOffset)-\(archivePrefixOffset + 4 * 1024 * 1024 - 1)",
+        installerSliceSpecs: mcSpecs,
+        httpFetcher: nil,
+        httpRangeFetcher: nil
+    ))
+
+    let abSem = DispatchSemaphore(value: 0)
+    var abFailed = false
+    let abStartNs = DispatchTime.now().uptimeNanoseconds
+    abAdapter.fetchAndValidateMapData(mapKey: mapKeyIce, allowRemoteDownload: true) { res in
+        if case .failure = res { abFailed = true }
+        abSem.signal()
+    }
+    let abReturned = (abSem.wait(timeout: .now() + 8.0) == .success)
+    let abElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - abStartNs) / 1_000_000.0
+    check(
+        abReturned && abFailed && abElapsedMs < 4_500.0,
+        "RangeChunkGroupController immediately cancels in-flight sibling URLSessionDataTasks on chunk abort (\(Int(abElapsedMs)) ms << 12000 ms)"
+    )
 }
 
 func runLiveNdownRangeSmokeVerification() -> Int32 {
@@ -5343,7 +5732,7 @@ func runLiveNdownRangeSmokeVerification() -> Int32 {
         }
         sem.signal()
     }
-    if sem.wait(timeout: .now() + 120.0) == .timedOut {
+    if sem.wait(timeout: .now() + 180.0) == .timedOut {
         FileHandle.standardError.write(Data("[SMOKE FAIL] Timed out extracting official map via HTTP 206 Range.\n".utf8))
         return 1
     }
@@ -5369,9 +5758,20 @@ func runLiveNdownRangeSmokeVerification() -> Int32 {
         return 1
     }
 
+    let m = adapter.lastInstallerRangeMetrics
     print(String(
-        format: "NDOWN_HTTP206_RANGE_SMOKE_PASS ice=%d/0x%08x sibling=%d/0x%08x",
-        iceData.count, iceCRC, sibData.count, sibCRC
+        format: "NDOWN_HTTP206_RANGE_SMOKE_PASS ice=%d/0x%08x sibling=%d/0x%08x payload=%d chunks=%d workers=%d retries=%d download_ms=%d lzma_ms=%d total_ms=%d",
+        iceData.count,
+        iceCRC,
+        sibData.count,
+        sibCRC,
+        m?.payloadBytes ?? 0,
+        m?.chunkCount ?? 0,
+        m?.workerCount ?? 0,
+        m?.retriedChunks ?? 0,
+        m?.downloadElapsedMs ?? -1,
+        m?.lzmaDecodeElapsedMs ?? -1,
+        m?.totalElapsedMs ?? -1
     ))
     return 0
 }
