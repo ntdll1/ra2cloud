@@ -2909,6 +2909,71 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private var _chatThreads: [Int32: [RA2HTChatMessage]] = [:]
     private var _currentRoomSnapshot: RA2RoomStateSnapshot?
     private var _isHosting: Bool = false
+    private var _lastInstallerRangeMetrics: InstallerRangeExtractionMetrics?
+
+    struct InstallerRangeExtractionMetrics: Equatable {
+        let sourceURL: String
+        let payloadBytes: Int
+        let chunkCount: Int
+        let workerCount: Int
+        let retriedChunks: Int
+        let downloadElapsedMs: Int
+        let lzmaDecodeElapsedMs: Int
+        let totalElapsedMs: Int
+    }
+
+    final class RangeChunkGroupController {
+        private let lock = NSLock()
+        private var aborted = false
+        private var handlers: [UUID: () -> Void] = [:]
+
+        var isAborted: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return aborted
+        }
+
+        func register(onAbort: @escaping () -> Void) -> UUID? {
+            lock.lock()
+            if aborted {
+                lock.unlock()
+                onAbort()
+                return nil
+            }
+            let id = UUID()
+            handlers[id] = onAbort
+            lock.unlock()
+            return id
+        }
+
+        func unregister(_ id: UUID?) {
+            guard let id = id else { return }
+            lock.lock()
+            handlers.removeValue(forKey: id)
+            lock.unlock()
+        }
+
+        func abortAll() {
+            lock.lock()
+            if aborted {
+                lock.unlock()
+                return
+            }
+            aborted = true
+            let callbacks = Array(handlers.values)
+            handlers.removeAll()
+            lock.unlock()
+            for cb in callbacks {
+                cb()
+            }
+        }
+    }
+
+    var lastInstallerRangeMetrics: InstallerRangeExtractionMetrics? {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return _lastInstallerRangeMetrics
+    }
 
     // MARK: - Internal Session & Room State (stateQueue)
 
@@ -7565,18 +7630,23 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         for rawURL in config.installerArchiveURLs {
             let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, let url = URL(string: trimmed) else { continue }
-            guard case .success(let (code, body)) = fetchInstallerRangePayloadSync(
+            let totalStartNs = DispatchTime.now().uptimeNanoseconds
+            let dlStartNs = totalStartNs
+            guard case .success(let dlOutcome) = fetchInstallerRangePayloadSync(
                 url: url,
                 rangeHeader: rangeHdr
             ),
-                  code == 206,
-                  !body.isEmpty
+                  dlOutcome.statusCode == 206,
+                  !dlOutcome.data.isEmpty
             else {
                 continue
             }
+            let dlDoneNs = DispatchTime.now().uptimeNanoseconds
+            let downloadMs = Int((dlDoneNs - dlStartNs) / 1_000_000)
 
+            let lzmaStartNs = dlDoneNs
             guard let extractedAll = try? RA2HTSevenZipExtractor.extractInnoLZMA1RangeSlices(
-                payload: body,
+                payload: dlOutcome.data,
                 slices: allSpecs
             ),
                   let requestedRaw = extractedAll[requestedSpec.key],
@@ -7584,6 +7654,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             else {
                 continue
             }
+            let lzmaDoneNs = DispatchTime.now().uptimeNanoseconds
+            let lzmaMs = Int((lzmaDoneNs - lzmaStartNs) / 1_000_000)
 
             try? fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
             for (k, mapBytes) in extractedAll where RA2HTMapValidator.isValidRA2MapINI(mapBytes) {
@@ -7591,51 +7663,321 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 try? mapBytes.write(to: dstURL, options: .atomic)
                 cacheResolvedMapInMemory(key: k, data: mapBytes, indexBySHA1: false)
             }
+            let totalMs = Int((DispatchTime.now().uptimeNanoseconds - totalStartNs) / 1_000_000)
+            let metrics = InstallerRangeExtractionMetrics(
+                sourceURL: trimmed,
+                payloadBytes: dlOutcome.data.count,
+                chunkCount: dlOutcome.chunkCount,
+                workerCount: dlOutcome.workerCount,
+                retriedChunks: dlOutcome.retriedChunks,
+                downloadElapsedMs: downloadMs,
+                lzmaDecodeElapsedMs: lzmaMs,
+                totalElapsedMs: totalMs
+            )
+            snapshotLock.lock()
+            _lastInstallerRangeMetrics = metrics
+            snapshotLock.unlock()
             return .success(requestedRaw)
         }
 
         return .failure(.assetsUnavailable("Failed to extract official map \(requestedSpec.key) via installer HTTP 206 Range."))
     }
 
-    /// Fetches `bytes=<start>-<end>` using a 4-worker, 16-chunk (~1.28 MB/chunk) work-stealing `HTTP 206`
-    /// Range queue with per-chunk retry (so fast CDN edges absorb asymmetric per-connection shaping without
-    /// exceeding 4 concurrent connections or discarding completed chunks), with full compatibility with injected test fetchers.
+    private struct InstallerRangeDownloadOutcome {
+        let statusCode: Int
+        let data: Data
+        let chunkCount: Int
+        let workerCount: Int
+        let retriedChunks: Int
+    }
+
+    private final class URLSessionRangeWorkStealer {
+        private let session: URLSession
+        private let url: URL
+        private let subRanges: [(idx: Int, lo: Int, hi: Int)]
+        private let totalBytes: Int
+        private let actualWorkers: Int
+        private let staggerSec: TimeInterval
+
+        private let lock = NSLock()
+        private let doneSem = DispatchSemaphore(value: 0)
+        private var nextCursor = 0
+        private var completedCount = 0
+        private var retriedChunks = 0
+        private var aborted = false
+        private var doneSignaled = false
+        private var chunks: [Data?]
+        private var activeTasks: [UUID: URLSessionDataTask] = [:]
+
+        init(
+            session: URLSession,
+            url: URL,
+            subRanges: [(idx: Int, lo: Int, hi: Int)],
+            totalBytes: Int,
+            actualWorkers: Int,
+            staggerSec: TimeInterval
+        ) {
+            self.session = session
+            self.url = url
+            self.subRanges = subRanges
+            self.totalBytes = totalBytes
+            self.actualWorkers = actualWorkers
+            self.staggerSec = staggerSec
+            self.chunks = [Data?](repeating: nil, count: subRanges.count)
+        }
+
+        func run() -> Result<InstallerRangeDownloadOutcome, RA2LobbyError> {
+            lock.lock()
+            var initialItems: [(idx: Int, lo: Int, hi: Int)] = []
+            while nextCursor < subRanges.count && initialItems.count < actualWorkers {
+                initialItems.append(subRanges[nextCursor])
+                nextCursor += 1
+            }
+            lock.unlock()
+
+            for (wIdx, item) in initialItems.enumerated() {
+                if staggerSec > 0 && wIdx > 0 {
+                    let delay = staggerSec * Double(wIdx)
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.launchChunk(item: item, attempt: 0)
+                    }
+                } else {
+                    launchChunk(item: item, attempt: 0)
+                }
+            }
+
+            if doneSem.wait(timeout: .now() + 240.0) == .timedOut {
+                abortAllAndFinish()
+            }
+
+            lock.lock()
+            let wasAborted = aborted
+            let doneAll = (completedCount == subRanges.count)
+            let finalRetries = retriedChunks
+            let snapshotChunks = chunks
+            lock.unlock()
+
+            if !wasAborted && doneAll {
+                var assembled = Data(capacity: totalBytes)
+                for ch in snapshotChunks {
+                    if let ch = ch { assembled.append(ch) }
+                }
+                if assembled.count == totalBytes {
+                    return .success(InstallerRangeDownloadOutcome(
+                        statusCode: 206,
+                        data: assembled,
+                        chunkCount: subRanges.count,
+                        workerCount: actualWorkers,
+                        retriedChunks: finalRetries
+                    ))
+                }
+            }
+            return .failure(.networkError("Chunked HTTP 206 Range transfer incomplete from \(url.host ?? "installer CDN")."))
+        }
+
+        private func launchChunk(item: (idx: Int, lo: Int, hi: Int), attempt: Int) {
+            lock.lock()
+            if aborted || doneSignaled {
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+
+            let wallTimeoutSec = (attempt == 0) ? 45 : 60
+            let idleTimeoutSec = min(wallTimeoutSec, 20)
+            var req = URLRequest(
+                url: url,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: TimeInterval(idleTimeoutSec)
+            )
+            req.httpMethod = "GET"
+            req.setValue("bytes=\(item.lo)-\(item.hi)", forHTTPHeaderField: "Range")
+
+            let taskId = UUID()
+            let expectedLen = item.hi - item.lo + 1
+            let task = session.dataTask(with: req) { [weak self] data, resp, err in
+                self?.handleChunkCompletion(
+                    taskId: taskId,
+                    item: item,
+                    attempt: attempt,
+                    expectedLen: expectedLen,
+                    data: data,
+                    resp: resp,
+                    err: err
+                )
+            }
+
+            lock.lock()
+            if aborted || doneSignaled {
+                lock.unlock()
+                task.cancel()
+                return
+            }
+            activeTasks[taskId] = task
+            lock.unlock()
+
+            task.resume()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + TimeInterval(wallTimeoutSec)) { [weak self] in
+                self?.cancelTaskIfStillActive(taskId: taskId)
+            }
+        }
+
+        private func cancelTaskIfStillActive(taskId: UUID) {
+            lock.lock()
+            let active = activeTasks[taskId]
+            lock.unlock()
+            active?.cancel()
+        }
+
+        private func handleChunkCompletion(
+            taskId: UUID,
+            item: (idx: Int, lo: Int, hi: Int),
+            attempt: Int,
+            expectedLen: Int,
+            data: Data?,
+            resp: URLResponse?,
+            err: Error?
+        ) {
+            lock.lock()
+            guard activeTasks.removeValue(forKey: taskId) != nil else {
+                lock.unlock()
+                return
+            }
+            if aborted || doneSignaled {
+                lock.unlock()
+                return
+            }
+
+            if err == nil,
+               let http = resp as? HTTPURLResponse,
+               http.statusCode == 206,
+               let body = data,
+               body.count == expectedLen
+            {
+                chunks[item.idx] = body
+                completedCount += 1
+                if completedCount == subRanges.count {
+                    doneSignaled = true
+                    lock.unlock()
+                    doneSem.signal()
+                    return
+                }
+                if nextCursor < subRanges.count {
+                    let nextItem = subRanges[nextCursor]
+                    nextCursor += 1
+                    lock.unlock()
+                    launchChunk(item: nextItem, attempt: 0)
+                    return
+                }
+                lock.unlock()
+                return
+            }
+
+            if attempt + 1 < 3 {
+                retriedChunks += 1
+                let nextAttempt = attempt + 1
+                lock.unlock()
+                let backoff = 0.12 * Double(nextAttempt)
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + backoff) { [weak self] in
+                    self?.launchChunk(item: item, attempt: nextAttempt)
+                }
+                return
+            }
+
+            lock.unlock()
+            abortAllAndFinish()
+        }
+
+        private func abortAllAndFinish() {
+            lock.lock()
+            aborted = true
+            let tasksToCancel = Array(activeTasks.values)
+            activeTasks.removeAll()
+            let shouldSignal = !doneSignaled
+            doneSignaled = true
+            lock.unlock()
+
+            for t in tasksToCancel {
+                t.cancel()
+            }
+            if shouldSignal {
+                doneSem.signal()
+            }
+        }
+    }
+
+    /// Fetches `bytes=<start>-<end>` using an 8-worker, 256 KiB/chunk work-stealing `HTTP 206` Range queue
+    /// over persistent HTTP/1.1 keep-alive connections with decoupled idle-stall vs transfer deadlines and
+    /// immediate cancellation of all in-flight sibling tasks upon terminal chunk failure.
     private func fetchInstallerRangePayloadSync(
         url: URL,
         rangeHeader: String
-    ) -> Result<(Int, Data), RA2LobbyError> {
+    ) -> Result<InstallerRangeDownloadOutcome, RA2LobbyError> {
         if config.httpRangeFetcher != nil || config.httpFetcher != nil {
-            return fetchHTTPResourceSync(url: url, rangeHeader: rangeHeader, timeoutSec: 45)
+            switch fetchHTTPResourceSync(url: url, rangeHeader: rangeHeader, timeoutSec: 45) {
+            case .success(let (code, body)):
+                return .success(InstallerRangeDownloadOutcome(
+                    statusCode: code,
+                    data: body,
+                    chunkCount: 1,
+                    workerCount: 1,
+                    retriedChunks: 0
+                ))
+            case .failure(let err):
+                return .failure(err)
+            }
         }
         if let parsed = Self.parseByteRangeBounds(rangeHeader) {
             let totalBytes = parsed.end - parsed.start + 1
             if totalBytes >= 2 * 1024 * 1024 && totalBytes <= 25 * 1024 * 1024 {
-                let workerCount = 8
-                let targetChunkBytes = 1_310_720 // ~1.25 MiB per chunk -> 16 chunks for 20.5 MB
-                let partCount = max(workerCount, min(24, (totalBytes + targetChunkBytes - 1) / targetChunkBytes))
-                let step = (totalBytes + partCount - 1) / partCount
+                let maxWorkers = 8
+                let targetChunkBytes = 262_144 // 256 KiB per chunk (79 chunks for 20.51 MB; stays below 512 KiB CDN burst threshold)
                 var subRanges: [(idx: Int, lo: Int, hi: Int)] = []
-                for idx in 0..<partCount {
-                    let lo = parsed.start + idx * step
-                    let hi = min(parsed.end, lo + step - 1)
-                    if lo <= hi {
-                        subRanges.append((idx, lo, hi))
-                    }
+                var pos = parsed.start
+                var idx = 0
+                while pos <= parsed.end {
+                    let hi = min(parsed.end, pos + targetChunkBytes - 1)
+                    subRanges.append((idx, pos, hi))
+                    pos = hi + 1
+                    idx += 1
                 }
+                let actualWorkers = min(maxWorkers, subRanges.count)
+                let staggerSec = Self.isLoopbackHost(url.host) ? 0.0 : 0.025
+                let scheme = (url.scheme ?? "http").lowercased()
+                if scheme == "https" || Self.isLoopbackHost(url.host) {
+                    let stealer = URLSessionRangeWorkStealer(
+                        session: self.urlSession,
+                        url: url,
+                        subRanges: subRanges,
+                        totalBytes: totalBytes,
+                        actualWorkers: actualWorkers,
+                        staggerSec: staggerSec
+                    )
+                    return stealer.run()
+                }
+
                 let sharedSession = self.urlSession
+                let groupController = RangeChunkGroupController()
                 let queueLock = NSLock()
                 var nextCursor = 0
+                var retriedChunks = 0
                 var chunks = [Data?](repeating: nil, count: subRanges.count)
-                var aborted = false
                 let group = DispatchGroup()
 
-                for _ in 0..<min(workerCount, subRanges.count) {
+                for workerIdx in 0..<actualWorkers {
                     group.enter()
-                    DispatchQueue.global(qos: .userInitiated).async {
+                    Thread.detachNewThread {
                         defer { group.leave() }
+                        if staggerSec > 0 && workerIdx > 0 {
+                            let steps = workerIdx
+                            for _ in 0..<steps {
+                                if groupController.isAborted { return }
+                                Thread.sleep(forTimeInterval: staggerSec)
+                            }
+                        }
                         while true {
                             queueLock.lock()
-                            if aborted || nextCursor >= subRanges.count {
+                            if groupController.isAborted || nextCursor >= subRanges.count {
                                 queueLock.unlock()
                                 break
                             }
@@ -7646,13 +7988,28 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                             let subHdr = "bytes=\(item.lo)-\(item.hi)"
                             let expectedLen = item.hi - item.lo + 1
                             var fetchedChunk: Data?
-                            for attempt in 0..<2 where fetchedChunk == nil {
-                                let chunkTimeout = (attempt == 0) ? 25 : 35
+                            for attempt in 0..<3 where fetchedChunk == nil {
+                                if groupController.isAborted { break }
+                                if attempt > 0 {
+                                    queueLock.lock()
+                                    retriedChunks += 1
+                                    queueLock.unlock()
+                                    let backoffSlices = attempt * 6
+                                    for _ in 0..<backoffSlices {
+                                        if groupController.isAborted { break }
+                                        Thread.sleep(forTimeInterval: 0.02)
+                                    }
+                                    if groupController.isAborted { break }
+                                }
+                                let chunkWallTimeout = (attempt == 0) ? 45 : 60
+                                let chunkIdleTimeout = 20
                                 let res = Self.fetchHTTPSOrPlainRangeSync(
                                     session: sharedSession,
                                     url: url,
                                     rangeHeader: subHdr,
-                                    timeoutSec: chunkTimeout
+                                    wallTimeoutSec: chunkWallTimeout,
+                                    idleTimeoutSec: chunkIdleTimeout,
+                                    groupController: groupController
                                 )
                                 if case .success(let (code, data)) = res,
                                    code == 206,
@@ -7662,36 +8019,59 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                                 }
                             }
 
-                            queueLock.lock()
                             if let data = fetchedChunk {
+                                queueLock.lock()
                                 chunks[item.idx] = data
+                                queueLock.unlock()
                             } else {
-                                aborted = true
+                                groupController.abortAll()
+                                break
                             }
-                            queueLock.unlock()
                         }
                     }
                 }
                 group.wait()
 
-                if !aborted {
+                if !groupController.isAborted {
                     var assembled = Data(capacity: totalBytes)
                     for ch in chunks {
                         if let ch = ch { assembled.append(ch) }
                     }
                     if assembled.count == totalBytes {
-                        return .success((206, assembled))
+                        queueLock.lock()
+                        let finalRetries = retriedChunks
+                        queueLock.unlock()
+                        return .success(InstallerRangeDownloadOutcome(
+                            statusCode: 206,
+                            data: assembled,
+                            chunkCount: subRanges.count,
+                            workerCount: actualWorkers,
+                            retriedChunks: finalRetries
+                        ))
                     }
                 }
                 return .failure(.networkError("Chunked HTTP 206 Range transfer incomplete from \(url.host ?? "installer CDN")."))
             }
         }
-        return Self.fetchHTTPSOrPlainRangeSync(
+        switch Self.fetchHTTPSOrPlainRangeSync(
             session: self.urlSession,
             url: url,
             rangeHeader: rangeHeader,
-            timeoutSec: 90
-        )
+            wallTimeoutSec: 90,
+            idleTimeoutSec: 25,
+            groupController: nil
+        ) {
+        case .success(let (code, body)):
+            return .success(InstallerRangeDownloadOutcome(
+                statusCode: code,
+                data: body,
+                chunkCount: 1,
+                workerCount: 1,
+                retriedChunks: 0
+            ))
+        case .failure(let err):
+            return .failure(err)
+        }
     }
 
     private static func parseByteRangeBounds(_ header: String) -> (start: Int, end: Int)? {
@@ -7735,12 +8115,28 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         }
     }
 
+    private static func isLoopbackHost(_ host: String?) -> Bool {
+        guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty
+        else {
+            return false
+        }
+        let clean = (raw.hasPrefix("[") && raw.hasSuffix("]"))
+            ? String(raw.dropFirst().dropLast())
+            : raw
+        return clean == "127.0.0.1" || clean == "localhost" || clean == "::1"
+    }
+
     private static func performHTTPSDataTaskSync(
         session: URLSession,
         request: URLRequest,
         waitTimeoutSec: TimeInterval,
-        defaultErrorMessage: String
+        defaultErrorMessage: String,
+        groupController: RangeChunkGroupController? = nil
     ) -> Result<(Int, Data), RA2LobbyError> {
+        if groupController?.isAborted == true {
+            return .failure(.networkError("Range chunk cancelled after sibling failure."))
+        }
         let box = LockedHTTPOutcomeBox(defaultError: defaultErrorMessage)
         let sem = DispatchSemaphore(value: 0)
         let task = session.dataTask(with: request) { data, resp, err in
@@ -7756,6 +8152,21 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 sem.signal()
             }
         }
+        var registrationId: UUID?
+        if let groupController = groupController {
+            registrationId = groupController.register {
+                if box.completeOnce(.failure(.networkError("Range chunk cancelled after sibling failure."))) {
+                    sem.signal()
+                }
+                task.cancel()
+            }
+            if registrationId == nil {
+                return box.read()
+            }
+        }
+        defer {
+            groupController?.unregister(registrationId)
+        }
         task.resume()
         if sem.wait(timeout: .now() + waitTimeoutSec) == .timedOut {
             _ = box.completeOnce(.failure(.networkError("\(defaultErrorMessage) (timed out)")))
@@ -7768,23 +8179,27 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         session: URLSession,
         url: URL,
         rangeHeader: String,
-        timeoutSec: Int
+        wallTimeoutSec: Int,
+        idleTimeoutSec: Int,
+        groupController: RangeChunkGroupController? = nil
     ) -> Result<(Int, Data), RA2LobbyError> {
         let scheme = (url.scheme ?? "http").lowercased()
-        if scheme == "https" {
-            let timeoutInterval = TimeInterval(max(2, timeoutSec))
+        let clampedWall = max(2, wallTimeoutSec)
+        let clampedIdle = max(2, min(clampedWall, idleTimeoutSec))
+        if scheme == "https" || isLoopbackHost(url.host) {
             var req = URLRequest(
                 url: url,
                 cachePolicy: .reloadIgnoringLocalCacheData,
-                timeoutInterval: timeoutInterval
+                timeoutInterval: TimeInterval(clampedIdle)
             )
             req.httpMethod = "GET"
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
             return performHTTPSDataTaskSync(
                 session: session,
                 request: req,
-                waitTimeoutSec: timeoutInterval + 2.0,
-                defaultErrorMessage: "HTTPS Range request failed."
+                waitTimeoutSec: TimeInterval(clampedWall) + 2.0,
+                defaultErrorMessage: "URLSession Range request failed.",
+                groupController: groupController
             )
         } else {
             guard let host = url.host, !host.isEmpty else {
@@ -7800,7 +8215,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 port: port,
                 pathAndQuery: pathAndQuery,
                 rangeHeader: rangeHeader,
-                timeoutSec: timeoutSec
+                timeoutSec: clampedWall,
+                idleTimeoutSec: clampedIdle,
+                groupController: groupController
             )
         }
     }
@@ -7874,8 +8291,13 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         port: Int32,
         pathAndQuery: String,
         rangeHeader: String,
-        timeoutSec: Int
+        timeoutSec: Int,
+        idleTimeoutSec: Int? = nil,
+        groupController: RangeChunkGroupController? = nil
     ) -> Result<(Int, Data), RA2LobbyError> {
+        if groupController?.isAborted == true {
+            return .failure(.networkError("Plain HTTP Range cancelled after sibling failure."))
+        }
         let cleanHost = (host.hasPrefix("[") && host.hasSuffix("]"))
             ? String(host.dropFirst().dropLast())
             : host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -7964,7 +8386,8 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 if origFlags >= 0 {
                     _ = fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK)
                 }
-                var tv = timeval(tv_sec: clampedTimeout, tv_usec: 0)
+                let socketIdleSec = max(1, min(clampedTimeout, idleTimeoutSec ?? clampedTimeout))
+                var tv = timeval(tv_sec: socketIdleSec, tv_usec: 0)
                 _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 sockFD = fd
@@ -7986,6 +8409,24 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             #else
             _ = Glibc.close(sockFD)
             #endif
+        }
+
+        let activeFD = sockFD
+        var registrationId: UUID?
+        if let groupController = groupController {
+            registrationId = groupController.register {
+                #if canImport(Darwin)
+                _ = Darwin.shutdown(activeFD, Int32(SHUT_RDWR))
+                #else
+                _ = Glibc.shutdown(activeFD, Int32(SHUT_RDWR))
+                #endif
+            }
+            if registrationId == nil {
+                return .failure(.networkError("Plain HTTP Range cancelled after sibling failure."))
+            }
+        }
+        defer {
+            groupController?.unregister(registrationId)
         }
 
         let path = pathAndQuery.hasPrefix("/") ? pathAndQuery : "/" + pathAndQuery
@@ -8020,6 +8461,9 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         let transferDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(clampedTimeout + 2) &* 1_000_000_000
 
         while rawResp.count <= maxRangeBytes {
+            if groupController?.isAborted == true {
+                return .failure(.networkError("Plain HTTP Range cancelled after sibling failure."))
+            }
             if DispatchTime.now().uptimeNanoseconds > transferDeadlineNs {
                 return .failure(.networkError("HTTP Range transfer timed out after \(clampedTimeout)s."))
             }
