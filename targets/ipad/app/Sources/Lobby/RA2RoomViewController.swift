@@ -8,7 +8,7 @@ import UIKit
 ///     `Starting Credits`, `Game Speed`) + `ROOM ANNOUNCEMENT` + `ROOM CHAT` + `NETWORK & STATUS`,
 ///     with a flat native chat compose bar docked above `keyboardLayoutGuide`.
 /// Supports `RA2Cloud Bridge` (Host Mode, Room Guest Mode, Direct Bridge Guest Mode) and `HTPlatform`
-/// (8-slot room mutations, guest Ready/Unready toggling, room announcement/chat, and friend invites).
+/// (8-slot room mutations, guest Set Ready / Cancel Ready toggling, room announcement/chat, and friend invites).
 final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
     private enum LeftSection: Int, CaseIterable {
         case players = 0
@@ -737,7 +737,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             let guestControl = currentGuestReadyControlState
             primaryItem = UIBarButtonItem(
                 title: guestControl.navBarTitle,
-                style: guestControl.isReady ? .plain : .done,
+                style: guestControl.navBarUsesDoneStyle ? .done : .plain,
                 target: self,
                 action: #selector(primaryActionTapped)
             )
@@ -1107,7 +1107,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             return "Match in Progress"
         }
         if snapshot.isDirectBridgeMode {
-            return currentGuestReadyState ? "Polling /api/launch..." : "Connected (Tap Ready)"
+            return currentGuestReadyState ? "Polling /api/launch..." : "Connected (Tap Set Ready)"
         }
         if !snapshot.allGuestsReady {
             return "Waiting: \(snapshot.unreadyHumanGuestNames.joined(separator: ", "))"
@@ -1219,7 +1219,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             return "Share Room #\(snapshot.roomId) or tap Invite in the top bar to invite online HTPlatform friends."
         }
         if snapshot.isDirectBridgeMode {
-            return "Direct Bridge Guest Mode (\(snapshot.joinURLString)). Tap Ready in the top-right bar to poll /api/launch; after the match ends, results are reported to /api/done and you return here automatically."
+            return "Direct Bridge Guest Mode (\(snapshot.joinURLString)). Tap Set Ready in the top-right bar to poll /api/launch; after the match ends, results are reported to /api/done and you return here automatically."
         }
         return "Windows PC players on the same network can join with PowerShell:\npowershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \(snapshot.joinURLString)"
     }
@@ -1297,7 +1297,8 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             let isWithinMapCapacity = (slotNumber <= mapMaxPlayers)
             let guestControl = currentGuestReadyControlState
             let isOwnGuestRow = isLocalGuestSlot(at: slotIndex)
-            let slotToggleTitle = isOwnGuestRow ? guestControl.slotActionTitle : nil
+            let slotStatusTitle = isOwnGuestRow ? guestControl.slotStatusTitle : nil
+            let slotStatusTone = isOwnGuestRow ? guestControl.slotStatusTone : nil
             let canToggleOwnReady = isOwnGuestRow && guestControl.isEnabled
             cell.configure(
                 slot: slot,
@@ -1307,7 +1308,8 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 editableOccupant: canEditRoomSettings && isWithinMapCapacity,
                 editableAttributes: canEditSlotAttributes(at: slotIndex),
                 isDirectBridgeMode: snapshot.isDirectBridgeMode,
-                ownGuestReadyActionTitle: slotToggleTitle,
+                ownGuestStatusTitle: slotStatusTitle,
+                ownGuestStatusTone: slotStatusTone,
                 canToggleOwnReady: canToggleOwnReady,
                 onToggleReady: { [weak self] in
                     self?.toggleGuestReadyState()
@@ -1926,7 +1928,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
 
         let statusContainer = Self.makeSwappableContainer(button: statusButton, label: statusLabel)
         statusContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let statusWidth = statusContainer.widthAnchor.constraint(equalToConstant: 72)
+        let statusWidth = statusContainer.widthAnchor.constraint(equalToConstant: 76)
         statusWidth.priority = UILayoutPriority(999)
         statusWidth.isActive = true
         statusWidthConstraint = statusWidth
@@ -2038,7 +2040,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         }
 
         slotNumberWidthConstraint?.constant = compact ? 16 : 18
-        statusWidthConstraint?.constant = compact ? 64 : 72
+        statusWidthConstraint?.constant = compact ? 70 : 76
         countryWidthConstraint?.constant = compact ? 86 : 96
         colorWidthConstraint?.constant = compact ? 78 : 86
         posWidthConstraint?.constant = compact ? 52 : 56
@@ -2118,7 +2120,8 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         editableOccupant: Bool,
         editableAttributes: Bool,
         isDirectBridgeMode: Bool,
-        ownGuestReadyActionTitle: String? = nil,
+        ownGuestStatusTitle: String? = nil,
+        ownGuestStatusTone: RA2RoomChatPresentation.GuestSlotStatusTone? = nil,
         canToggleOwnReady: Bool = false,
         onToggleReady: (() -> Void)? = nil,
         onSelectOccupant: @escaping (OccupantSelection) -> Void,
@@ -2238,18 +2241,31 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         statusContainerView?.isHidden = false
         setAttributeColumnsHidden(false)
 
-        // 2. Status (interactive Ready/Unready toggle button for local guest, plain text for others)
-        if let actionTitle = ownGuestReadyActionTitle, effectiveKind == .human, !slot.isHost {
+        // 2. Status (always displays true readiness state; interactive tap target for local waiting guest, plain text for others)
+        if let statusTitle = ownGuestStatusTitle,
+           let statusTone = ownGuestStatusTone,
+           effectiveKind == .human,
+           !slot.isHost
+        {
+            let resolvedColor: UIColor
+            switch statusTone {
+            case .notReady:
+                resolvedColor = .systemOrange
+            case .ready:
+                resolvedColor = .systemGreen
+            case .updating:
+                resolvedColor = .secondaryLabel
+            }
             if canToggleOwnReady {
                 statusButton.isHidden = false
                 statusLabel.isHidden = true
-                statusButton.setTitle(actionTitle, for: .normal)
-                statusButton.setTitleColor(slot.ready ? .systemOrange : .systemBlue, for: .normal)
+                statusButton.setTitle(statusTitle, for: .normal)
+                statusButton.setTitleColor(resolvedColor, for: .normal)
             } else {
                 statusButton.isHidden = true
                 statusLabel.isHidden = false
-                statusLabel.text = actionTitle
-                statusLabel.textColor = .secondaryLabel
+                statusLabel.text = statusTitle
+                statusLabel.textColor = resolvedColor
             }
         } else {
             statusButton.isHidden = true
@@ -2422,6 +2438,8 @@ extension RA2RoomViewController {
             "can_edit": canEditRoomSettings,
             "submitting_primary": isSubmittingPrimaryAction,
             "guest_ready": currentGuestReadyState,
+            "guest_nav_bar_title": currentGuestReadyControlState.navBarTitle,
+            "guest_slot_status_title": currentGuestReadyControlState.slotStatusTitle ?? "",
             "readiness_text": readinessStatusText(),
             "selected_map_id": snapshot.settings.mapName,
             "selected_map_title": snapshot.selectedMapDisplayTitle,

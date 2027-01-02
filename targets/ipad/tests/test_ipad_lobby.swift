@@ -3432,14 +3432,29 @@ private func testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill() {
         isHost: false,
         isSubmitting: false
     )
+    let submittingToReadyControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: initialGuestSnap,
+        localClientId: simService.clientId,
+        authenticatedHTUid: guestUid,
+        isHost: false,
+        isSubmitting: true
+    )
     check(
         initialControl.isLocalGuestInWaitingRoom &&
         !initialControl.isReady &&
         initialControl.nextTargetReady == true &&
-        initialControl.navBarTitle == "Ready" &&
-        initialControl.slotActionTitle == "Ready" &&
-        initialControl.isEnabled,
-        "initial guest ready control state shows Ready on both top bar and own slot row"
+        initialControl.navBarTitle == "Set Ready" &&
+        initialControl.navBarUsesDoneStyle == true &&
+        initialControl.slotStatusTitle == "Not Ready" &&
+        initialControl.slotStatusTone == .notReady &&
+        initialGuestSnap.slots[1].statusDisplayText == "Not Ready" &&
+        initialControl.isEnabled &&
+        submittingToReadyControl.navBarTitle == "Updating..." &&
+        submittingToReadyControl.navBarUsesDoneStyle == false &&
+        submittingToReadyControl.slotStatusTitle == "Updating..." &&
+        submittingToReadyControl.slotStatusTone == .updating &&
+        !submittingToReadyControl.isEnabled,
+        "initial unready guest displays true Not Ready status (.notReady) in PLAYERS (1-8) and Set Ready (.done) in top bar, transitioning to disabled Updating... while submitting"
     )
 
     var readySnap: RA2RoomStateSnapshot?
@@ -3470,12 +3485,18 @@ private func testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill() {
     check(
         readyControl.isReady &&
         readyControl.nextTargetReady == false &&
-        readyControl.navBarTitle == "Unready" &&
-        readyControl.slotActionTitle == "Unready" &&
+        readyControl.navBarTitle == "Cancel Ready" &&
+        readyControl.navBarUsesDoneStyle == false &&
+        readyControl.slotStatusTitle == "Ready" &&
+        readyControl.slotStatusTone == .ready &&
+        markedReadySnap.slots[1].statusDisplayText == "Ready" &&
         readyControl.isEnabled &&
         submittingControl.navBarTitle == "Updating..." &&
+        submittingControl.navBarUsesDoneStyle == false &&
+        submittingControl.slotStatusTitle == "Updating..." &&
+        submittingControl.slotStatusTone == .updating &&
         !submittingControl.isEnabled,
-        "guest ready state resolves Unready (nextTargetReady=false) even across wire ht-<uid> slot updates"
+        "ready guest displays true Ready status (.ready) in PLAYERS (1-8) and Cancel Ready (.plain) in top bar across wire ht-<uid> slot updates"
     )
 
     var unreadySnap: RA2RoomStateSnapshot?
@@ -3483,7 +3504,7 @@ private func testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill() {
         if case .success(let s) = res { unreadySnap = s }
     }
     guard waitUntil(timeout: 1.0, { unreadySnap?.slots[1].ready == false }), let revertedSnap = unreadySnap else {
-        check(false, "guest setReady(false) Unready toggle succeeded")
+        check(false, "guest setReady(false) Cancel Ready toggle succeeded")
         return
     }
     let afterUnreadyControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
@@ -3493,12 +3514,76 @@ private func testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill() {
         isHost: false,
         isSubmitting: false
     )
+    var inGameSnap = revertedSnap
+    inGameSnap.status = .inGame
+    let inGameGuestControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: inGameSnap,
+        localClientId: simService.clientId,
+        authenticatedHTUid: guestUid,
+        isHost: false,
+        isSubmitting: false
+    )
+    let hostControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: revertedSnap,
+        localClientId: simService.clientId,
+        authenticatedHTUid: guestUid,
+        isHost: true,
+        isSubmitting: false
+    )
+    let directBridgeUnreadySnap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+        clientId: "direct-guest",
+        nickname: "DirectPad",
+        host: "127.0.0.1",
+        port: 8080,
+        useHTTPS: false,
+        requiresToken: false,
+        ready: false
+    )
+    let directBridgeReadySnap = RA2RoomStateSnapshot.makeDirectBridgeSnapshot(
+        clientId: "direct-guest",
+        nickname: "DirectPad",
+        host: "127.0.0.1",
+        port: 8080,
+        useHTTPS: false,
+        requiresToken: false,
+        ready: true
+    )
+    let directUnreadyControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: directBridgeUnreadySnap,
+        localClientId: "direct-guest",
+        authenticatedHTUid: nil,
+        isHost: false,
+        isSubmitting: false
+    )
+    let directReadyControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: directBridgeReadySnap,
+        localClientId: "direct-guest",
+        authenticatedHTUid: nil,
+        isHost: false,
+        isSubmitting: false
+    )
     check(
         !afterUnreadyControl.isReady &&
         afterUnreadyControl.nextTargetReady == true &&
-        afterUnreadyControl.navBarTitle == "Ready" &&
-        afterUnreadyControl.slotActionTitle == "Ready",
-        "tapping Unready reverts guest slot to Not Ready and restores Ready action on top bar and slot row"
+        afterUnreadyControl.navBarTitle == "Set Ready" &&
+        afterUnreadyControl.navBarUsesDoneStyle == true &&
+        afterUnreadyControl.slotStatusTitle == "Not Ready" &&
+        afterUnreadyControl.slotStatusTone == .notReady &&
+        afterUnreadyControl.isEnabled &&
+        !inGameGuestControl.isLocalGuestInWaitingRoom &&
+        inGameGuestControl.slotStatusTitle == nil &&
+        inGameGuestControl.slotStatusTone == nil &&
+        !inGameGuestControl.isEnabled &&
+        !hostControl.isLocalGuestInWaitingRoom &&
+        hostControl.slotStatusTitle == nil &&
+        !hostControl.isEnabled &&
+        directUnreadyControl.navBarTitle == "Set Ready" &&
+        directUnreadyControl.slotStatusTitle == "Not Ready" &&
+        directUnreadyControl.slotStatusTone == .notReady &&
+        directReadyControl.navBarTitle == "Cancel Ready" &&
+        directReadyControl.slotStatusTitle == "Ready" &&
+        directReadyControl.slotStatusTone == .ready,
+        "tapping Cancel Ready reverts guest slot to Not Ready / Set Ready, locks non-waiting/host controls, and aligns Direct Bridge mode"
     )
 
     // 3. UTF-8 Room Announcement & Room Chat presentation + send/receive lifecycle
@@ -3603,6 +3688,12 @@ private func testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill() {
             roomVCSource.contains("\"Players (1-8)\", \"Settings & Rules\", \"Room Chat\"")
         let unreadyDualEntryWired =
             roomVCSource.contains("private func toggleGuestReadyState()") &&
+            roomVCSource.contains("style: guestControl.navBarUsesDoneStyle ? .done : .plain") &&
+            roomVCSource.contains("ownGuestStatusTitle: slotStatusTitle") &&
+            roomVCSource.contains("ownGuestStatusTone: slotStatusTone") &&
+            roomVCSource.contains("case .notReady:\n                resolvedColor = .systemOrange") &&
+            roomVCSource.contains("case .ready:\n                resolvedColor = .systemGreen") &&
+            roomVCSource.contains("case .updating:\n                resolvedColor = .secondaryLabel") &&
             roomVCSource.contains("onToggleReady:") &&
             roomVCSource.contains("isLocalGuestSlot(at: indexPath.row)")
         let signInPrefillWired =
