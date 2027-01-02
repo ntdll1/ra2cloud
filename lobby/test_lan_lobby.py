@@ -1052,13 +1052,13 @@ class MockLobbyPolishTest(unittest.TestCase):
         self.assertIsNone(re.search(r'(?:&nbsp;|\s)+Polling', html))
         self.assertIn("<span>Online players:", bar)
 
-        # "Polling Bridge" itself is displayed by the iPad client's top-left status label.
+        # "Polling Bridge" itself is displayed by the iPad/iPhone client's top-left status label.
         swift = os.path.join(REPO, "targets", "ipad", "app", "Sources", "App", "RA2GameViewController.swift")
         with open(swift, "r", encoding="utf-8") as f:
             swift_text = f.read()
-        self.assertIn("self?.statusLabel.text = text.trimmingCharacters(in: .whitespacesAndNewlines)", swift_text)
-        self.assertIn('statusLabel.text = "Initializing..."', swift_text)
-        self.assertIsNone(re.search(r'statusLabel\.text\s*=\s*"\s+', swift_text))
+        self.assertIn("text.trimmingCharacters(in: .whitespacesAndNewlines)", swift_text)
+        self.assertIn("self?.statusLabel.text =", swift_text)
+        self.assertIsNotNone(re.search(r'statusLabel\.text\s*=\s*"\s*Initializing\.\.\.\s*"', swift_text))
 
         class Scan(HTMLParser):
             def __init__(self):

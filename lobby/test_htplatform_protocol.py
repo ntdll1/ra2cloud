@@ -877,7 +877,9 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             "c2g_ChangeParam",
             ht.encode_c2g_change_param(
                 ht.ROOM_KEY_CHANGE_MAP,
-                valint1=4,
+                valint1=9,
+                valint2=ht.HT_ENGINE_MODE_YR,
+                valint3=4,
                 valstr="custom_urban_duel",
                 valstr2="Custom Urban Duel [4]",
             ),
@@ -1014,7 +1016,9 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertIn(f"[Tunnel]\r\nIp=127.0.0.1\r\nPort={cluster.udp_relay.port}\r\n", ini_host)
         self.assertIn(f"[Tunnel]\r\nIp=2130706433\r\nPort={cluster.udp_relay.port}\r\n", ini_win)
         self.assertIn("Side=0\r\n", ini_host)
-        self.assertIn("GameMode=2\r\n", ini_host)
+        self.assertIn("Ra2Mode=No\r\n", ini_host)
+        self.assertIn("GameMode=9\r\n", ini_host)
+        self.assertEqual(ht.resolve_ht_makemap_mode(gs_host), 9)
         self.assertIn("Port=28581\r\n", ini_host)
         self.assertIn("[Other1]\r\n", ini_host)
         self.assertIn("Port=28582\r\n", ini_host.split("[Other1]", 1)[1])
@@ -1050,11 +1054,15 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             self.assertIn("[Multi3_Alliances]\r\nHouseAllyOne=3\r\n", synthesized)
             self.assertIn("[Multi4_Alliances]\r\nHouseAllyOne=2\r\n", synthesized)
 
-        # Mod compatibility guard rejects Ares=1 and GongHui MapMode=2
+        # Mod compatibility guard rejects Ares=1 and GongHui GameMode=4 (while MapMode=2 is valid YR Standard.ini!)
         with self.assertRaises(ValueError):
             ht.synthesize_ht_spawn_ini(dict(gs_host, Ares=1), host.uid)
         with self.assertRaises(ValueError):
-            ht.synthesize_ht_spawn_ini(dict(gs_host, MapMode=2), host.uid)
+            ht.synthesize_ht_spawn_ini(dict(gs_host, GameMode=ht.HT_ENGINE_MODE_GONGHUI), host.uid)
+        self.assertIn(
+            "GameMode=2\r\n",
+            ht.synthesize_ht_spawn_ini(dict(gs_host, GameMode=ht.HT_ENGINE_MODE_YR, MapMode=2), host.uid),
+        )
 
         # 8. Real UDP Tunnel Relay forwarding between virtual ports 28581 <-> 28582
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s_host, socket.socket(
@@ -1542,18 +1550,34 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
                 "i2.ini": b"[General]\r\nTierMode=2\r\n",
             },
         )
-        params_rules = list(ht.DEFAULT_PARAMS_29)
+        params_rules = list(ht.DEFAULT_PARAMS_30)
         params_rules[18] = 1
         params_rules[19] = 1
-        params_rules[24] = 1
+        params_rules[29] = 1  # [ecx+0x7c] @ 0x528b36: 0-based index 29 -> i2.ini!
         unp_v3 = ht.unpack_ra2mp_archive("rules_v3.ra2mp", pkg_v3, params=params_rules)
         self.assertEqual(unp_v3["ra2mp_ver"], "V3")
         self.assertEqual(unp_v3["ares"], 1)
         self.assertEqual(unp_v3["map_bytes"], raw_map)
+        self.assertEqual(unp_v3["cini_files"], [])  # V2/V3 MakeMap never emits CINI!
         self.assertIn(b"CustomRuleCK1=yes", unp_v3["merged_map_bytes"])
         self.assertIn(b"CustomRuleCK2=yes", unp_v3["merged_map_bytes"])
         self.assertIn(b"TierMode=2", unp_v3["merged_map_bytes"])
         self.assertNotIn(b"TierMode=1", unp_v3["merged_map_bytes"])
+
+        pkg_v4 = ht.pack_ra2mp_archive(
+            "rules_v4.ra2mp",
+            raw_map,
+            "Rules V4 [4]",
+            ra2mp_ver="V4",
+            extra_files={
+                "ck1i.txt": b"[General]\r\nCustomRuleCK1=yes\r\n",
+                "ck2i.txt": b"[General]\r\nCustomRuleCK2=yes\r\n",
+                "i1.ini": b"[General]\r\nTierMode=1\r\n",
+                "i2.ini": b"[General]\r\nTierMode=2\r\n",
+            },
+        )
+        unp_v4 = ht.unpack_ra2mp_archive("rules_v4.ra2mp", pkg_v4, params=params_rules)
+        self.assertEqual(unp_v4["cini_files"], ["ck1i.txt", "ck2i.txt", "i2.ini"])
 
         # 4. V1 plaintext 1.txt (@ 0x5273fc)
         pkg_v1 = ht.pack_ra2mp_archive("plain_v1.ra2mp", raw_map, ra2mp_ver="V1")
@@ -1596,7 +1620,8 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             ht.encode_c2g_create_room(
                 "4P Verbatim RA2MP Room",
                 "custom_desert_v3.ra2mp",
-                gamemode=4,
+                gamemode=ht.HT_ENGINE_MODE_YR,
+                mapmode=4,
                 params=locked_params,
                 player_open=4,
             ),
@@ -2164,6 +2189,193 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
                 mp_out = ht.synthesize_ht_mp_dat(m_e95, params=par, map_mode=1, ini2_dir=ini2_dir)
                 self.assertEqual(len(mp_out), exp_len)
                 self.assertEqual(zlib.crc32(mp_out) & 0xFFFFFFFF, exp_c1)
+
+    def test_v18_gamemode_vs_mapmode_roominfo_parity_params29_and_0102c_vectors(self):
+        """Covers v1.8 GameMode vs MapMode across _302/_304/_305/key=36, 0102-c Team Alliance vectors, and Map/Official."""
+        cluster = self._make_cluster(seed_massive_rooms=0)
+        host = self._connect(cluster.host, cluster.primary_tcp_port)
+        guest = self._connect(cluster.host, cluster.primary_tcp_port)
+        host.login("commander_alpha", "mock-alpha-password")
+        guest.login("commander_bravo", "mock-bravo-password")
+        host.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+        guest.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        # 1. Create room with YR engine variant (gamemode=2) and Team Alliance scenario ruleset (mapmode=9)
+        arctic_meta = next(
+            m for m in cluster.maps_catalog.values() if m["is_official"] and m["max_players"] == 8
+        )
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room(
+                "0102c Arctic Team Alliance",
+                arctic_meta["key"],
+                gamemode=ht.HT_ENGINE_MODE_YR,
+                mapmode=9,
+                player_open=8,
+            ),
+        )
+        r_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        # _302RoomInfo tag 4 gamemode = engine variant (2=YR), tag 8 maptype = scenario ruleset mode (9=Team Alliance)!
+        self.assertEqual(r_init["gamemode"], ht.HT_ENGINE_MODE_YR)
+        self.assertEqual(r_init["maptype"], 9)
+        self.assertFalse(ht.is_ht_room_unsupported_mod(r_init))
+
+        # _304RoomList pushes matching tag 5 gamemode=2 and tag 4 maptype=9
+        rl_pkt = ht.decode_r2g_roomlist(ht.extract_roomlist_payload(guest.wait_for(ht.MTYPE_R2G_ROOM_LIST)))
+        rl_item = next(r for r in rl_pkt["rooms"] if r["roomid"] == r_init["roomid"])
+        self.assertEqual(rl_item["gamemode"], ht.HT_ENGINE_MODE_YR)
+        self.assertEqual(rl_item["maptype"], 9)
+        self.assertFalse(ht.is_ht_room_unsupported_mod(rl_item))
+
+        guest.send_bag(
+            ht.MTYPE_C2G_JOIN_ROOM,
+            "c2g_JoinRoom",
+            ht.encode_c2g_join_room(r_init["fakeroomid"]),
+        )
+        g_state = ht.apply_r2g_roominfo_delta(
+            None, ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        )
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+
+        # 2. key=36 (0x24) ModeSelect changes engine variant to Classic RA2 (valint2=1) while keeping mapMode=9 (valint1=9),
+        #    then back to YR (valint2=2) + Team Alliance (valint1=9); datatype=22 delta preserves both!
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_CHANGE_MAP,
+                valint1=9,
+                valint2=ht.HT_ENGINE_MODE_RA2_CLASSIC,
+                valint3=8,
+                valstr=arctic_meta["key"],
+            ),
+        )
+        ra2_info = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        self.assertEqual(ra2_info["gamemode"], ht.HT_ENGINE_MODE_RA2_CLASSIC)
+        self.assertEqual(ra2_info["maptype"], 9)
+
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_CHANGE_MAP,
+                valint1=9,
+                valint2=ht.HT_ENGINE_MODE_YR,
+                valint3=8,
+                valstr=arctic_meta["key"],
+            ),
+        )
+        yr_info = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        g_state = ht.apply_r2g_roominfo_delta(g_state, yr_info)
+        self.assertEqual(g_state["gamemode"], ht.HT_ENGINE_MODE_YR)
+        self.assertEqual(g_state["maptype"], 9)
+
+        cluster.push_room_delta(r_init["roomid"], ht.ROOM_INFO_DATATYPE_MAP_ONLY)
+        dt22_guest = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        g_state = ht.apply_r2g_roominfo_delta(g_state, dt22_guest)
+        self.assertEqual(g_state["gamemode"], ht.HT_ENGINE_MODE_YR)
+        self.assertEqual(g_state["maptype"], 9)
+
+        # 3. Start match -> _305GameStart carries GameMode (tag 3) = 2 (YR) and MapMode (tag 4) = 9 (Team Alliance)!
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1),
+        )
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_START_MATCH),
+        )
+        pre = ht.decode_r2g_roomevent(
+            host.wait_for(
+                ht.MTYPE_R2G_ROOM_EVENT,
+                predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                == ht.ROOM_EVENT_PRELAUNCH_HANDSHAKE,
+            )["any_bytes"]
+        )
+        _, t_raw = http_bytes(
+            f"http://{pre['eventtext']}/request?clients={pre['eventint']}&token={pre['eventtext2']}"
+            f"&timestamp={pre['eventlong1']}&uid={pre['eventint3']}&r={pre['eventint4']}&u=Alpha"
+        )
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_CONFIRM_START, valstr=t_raw.decode("utf-8").strip()),
+        )
+        gs = ht.decode_r2g_gamestart(guest.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
+        self.assertEqual(gs["GameMode"], ht.HT_ENGINE_MODE_YR)
+        self.assertEqual(gs["MapMode"], 9)
+        self.assertEqual(ht.resolve_ht_makemap_mode(gs), 9)
+        self.assertEqual(
+            ht.build_ht_makemap_ini_list([0] * 30, map_mode=ht.resolve_ht_makemap_mode(gs)),
+            ["Team Alliance.ini"],
+        )
+
+        # MakeSpawn writes Ra2Mode=No (from GameMode=2) and GameMode=9 (from MapMode=9)!
+        spawn_yr_ta = ht.synthesize_ht_spawn_ini(gs, guest.uid, platform="ipad")
+        self.assertIn("Ra2Mode=No\r\n", spawn_yr_ta)
+        self.assertIn("GameMode=9\r\n", spawn_yr_ta)
+        # Classic RA2 (GameMode=1, MapMode=1) writes Ra2Mode=Yes and GameMode=1
+        spawn_ra2 = ht.synthesize_ht_spawn_ini(
+            dict(gs, GameMode=ht.HT_ENGINE_MODE_RA2_CLASSIC, MapMode=1), guest.uid, platform="ipad"
+        )
+        self.assertIn("Ra2Mode=Yes\r\n", spawn_ra2)
+        self.assertIn("GameMode=1\r\n", spawn_ra2)
+        # GongHui (GameMode=4) and Ares=1 are flagged by is_ht_room_unsupported_mod and rejected by MakeSpawn
+        self.assertTrue(ht.is_ht_room_unsupported_mod({"gamemode": ht.HT_ENGINE_MODE_GONGHUI}))
+        self.assertTrue(ht.is_ht_room_unsupported_mod({"GameMode": ht.HT_ENGINE_MODE_GONGHUI}))
+        self.assertTrue(ht.is_ht_room_unsupported_mod({"Ares": 1, "GameMode": ht.HT_ENGINE_MODE_YR}))
+        with self.assertRaises(ValueError):
+            ht.synthesize_ht_spawn_ini(dict(gs, GameMode=ht.HT_ENGINE_MODE_GONGHUI), guest.uid)
+
+        # 4. 0102-c golden tunnel_xor_key vectors (GameID=23197000) & Windows "159-*3PL" DES roundtrip
+        self.assertEqual(
+            ht.derive_ra2mp_des_key(ht.RA2MP_WIN_MPDAT_PASSWORD).hex(),
+            "8cac9cb454cc0a32",
+        )
+        sample_mp = ht.synthesize_ht_mp_dat(
+            arctic_meta["map_bytes"],
+            params=[0] * 30,
+            map_mode=ht.resolve_ht_makemap_mode(gs),
+            ini2_overrides={"Team Alliance.ini": b"[MultiplayerDialogSettings]\r\nAlliesAllowed=yes\r\n"},
+        )
+        win_enc_mp = ht.ra2mp_des_encrypt_payload(sample_mp, ht.RA2MP_WIN_MPDAT_PASSWORD)
+        win_dec_mp = ht.ra2mp_des_decrypt_payload(win_enc_mp, ht.RA2MP_WIN_MPDAT_PASSWORD)
+        self.assertEqual(win_dec_mp, sample_mp)
+
+        # Verify exact 0102-c GameID=23197000 XOR keys for A1 (0x79f34f38) vs A4 PC truth (0x3633355e)
+        c2_a1 = ht.crc32_ieee_combine(0x79F34F38, ht.HT_SPAWNER_XDP_CRC32, ht.HT_SPAWNER_XDP_SIZE)
+        c2_a4 = ht.crc32_ieee_combine(0x3633355E, ht.HT_SPAWNER_XDP_CRC32, ht.HT_SPAWNER_XDP_SIZE)
+        self.assertEqual(c2_a1, 0xE0100833)
+        self.assertEqual((c2_a1 + ((23197000 >> 16) & 0xFFFF)) & 0xFFFFFFFF, 0xE0100994)
+        self.assertEqual(c2_a4, 0x9BFE1F87)
+        self.assertEqual((c2_a4 + ((23197000 >> 16) & 0xFFFF)) & 0xFFFFFFFF, 0x9BFE20E8)
+
+        # 5. Conditional read-only verification of RA2/Map/Official/ 2-file bundle inventory when present
+        ra2_asset_root = os.environ.get("RA2_HT_ASSET_ROOT", "/workspace/ra2-dl/ht/x_all/RA2")
+        off_dir = os.path.join(ra2_asset_root, "Map", "Official")
+        if os.path.isdir(off_dir):
+            non_thumbs = sorted(
+                fn for fn in os.listdir(off_dir)
+                if not fn.startswith("thumb_") and os.path.isfile(os.path.join(off_dir, fn))
+            )
+            self.assertEqual(non_thumbs, sorted(ht.HT_BUNDLED_OFFICIAL_MAPS.keys()))
+            for key_name, (exp_sz, exp_crc) in ht.HT_BUNDLED_OFFICIAL_MAPS.items():
+                with open(os.path.join(off_dir, key_name), "rb") as bf:
+                    raw_b = bf.read()
+                self.assertEqual(len(raw_b), exp_sz)
+                self.assertEqual(zlib.crc32(raw_b) & 0xFFFFFFFF, exp_crc)
+                # Official 40-char keys are historical IDs; actual SHA-1 differs and MUST NOT be rejected!
+                self.assertNotEqual(hashlib.sha1(raw_b).hexdigest(), key_name)
+                self.assertTrue(ht.is_valid_ra2_map_ini(raw_b))
 
     def test_cli_subprocess_ready_json_manifest(self):
         """Standalone CLI --print-ready-json starts cleanly for Swift/CI cross-process harness."""

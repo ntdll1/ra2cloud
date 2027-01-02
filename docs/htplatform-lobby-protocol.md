@@ -1,6 +1,6 @@
 # HTPlatform Native Lobby Protocol & iPad Frontend Boundary Specification
 
-- **Status**: v1.7 (Live-verified against `HTEsport.Client` `1.1.1.0` (`clientver = "50"`) NativeAOT disassembly (`MakeMap` @ `0x526f4c..0x528f03`, `CopySpawner` @ `0x5283d0`, `IniFile` @ `0x5ed740..0x5eecc0`), `gamemd-spawn.exe` `yr-spawner` disassembly (`0x00b7ba6c..0x00b7bbbd`, `0x00b7d080..0x00b7d22b`), and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411` & CDN `https://mapdown.htplat.com/`, covering 100% `UTF-8` wire encoding across all `NetBag` / `NetBagReturn` `bytes` text fields and `MD5(UTF-8(password))`, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData`, RFC 1950 zlib `NetBagReturn.databytes` for `mtype = 304`, `_302RoomInfo` `datatype` (`0..7` single-slot, `20` full, `21` params-only, `22` map-only) incremental state machine with authoritative `isPublic` (`tag 14`) & `announce` (`tag 16`) preservation across public password-protected rooms and deltas, single-opcode Guest `Ready`/`Unready` toggle (`mtype = 102, key = 35, valint1 = mySlotIndex, valint2 = 1`), Room Announcement (`key = 49` <= 20 chars -> `mtype = 303, eventid = 23`), Room Chat (`key = 46` <= 30 chars + 2.0s cooldown -> `mtype = 303, eventid = 16` raw body `eventtext` + sender nick `eventtext2`), three-way `RA2MapDownloader` URL rules, unencrypted PKZIP `.ra2mp` + `3.txt` + `1.txt` `"Ra2mpMAP!"` DES-ECB & `V3` RFC 1950 zlib decryption, byte-exact `MakeMap` + `IniFile` (`RA2\INI2\` + `GB2312` + double-`\r\n` EOF) `CRC32_IEEE(mp.dat)` + `SPAWNER.XDP` CnCNet UDP Tunnel XOR key parity with Windows PC, bidirectional scenario INI validation, two-step Start Match handshake (`key = 43` -> `303 eventid = 11` -> `HTTP GET /request` ephemeral non-sequential tunnel virtual ports -> `key = 42` -> `305 r2g_gameStart`) with zero pre-launch UDP punch packets, and proto3 `PlayerCount`/`AIPlayers` slot-cap protection in `MakeSpawn`)
+- **Status**: v1.8 (Live-verified against `HTEsport.Client` `1.1.1.0` (`clientver = "50"`) NativeAOT disassembly (`StartGame` @ `0x524334`, `MakeMap` @ `0x526f4c..0x528f03`, `CopySpawner` @ `0x5283d0`, `MakeSpawn` @ `0x528f04..0x529ee4`, `PageRoom` @ `0x51bbf8..0x51f5dc`, `IniFile` @ `0x5ed740..0x5eecc0`), `gamemd-spawn.exe` + native `Binkw64.dll` / `HTEsport.dll` Wine 10.0 live memory & `[Tunnel]` packet verification (`0x00b7ba14..0x00b7be0e`), and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411` & CDN `https://mapdown.htplat.com/` / `http://8.140.28.142:91/`, covering 100% `UTF-8` wire encoding across all `NetBag` / `NetBagReturn` `bytes` text fields and `MD5(UTF-8(password))`, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData`, RFC 1950 zlib `NetBagReturn.databytes` for `mtype = 304`, unified Engine Variant (`gamemode` / `r2g_gameStart.GameMode`: `1` = Classic RA2 `Ra2Mode=Yes`, `2` = Yuri's Revenge `Ra2Mode=No`, `4` = GongHui Mod unsupported on iPadOS) vs Scenario Ruleset Mode (`1..12`, `mapmode` / `r2g_roominfo.maptype` / `r2g_gameStart.MapMode` driving BOTH `MakeMap` `MapModeGetFileName` and `MakeSpawn` `[Settings] GameMode`) across `_304RoomList`, `c2g_CreateRoom`, `_302RoomInfo`, `mtype = 102 key = 36`, and `_305GameStart`, complete `174`-map official catalog audit (`172/174` CDN `.7z` HTTP 200 + exact `2` pre-bundled `RA2/Map/Official/` extensionless base maps `e9536a6e...` `246,957 B` & `aaaaaaaa...` `116,383 B` = `363 KB` returning CDN 404, zero Westwood `RA2MixCatalog` fallback, zero `SHA1(raw) == key` cache rejection), 30-element `params[0..29]` (`params[29]` -> `i<params[29]+1>.ini`), `0102-c` Windows PC crossplay `CRC32_IEEE(mp.dat)` golden vectors (`272,877 B / 0x3633355e`), two-step Start Match handshake (`key = 43` -> `303 eventid = 11` -> `HTTP GET /request` -> `key = 42` -> `305 r2g_gameStart`), and proto3 `PlayerCount`/`AIPlayers` slot-cap protection)
 - **Target Integration Branch**: `feat/ipad-htplatform-lobby`
 - **Module Ownership**:
   - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, UTF-8 wire codec (with GB18030 decode fallback), auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
@@ -308,8 +308,8 @@ message r2g_roomlist {
     int32 roomid = 1;         // Authoritative internal room ID used in c2g_JoinRoom.roomID
     bytes roomname = 2;       // Room title (UTF-8)
     bytes mapname = 3;        // Display map title (UTF-8, e.g. "冰天雪地 [8]")
-    int32 maptype = 4;        // Map classification (official / custom / mod)
-    int32 gamemode = 5;       // Game variant / mode index (YR, Classic RA2, GongHui, etc.)
+    int32 maptype = 4;        // Scenario ruleset mode (1..12, e.g. 1 = Standard, 9 = Team Alliance)
+    int32 gamemode = 5;       // Engine variant: 1 = Classic RA2, 2 = Yuri's Revenge (default), 4 = GongHui Mod (unsupported on iPadOS)
     int32 roomtype = 6;       // Room category & state bitmask/enum (PvP, Mission/Co-op, Defense, Entertainment; Waiting vs Started)
     int32 playersNum = 7;     // Current occupied human/AI count (1..8)
     int32 maxPlayersNum = 8;  // Map / host max player cap (1..8)
@@ -348,9 +348,9 @@ message c2g_CreateRoom {
   bytes roomname = 1;         // Room title (UTF-8; non-empty)
   bytes password = 2;         // Empty for public room; UTF-8 password bytes when ispublic == false
   bytes map = 3;              // 40-char SHA-1 map ID or custom map filename
-  repeated int32 params = 4;  // 29-slot match rule & numeric parameter vector (see Table 3.2.1)
-  int32 gamemode = 5;         // Variant on room creation (@ 0x54380b): 2 = Yuri's Revenge (YR), 1 = Classic RA2, 4 = GongHui (GH)
-  int32 mapmode = 6;          // Mode rule pack index (0 = Standard, etc.; see Table 3.2.2)
+  repeated int32 params = 4;  // 30-slot (params[0..29]) match rule & numeric parameter vector (see Table 3.2.1)
+  int32 gamemode = 5;         // Engine variant (@ 0x54380b..0x543855): 1 = Classic RA2, 2 = Yuri's Revenge (YR), 4 = GongHui (GH, unsupported on iPadOS)
+  int32 mapmode = 6;          // Scenario ruleset mode (1..12, default 1 = Standard; see Table 3.2.2)
   int32 roomtype = 7;         // Room category tag (0 = PvP, 1 = Mission/Co-op, 2 = Defense, 3 = Casual)
   bool ispublic = 8;          // true = public hall room (password empty), false = private / password-protected room
   int32 ares = 9;             // 0 = standard gamemd-spawn.exe, 1 = Ares required
@@ -386,18 +386,42 @@ message c2g_CreateRoom {
 | `params[8]` | `[Settings] AlliesAllowed` + `Allies Allowed.ini` | `1` = `Yes`, `0` = `No` |
 | `params[9]` | Hide spawn previews (`No Spawn Previews.ini`) | `1` = Enabled, `0` = Disabled |
 | `params[10]` | Dog/engi rule (`No Dog Engi Eat.ini`) | `1` = Enabled, `0` = Disabled |
-| `params[16]` | Faction/unit ban (`No_France.ini` / `No_Yuri.ini` / `No_Spy.ini` / `No_France_No_Yuri.ini`) | Enum index (`0` = None) |
-| `params[17]` | Bugfix INI (`RepairGameBUG.ini`) | `1` = Enabled, `0` = Disabled |
-| `params[18..24]` | Map-embedded custom checkboxes/combos (`ck1i.txt`, `ck2i.txt`, `i1..iN.ini`) | Map-defined (`0` default) |
-| `params[25]` | `[Settings] ally_repair` (repair at allied service depot) | `1` = `true`, `0` = `false` |
+| `params[15, 16, 20]` | Reserved no-op rule slots (`Standard.ini` `0 B` in `BuildIniList` @ `0x52874c..0x52888c`) | `1` / `0` (`0 B` no-op) |
+| `params[17]` | Ban France (`RA2/INI2/No_France.ini` `452 B` @ `0x5289e0`) | `1` = Enabled, `0` = Disabled |
+| `params[18]` | Map-embedded `.ra2mp` custom checkbox 1 (`ck1i.txt` for `V4`/`V5` `CINI` @ `0x528a55`) | `1` = Enabled (`% 2 == 1`), `0` = Off |
+| `params[19]` | Map-embedded `.ra2mp` custom checkbox 2 (`ck2i.txt` for `V4`/`V5` `CINI` @ `0x528abe`) | `1` = Enabled (`% 2 == 1`), `0` = Off |
+| `params[24]` | `[Settings] game_version` (@ `0x529570`) | `1` = `1`, `0` = `0` |
+| `params[25]` | `[Settings] ally_repair` (repair at allied service depot @ `0x5295f8`) | `1` = `true`, `0` = `false` |
 | `params[26]` | `[Settings] UnitCount` (starting units) | Integer (`0..10`) |
 | `params[27]` | `[Settings] Credits` (starting credits) | Integer (e.g. `10000`) |
 | `params[28]` | `[Settings] GameSpeed` | Integer (`0..6`, YR frame speed index) |
+| `params[29]` | Map-embedded `.ra2mp` custom dropdown (`i<params[29]+1>.ini` when `i1.ini` exists, `[ecx+0x7c]` @ `0x5271f4` & `0x528b36`) | `0`-based combo index (`0` -> `i1.ini`, `1` -> `i2.ini`, ...) |
 
-#### Table 3.2.2 — `gamemode` Rule Pack Mapping (`MapModeGetFileName` @ `0x528e28`)
+#### Table 3.2.2 — Scenario Ruleset Mode (`mapmode` / `r2g_roominfo.maptype` / `r2g_gameStart.MapMode`) Mapping (`MapModeGetFileName` @ `0x528e28` & `PageRoom` @ `0x51df7e..0x51e040`)
 
-Maps `gamemode` integer to `RA2/INI2/<Mode>.ini` merged into `mp.dat` before launch:
-`Standard.ini`, `Meat Grinder.ini`, `Naval War.ini`, `Land Rush.ini`, `Megawealth.ini`, `Unholy Alliance.ini`, `Team Alliance.ini`, `Cooperative.ini`, `PickBox.ini`, `Weeder.ini`.
+Maps the `1..12` scenario ruleset mode integer to BOTH `RA2/INI2/<Mode>.ini` merged into `mp.dat` AND `spawn.ini` `[Settings] GameMode = <mode>`:
+- `1`, `2`, `10` (or `<= 0` / out-of-range) -> `Standard.ini` (`0 B`)
+- `3` -> `Cooperative.ini`
+- `4` -> `Unholy Alliance.ini`
+- `5` -> `Megawealth.ini`
+- `6` -> `Land Rush.ini`
+- `7` -> `Meat Grinder.ini`
+- `8` -> `Naval War.ini`
+- `9` -> `Team Alliance.ini`
+- `11` -> `PickBox.ini`
+- `12` -> `Weeder.ini`
+
+#### Unified Engine Variant vs Scenario Ruleset Mode Contract Across All Wire Messages
+
+| Wire Message | Engine Variant (`1`=Classic RA2, `2`=YR, `4`=GongHui Mod) | Scenario Ruleset Mode (`1..12`: `1`=Standard .. `9`=Team Alliance .. `12`=Weeder) |
+| --- | --- | --- |
+| `r2g_roomlist.r2g_room_info` (`mtype = 304`) | `int32 gamemode = 5` (`tag 5`) | `int32 maptype = 4` (`tag 4`) |
+| `c2g_CreateRoom` (`mtype = 101`, `0x543804`) | `int32 gamemode = 5` (`tag 5`) | `int32 mapmode = 6` (`tag 6`) |
+| `r2g_roominfo` (`mtype = 302`, `0x51f554` / `0x51f5b4`) | `int32 gamemode = 4` (`tag 4`, `[+0x28]`) | **`int32 maptype = 8` (`tag 8`, `[+0x30]`)** *(named `maptype` in `.proto`, holds `1..12` ruleset mode!)* |
+| `c2g_ChangeParam` `key = 36` (`mtype = 102`, `0x51bbf8` / `0x51c038` / `0x51c094`) | `int32 valint2 = 3` (`tag 3`) | `int32 valint1 = 2` (`tag 2`; `valint3` = `mapMaxPlayers`) |
+| `r2g_gameStart` (`mtype = 305`, `0x50836a` / `0x5243fe` / `0x529128`) | **`int32 GameMode = 3` (`tag 3`, `[+0x1c]`)** -> `Ra2Mode` & `GameMode == 4` mod guard | **`int32 MapMode = 4` (`tag 4`, `[+0x20]`)** -> `MakeMap` `INI2` & `[Settings] GameMode` |
+
+- **Unified Pre-Launch & Launch Mod Interception**: Across `_304RoomList`, `_302RoomInfo`, and `_305GameStart`, unsupported GongHui rooms ALWAYS carry **`gamemode == 4` (`GameMode == 4`)**, while Ares rooms carry **`ares != 0` (`Ares != 0`)**. Never treat `MapMode == 2` or `gamemode == 2` as GongHui (`2` in `gamemode`/`GameMode` is standard Yuri's Revenge, and `2` in `mapmode`/`MapMode` maps to `Standard.ini`)!
 
 ### 3.3 Joining a Room (`mtype = 103` `c2g_JoinRoom`)
 
@@ -450,12 +474,12 @@ message r2g_roominfo {
   int32 roomid = 1;
   bytes password = 2;               // UTF-8
   bytes roomname = 3;               // UTF-8
-  int32 gamemode = 4;
+  int32 gamemode = 4;               // Engine variant (@ 0x51f5b4 -> [PageRoom+0x98]): 1 = Classic RA2, 2 = Yuri's Revenge, 4 = GongHui Mod
   int32 roomtype = 5;
   bytes map = 6;                    // Map SHA-1 or filename key (UTF-8)
   bytes mapname = 7;                // Human-readable map title (UTF-8)
-  int32 maptype = 8;
-  repeated int32 params = 9;        // 29-element rule vector (only populated when datatype == 20 or 21!)
+  int32 maptype = 8;                // Scenario ruleset mode 1..12 (@ 0x51f554 -> [PageRoom+0x90], e.g. 1 = Standard, 9 = Team Alliance)!
+  repeated int32 params = 9;        // 29/30-element rule vector (only populated when datatype == 20 or 21!)
   repeated r2g_roominfo.playerinfo players = 10; // 8 elements when datatype == 20; 1 element when datatype in 0..7; empty when 21/22!
   int32 datatype = 11;              // 0..7 = single-slot delta, 20 = full snapshot, 21 = params-only delta, 22 = map-only delta
   bool isInit = 12;                 // true ONLY on initial room entry (CreateRoom / JoinRoom / Reconnect)
@@ -505,7 +529,7 @@ Every in-room action sends `c2g_ChangeParam` (`0x52fc80 / 0x52fce8 / 0x52fd90`) 
 | `33` (`0x21`) | `LocationMenuSelect` (`0x5188b8`) | `valint1 = slotIndex (0..7)`, `valint2 = locationId (0..7, 20)` | Change own or AI starting waypoint (`20` = Random) |
 | `34` (`0x22`) | `TeamMenuSelect` (`0x51defa`) | `valint1 = slotIndex (0..7)`, `valint2 = teamId (0..4)` | Change own or AI alliance team (`0=Free`, `1..4=A..D`) |
 | `35` (`0x23`) | `Button_StartOrReady` (`0x51b909`) | `valint1 = mySlotIndex (0..7)`, `valint2 = 1` | **Guest** toggles **Ready / Unready** |
-| `36` (`0x24`) | `ChangeMap` / `ModeSelect` (`0x51bc4c` / `0x51f350`) | `valstr = mapKey`, `valint1..3` = mode/maxPlayers, `valstr2 = mapTitle` | **Host** changes selected room map or mode |
+| `36` (`0x24`) | `ChangeMap` / `ModeSelect` (`0x51bbf8` / `0x51c038` / `0x51c094` / `0x51f350`) | `valstr = mapKey`, **`valint1 = mapMode (1..12 ruleset mode -> tag 8 maptype)`**, **`valint2 = gameMode (1=RA2, 2=YR, 4=GH -> tag 4 gamemode)`**, **`valint3 = mapMaxPlayers (2..8 or 0)`** | **Host** changes selected room map, scenario ruleset mode (`1..12`), or engine variant (`1/2/4`) |
 | `38` (`0x26`) | `NickMenuSelect` (`0x51a636`) | `valint1 = slotIndex (0..7)`, `valint2 = actionCode (1..5)`: **`1` = Open slot** (also removes AI or kicks human -> `occupied=0`), **`2` = Close slot** (also removes AI or kicks human -> `occupied=2`), **`3` = Add Easy AI (`isai=2`)**, **`4` = Add Normal AI (`isai=1`)**, **`5` = Add Hard AI (`isai=0`)** | **Host** slot management (open/close/AI/kick) |
 | `39` (`0x27`) | `OnParamsCheckEvent` (`0x5195dd`) | `valint1 = paramIndex (0..25)`, `valint2 = 0 or 1` | **Host** toggles boolean/checkbox rule `params[paramIndex]` |
 | `40` (`0x28`) | `OnParamsComboSelect` (`0x51b7c3`) | `valint1 = paramIndex (26..28)`, `valint2 = newValue` | **Host** changes numeric dropdown rule (`UnitCount` / `Credits` / `GameSpeed`) — **NOT Start Match!** |
@@ -555,9 +579,20 @@ Verified instruction-by-instruction in `RA2MapDownloader` (`0x5622e0..0x562768`,
 
 1. **Exact Three-Way Map Download URL Construction (`0x5622e0..0x562768`, `0x5267b0..0x526963`)**:
    - **Authoritative Base URL**: `UpdateData.MapURL` (`field 4` from `mtype = 306`, live value `https://mapdown.htplat.com/`; static fallbacks `http://nmap.ra2ol.com/` and `http://8.140.28.142:91/` @ `0x514380`, `0x5267a4`). Ensure trailing `/`.
-   - **Case 1 — Official 40-char Hex SHA-1 Map (`mapKey.Length == 0x28` @ `0x562307`, `0x562516..0x562557`)**:
-     - Official maps are indexed by their 40-hex-character SHA-1 digest in `RA2/INI2/nmap.ini`.
-     - If not already resolved from local MIX (`RA2MixCatalog`) or valid disk cache, the official client requests **`<MapURL><40-char-sha1>.7z`** (`String.Concat(MapURL, mapKey, ".7z")`) and extracts the archive entry to `RA2\Map\Official\<40-char-sha1>` (plain RA2 map INI). *(For offline mock servers without `.7z` encoders, `<MapURL><40-char-sha1>.map` may be tried as a secondary fallback, validated strictly as an RA2 map INI before caching.)*
+   - **Case 1 — Official 40-char Hex Map Key (`mapKey.Length == 0x28` @ `0x562307`, `0x562516..0x562557`)**:
+     - Official maps are indexed by a 40-hex-character key (`173` entries in `RA2/INI2/nmap.ini` + `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` = **`174` official keys total**).
+     - **Complete `RA2/Map/Official/` (`175` files, `8.1 MB`) & Live CDN `<key>.7z` Audit**:
+       - Inside `htesport.beta.1.0.1.1.exe` -> `RA2/Map/Official/`, `173` files (`7.7 MB`) are `thumb_<40hex>.jpg` thumbnails, and **only `2` files (`363 KB` total) are actual extensionless base map INIs**:
+         1. `e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde` (`冰天雪地 [8]`, **`246,957 B`**, `CRC32_IEEE = 0x1d78194a`, actual `SHA-1 = dbbb4d71b11a33202d19be8448cc8d7e8f08bc00`)
+         2. `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` (**`116,383 B`**, `CRC32_IEEE = 0xbc483ab8`, actual `SHA-1 = ef8ae0dc3dd08e26a558323faf21b28910419081`)
+       - Across all `174` official 40-char keys on `https://mapdown.htplat.com/<key>.7z` / `http://8.140.28.142:91/<key>.7z`, **`172 / 174` return `HTTP 200` `.7z` archives** (including `bbf27e9f274138420a67925c771aa6aad5792306` `北极圈 [8]`, raw `271,376 B`), and **only those exact `2` pre-bundled maps return `HTTP 404`**!
+       - Therefore, `ios-build.yml` (`mode=full`) MUST extract those **`2` extensionless official base maps (`363 KB`, excluding `thumb_*.jpg`)** into `Payload/RA2iPad.app/RA2Assets/Map/Official/` at build time (zero game assets committed to git), and the adapter MUST resolve 40-char official keys in strict order:
+         1. `RA2Assets/Map/Official/<40-char-key>` (read-only app bundle)
+         2. Validated disk cache `Library/Caches/RA2/HTMaps/<40-char-key>.map`
+         3. `<MapURL><40-char-key>.7z` (with `<MapURL><40-char-key>.map` secondary fallback strictly for offline mock servers without `.7z` encoders)
+       - **TWO CRITICAL CACHING & MIX ISOLATION INVARIANTS**:
+         1. **NEVER Fall Back to Westwood `RA2MixCatalog` (`multimd.mix` / `multi.mix`) for HTPlatform Rooms**: `0 / 173` official `nmap.ini` maps match original Westwood `.mix` map SHA-1s (`HTPlatform` ships re-saved/fixed official scenarios). Using a `.mix` map produces a guaranteed `CRC32_IEEE(mp.dat)` mismatch against Windows PCs.
+         2. **NEVER Enforce `SHA1(rawBaseMap) == 40-char mapKey`**: Over `90%` of live CDN `.7z` official maps (`14 / 15` 8-player official maps, plus `e9536a6e...` and `aaaaaaaa...`) were modified by HTPlatform after their permanent 40-char ID was assigned, so `SHA1(rawBaseMap) != mapKey` is normal! Only evict a cached map when it fails `is_valid_ra2_map_ini` or matches a polluted original Westwood `.mix` map digest.
    - **Case 2 — Custom `.ra2mp` Package (`mapKey.EndsWith(".ra2mp")` @ `0x56238d`, `0x562604..0x562642`)**:
      - On live HTPlatform, `r2g_roominfo.map` and `r2g_gameStart.map` for custom maps **already carry the `.ra2mp` extension** (e.g. `"foo.ra2mp"`).
      - The official client requests **`<MapURL><mapKey>` verbatim** (e.g. `https://mapdown.htplat.com/foo.ra2mp`) — **NEVER** append `.map` (`foo.ra2mp.map`) or a second `.ra2mp` (`foo.ra2mp.ra2mp`) when `mapKey` already ends in `.ra2mp`! *(Only append `.ra2mp` when resolving a bare non-SHA-1 stem that has no `.ra2mp`/`.yrm`/`.map` extension.)*
@@ -576,10 +611,11 @@ Verified instruction-by-instruction in `RA2MapDownloader` (`0x5622e0..0x562768`,
        - When `Ra2mpVer` is `"V2"` or `"V3"` (`0x527330..0x5273f1`): encrypted with static password **`"Ra2mpMAP!"`** (`GetRa2mpPassword` @ `0x522810` -> UTF-16 string literal @ `0x29b3c74`).
        - Otherwise (`"V1"`, `"V4"`, `"V5"`, etc. @ `0x5273fc`): `1.txt` is **plaintext** (or `V4`/`V5` `Binkw64.dll`-handled payload).
        - **CRITICAL `FF FE` Fake BOM Rule (`0x5273b6..0x5273de` + `0x527620`)**: When a decrypted `V2`/`V3` `1.txt` starts with `0xFF 0xFE` (and contains no UTF-16LE `0x00` bytes), it is an **anti-editor fake BOM over `GB2312` bytes**, NOT UTF-16LE! `HTEsport.Client.exe` runs byte-level comment stripper `0x527620` (on byte `0x3B` `';'`, skips bytes up to `0x0A` `'\n'` while preserving `0x0A`), skips the 2-byte `0xFF 0xFE` prefix (`MemoryStream.Write(arr, 2, len - 2)`), and parses the stream as **`GB2312` (`CP936`)**!
-     - **Optional `.ra2mp` Entries (`ck1i.txt` / `ck2i.txt` / `i<N>.ini` @ `0x527441..0x52754e`, `0x528a34..0x528c0f`)**:
-       - **CRITICAL FOR `V2` / `V3` `mp.dat` CRC32 PARITY**: At `0x527443`, `MakeMap` calls `BuildIniList(this, workDir = null)` (`xor edx, edx`). Because `workDir == null` (`0x528a55`, `0x528abe`, `0x528b06`), **`HTEsport.Client.exe` NEVER merges `ck1i.txt`, `ck2i.txt`, or `i<N>.ini` into `mp.dat` for `Ra2mpVer = V2 / V3` maps!** (Those three entries are only collected in the post-merge `0x5274aa` call to populate `[Settings] CINI=...` when `Ra2mpVer == "V4"` or `"V5"` @ `0x527521..0x52754e`.) Merging them into a `V2`/`V3` `mp.dat` would mismatch Windows PC `CRC32_IEEE(mp.dat)`.
-     - **Role of `"159-*3PL"` (`0x527483`)**:
-       - `"159-*3PL"` is **NOT** the `.ra2mp` archive/download password! On Windows, after `HTEsport.Client.exe` decrypts `1.txt` using `"Ra2mpMAP!"` and merges `RA2\INI2\*.ini` via `0x528d40` into plaintext `mpDatBytes`, it calls `EEncrypt(mpDatBytes, "159-*3PL")` (`0x527483` -> `0x522c58`) and writes `pack=V2`/`V3` into `spawn.ini`; on engine startup, Windows `Binkw64.dll` decrypts `mp.dat` back to the exact `mpDatBytes` buffer before `gamemd-spawn.exe` (`0x00b7ba6c`) hashes `mp.dat`. **On iPadOS (no `Binkw64.dll`), NEVER re-encrypt `mp.dat` with `"159-*3PL"` and NEVER emit `pack=` in `spawn.ini`; write the exact `IniFile` (`0x5edf00`) `GB2312` plaintext output directly to `mp.dat`.**
+     - **Optional `.ra2mp` Entries (`ck1i.txt` / `ck2i.txt` / `i<N>.ini` @ `0x5271a0..0x52754e`, `0x528a34..0x528c0f`)**:
+       - **CRITICAL FOR `V2` / `V3` `mp.dat` CRC32 PARITY**: At `0x527443`, `MakeMap` calls `BuildIniList(this, workDir = null)` (`xor edx, edx`). Because `workDir == null` (`0x528a55`, `0x528abe`, `0x528b06`), **`HTEsport.Client.exe` NEVER merges `ck1i.txt`, `ck2i.txt`, or `i<N>.ini` into `mp.dat` for `Ra2mpVer = V2 / V3` maps!** Merging them into a `V2`/`V3` `mp.dat` would mismatch Windows PC `CRC32_IEEE(mp.dat)`.
+       - **`V4` / `V5` `CINI` & `params[29]` (`[ecx+0x7c]`)**: Only when `Ra2mpVer` is `"V4"` or `"V5"` (`0x5273fc..0x52754e`), `HTEsport.Client.exe` copies `1.txt` unencrypted to `mp.dat` and calls `BuildIniList(this, ra2Dir)` (`0x5274aa`), collecting `ck1i.txt` (`params[18] % 2 == 1`), `ck2i.txt` (`params[19] % 2 == 1`), and **`i<params[29] + 1>.ini`** (`0x528b29..0x528b39`: `cmp [params.Length], 29; mov edi, params[29]; inc edi` whenever `i1.ini` exists — note **0-based index `29`**, NOT `params[24]`!) plus `INI2\*.ini` into `[Settings] CINI=`.
+     - **Role of `"159-*3PL"` (`0x527483`, Wine-Verified with Native `Binkw64.dll`)**:
+       - `"159-*3PL"` is **NOT** the `.ra2mp` archive/download password! On Windows, after `HTEsport.Client.exe` decrypts `1.txt` using `"Ra2mpMAP!"` and merges `RA2\INI2\*.ini` via `0x528d40` into plaintext `mpDatBytes`, it calls `EEncrypt(mpDatBytes, "159-*3PL")` (`0x527483` -> `0x522c58`, DES key `8C AC 9C B4 54 CC 0A 32`) and writes `pack=V2`/`V3` into `spawn.ini`; live Wine 10.0 memory & packet inspection of native `Binkw64.dll` (`5,128,552 B`) + `HTEsport.dll` (`632,680 B`) confirms `Binkw64.dll` hooks `CreateFileA`/`ReadFile` to transparently decrypt `mp.dat` back to exact-length plaintext `mpDatBytes` in memory before `gamemd-spawn.exe` (`0x00b7ba6c`) computes `CRC32_IEEE(0, plaintext_mp_dat)` (`987` frames `Wine <-> ra2_aot_runner` with `WSOCK32.dll!ord#7 = 0`). **On iPadOS (no `Binkw64.dll`), NEVER re-encrypt `mp.dat` with `"159-*3PL"` and NEVER emit `pack=` in `spawn.ini`; write the exact `IniFile` (`0x5edf00`) `GB2312` plaintext output directly to `mp.dat`.**
 
 3. **Exact `"Ra2mpMAP!"` 64-Bit DES-ECB Key Derivation & `V2` / `V3` Decryption (`0x522810..0x522db7`)**:
    - **8-Byte Key Derivation (`0x522a20` + `0x522860`)**:
@@ -647,10 +683,10 @@ message r2g_gameStart {
   }
   bytes map = 1;                    // UTF-8 map SHA-1 or filename key
   int32 Seed = 2;                   // Shared deterministic RNG seed across all peers!
-  int32 GameMode = 3;
-  int32 MapMode = 4;                // 0 = YR (spawner.xdp), 1 = Classic RA2 (spawner2.xdp)
+  int32 GameMode = 3;               // Engine variant ([+0x1c] @ 0x50836a): 1 = Classic RA2 (Ra2Mode=Yes), 2 = YR (Ra2Mode=No), 4 = GongHui (MODGH, unsupported on iPadOS)
+  int32 MapMode = 4;                // Scenario ruleset mode 1..12 ([+0x20] @ 0x50838c): drives BOTH MakeMap MapModeGetFileName(MapMode) AND spawn.ini [Settings] GameMode!
   bytes Tunnel = 5;                 // Allocated UDP Tunnel Relay IPv4 string, e.g. "a.b.c.d" (UTF-8)
-  repeated int32 params = 6;        // Authoritative 29-element rule array
+  repeated int32 params = 6;        // Authoritative 29/30-element rule array (params[0..29])
   repeated r2g_gameStart.playerinfo Players = 7;
   int32 PlayerCount = 8;            // Total occupied human players (1 for 1P+AI, 2..8 for multiplayer)
   int32 AIPlayers = 9;              // Total AI slots (0..7)
@@ -670,9 +706,9 @@ message r2g_gameStart {
    - **Engine-Side `[Tunnel]` & `Port` Reader (`gamemd-spawn.exe` @ `0x00b7d080..0x00b7d22b`)**:
      - `CCINIClass::GetString("Tunnel", "Ip", "0.0.0.0")` -> `wsock32.dll!inet_addr` (`0x00b7d0a3..0x00b7d0b8`): expects standard dotted-quad IPv4 (`Ip=101.200.231.187`) on iPadOS/Linux (where Windows-only `Binkw64.dll` is not used).
      - `CCINIClass::GetInt("Tunnel", "Port", 0)` -> `htons` (`0x00b7d0d9..0x00b7d0f7`) and `CCINIClass::GetInt("Settings", "Port", 0)` -> `htons` (`0x00b7d119..0x00b7d13a`). When `TunnelPort != 0`, local UDP `bind` port is `0` (`0x00b7d14b`) and all peer frames carry the 4-byte CnCNet tunnel header `[src_vport_u16, dst_vport_u16, payload...]`.
-2. **Mod Compatibility Guard**:
-   - If `Ares != 0` or `MapMode == 2` (GongHui `spawner_GH2.xdp`), the iPad adapter MUST abort launch cleanly with an English `RA2LobbyError.invalidConfiguration` alert explaining that Ares / GongHui DLL mods are not supported on the native iPadOS YR 1.001 AOT engine.
-3. **Byte-Exact `SPAWNER.XDP` & `mp.dat` Synthesis for Cross-Platform CnCNet UDP Tunnel Key Parity (`gamemd-spawn.exe` @ `0x00b7ba6c..0x00b7bbbd`, `HTEsport.Client.exe` @ `0x526f4c..0x528f03` & `0x5ed740..0x5eecc0`)**:
+2. **Mod Compatibility Guard (`0x5283d9` & `0x525804`)**:
+   - If **`Ares != 0` or `GameMode == 4`** (`tag 3` GongHui `MODGH.dat` / `spawner_GH2.xdp`), the iPad adapter MUST abort launch cleanly with an English `RA2LobbyError.invalidConfiguration` alert explaining that Ares / GongHui DLL mods are not supported on the native iPadOS YR 1.001 AOT engine. (**NEVER** reject `MapMode == 2` or `GameMode == 2` — `GameMode == 2` is standard Yuri's Revenge, and `MapMode == 2` maps to `Standard.ini`!)
+3. **Byte-Exact `SPAWNER.XDP` & `mp.dat` Synthesis for Cross-Platform CnCNet UDP Tunnel Key Parity (`gamemd-spawn.exe` @ `0x00b7ba6c..0x00b7bbbd`, `HTEsport.Client.exe` @ `0x524334..0x528f03` & `0x5ed740..0x5eecc0`)**:
    - **Why Byte-for-Byte `mp.dat` + `SPAWNER.XDP` Parity Is Mandatory**:
      - Every CnCNet `[Tunnel]` UDP packet carries an 8-byte header `[u16_be src_vport][u16_be dst_vport][u32_le plaintext_crc32][xor_encrypted_payload]`, where the 32-bit payload XOR key `[0x00bb3440]` is computed at `Read_Scenario_INI` entry (`0x006867aa -> 0x00b7bb26`) as:
        ```text
@@ -682,7 +718,7 @@ message r2g_gameStart {
        ```
      - Even a **1-byte** discrepancy in `mp.dat` or `SPAWNER.XDP` between iPadOS and Windows PC `HTEsport.Client.exe` produces a different `tunnel_xor_key`, causing `fn_00b7be0e` to fail inner `CRC32` verification and silently drop `100%` of cross-platform UDP packets!
    - **`spawner.xdp` vs `spawner2.xdp` Rule (`CopySpawner` @ `0x5283d0`, `gamemd-spawn.exe` @ `0x00b7bb56`)**:
-     - For **all** standard HTPlatform matches where `r2g_gameStart` tag 5 `gamemode != 4` — **covering BOTH `gamemode == 0` (`Ra2Mode=No` Yuri's Revenge) AND `gamemode == 2` (`Ra2Mode=Yes` Classic RA2)** — `CopySpawner` (`0x5283d0..0x528406`) extracts **`spawner.xdp`** (**`743,207` bytes, `CRC32_IEEE = 0xc3f6b9bb`**) from `RA2\Res\InstallN.dat` to `<gameDir>\spawner.xdp`, and `gamemd-spawn.exe` (`0x00b7bb56`) hashes `"SPAWNER.XDP"`. (**NEVER** overwrite `spawner.xdp` with `542,708 B` `spawner2.xdp`!)
+     - For **all** standard HTPlatform matches where `r2g_gameStart.GameMode` (`tag 3`) `!= 4` — **covering BOTH `GameMode == 2` (`Ra2Mode=No` Yuri's Revenge) AND `GameMode == 1` (`Ra2Mode=Yes` Classic RA2)** — `CopySpawner` (`0x5283d0..0x528406`) extracts **`spawner.xdp`** (**`743,207` bytes, `CRC32_IEEE = 0xc3f6b9bb`, `SHA-256 = 9969415aa8c3a08c75ab1bd175069f9492e81e184f6d06d42b6d5c12e8f05705`** — verified 100% byte-identical across `RA2\Res\InstallN.dat`, installed `spawner.xdp`, and `RA2SpawnerXDPAssembler`) to `<gameDir>\spawner.xdp`, and `gamemd-spawn.exe` (`0x00b7bb56`) hashes `"SPAWNER.XDP"`. (**NEVER** overwrite `spawner.xdp` with `542,708 B` `spawner2.xdp`!)
    - **`RA2\INI2\` Directory Selection (`0x528658`, `0x528ce0`, `0x528d9c`)**:
      - In `HTEsport.Client.exe` (`clientver = "50"`), `RA2\INI\` has **0 references**; the client **unconditionally reads `RA2\INI2\`** (`PickBox50.7z`) regardless of `oldstyle` (`0`/`1`) or `Ra2Mode` (`Yes`/`No`).
      - `IniFile.Parse` (`0x5ed9bc -> 0x89a818`) guards every file load with `FileInfo.Exists` (silently skipping missing files).
@@ -696,7 +732,7 @@ message r2g_gameStart {
        6. `params[8] % 2 == 1` (`AlliesAllowed`) -> `Allies Allowed.ini` (`71 B`)
        7. `params[10] % 2 == 1` (`NoDogEngiEat`) -> `No Dog Engi Eat.ini` (`81 B`)
        8. `params[17] % 2 == 1` (`NoFrance`) -> `No_France.ini` (`452 B`)
-       9. Unconditionally append `MapModeGetFileName(mapmode_tag6)` (`1, 2, 10` or out-of-range -> `Standard.ini`; `3` -> `Cooperative.ini`; `4` -> `Unholy Alliance.ini`; `5` -> `Megawealth.ini`; `6` -> `Land Rush.ini`; `7` -> `Meat Grinder.ini`; `8` -> `Naval War.ini`; `9` -> `Team Alliance.ini`; `11` -> `PickBox.ini`; `12` -> `Weeder.ini`).
+       9. Unconditionally append **`MapModeGetFileName(r2g_gameStart.MapMode /* tag 4, [+0x20] @ 0x5243fe -> 0x528c0f */)`** (`1, 2, 10` or `<= 0` / out-of-range -> `Standard.ini`; `3` -> `Cooperative.ini`; `4` -> `Unholy Alliance.ini`; `5` -> `Megawealth.ini`; `6` -> `Land Rush.ini`; `7` -> `Meat Grinder.ini`; `8` -> `Naval War.ini`; `9` -> `Team Alliance.ini`; `11` -> `PickBox.ini`; `12` -> `Weeder.ini`). (**NEVER** pass `r2g_gameStart.GameMode` `tag 3` to `MapModeGetFileName` — passing `GameMode = 2` discards `MapMode = 9` `Team Alliance.ini` and falls back to `Standard.ini` `0 B`!)
        *(Note: `params[18]` `No_Spy.ini`, `params[19]` `RepairGameBUG.ini`, and `params[22]` `No_Yuri.ini` exist in `0x528e8c` jump table `0x230abcc` as dead branches never called by `0x52871c`.)*
    - **Exact `IniFile` (`0x5ed740..0x5eecc0`) Parse, Merge & `GB2312` Serialization Algorithm**:
      - Even when all selected rule INIs are `0 B` (`Standard.ini`), `MakeMap` **always** parses the base map into `IniFile` (`GB2312` / `CP936`, `detectBOM = true`) and re-serializes it via `IniFile.WriteToStream` (`0x5edf00`, `GB2312` / `CP936` without BOM):
@@ -714,7 +750,12 @@ message r2g_gameStart {
      - `V2` (same map + `params[8]=1` `Allies Allowed.ini`, `mapmode=1`): `mp.dat = 115,408 B`, **`CRC32(mp.dat) = 0x100ea82f`**, `CRC32(mp+spawner) = 0x33bba233`, `xor_key(GameID=23171827) = 0x33bba394`.
      - `V3` (same map + `params[4,8,9,10,17]=1`, `mapmode=7` `Meat Grinder.ini`): `mp.dat = 282,755 B`, **`CRC32(mp.dat) = 0x74a71897`**, `CRC32(mp+spawner) = 0x528625ce`, `xor_key(GameID=23171827) = 0x5286272f`.
      - `V4` (same map + `params[8]=1`, `mapmode=11` `PickBox.ini`): `mp.dat = 116,882 B`, **`CRC32(mp.dat) = 0x8db70d5e`**, `CRC32(mp+spawner) = 0x8a66c11f`, `xor_key(GameID=23156659) = 0x8a66c280`.
-     - `E1..E3` (`e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde` raw `246,957 B`, `mapmode=1`): `Standard` -> `246,961 B` (**`0xe87caac5`**); `params[8]=1` -> `247,034 B` (**`0x8d5552d7`**); `params[4,8]=1` -> `413,210 B` (**`0x260ca323`**).
+     - `E1..E3` (`e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde` raw `246,957 B`, `MapMode=1`): `Standard` -> `246,961 B` (**`0xe87caac5`**); `params[8]=1` -> `247,034 B` (**`0x8d5552d7`**); `params[4,8]=1` -> `413,210 B` (**`0x260ca323`**).
+     - `A1..A4` (`bbf27e9f274138420a67925c771aa6aad5792306` `北极圈 [8]` CDN `.7z` raw `271,376 B`, `params=[0]*30`, live `0102-c` `GameID=23197000` Windows PC crossplay regression):
+       - `A1` (`GameMode=2`, `MapMode=1` `Standard.ini`): `mp.dat = 271,380 B`, **`CRC32(mp.dat) = 0x79f34f38`**, `CRC32(mp+spawner) = 0xe0100833`, `xor_key(GameID=23197000) = 0xe0100994`.
+       - `A2` (`GameMode=2`, `MapMode=4` `Unholy Alliance.ini`): `mp.dat = 271,670 B`, **`CRC32(mp.dat) = 0xe1d7a87f`**.
+       - `A3` (`GameMode=2`, `MapMode=8` `Naval War.ini`): `mp.dat = 272,136 B`, **`CRC32(mp.dat) = 0xdf27277d`**.
+       - **`A4_0102c_PC_Truth`** (`GameMode=2` YR, **`MapMode=9` `Team Alliance.ini`** `1,554 B`): **`mp.dat = 272,877 B`**, **`CRC32(mp.dat) = 0x3633355e`**, `CRC32(mp+spawner) = 0x9bfe1f87`, **`xor_key(GameID=23197000) = 0x9bfe20e8`**, `spawn.ini`: `Ra2Mode=No`, `GameMode=9`.
 4. **Proto3 `PlayerCount` / `AIPlayers` Guard Against Phantom 5th AI (`0x529051..0x5290fc`, `0x529948..0x5299ed`)**:
    - Unlike `r2g_roominfo.playerinfo` (which has `int32 occupied = 11`), **`r2g_gameStart.playerinfo` has NO `occupied` field**, and in Protobuf v3 **`isai = 0` (Hard AI) is wire-identical to an omitted `isai` default (`0`)**!
    - `MakeSpawn` writes `[Settings] PlayerCount = r2g_gameStart.PlayerCount` (`tag 8`) and `[Settings] AIPlayers = r2g_gameStart.AIPlayers` (`tag 9`).
@@ -723,7 +764,7 @@ message r2g_gameStart {
      - Classify AI entries by `p.uid == 0 && (0...2).contains(p.isai)`, **and whenever `PlayerCount + AIPlayers < Players.count` (e.g. a `3P + 4AI + 1 closed/open` room where an 8th unused slot decoded with proto3 defaults `UID = 0, isai = 0`), cap the AI list strictly to `AIPlayers` (`tag 9`)** so trailing unoccupied slots NEVER inflate `AIPlayers` from `4` to `5`!
 5. **Perspective-Rotated `spawn.ini` Generation**:
    - Locate local human player entry in `r2g_gameStart.Players` where `UID == currentUser.uid` (and `UID > 0` / `isai < 0`):
-     - `[Settings]`: `Name=<Nick>`, `Scenario=mp.dat`, `Side=<0 if Side==10 else Side>`, `IsSpectator=<True if Side==10 else False>`, `Color=<Color>`, `PlayerCount=<humanCount>`, `AIPlayers=<aiCount>`, `Seed=<Seed>`, `Ra2Mode=<Yes/No>`, **`GameMode=<GameMode if GameMode > 0 else 1>`** (`0x529149`), `Bases=Yes`, `FogOfWar=No`, `SidebarHack=Yes`, **`AttackNeutralUnits=Yes`** (`0x5291b5`), **`ConnTimeout=600`** (`0x5291d0`), **`ReconnectTimeout=400`** (`0x5291eb`), `GameSpeed=<params[28]>`, `Credits=<params[27]>`, `UnitCount=<params[26]>`, **`ShortGame..AlliesAllowed` from `params[0..8]` enabled iff `params[i] in (1, 3)` (`(params[i] & 1) == 1` @ `0x52972c..0x52974a` — `2` means map-locked OFF and MUST emit `No`!)**, `Port=<localPlayer.Port>`, `GameID=<gameID>`, **`game_version=<1 if params[24] == 1 else 0>`** (`0x529570`), **`ally_repair=<true if params[25] == 1 else false>`** (`0x5295f8`).
+     - `[Settings]`: `Name=<Nick>`, `Scenario=mp.dat`, `Side=<0 if Side==10 else Side>`, `IsSpectator=<True if Side==10 else False>`, `Color=<Color>`, `PlayerCount=<humanCount>`, `AIPlayers=<aiCount>`, `Seed=<Seed>`, **`Ra2Mode=<Yes if GameMode == 1 else No>`** (`0x529128`: `tag 3 GameMode == 1` Classic RA2 -> `Yes`, `GameMode == 2` YR -> `No`), **`GameMode=<MapMode if MapMode > 0 else 1>`** (`0x529152`: reads `tag 4 MapMode` `[edx+0x20]`, NEVER `tag 3 GameMode`!), `Bases=Yes`, `FogOfWar=No`, `SidebarHack=Yes`, **`AttackNeutralUnits=Yes`** (`0x5291b5`), **`ConnTimeout=600`** (`0x5291d0`), **`ReconnectTimeout=400`** (`0x5291eb`), `GameSpeed=<params[28]>`, `Credits=<params[27]>`, `UnitCount=<params[26]>`, **`ShortGame..AlliesAllowed` from `params[0..8]` enabled iff `params[i] in (1, 3)` (`(params[i] & 1) == 1` @ `0x52972c..0x52974a` — `2` means map-locked OFF and MUST emit `No`!)**, `Port=<localPlayer.Port>`, `GameID=<gameID>`, **`game_version=<1 if params[24] == 1 else 0>`** (`0x529570`), **`ally_repair=<true if params[25] == 1 else false>`** (`0x5295f8`).
      - `[Tunnel]`:
        - Written **only** when `!isSinglePlayer && humanCount > 1` (omitted for `1P vs AI` single-player matches!).
        - **CRITICAL IP FORMAT DIFFERENCE (`ConvertIpToInt` @ `0x5298c4`)**: Windows `HTEsport.Client` converts `Tunnel` (`"a.b.c.d"`) via `Array.Reverse(GetAddressBytes()) -> BitConverter.ToInt32` into a **big-endian signed 32-bit decimal integer** for Windows `Binkw64.dll` (which rewrites `spawn.ini` back to dotted IPv4 on Windows before `gamemd-spawn.exe` calls `inet_addr`). **On iPadOS** (no `Binkw64.dll`), `gamemd-spawn.exe` (`0x00b7d0a3`) reads `[Tunnel] Ip` directly via `inet_addr`, so the iPad native HTPlatform adapter writes `Tunnel` directly as dotted IPv4 (`Ip=a.b.c.d`, `Port=<TunnelPort>`).
