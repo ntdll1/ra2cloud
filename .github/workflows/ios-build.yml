@@ -248,6 +248,8 @@ jobs:
               curl -fsSL --retry 3 --retry-delay 2 \
                 "https://github.com/dscharrer/innoextract/archive/${INNOEXTRACT_COMMIT}.tar.gz" \
                 | tar -xz -C "$INNO_SRC" --strip-components=1
+              # Boost >= 1.89 removed the compiled boost_system stub library (dscharrer/innoextract#199 / 882796e)
+              python3 -c 'import pathlib, re, sys; p = pathlib.Path(sys.argv[1]); s = p.read_text(); t, n = re.subn(r"(find_package\(Boost REQUIRED COMPONENTS\b[^)]*?)\s+\bsystem\b", r"\1", s, count=1, flags=re.S); assert n == 1; p.write_text(t)' "$INNO_SRC/CMakeLists.txt"
               BOOST_ROOT_PREFIX="$(brew --prefix boost)"
               XZ_ROOT_PREFIX="$(brew --prefix xz)"
               cmake -S "$INNO_SRC" -B "$INNO_SRC/build" \
@@ -797,7 +799,10 @@ jobs:
             mkdir -p "$ASSET_CACHE/Map/Official"
             cp -R "$INI2_STAGE/Map/Official/." "$ASSET_CACHE/Map/Official/"
           else
-            INNOEXTRACT_BIN="$(command -v innoextract || true)"
+            INNOEXTRACT_BIN="$RUNNER_TEMP/innoextract-src/build/innoextract"
+            if [ ! -x "$INNOEXTRACT_BIN" ]; then
+              INNOEXTRACT_BIN="$(command -v innoextract || true)"
+            fi
             if [ -z "$INNOEXTRACT_BIN" ] || ! "$INNOEXTRACT_BIN" --version 2>&1 | grep -q '6\.3'; then
               brew list cmake >/dev/null 2>&1 || brew install cmake
               brew list boost >/dev/null 2>&1 || brew install boost
@@ -808,6 +813,8 @@ jobs:
               curl -fsSL --retry 3 --retry-delay 2 \
                 "https://github.com/dscharrer/innoextract/archive/${INNOEXTRACT_COMMIT}.tar.gz" \
                 | tar -xz -C "$INNO_SRC" --strip-components=1
+              # Boost >= 1.89 removed the compiled boost_system stub library (dscharrer/innoextract#199 / 882796e)
+              python3 -c 'import pathlib, re, sys; p = pathlib.Path(sys.argv[1]); s = p.read_text(); t, n = re.subn(r"(find_package\(Boost REQUIRED COMPONENTS\b[^)]*?)\s+\bsystem\b", r"\1", s, count=1, flags=re.S); assert n == 1; p.write_text(t)' "$INNO_SRC/CMakeLists.txt"
               BOOST_ROOT_PREFIX="$(brew --prefix boost)"
               XZ_ROOT_PREFIX="$(brew --prefix xz)"
               cmake -S "$INNO_SRC" -B "$INNO_SRC/build" \
