@@ -1913,10 +1913,32 @@ def ra2mp_v3_decompress(stage1: bytes) -> bytes:
     return out
 
 
+def strip_ra2mp_fffe_fake_bom_and_comments(raw_bytes: bytes) -> bytes:
+    """Replicate HTEsport.Client 0x5273b6..0x5273de + 0x527620 fake FF FE BOM & ';' byte stripper."""
+    if len(raw_bytes) <= 2 or raw_bytes[0] != 0xFF or raw_bytes[1] != 0xFE:
+        return raw_bytes
+    buf = bytearray()
+    i = 0
+    n = len(raw_bytes)
+    while i < n:
+        if raw_bytes[i] == 0x3B:  # ';'
+            while i < n and raw_bytes[i] != 0x0A:
+                i += 1
+            if i < n and raw_bytes[i] == 0x0A:
+                buf.append(0x0A)
+                i += 1
+        else:
+            buf.append(raw_bytes[i])
+            i += 1
+    return bytes(buf[2:])
+
+
 def normalize_ra2_map_ini_bytes(raw_bytes: bytes) -> bytes:
-    """Normalize UTF-16LE BOM (FF FE @ 0x5273b6) or UTF-8 BOM map INI bytes to UTF-8."""
+    """Normalize fake FF FE + GB2312 (0x5273b6), true UTF-16LE BOM, or UTF-8 BOM map INI bytes."""
     if raw_bytes.startswith(b"\xff\xfe"):
-        return raw_bytes[2:].decode("utf-16-le").encode("utf-8")
+        if b"\x00" in raw_bytes[2:66]:
+            return raw_bytes[2:].decode("utf-16-le").encode("utf-8")
+        return strip_ra2mp_fffe_fake_bom_and_comments(raw_bytes)
     if raw_bytes.startswith(b"\xef\xbb\xbf"):
         return raw_bytes[3:]
     return raw_bytes
@@ -2076,6 +2098,324 @@ def unpack_ra2mp_archive(
         "merged_map_bytes": merged_bytes,
         "entries": entries,
         f"{stem}.map": map_bytes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3b. Byte-Exact HTEsport.Client IniFile (0x5ed740..0x5eecc0) & MakeMap (0x526f4c..0x528f03)
+# ---------------------------------------------------------------------------
+
+HT_SPAWNER_XDP_SIZE = 743207
+HT_SPAWNER_XDP_CRC32 = 0xC3F6B9BB
+
+HT_MAP_MODE_INI_FILES: dict[int, str] = {
+    1: "Standard.ini",
+    2: "Standard.ini",
+    3: "Cooperative.ini",
+    4: "Unholy Alliance.ini",
+    5: "Megawealth.ini",
+    6: "Land Rush.ini",
+    7: "Meat Grinder.ini",
+    8: "Naval War.ini",
+    9: "Team Alliance.ini",
+    10: "Standard.ini",
+    11: "PickBox.ini",
+    12: "Weeder.ini",
+}
+
+# Exact evaluation order in BuildIniList(this, workDir=null) @ 0x52874c..0x528a34
+HT_MAKEMAP_PARAM_INI_CHECKS: tuple[tuple[int, str], ...] = (
+    (15, "Standard.ini"),
+    (20, "Standard.ini"),
+    (16, "Standard.ini"),
+    (9, "No Spawn Previews.ini"),
+    (4, "Brutal AI.ini"),
+    (8, "Allies Allowed.ini"),
+    (10, "No Dog Engi Eat.ini"),
+    (17, "No_France.ini"),
+)
+
+_DOTNET_WHITESPACE = " \t\r\n\x0b\x0c\x85\xa0\u3000\ufeff"
+
+
+def _dotnet_is_null_or_whitespace(s: str) -> bool:
+    return (not s) or all(ch in _DOTNET_WHITESPACE for ch in s)
+
+
+def _dotnet_trim(s: str) -> str:
+    return s.strip(_DOTNET_WHITESPACE)
+
+
+def _dotnet_read_lines(text: str) -> list[str]:
+    """Exact .NET StreamReader.ReadLine() splitting on \\r\\n, \\n, or \\r."""
+    lines: list[str] = []
+    i = 0
+    n = len(text)
+    start = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\r" or ch == "\n":
+            lines.append(text[start:i])
+            if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 2
+            else:
+                i += 1
+            start = i
+        else:
+            i += 1
+    if start < n:
+        lines.append(text[start:n])
+    return lines
+
+
+class HTIniFile:
+    """Byte-exact replica of HTEsport.Client's IniFile (0x5ed740..0x5eecc0)."""
+
+    def __init__(self) -> None:
+        self.sections: list[list] = []  # [[section_name, [[key, value], ...]], ...]
+        self._ba_counter = 10000000
+
+    def _find_section_index(self, section_name: str) -> int:
+        for idx, sec in enumerate(self.sections):
+            if sec[0] == section_name:  # 0x5eebc0 -> 0x7f2ba8 ordinal String.Equals
+                return idx
+        return -1
+
+    def set_string_value(self, section_name: str, key: str, value: str) -> None:
+        if not key or value is None:
+            raise ValueError("INI keys cannot have null key names or values.")
+        sidx = self._find_section_index(section_name)
+        if sidx < 0:
+            self.sections.append([section_name, [[key, value]]])
+            return
+        keys = self.sections[sidx][1]
+        for kidx, kv in enumerate(keys):
+            if kv[0] == key:  # 0x5eecc0 -> 0x7f2ba8 ordinal String.Equals, replace in-place
+                keys[kidx] = [key, value]
+                return
+        keys.append([key, value])
+
+    def parse_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        default_encoding: str = "cp936",
+        base_dir: str | None = None,
+    ) -> "HTIniFile":
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            text = raw_bytes[3:].decode("utf-8", errors="replace")
+        elif raw_bytes.startswith(b"\xff\xfe"):
+            text = raw_bytes[2:].decode("utf-16-le", errors="replace")
+        elif raw_bytes.startswith(b"\xfe\xff"):
+            text = raw_bytes[2:].decode("utf-16-be", errors="replace")
+        else:
+            text = raw_bytes.decode(default_encoding, errors="replace")
+
+        lines = _dotnet_read_lines(text)
+        cur_sidx = -1
+        li = 0
+        while li < len(lines):
+            line = lines[li]
+            li += 1
+            semi = line.find(";")
+            if semi >= 0:
+                line = line[:semi]
+            if _dotnet_is_null_or_whitespace(line):
+                continue
+            if line[0] == "[":
+                rbr = line.find("]")
+                if rbr == -1:
+                    continue
+                sec_name = line[1:rbr]  # 0x5edc51..0x5edc5a: Substring(1, rbr - 1), no Trim
+                sidx = self._find_section_index(sec_name)
+                if sidx < 0:
+                    self.sections.append([sec_name, []])
+                    cur_sidx = len(self.sections) - 1
+                else:
+                    cur_sidx = sidx
+                continue
+            if cur_sidx == -1:
+                continue
+            eq = line.find("=")
+            if eq != -1:
+                val = _dotnet_trim(line[eq + 1:])
+                key = _dotnet_trim(line[:eq])
+                if key == "+":
+                    key = f"$BA${self._ba_counter:08d}"
+                    self._ba_counter += 1
+                if val == "$$$TextBlockBegin$$$":
+                    tb_lines: list[str] = []
+                    while True:
+                        if li >= len(lines):
+                            raise ValueError(
+                                "Encountered end-of-file while reading text block."
+                            )
+                        tline = _dotnet_trim(lines[li])
+                        li += 1
+                        if _dotnet_trim(tline) == "$$$TextBlockEnd$$$":
+                            break
+                        tb_lines.append(tline)
+                    val = "\r\n".join(tb_lines)
+                self.set_string_value(self.sections[cur_sidx][0], key, val)
+            else:
+                key = _dotnet_trim(line)
+                self.set_string_value(self.sections[cur_sidx][0], key, "")
+
+        # 0x5ede30: optional [INISystem] BasedOn=<filename> inheritance
+        ini_sys_idx = self._find_section_index("INISystem")
+        if ini_sys_idx >= 0 and base_dir:
+            based_on = ""
+            for k, v in self.sections[ini_sys_idx][1]:
+                if k == "BasedOn":
+                    based_on = v
+                    break
+            if based_on:
+                base_path = os.path.join(base_dir, based_on)
+                if os.path.isfile(base_path):
+                    with open(base_path, "rb") as bf:
+                        base_raw = bf.read()
+                    parent = HTIniFile().parse_bytes(
+                        base_raw,
+                        default_encoding="utf-8",
+                        base_dir=os.path.dirname(base_path),
+                    )
+                    parent.merge_with(self)
+                    self.sections = parent.sections
+        return self
+
+    def merge_with(self, overlay: "HTIniFile") -> "HTIniFile":
+        """Replicate IniFile.Consolidate / MergeWith (@ 0x5ed740)."""
+        for sec_name, keys in overlay.sections:
+            for key, val in keys:
+                self.set_string_value(sec_name, key, val)
+        return self
+
+    def to_bytes(self, encoding: str = "cp936") -> bytes:
+        """Replicate IniFile.WriteToStream (@ 0x5edf00): per-section CRLF + final EOF CRLF."""
+        chunks: list[str] = []
+        for sec_name, keys in self.sections:
+            chunks.append(f"[{sec_name}]\r\n")
+            for key, val in keys:
+                out_key = "+" if (len(key) == 12 and key.startswith("$BA$")) else key
+                chunks.append(f"{out_key}={val}\r\n")
+            chunks.append("\r\n")  # 0x5edf7e: CRLF after every section
+        chunks.append("\r\n")  # 0x5edfa2: extra final CRLF after section loop
+        return "".join(chunks).encode(encoding)
+
+
+def build_ht_makemap_ini_list(params: list[int] | None = None, map_mode: int = 1) -> list[str]:
+    """Replicate BuildIniList(this, workDir=null) (@ 0x52871c, 0x528e28, 0x528e8c)."""
+    p = list(params) if params is not None else []
+    selected: list[str] = []
+    for idx, filename in HT_MAKEMAP_PARAM_INI_CHECKS:
+        if idx < len(p):
+            v = int(p[idx])
+            # C# signed remainder: v % 2 == 1
+            rem = v - int(v / 2) * 2
+            if rem == 1:
+                selected.append(filename)
+    selected.append(HT_MAP_MODE_INI_FILES.get(int(map_mode), "Standard.ini"))
+    return selected
+
+
+def synthesize_ht_mp_dat(
+    base_map_bytes: bytes,
+    *,
+    params: list[int] | None = None,
+    map_mode: int = 1,
+    ini2_dir: str | None = None,
+    ini2_overrides: dict[str, bytes] | None = None,
+    is_ra2mp_v2_v3: bool = False,
+) -> bytes:
+    """Synthesize byte-exact plaintext mp.dat matching HTEsport.Client MakeMap (0x526f4c..0x528e26)."""
+    src = base_map_bytes
+    if is_ra2mp_v2_v3 and len(src) > 2 and src[0] == 0xFF and src[1] == 0xFE:
+        src = strip_ra2mp_fffe_fake_bom_and_comments(src)
+
+    base_ini = HTIniFile().parse_bytes(src, default_encoding="cp936")
+    for ini_name in build_ht_makemap_ini_list(params, map_mode):
+        raw_rule: bytes | None = None
+        rule_base_dir: str | None = None
+        if ini2_overrides is not None and ini_name in ini2_overrides:
+            raw_rule = ini2_overrides[ini_name]
+        elif ini2_dir is not None:
+            candidate = os.path.join(ini2_dir, ini_name)
+            if os.path.isfile(candidate):
+                with open(candidate, "rb") as rf:
+                    raw_rule = rf.read()
+                rule_base_dir = ini2_dir
+        if raw_rule is not None:
+            # 0x5ed820 IniFile(path) uses UTF8Encoding(false)
+            overlay_ini = HTIniFile().parse_bytes(
+                raw_rule, default_encoding="utf-8", base_dir=rule_base_dir
+            )
+            base_ini.merge_with(overlay_ini)
+    return base_ini.to_bytes("cp936")
+
+
+def _gf2_matrix_times(mat: list[int], vec: int) -> int:
+    acc = 0
+    idx = 0
+    while vec:
+        if vec & 1:
+            acc ^= mat[idx]
+        vec >>= 1
+        idx += 1
+    return acc
+
+
+def _gf2_matrix_square(sq: list[int], mat: list[int]) -> None:
+    for n in range(32):
+        sq[n] = _gf2_matrix_times(mat, mat[n])
+
+
+def crc32_ieee_combine(crc1: int, crc2: int, len2: int) -> int:
+    """Combine CRC32_IEEE(0, A) and CRC32_IEEE(0, B) into CRC32_IEEE(0, A + B) in O(log len2)."""
+    crc1 &= 0xFFFFFFFF
+    crc2 &= 0xFFFFFFFF
+    if len2 <= 0:
+        return crc1
+    odd = [0xEDB88320] + [1 << i for i in range(31)]
+    even = [0] * 32
+    _gf2_matrix_square(even, odd)
+    _gf2_matrix_square(odd, even)
+    rem = int(len2)
+    while True:
+        _gf2_matrix_square(even, odd)
+        if rem & 1:
+            crc1 = _gf2_matrix_times(even, crc1)
+        rem >>= 1
+        if rem == 0:
+            break
+        _gf2_matrix_square(odd, even)
+        if rem & 1:
+            crc1 = _gf2_matrix_times(odd, crc1)
+        rem >>= 1
+        if rem == 0:
+            break
+    return (crc1 ^ crc2) & 0xFFFFFFFF
+
+
+def compute_cncnet_tunnel_xor_key(
+    mp_dat_bytes: bytes,
+    spawner_xdp_bytes: bytes | None = None,
+    game_id: int = 0,
+    *,
+    spawner_xdp_crc32: int = HT_SPAWNER_XDP_CRC32,
+    spawner_xdp_size: int = HT_SPAWNER_XDP_SIZE,
+) -> dict:
+    """Replicate gamemd-spawn.exe 0x00b7ba6c..0x00b7bb8f [0x00bb3440] tunnel packet XOR key."""
+    crc1 = zlib.crc32(mp_dat_bytes) & 0xFFFFFFFF
+    if spawner_xdp_bytes is not None:
+        crc2 = zlib.crc32(spawner_xdp_bytes, crc1) & 0xFFFFFFFF
+    else:
+        crc2 = crc32_ieee_combine(crc1, spawner_xdp_crc32, spawner_xdp_size)
+    game_id_u32 = int(game_id) & 0xFFFFFFFF
+    xor_key = (crc2 + ((game_id_u32 >> 16) & 0xFFFF)) & 0xFFFFFFFF
+    return {
+        "mp_dat_crc32": crc1,
+        "combined_crc32": crc2,
+        "xor_key": xor_key,
     }
 
 
