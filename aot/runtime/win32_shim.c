@@ -1609,6 +1609,9 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             if (ra2_trace_iat) fprintf(stderr, "    LoadLibraryA(%s)\n", nm);
             if (strncasecmp(nm, "HTEsport", 8) == 0) { stdcall_ret(c, 1, 0x10000000u); return; }
             if (strncasecmp(nm, "USER32", 6) == 0) { stdcall_ret(c, 1, 0x7E410000u); return; }
+            if (strncasecmp(nm, "WS2_32", 6) == 0 || strncasecmp(nm, "WSOCK32", 7) == 0) {
+                stdcall_ret(c, 1, 0x71AB0000u); return;
+            }
             if (strncasecmp(nm, "Bink", 4) == 0 || strncasecmp(nm, "Blowfish", 8) == 0) {
                 stdcall_ret(c, 1, 0u); return; /* optional DLLs */
             }
@@ -3287,14 +3290,15 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 1, (uint32_t)((v >> 8) | ((v & 0xFFu) << 8)));
             return;
         }
-        if (strcmp(sym, "ord#11") == 0 || strcmp(sym, "inet_addr") == 0) {
+        if (strcmp(sym, "ord#10") == 0 || strcmp(sym, "inet_addr") == 0) {
             uint32_t ip_va = arg(c, 1);
-            const char *ip = ip_va ? (const char *)(c->mem + ip_va) : "";
+            const char *ip = (ip_va >= 0x10000u) ? (const char *)(c->mem + ip_va) : "";
             in_addr_t a = inet_addr(ip);
+            RA2_LOG(RA2_LOG_WSOCK, "[WSOCK] inet_addr('%s') -> 0x%08x\n", ip, (uint32_t)a);
             stdcall_ret(c, 1, (uint32_t)a);
             return;
         }
-        if (strcmp(sym, "ord#12") == 0 || strcmp(sym, "inet_ntoa") == 0) {
+        if (strcmp(sym, "ord#11") == 0 || strcmp(sym, "inet_ntoa") == 0) {
             struct in_addr in;
             uint32_t v = arg(c, 1);
             memcpy(&in.s_addr, &v, 4);
@@ -3380,7 +3384,7 @@ static void win32_dispatch_named(CPU *c, const char *dll, const char *sym) {
             stdcall_ret(c, 3, 0u);
             return;
         }
-        if (strcmp(sym, "ord#10") == 0 || strcmp(sym, "ioctlsocket") == 0) {
+        if (strcmp(sym, "ord#12") == 0 || strcmp(sym, "ioctlsocket") == 0) {
             wsock_slot_t *s = wsock_get(arg(c, 1));
             uint32_t cmd = arg(c, 2), argp_va = arg(c, 3);
             if (!s || !argp_va) { g_wsa_last_error = 10038u; stdcall_ret(c, 3, WIN_SOCKET_ERROR); return; }
