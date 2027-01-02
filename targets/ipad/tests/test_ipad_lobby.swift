@@ -3710,6 +3710,373 @@ private func testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill() {
     }
 }
 
+private func testFriendInvitePasswordlessJoinRoomVersionFooterAndReadyRollback() {
+    // 1. Clean friend invite presentation for private hidden rooms vs directory-matched rooms (zero password or placeholder leakage)
+    let privateEmptyInvite = RA2HTRoomInvite(
+        id: "inv-priv-1",
+        senderUid: 601,
+        senderNickname: "HostAlpha",
+        internalRoomId: 99101,
+        displayRoomNumber: 710800,
+        mapName: "",
+        modeSummary: "",
+        receivedAt: Date()
+    )
+    let privatePlaceholderInvite = RA2HTRoomInvite(
+        id: "inv-priv-2",
+        senderUid: 601,
+        senderNickname: "HostAlpha",
+        internalRoomId: 99101,
+        displayRoomNumber: 710800,
+        mapName: "Multiplayer Map",
+        modeSummary: "Yuri's Revenge",
+        receivedAt: Date()
+    )
+    let privateHexKeyInvite = RA2HTRoomInvite(
+        id: "inv-priv-3",
+        senderUid: 601,
+        senderNickname: "HostAlpha",
+        internalRoomId: 99101,
+        displayRoomNumber: 0,
+        mapName: "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde",
+        modeSummary: "Private Room",
+        receivedAt: Date()
+    )
+
+    let dispEmpty = RA2HTPlatformPresentation.roomInviteDisplay(for: privateEmptyInvite, directoryRooms: [])
+    let dispPlaceholder = RA2HTPlatformPresentation.roomInviteDisplay(for: privatePlaceholderInvite, directoryRooms: [])
+    let dispHex = RA2HTPlatformPresentation.roomInviteDisplay(for: privateHexKeyInvite, directoryRooms: [])
+
+    check(
+        dispEmpty.roomNumber == 710800 &&
+        dispEmpty.hallRowTitle == "Invite from HostAlpha · Room #710800" &&
+        dispEmpty.friendsSheetRowTitle == "Room #710800 · From HostAlpha" &&
+        dispEmpty.detailLine == nil &&
+        dispEmpty.alertTitle == "Room Invitation (#710800)" &&
+        dispEmpty.alertMessage == "HostAlpha invited you to join Room #710800." &&
+        dispEmpty.hallAcceptActionTitle == "Join Room #710800" &&
+        dispEmpty.friendsAcceptActionTitle == "Accept & Join" &&
+        dispPlaceholder.detailLine == nil &&
+        dispPlaceholder.alertMessage == "HostAlpha invited you to join Room #710800." &&
+        !dispPlaceholder.alertMessage.contains("Multiplayer Map") &&
+        !dispPlaceholder.alertMessage.contains("Yuri's Revenge") &&
+        dispHex.roomNumber == 99101 &&
+        dispHex.detailLine == nil &&
+        !dispHex.alertMessage.contains("e9536a6e") &&
+        !dispHex.alertMessage.contains("Private Room"),
+        "RA2HTPlatformPresentation.roomInviteDisplay omits map/mode placeholders and raw 40-hex keys when a private room is absent from the public list"
+    )
+
+    let publicLockedDirectoryRoom = RA2HTRoomSummary(
+        internalRoomId: 99102,
+        displayRoomNumber: 6042,
+        shardId: 1,
+        roomName: "HostAlpha Ice Battle",
+        mapName: "Arctic Snow [8]",
+        variant: .classicRA2,
+        category: .pvp,
+        currentPlayers: 1,
+        maxPlayers: 8,
+        isPasswordProtected: true,
+        isStarted: false,
+        isClassic1006Style: true
+    )
+    let rawInviteBeforeBackfill = RA2HTRoomInvite(
+        id: "inv-pub-1",
+        senderUid: 601,
+        senderNickname: "HostAlpha",
+        internalRoomId: 99102,
+        displayRoomNumber: 99102,
+        mapName: "Multiplayer Map",
+        modeSummary: "",
+        receivedAt: Date()
+    )
+    let dispBackfilled = RA2HTPlatformPresentation.roomInviteDisplay(
+        for: rawInviteBeforeBackfill,
+        directoryRooms: [publicLockedDirectoryRoom]
+    )
+    check(
+        dispBackfilled.roomNumber == 6042 &&
+        dispBackfilled.hallRowTitle == "Invite from HostAlpha · Room #6042" &&
+        dispBackfilled.detailLine == "Map: Arctic Snow [8] · Classic RA2 · PvP" &&
+        dispBackfilled.alertMessage == "HostAlpha invited you to join Room #6042.\nMap: Arctic Snow [8] · Classic RA2 · PvP" &&
+        !dispBackfilled.alertMessage.contains("SimRoomKeyA"),
+        "RA2HTPlatformPresentation.roomInviteDisplay backfills displayRoomNumber, real mapName, and variant/category from public directory without exposing password"
+    )
+
+    // 2. One-tap passwordless invite acceptance (private hidden + public locked) and .unauthorized stale-password fallback
+    let service = RA2HTPlatformFallbackLobbyService(
+        clientId: "ipad-invite-ver-test",
+        enableOfflineSimulation: true
+    )
+    var loggedInProfile: RA2HTUserProfile?
+    service.login(with: RA2HTCredentials(
+        username: "GuestBravo",
+        password: "SimTestPassword!1",
+        verificationCode: nil,
+        rememberInKeychain: false
+    )) { res in
+        if case .success(let prof) = res { loggedInProfile = prof }
+    }
+    guard waitUntil(timeout: 1.0, { loggedInProfile != nil }), let profile = loggedInProfile else {
+        check(false, "authenticated GuestBravo on simulation service")
+        return
+    }
+
+    // (a) Private hidden room with password "SimRoomKeyA" (not in roomDirectorySnapshot.rooms)
+    let privateHiddenSummary = RA2HTRoomSummary(
+        internalRoomId: 99101,
+        displayRoomNumber: 710800,
+        shardId: 1,
+        roomName: "Hidden Ice Room",
+        mapName: "Arctic Snow [8]",
+        variant: .classicRA2,
+        category: .pvp,
+        currentPlayers: 1,
+        maxPlayers: 8,
+        isPasswordProtected: true,
+        isStarted: false,
+        isClassic1006Style: true
+    )
+    service.seedPrivateRoomForSimulation(privateHiddenSummary, password: "SimRoomKeyA")
+    service.receiveSimulatedRoomInvite(privateEmptyInvite, passwordHint: "SimRoomKeyA")
+    pumpMainRunLoop(for: 0.02)
+
+    var joinedPrivateSnap: RA2RoomStateSnapshot?
+    service.acceptRoomInvite(privateEmptyInvite, password: nil) { res in
+        if case .success(let s) = res { joinedPrivateSnap = s }
+    }
+    check(
+        waitUntil(timeout: 1.0, { joinedPrivateSnap != nil }) &&
+        service.roomDirectorySnapshot.rooms.isEmpty &&
+        joinedPrivateSnap?.roomId == "710800" &&
+        joinedPrivateSnap?.requiresToken == true &&
+        joinedPrivateSnap?.settings.rules.ra2Mode == true &&
+        service.pendingInvites.isEmpty,
+        "acceptRoomInvite(invite, password: nil) joins passworded private hidden room #710800 in one tap without password prompt"
+    )
+
+    service.leaveOrCloseRoom(completion: nil)
+
+    // (b) Public passworded room with password "SimRoomKeyA" + stale password fallback ("SimRoomKeyA" -> host changed to "SimRoomKeyB")
+    service.ingestRoomShardSnapshot(
+        shardId: 1,
+        dtime: 2001,
+        rooms: [publicLockedDirectoryRoom],
+        passwordsByInternalId: [99102: "SimRoomKeyA"]
+    )
+    service.receiveSimulatedRoomInvite(rawInviteBeforeBackfill, passwordHint: "SimRoomKeyA")
+    var joinedPublicLockedSnap: RA2RoomStateSnapshot?
+    service.acceptRoomInvite(rawInviteBeforeBackfill, password: nil) { res in
+        if case .success(let s) = res { joinedPublicLockedSnap = s }
+    }
+    check(
+        waitUntil(timeout: 1.0, { joinedPublicLockedSnap != nil }) &&
+        joinedPublicLockedSnap?.roomId == "6042" &&
+        joinedPublicLockedSnap?.requiresToken == true,
+        "acceptRoomInvite(invite, password: nil) joins passworded public room #6042 in one tap using invite credential"
+    )
+
+    service.leaveOrCloseRoom(completion: nil)
+
+    // Host rotates password of #6042 to "SimRoomKeyB" while invite still carries old "SimRoomKeyA"
+    service.ingestRoomShardSnapshot(
+        shardId: 1,
+        dtime: 2002,
+        rooms: [publicLockedDirectoryRoom],
+        passwordsByInternalId: [99102: "SimRoomKeyB"]
+    )
+    let staleInvite = RA2HTRoomInvite(
+        id: "inv-pub-stale",
+        senderUid: 601,
+        senderNickname: "HostAlpha",
+        internalRoomId: 99102,
+        displayRoomNumber: 6042,
+        mapName: "Arctic Snow [8]",
+        modeSummary: "Classic RA2 · PvP",
+        receivedAt: Date()
+    )
+    service.receiveSimulatedRoomInvite(staleInvite, passwordHint: "SimRoomKeyA")
+
+    var staleErr: RA2LobbyError?
+    service.acceptRoomInvite(staleInvite, password: nil) { res in
+        if case .failure(let e) = res { staleErr = e }
+    }
+    guard waitUntil(timeout: 1.0, { staleErr != nil }), let firstInviteErr = staleErr else {
+        check(false, "stale invite password failed with error")
+        return
+    }
+
+    let shouldPromptOnStale = RA2HTPlatformPresentation.shouldFallbackToPasswordPromptOnInviteFailure(
+        error: firstInviteErr,
+        explicitPassword: nil,
+        connectionPhase: service.connectionPhase
+    )
+    let noPromptWhenAlreadyEntered = !RA2HTPlatformPresentation.shouldFallbackToPasswordPromptOnInviteFailure(
+        error: .unauthorized,
+        explicitPassword: "SimRoomKeyWrong",
+        connectionPhase: service.connectionPhase
+    )
+    let noPromptWhenDisconnected = !RA2HTPlatformPresentation.shouldFallbackToPasswordPromptOnInviteFailure(
+        error: .unauthorized,
+        explicitPassword: nil,
+        connectionPhase: .disconnected(reason: nil)
+    )
+    let noPromptOnRoomFull = !RA2HTPlatformPresentation.shouldFallbackToPasswordPromptOnInviteFailure(
+        error: .roomFull,
+        explicitPassword: nil,
+        connectionPhase: service.connectionPhase
+    )
+    let wrongExplicitMsg = RA2HTPlatformPresentation.inviteJoinFailureMessage(
+        for: .unauthorized,
+        roomNumber: 6042,
+        connectionPhase: .authenticated(profile)
+    )
+
+    var fallbackJoinedSnap: RA2RoomStateSnapshot?
+    service.acceptRoomInvite(staleInvite, password: "SimRoomKeyB") { res in
+        if case .success(let s) = res { fallbackJoinedSnap = s }
+    }
+    check(
+        firstInviteErr == .unauthorized &&
+        shouldPromptOnStale &&
+        noPromptWhenAlreadyEntered &&
+        noPromptWhenDisconnected &&
+        noPromptOnRoomFull &&
+        wrongExplicitMsg == "Incorrect password for Room #6042." &&
+        waitUntil(timeout: 1.0, { fallbackJoinedSnap?.roomId == "6042" }),
+        "stale invite password returns .unauthorized, triggers password prompt fallback exclusively on initial authenticated .unauthorized, and succeeds on retry"
+    )
+
+    // 3. Guest Set Ready / Cancel Ready failure rollback verification (zero stale Updating... or Unready text)
+    guard let guestBaseSnap = service.currentRoomSnapshot else {
+        check(false, "inside room #6042 for guest ready rollback check")
+        return
+    }
+    var roomErrorCallbacks: [String] = []
+    service.onRoomError = { msg in
+        roomErrorCallbacks.append(msg)
+    }
+
+    service.simulatedNextSetReadyError = .assetsUnavailable("Map extraction failed.")
+    var readyFailErr: RA2LobbyError?
+    service.setReady(true) { res in
+        if case .failure(let e) = res { readyFailErr = e }
+    }
+    guard waitUntil(timeout: 1.0, { readyFailErr != nil }),
+          let snapAfterReadyFail = service.currentRoomSnapshot
+    else {
+        check(false, "simulated setReady(true) failure returned")
+        return
+    }
+    let rolledBackUnready = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: snapAfterReadyFail,
+        localClientId: service.clientId,
+        authenticatedHTUid: profile.uid,
+        isHost: false,
+        isSubmitting: false
+    )
+
+    var readyOKSnap: RA2RoomStateSnapshot?
+    service.setReady(true) { res in
+        if case .success(let s) = res { readyOKSnap = s }
+    }
+    guard waitUntil(timeout: 1.0, { readyOKSnap?.slots[1].ready == true }) else {
+        check(false, "setReady(true) succeeded after rollback")
+        return
+    }
+
+    service.simulatedNextSetReadyError = .networkError("Timed out waiting for Cancel Ready confirmation.")
+    var unreadyFailErr: RA2LobbyError?
+    service.setReady(false) { res in
+        if case .failure(let e) = res { unreadyFailErr = e }
+    }
+    guard waitUntil(timeout: 1.0, { unreadyFailErr != nil }),
+          let snapAfterCancelFail = service.currentRoomSnapshot
+    else {
+        check(false, "simulated setReady(false) failure returned")
+        return
+    }
+    let rolledBackReady = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: snapAfterCancelFail,
+        localClientId: service.clientId,
+        authenticatedHTUid: profile.uid,
+        isHost: false,
+        isSubmitting: false
+    )
+
+    check(
+        guestBaseSnap.slots[1].ready == false &&
+        !rolledBackUnready.isReady &&
+        rolledBackUnready.navBarTitle == "Set Ready" &&
+        rolledBackUnready.navBarUsesDoneStyle &&
+        rolledBackUnready.slotStatusTitle == "Not Ready" &&
+        rolledBackUnready.slotStatusTone == .notReady &&
+        rolledBackUnready.isEnabled &&
+        rolledBackReady.isReady &&
+        rolledBackReady.navBarTitle == "Cancel Ready" &&
+        !rolledBackReady.navBarUsesDoneStyle &&
+        rolledBackReady.slotStatusTitle == "Ready" &&
+        rolledBackReady.slotStatusTone == .ready &&
+        rolledBackReady.isEnabled &&
+        roomErrorCallbacks.count == 2,
+        "failed Set Ready and Cancel Ready calls cleanly roll back from Updating... to Not Ready / Set Ready and Ready / Cancel Ready"
+    )
+
+    // 4. Room NETWORK & STATUS footer explicit version display (RA2LobbyAppVersion.displayString)
+    let monotonicVersionDict: [String: Any] = [
+        "CFBundleShortVersionString": "0.3.84",
+        "CFBundleVersion": "841"
+    ]
+    let verDisplay = RA2LobbyAppVersion.displayString(from: monotonicVersionDict)
+    let htFooter = RA2LobbyAppVersion.networkAndStatusFooterText(
+        guidanceText: "Share Room #710800 or tap Invite in the top bar to invite online HTPlatform friends.",
+        versionDisplayString: verDisplay
+    )
+    check(
+        verDisplay == "RA2 iPad v0.3.84 (841)" &&
+        htFooter == "Share Room #710800 or tap Invite in the top bar to invite online HTPlatform friends.\nRA2 iPad v0.3.84 (841)" &&
+        !containsCJKOrFullwidth(htFooter),
+        "RA2LobbyAppVersion.displayString formats monotonic build version (e.g. 841) and appends cleanly to Room NETWORK & STATUS footer"
+    )
+
+    // 5. Source-level structural audit across RA2HTPlatformViewControllers.swift, RA2LANHallViewController.swift, and RA2RoomViewController.swift
+    if let ipadDirPath = ProcessInfo.processInfo.environment["RA2_IPAD_DIR_PATH"] {
+        let baseURL = URL(fileURLWithPath: ipadDirPath, isDirectory: true)
+        let htVCSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2HTPlatformViewControllers.swift"), encoding: .utf8)) ?? ""
+        let hallVCSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2LANHallViewController.swift"), encoding: .utf8)) ?? ""
+        let roomVCSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2RoomViewController.swift"), encoding: .utf8)) ?? ""
+        let vmSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2HTPlatformViewModel.swift"), encoding: .utf8)) ?? ""
+
+        let joinWithPwdRemoved =
+            !htVCSource.contains("Join with Password") &&
+            !hallVCSource.contains("Join with Password") &&
+            htVCSource.contains("confirmAndAcceptInvite(invite, password: nil)") &&
+            hallVCSource.contains("performAcceptHTInvite(invite, password: nil)") &&
+            htVCSource.contains("shouldFallbackToPasswordPromptOnInviteFailure(") &&
+            hallVCSource.contains("shouldFallbackToPasswordPromptOnInviteFailure(") &&
+            htVCSource.contains("RA2HTPlatformPresentation.roomInviteDisplay(") &&
+            hallVCSource.contains("RA2HTPlatformPresentation.roomInviteDisplay(")
+
+        let roomVersionAndRollbackWired =
+            roomVCSource.contains("RA2LobbyAppVersion.networkAndStatusFooterText(") &&
+            roomVCSource.contains("versionDisplayString: RA2LobbyAppVersion.displayString") &&
+            roomVCSource.contains("configureRoomVersionTitleChrome()") &&
+            roomVCSource.contains("primaryActionGeneration") &&
+            roomVCSource.contains("pendingGuestTargetReady") &&
+            roomVCSource.contains("lastReadyFailureAlert") &&
+            !roomVCSource.contains("\"Unready\"") &&
+            !vmSource.contains("\"Unready\"")
+
+        check(
+            joinWithPwdRemoved && roomVersionAndRollbackWired,
+            "UI controllers remove 'Join with Password...', wire one-tap passwordless invite join + .unauthorized fallback, display RA2LobbyAppVersion.displayString in Room footer, and remove legacy 'Unready' labels"
+        )
+    } else {
+        check(false, "RA2_IPAD_DIR_PATH available for invite/version/rollback UI structural audit")
+    }
+}
+
 func runAllIPadLobbyTests() -> Int32 {
     testSourceTreeEnglishOnlyAndNativeGroupedTableRules()
     testAppVersionInfoAndPlistBaseline()
@@ -3726,6 +4093,7 @@ func runAllIPadLobbyTests() -> Int32 {
     testHTPlatformSignInFormStabilityAndResponsiveSheetRules()
     testClosedSlotsDynamicHostAuthorityAndPrivateRoomContracts()
     testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill()
+    testFriendInvitePasswordlessJoinRoomVersionFooterAndReadyRollback()
 
     if failureLabels.isEmpty {
         print("ALL \(passCount) IPAD NATIVE LOBBY TESTS PASSED")

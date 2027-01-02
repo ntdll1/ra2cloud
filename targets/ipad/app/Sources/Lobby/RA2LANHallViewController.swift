@@ -1384,56 +1384,18 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
 
     private func handleSelectHTInvite(_ invite: RA2HTRoomInvite) {
         guard let service = activeHTService else { return }
+        let display = RA2HTPlatformPresentation.roomInviteDisplay(
+            for: invite,
+            directoryRooms: service.roomDirectorySnapshot.rooms
+        )
         let alert = UIAlertController(
-            title: "Room Invitation (#\(invite.displayRoomNumber))",
-            message: "From \(invite.senderNickname)\nMap: \(invite.mapName) · \(invite.modeSummary)",
+            title: display.alertTitle,
+            message: display.alertMessage,
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "Join Room #\(invite.displayRoomNumber)", style: .default) { [weak self] _ in
+        alert.overrideUserInterfaceStyle = .light
+        alert.addAction(UIAlertAction(title: display.hallAcceptActionTitle, style: .default) { [weak self] _ in
             self?.performAcceptHTInvite(invite, password: nil)
-        })
-        alert.addAction(UIAlertAction(title: "Join with Password...", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
-                let form = RA2CompactFormSheetViewController(
-                    title: "Room Password",
-                    sectionHeader: "INVITED ROOM #\(invite.displayRoomNumber)",
-                    footerMessage: "Enter the password for Room #\(invite.displayRoomNumber).",
-                    submitTitle: "Join",
-                    fields: [
-                        .init(
-                            label: "Password",
-                            placeholder: "Password",
-                            isSecureTextEntry: true
-                        )
-                    ]
-                ) { [weak self] values, sheet in
-                    let pwd = values.first ?? ""
-                    sheet.completeAndDismiss { [weak self] in
-                        self?.performAcceptHTInvite(invite, password: pwd)
-                    }
-                }
-                self.presentLightFormSheet(root: form)
-                return
-            }
-
-            let pwdAlert = UIAlertController(
-                title: "Room Password",
-                message: "Enter the password for Room #\(invite.displayRoomNumber).",
-                preferredStyle: .alert
-            )
-            pwdAlert.addTextField { tf in
-                RA2LobbyResponsiveLayout.configureAlertSecureTextField(
-                    tf,
-                    placeholder: "Password"
-                )
-            }
-            pwdAlert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-            pwdAlert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak pwdAlert] _ in
-                let pwd = pwdAlert?.textFields?.first?.text ?? ""
-                self?.performAcceptHTInvite(invite, password: pwd)
-            })
-            self.present(pwdAlert, animated: true)
         })
         alert.addAction(UIAlertAction(title: "Dismiss Invite", style: .destructive) { [weak self] _ in
             service.dismissRoomInvite(id: invite.id)
@@ -1445,8 +1407,63 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
         present(alert, animated: true)
     }
 
+    private func promptFallbackPasswordForHTInvite(_ invite: RA2HTRoomInvite) {
+        let directoryRooms = activeHTService?.roomDirectorySnapshot.rooms ?? []
+        let roomNumber = RA2HTPlatformPresentation.effectiveInviteRoomNumber(
+            for: invite,
+            directoryRooms: directoryRooms
+        )
+        let fallbackMessage = "The invitation password for Room #\(roomNumber) has changed. Enter the current room password to join."
+        if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
+            let form = RA2CompactFormSheetViewController(
+                title: "Room Password",
+                sectionHeader: "INVITED ROOM #\(roomNumber)",
+                footerMessage: fallbackMessage,
+                submitTitle: "Join",
+                fields: [
+                    .init(
+                        label: "Password",
+                        placeholder: "Password",
+                        isSecureTextEntry: true
+                    )
+                ]
+            ) { [weak self] values, sheet in
+                let pwd = values.first ?? ""
+                sheet.completeAndDismiss { [weak self] in
+                    self?.performAcceptHTInvite(invite, password: pwd)
+                }
+            }
+            presentLightFormSheet(root: form)
+            return
+        }
+
+        let pwdAlert = UIAlertController(
+            title: "Room Password",
+            message: fallbackMessage,
+            preferredStyle: .alert
+        )
+        pwdAlert.overrideUserInterfaceStyle = .light
+        pwdAlert.addTextField { tf in
+            RA2LobbyResponsiveLayout.configureAlertSecureTextField(
+                tf,
+                placeholder: "Password"
+            )
+        }
+        pwdAlert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        pwdAlert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak pwdAlert] _ in
+            let pwd = pwdAlert?.textFields?.first?.text ?? ""
+            self?.performAcceptHTInvite(invite, password: pwd)
+        })
+        present(pwdAlert, animated: true)
+    }
+
     private func performAcceptHTInvite(_ invite: RA2HTRoomInvite, password: String?) {
         guard let service = activeHTService, !isSubmittingRoomAction else { return }
+        let phaseAtSubmit = service.connectionPhase
+        let roomNumber = RA2HTPlatformPresentation.effectiveInviteRoomNumber(
+            for: invite,
+            directoryRooms: service.roomDirectorySnapshot.rooms
+        )
         setSubmitting(true)
         service.acceptRoomInvite(invite, password: password) { [weak self, weak service] result in
             guard let self = self else { return }
@@ -1460,7 +1477,29 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
                     self.pushRoomScreen(adapter: service, snapshot: snapshot, isHost: false)
                 }
             case .failure(let err):
-                self.presentSimpleAlert(title: "Unable to Join Invited Room", message: err.localizedDescription)
+                let latestPhase = service?.connectionPhase ?? phaseAtSubmit
+                let effectivePhase: RA2HTConnectionPhase
+                if case .authenticated = latestPhase {
+                    effectivePhase = latestPhase
+                } else {
+                    effectivePhase = phaseAtSubmit
+                }
+                if RA2HTPlatformPresentation.shouldFallbackToPasswordPromptOnInviteFailure(
+                    error: err,
+                    explicitPassword: password,
+                    connectionPhase: effectivePhase
+                ) {
+                    self.promptFallbackPasswordForHTInvite(invite)
+                    return
+                }
+                self.presentSimpleAlert(
+                    title: "Unable to Join Invited Room",
+                    message: RA2HTPlatformPresentation.inviteJoinFailureMessage(
+                        for: err,
+                        roomNumber: roomNumber,
+                        connectionPhase: effectivePhase
+                    )
+                )
             }
         }
     }
@@ -1893,22 +1932,28 @@ final class RA2LANHallViewController: UITableViewController, UITextFieldDelegate
 
         case .pendingInvites(let invites):
             let invite = invites[indexPath.row]
+            let display = RA2HTPlatformPresentation.roomInviteDisplay(
+                for: invite,
+                directoryRooms: service.roomDirectorySnapshot.rooms
+            )
             let cell = tableView.dequeueReusableCell(withIdentifier: Self.basicCellId, for: indexPath)
             var content = UIListContentConfiguration.valueCell()
             let titleAttr = NSMutableAttributedString(
-                string: "Invite from \(invite.senderNickname) · Room #\(invite.displayRoomNumber)",
+                string: display.hallRowTitle,
                 attributes: [
                     .font: UIFont.systemFont(ofSize: 16, weight: .medium),
                     .foregroundColor: UIColor.label
                 ]
             )
-            titleAttr.append(NSAttributedString(
-                string: "\nMap: \(invite.mapName) · \(invite.modeSummary)",
-                attributes: [
-                    .font: UIFont.systemFont(ofSize: 13, weight: .regular),
-                    .foregroundColor: UIColor.secondaryLabel
-                ]
-            ))
+            if let detailLine = display.detailLine {
+                titleAttr.append(NSAttributedString(
+                    string: "\n" + detailLine,
+                    attributes: [
+                        .font: UIFont.systemFont(ofSize: 13, weight: .regular),
+                        .foregroundColor: UIColor.secondaryLabel
+                    ]
+                ))
+            }
             content.attributedText = titleAttr
             content.secondaryText = "Join"
             content.secondaryTextProperties.color = .systemBlue

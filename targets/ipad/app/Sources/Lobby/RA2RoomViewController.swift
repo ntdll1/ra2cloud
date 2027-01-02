@@ -50,8 +50,16 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     private var cachedAuthenticatedHTUid: Int32?
     private var snapshot: RA2RoomStateSnapshot
     private var isSubmittingPrimaryAction = false
+    private var primaryActionGeneration: UInt64 = 0
+    private var pendingGuestTargetReady: Bool? = nil
+    private var lastReadyFailureAlert: (message: String, timestamp: Date)? = nil
     private var isSendingRoomChat = false
     private var isLeavingRoom = false
+
+    private let roomTitleStack = UIStackView()
+    private let roomTitlePrimaryLabel = UILabel()
+    private let roomTitleVersionLabel = UILabel()
+    private var lastAppliedCompactRoomVerticalBar: Bool?
 
     private var lastObservedChatMessageId: String?
     private var lastObservedChatCount = 0
@@ -167,10 +175,54 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         view.backgroundColor = .systemGroupedBackground
         navigationItem.hidesBackButton = true
 
+        configureRoomVersionTitleChrome()
         setupSplitGroupedTables()
         setupKeyboardObservers()
         bindAdapterCallbacks()
         refreshAllUI(scrollChatIfUpdated: true)
+    }
+
+    private func configureRoomVersionTitleChrome() {
+        roomTitlePrimaryLabel.textColor = .label
+        roomTitlePrimaryLabel.textAlignment = .center
+        roomTitlePrimaryLabel.lineBreakMode = .byTruncatingTail
+        roomTitlePrimaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        roomTitleVersionLabel.textColor = .secondaryLabel
+        roomTitleVersionLabel.textAlignment = .center
+        roomTitleVersionLabel.text = RA2AppVersionInfo.formattedDisplayVersion()
+        roomTitleVersionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        roomTitleStack.addArrangedSubview(roomTitlePrimaryLabel)
+        roomTitleStack.addArrangedSubview(roomTitleVersionLabel)
+        let compactBar = RA2LobbyResponsiveLayout.usesCompactVerticalBar(for: self)
+        lastAppliedCompactRoomVerticalBar = compactBar
+        updateRoomTitleStackMetrics(compactVerticalBar: compactBar)
+        navigationItem.titleView = roomTitleStack
+    }
+
+    private func updateRoomTitleStackMetrics(compactVerticalBar: Bool) {
+        if compactVerticalBar {
+            roomTitleStack.axis = .horizontal
+            roomTitleStack.alignment = .firstBaseline
+            roomTitleStack.spacing = 6
+            roomTitlePrimaryLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+            roomTitlePrimaryLabel.adjustsFontSizeToFitWidth = true
+            roomTitlePrimaryLabel.minimumScaleFactor = 0.80
+            roomTitleVersionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        } else {
+            roomTitleStack.axis = .vertical
+            roomTitleStack.alignment = .center
+            roomTitleStack.spacing = 1
+            roomTitlePrimaryLabel.font = .preferredFont(forTextStyle: .headline)
+            roomTitlePrimaryLabel.adjustsFontSizeToFitWidth = false
+            roomTitlePrimaryLabel.minimumScaleFactor = 1.0
+            roomTitleVersionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        }
+        roomTitlePrimaryLabel.invalidateIntrinsicContentSize()
+        roomTitleVersionLabel.invalidateIntrinsicContentSize()
+        roomTitleStack.invalidateIntrinsicContentSize()
+        roomTitleStack.sizeToFit()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -186,12 +238,21 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     override func viewWillLayoutSubviews() {
         super.viewWillLayoutSubviews()
         applyResponsiveLayoutIfNeeded(force: false)
+        syncRoomTitleBarMetricsIfNeeded()
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         applyResponsiveLayoutIfNeeded(force: false)
+        syncRoomTitleBarMetricsIfNeeded()
         updateChatComposeVerticalMetrics()
+    }
+
+    private func syncRoomTitleBarMetricsIfNeeded() {
+        let compactBar = RA2LobbyResponsiveLayout.usesCompactVerticalBar(for: self)
+        guard lastAppliedCompactRoomVerticalBar != compactBar else { return }
+        lastAppliedCompactRoomVerticalBar = compactBar
+        updateRoomTitleStackMetrics(compactVerticalBar: compactBar)
     }
 
     // MARK: - Layout & Adapter Binding
@@ -482,6 +543,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 }
                 return
             }
+            let roomChanged = (snap.roomId != self.snapshot.roomId)
             let hadNewChat = (snap.roomChatMessages.last?.id != self.lastObservedChatMessageId)
                 || (snap.roomChatMessages.count > self.lastObservedChatCount)
             if hadNewChat && self.isCompactLayoutActive && self.compactTabControl.selectedSegmentIndex != 2 {
@@ -492,11 +554,35 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             self.lastObservedChatMessageId = snap.roomChatMessages.last?.id
             self.snapshot = snap
             self.refreshDynamicHostAuthority()
+
+            if roomChanged || snap.status != .waiting {
+                self.primaryActionGeneration &+= 1
+                self.isSubmittingPrimaryAction = false
+                self.pendingGuestTargetReady = nil
+            } else if !self.isHost, let wantedReady = self.pendingGuestTargetReady {
+                let liveReady: Bool?
+                if snap.isDirectBridgeMode {
+                    liveReady = snap.slots.first?.ready
+                } else {
+                    liveReady = snap.slots.first(where: { self.isLocalHumanSlot($0) })?.ready
+                }
+                if liveReady == wantedReady {
+                    self.isSubmittingPrimaryAction = false
+                    self.pendingGuestTargetReady = nil
+                }
+            }
+
             self.refreshAllUI(scrollChatIfUpdated: hadNewChat)
         }
 
         adapter.onRoomError = { [weak self] errorMessage in
             guard let self = self, !self.isLeavingRoom else { return }
+            if let lastAlert = self.lastReadyFailureAlert,
+               lastAlert.message == errorMessage,
+               Date().timeIntervalSince(lastAlert.timestamp) < 1.0
+            {
+                return
+            }
             self.presentErrorAlert(
                 title: "Room Error",
                 message: errorMessage,
@@ -584,6 +670,12 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         } else {
             title = snapshot.roomName
         }
+        roomTitlePrimaryLabel.text = title
+        roomTitleVersionLabel.text = RA2AppVersionInfo.formattedDisplayVersion()
+        updateRoomTitleStackMetrics(
+            compactVerticalBar: lastAppliedCompactRoomVerticalBar
+                ?? RA2LobbyResponsiveLayout.usesCompactVerticalBar(for: self)
+        )
         configureNavigationBarItems()
         updateCompactChatTabTitle()
         updateChatComposeAvailability()
@@ -814,6 +906,9 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         let friendsVC = RA2HTFriendsViewController(service: service, eventHub: hub)
         friendsVC.onJoinedRoom = { [weak self] nextSnapshot in
             guard let self = self else { return }
+            self.primaryActionGeneration &+= 1
+            self.isSubmittingPrimaryAction = false
+            self.pendingGuestTargetReady = nil
             self.snapshot = nextSnapshot
             self.bindAdapterCallbacks()
             self.refreshAllUI()
@@ -826,12 +921,16 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         guard !isSubmittingPrimaryAction else { return }
 
         if isHost {
+            primaryActionGeneration &+= 1
+            let actionGen = primaryActionGeneration
             isSubmittingPrimaryAction = true
             configureNavigationBarItems()
 
             adapter.startMatch { [weak self] result in
                 guard let self = self else { return }
-                self.isSubmittingPrimaryAction = false
+                if self.primaryActionGeneration == actionGen {
+                    self.isSubmittingPrimaryAction = false
+                }
                 self.configureNavigationBarItems()
 
                 if case .failure(let err) = result {
@@ -853,29 +952,46 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         guard guestControl.isEnabled else { return }
 
         let targetReady = guestControl.nextTargetReady
+        let actionRoomId = snapshot.roomId
+        primaryActionGeneration &+= 1
+        let actionGen = primaryActionGeneration
+        pendingGuestTargetReady = targetReady
         isSubmittingPrimaryAction = true
-        configureNavigationBarItems()
-        leftTableView.reloadData()
+        refreshAllUI(scrollChatIfUpdated: false)
 
         adapter.setReady(targetReady) { [weak self] result in
             guard let self = self else { return }
-            self.isSubmittingPrimaryAction = false
+            if self.primaryActionGeneration == actionGen {
+                self.isSubmittingPrimaryAction = false
+                self.pendingGuestTargetReady = nil
+            }
+            guard self.snapshot.roomId == actionRoomId else {
+                self.refreshAllUI(scrollChatIfUpdated: false)
+                return
+            }
             switch result {
             case .success(let updated):
-                if let latest = self.adapter.currentRoomSnapshot, latest.rev > updated.rev {
+                if let latest = self.adapter.currentRoomSnapshot,
+                   latest.roomId == actionRoomId,
+                   latest.rev >= updated.rev
+                {
                     self.snapshot = latest
                 } else {
                     self.snapshot = updated
                 }
                 self.refreshAllUI(scrollChatIfUpdated: false)
             case .failure(let err):
-                if let latest = self.adapter.currentRoomSnapshot {
+                if let latest = self.adapter.currentRoomSnapshot,
+                   latest.roomId == actionRoomId
+                {
                     self.snapshot = latest
                 }
                 self.refreshAllUI(scrollChatIfUpdated: false)
+                let errMsg = err.localizedDescription
+                self.lastReadyFailureAlert = (message: errMsg, timestamp: Date())
                 self.presentErrorAlert(
                     title: "Unable to Update Ready State",
-                    message: err.localizedDescription,
+                    message: errMsg,
                     replaceExistingAlert: true
                 )
             }
@@ -1030,6 +1146,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             return
         }
         let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.overrideUserInterfaceStyle = .light
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         presenter.present(alert, animated: true)
     }
@@ -1215,13 +1332,18 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         guard isNetworkFooterSection else {
             return nil
         }
+        let baseGuidance: String
         if isHTPlatformRoom {
-            return "Share Room #\(snapshot.roomId) or tap Invite in the top bar to invite online HTPlatform friends."
+            baseGuidance = "Share Room #\(snapshot.roomId) or tap Invite in the top bar to invite online HTPlatform friends."
+        } else if snapshot.isDirectBridgeMode {
+            baseGuidance = "Direct Bridge Guest Mode (\(snapshot.joinURLString)). Tap Set Ready in the top-right bar to poll /api/launch; after the match ends, results are reported to /api/done and you return here automatically."
+        } else {
+            baseGuidance = "Windows PC players on the same network can join with PowerShell:\npowershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \(snapshot.joinURLString)"
         }
-        if snapshot.isDirectBridgeMode {
-            return "Direct Bridge Guest Mode (\(snapshot.joinURLString)). Tap Set Ready in the top-right bar to poll /api/launch; after the match ends, results are reported to /api/done and you return here automatically."
-        }
-        return "Windows PC players on the same network can join with PowerShell:\npowershell -ExecutionPolicy Bypass -File .\\ra2ol_win_client.ps1 -Server \(snapshot.joinURLString)"
+        return RA2LobbyAppVersion.networkAndStatusFooterText(
+            guidanceText: baseGuidance,
+            versionDisplayString: RA2LobbyAppVersion.displayString
+        )
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -2430,6 +2552,8 @@ extension RA2RoomViewController {
             rightTableView.layoutIfNeeded()
         }
         return [
+            "app_version": RA2AppVersionInfo.formattedDisplayVersion(),
+            "version_footer": RA2LobbyAppVersion.displayString,
             "adapter_id": adapter.descriptor.id,
             "is_htplatform": isHTPlatformRoom,
             "is_host": isHost,
