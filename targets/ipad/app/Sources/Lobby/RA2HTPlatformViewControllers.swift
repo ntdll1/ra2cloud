@@ -254,6 +254,66 @@ struct RA2HTAccountFormDrafts: Equatable {
         verificationCode = ""
         isPasswordVisible = false
     }
+
+    static func initialDrafts(
+        savedCredentials: RA2HTCredentials?,
+        fallbackUsername: String = RA2HTUIPreferences.lastUsername,
+        fallbackRememberInKeychain: Bool = RA2HTUIPreferences.rememberInKeychain
+    ) -> RA2HTAccountFormDrafts {
+        let cleanFallbackUser = fallbackUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let saved = savedCredentials {
+            let cleanSavedUser = saved.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveUser = cleanSavedUser.isEmpty ? cleanFallbackUser : cleanSavedUser
+            let shouldRemember = saved.rememberInKeychain
+            return RA2HTAccountFormDrafts(
+                username: effectiveUser,
+                password: shouldRemember ? saved.password : "",
+                verificationCode: "",
+                rememberInKeychain: shouldRemember,
+                nickname: "",
+                isPasswordVisible: false
+            )
+        }
+        return RA2HTAccountFormDrafts(
+            username: cleanFallbackUser,
+            password: "",
+            verificationCode: "",
+            rememberInKeychain: fallbackRememberInKeychain,
+            nickname: "",
+            isPasswordVisible: false
+        )
+    }
+
+    /// Hydrates sign-in fields from persisted credentials when entering `.signIn` without
+    /// clobbering any non-empty draft text the user has already edited in the active session.
+    mutating func prefillFromSavedCredentialsIfNeeded(
+        _ savedCredentials: RA2HTCredentials?,
+        forceOverwrite: Bool = false
+    ) {
+        guard let saved = savedCredentials else { return }
+        let cleanSavedUser = saved.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentTrimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if forceOverwrite || currentTrimmedUser.isEmpty {
+            if !cleanSavedUser.isEmpty {
+                username = cleanSavedUser
+            }
+        }
+
+        let updatedTrimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let userMatchesSaved = cleanSavedUser.isEmpty
+            || updatedTrimmedUser.isEmpty
+            || (updatedTrimmedUser.caseInsensitiveCompare(cleanSavedUser) == .orderedSame)
+
+        if forceOverwrite || (password.isEmpty && userMatchesSaved) {
+            if saved.rememberInKeychain && !saved.password.isEmpty {
+                password = saved.password
+            } else if forceOverwrite {
+                password = ""
+            }
+            rememberInKeychain = saved.rememberInKeychain
+        }
+    }
 }
 
 #if canImport(UIKit)
@@ -1032,8 +1092,9 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     private let eventHub: RA2HTPlatformEventHub
     private var listenerToken: UUID?
 
-    private var drafts = RA2HTAccountFormDrafts()
+    private var drafts: RA2HTAccountFormDrafts
     private var renderedMode: RA2HTAccountViewMode = .signIn
+    private var didHydrateInitialSignInCredentials = false
     private var isSubmitting = false
     private var isPerformingTableReload = false
     private(set) var tableReloadCount = 0
@@ -1047,6 +1108,18 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
     ) {
         self.service = service
         self.eventHub = eventHub
+        let initialSaved = service.readSavedCredentials()
+        self.drafts = RA2HTAccountFormDrafts.initialDrafts(savedCredentials: initialSaved)
+        if let saved = initialSaved {
+            let cleanSavedUser = saved.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanSavedUser.isEmpty && RA2HTUIPreferences.lastUsername.isEmpty {
+                RA2HTUIPreferences.lastUsername = cleanSavedUser
+            }
+            if saved.rememberInKeychain && !saved.password.isEmpty {
+                RA2HTUIPreferences.rememberInKeychain = true
+            }
+            self.didHydrateInitialSignInCredentials = true
+        }
         self.renderedMode = RA2HTAccountViewMode.resolve(from: service.connectionPhase)
         super.init(style: .grouped)
     }
@@ -1064,6 +1137,10 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
         overrideUserInterfaceStyle = .light
         view.backgroundColor = .systemGroupedBackground
         renderedMode = RA2HTAccountViewMode.resolve(from: service.connectionPhase)
+        if case .signIn = renderedMode, !didHydrateInitialSignInCredentials {
+            hydrateSignInDraftsFromSavedCredentials(forceOverwrite: false)
+            didHydrateInitialSignInCredentials = true
+        }
 
         tableView.register(RA2HTTextFieldTableCell.self, forCellReuseIdentifier: Self.fieldCellId)
         tableView.register(RA2HTTextFieldTableCell.self, forCellReuseIdentifier: Self.secureFieldCellId)
@@ -1139,9 +1216,29 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
                 uidCell.contentConfiguration = content
             }
         case .reloadTableForModeTransition(let nextMode):
+            if case .signIn = nextMode {
+                drafts.clearSensitiveFieldsAfterAuthOrLogout()
+                hydrateSignInDraftsFromSavedCredentials(forceOverwrite: true)
+                didHydrateInitialSignInCredentials = true
+            }
             renderedMode = nextMode
             updateNavigationTitle()
             reloadAccountTable()
+        }
+    }
+
+    private func hydrateSignInDraftsFromSavedCredentials(forceOverwrite: Bool) {
+        let saved = service.readSavedCredentials()
+        if let saved = saved {
+            drafts.prefillFromSavedCredentialsIfNeeded(saved, forceOverwrite: forceOverwrite)
+            let cleanSavedUser = saved.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanSavedUser.isEmpty && (forceOverwrite || RA2HTUIPreferences.lastUsername.isEmpty) {
+                RA2HTUIPreferences.lastUsername = cleanSavedUser
+            }
+            RA2HTUIPreferences.rememberInKeychain = drafts.rememberInKeychain
+        } else if forceOverwrite {
+            drafts.username = RA2HTUIPreferences.lastUsername
+            drafts.rememberInKeychain = RA2HTUIPreferences.rememberInKeychain
         }
     }
 
@@ -1455,6 +1552,8 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
             guard let self = self else { return }
             self.isSubmitting = false
             self.drafts.clearSensitiveFieldsAfterAuthOrLogout()
+            self.hydrateSignInDraftsFromSavedCredentials(forceOverwrite: true)
+            self.didHydrateInitialSignInCredentials = true
             self.renderedMode = RA2HTAccountViewMode.resolve(from: self.service.connectionPhase)
             self.updateNavigationTitle()
             self.reloadAccountTable()
@@ -1491,7 +1590,7 @@ final class RA2HTAccountViewController: UITableViewController, UITextFieldDelega
                     activeId: service.activeServerId
                 )
                 let keychainPlatform = (traitCollection.userInterfaceIdiom == .phone) ? "iOS" : "iPadOS"
-                return "Target gateway: \(server.title) (\(server.detail)). Passwords and session tokens are stored exclusively in the \(keychainPlatform) Keychain when Remember in Keychain is enabled."
+                return "Target gateway: \(server.title) (\(server.detail)). Saved credentials and session tokens are stored locally in the \(keychainPlatform) Keychain or protected app container when Remember in Keychain is enabled."
             }
             return nil
         case .nicknameSetup:

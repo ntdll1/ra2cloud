@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -102,11 +105,32 @@ func bootstrapAndRunLobbyTests() -> Never {
         exit(2)
     }
 
+    #if os(Linux)
+    let platformLinkerFlags = ["-use-ld=lld"]
+    var compiledSourcePaths: [String] = []
+    for (idx, srcURL) in sourceURLs.enumerated() {
+        let stagedURL = tempDir.appendingPathComponent("\(idx)_\(srcURL.lastPathComponent)")
+        do {
+            var srcText = try String(contentsOf: srcURL, encoding: .utf8)
+            if !srcText.contains("FoundationNetworking") {
+                srcText = "#if canImport(FoundationNetworking)\nimport FoundationNetworking\n#endif\n" + srcText
+            }
+            try srcText.write(to: stagedURL, atomically: true, encoding: .utf8)
+            compiledSourcePaths.append(stagedURL.path)
+        } catch {
+            FileHandle.standardError.write(Data("failed to stage source \(srcURL.path): \(error)\n".utf8))
+            exit(2)
+        }
+    }
+    #else
+    let platformLinkerFlags: [String] = []
+    let compiledSourcePaths = sourceURLs.map { $0.path }
+    #endif
     let compilerArgs = [
         "-swift-version", "5",
         "-DRA2_LOBBY_TEST_COMPILED",
         "-import-objc-header", mixHeaderURL.path
-    ] + sourceURLs.map { $0.path } + [
+    ] + platformLinkerFlags + compiledSourcePaths + [
         mixObjURL.path,
         mainSwiftURL.path,
         "-o", binURL.path
@@ -150,6 +174,58 @@ func bootstrapAndRunLobbyTests() -> Never {
 bootstrapAndRunLobbyTests()
 
 #else
+
+#if os(Linux)
+let SOCK_STREAM: Int32 = Int32(Glibc.SOCK_STREAM.rawValue)
+let SOCK_DGRAM: Int32 = Int32(Glibc.SOCK_DGRAM.rawValue)
+let IPPROTO_TCP: Int32 = Int32(Glibc.IPPROTO_TCP)
+let IPPROTO_UDP: Int32 = Int32(Glibc.IPPROTO_UDP)
+let IFF_UP: Int32 = Int32(Glibc.IFF_UP)
+let IFF_LOOPBACK: Int32 = Int32(Glibc.IFF_LOOPBACK)
+let IFF_BROADCAST: Int32 = Int32(Glibc.IFF_BROADCAST)
+extension Int32 {
+    var rawValue: Int32 { self }
+}
+extension ifaddrs {
+    var ifa_dstaddr: UnsafeMutablePointer<sockaddr>? {
+        return ifa_ifu.ifu_dstaddr
+    }
+}
+
+protocol NetServiceDelegate: AnyObject {}
+protocol NetServiceBrowserDelegate: AnyObject {}
+
+final class NetService: NSObject {
+    struct Options: OptionSet {
+        let rawValue: UInt
+        init(rawValue: UInt) { self.rawValue = rawValue }
+    }
+    weak var delegate: NetServiceDelegate?
+    let domain: String
+    let type: String
+    let name: String
+    let port: Int
+    var addresses: [Data]? { nil }
+    init(domain: String, type: String, name: String, port: Int32) {
+        self.domain = domain
+        self.type = type
+        self.name = name
+        self.port = Int(port)
+        super.init()
+    }
+    func publish(options: Options = []) {}
+    func resolve(withTimeout timeout: TimeInterval) {}
+    func stop() {}
+    func setTXTRecord(_ recordData: Data?) -> Bool { true }
+    static func data(fromTXTRecord txtDictionary: [String: Data]) -> Data { Data() }
+}
+
+final class NetServiceBrowser: NSObject {
+    weak var delegate: NetServiceBrowserDelegate?
+    func searchForServices(ofType type: String, inDomain domainString: String) {}
+    func stop() {}
+}
+#endif
 
 private var passCount = 0
 private var failureLabels: [String] = []
@@ -3260,6 +3336,289 @@ private func testClosedSlotsDynamicHostAuthorityAndPrivateRoomContracts() {
     }
 }
 
+private func testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill() {
+    // 1. Saved credentials auto-prefill, user-edit preservation, and Remember-off clearing
+    let saved = RA2HTCredentials(
+        username: "  cmdr_saved  ",
+        password: "S3cret!Pass#2027",
+        verificationCode: nil,
+        rememberInKeychain: true
+    )
+    var prefilled = RA2HTAccountFormDrafts.initialDrafts(
+        savedCredentials: saved,
+        fallbackUsername: "old_user",
+        fallbackRememberInKeychain: false
+    )
+    check(
+        prefilled.username == "cmdr_saved" &&
+        prefilled.password == "S3cret!Pass#2027" &&
+        prefilled.rememberInKeychain == true &&
+        prefilled.passwordFieldIsSecure &&
+        prefilled.passwordToggleButtonTitle == "Show",
+        "RA2HTAccountFormDrafts.initialDrafts auto-prefills saved username, password, and Remember switch in secure mode"
+    )
+
+    // User manually edits password on sign-in screen; subsequent non-forced prefill or background phase ping must NOT clobber edits
+    prefilled.applyFieldText(tag: RA2HTAccountFormDrafts.passwordFieldTag, text: "EditedByUser99")
+    prefilled.prefillFromSavedCredentialsIfNeeded(saved, forceOverwrite: false)
+    let bgPingAction = RA2HTAccountViewMode.actionForExternalEvent(
+        renderedMode: .signIn,
+        latestPhase: .connectedUnauthenticated(serverId: "direct-cn-2", pingMs: 19)
+    )
+    check(
+        prefilled.password == "EditedByUser99" &&
+        bgPingAction == .updateChromeAndFooterOnly,
+        "non-forced prefill and background gateway updates never overwrite or clear active sign-in input fields"
+    )
+
+    // End-to-end Remember ON vs Remember OFF round-trip on RA2HTPlatformFallbackLobbyService
+    let simService = RA2HTPlatformFallbackLobbyService(
+        clientId: "ipad-ui-chat-auth-sim",
+        enableOfflineSimulation: true
+    )
+    var loggedInOnce = false
+    simService.login(with: RA2HTCredentials(
+        username: "maj_guest",
+        password: "KeepMeSaved!88",
+        verificationCode: nil,
+        rememberInKeychain: true
+    )) { res in
+        if case .success = res { loggedInOnce = true }
+    }
+    check(
+        waitUntil(timeout: 1.0, { loggedInOnce }) &&
+        simService.readSavedCredentials()?.username == "maj_guest" &&
+        simService.readSavedCredentials()?.password == "KeepMeSaved!88" &&
+        simService.readSavedCredentials()?.rememberInKeychain == true,
+        "login with rememberInKeychain=true persists credentials readable via readSavedCredentials()"
+    )
+
+    // 2. Join room as guest, verify Ready -> Unready -> Ready transitions (including wire ht-<uid> slot matching)
+    simService.ingestRoomShardSnapshot(
+        shardId: 1,
+        dtime: 1001,
+        rooms: [
+            RA2HTRoomSummary(
+                internalRoomId: 9301,
+                displayRoomNumber: 9301,
+                shardId: 1,
+                roomName: "Arctic Duel",
+                mapName: "Snow Valley",
+                variant: .yurisRevenge,
+                category: .pvp,
+                currentPlayers: 1,
+                maxPlayers: 4,
+                isPasswordProtected: false,
+                isStarted: false,
+                isClassic1006Style: false
+            )
+        ]
+    )
+
+    var joinedSnap: RA2RoomStateSnapshot?
+    simService.joinRoomByNumber(9301, password: nil) { res in
+        if case .success(let s) = res { joinedSnap = s }
+    }
+    guard waitUntil(timeout: 1.0, { joinedSnap != nil }), let initialGuestSnap = joinedSnap else {
+        check(false, "guest joined simulated HTPlatform room #9301")
+        return
+    }
+
+    let guestUid: Int32 = 10240
+    let initialControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: initialGuestSnap,
+        localClientId: simService.clientId,
+        authenticatedHTUid: guestUid,
+        isHost: false,
+        isSubmitting: false
+    )
+    check(
+        initialControl.isLocalGuestInWaitingRoom &&
+        !initialControl.isReady &&
+        initialControl.nextTargetReady == true &&
+        initialControl.navBarTitle == "Ready" &&
+        initialControl.slotActionTitle == "Ready" &&
+        initialControl.isEnabled,
+        "initial guest ready control state shows Ready on both top bar and own slot row"
+    )
+
+    var readySnap: RA2RoomStateSnapshot?
+    simService.setReady(true) { res in
+        if case .success(let s) = res { readySnap = s }
+    }
+    guard waitUntil(timeout: 1.0, { readySnap?.slots[1].ready == true }), var markedReadySnap = readySnap else {
+        check(false, "guest setReady(true) succeeded")
+        return
+    }
+    // Simulate incremental _302 wire update replacing slot clientId with "ht-<uid>"
+    markedReadySnap.slots[1].clientId = "ht-\(guestUid)"
+    markedReadySnap.slots[1].playerId = "\(guestUid)"
+    let readyControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: markedReadySnap,
+        localClientId: simService.clientId,
+        authenticatedHTUid: guestUid,
+        isHost: false,
+        isSubmitting: false
+    )
+    let submittingControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: markedReadySnap,
+        localClientId: simService.clientId,
+        authenticatedHTUid: guestUid,
+        isHost: false,
+        isSubmitting: true
+    )
+    check(
+        readyControl.isReady &&
+        readyControl.nextTargetReady == false &&
+        readyControl.navBarTitle == "Unready" &&
+        readyControl.slotActionTitle == "Unready" &&
+        readyControl.isEnabled &&
+        submittingControl.navBarTitle == "Updating..." &&
+        !submittingControl.isEnabled,
+        "guest ready state resolves Unready (nextTargetReady=false) even across wire ht-<uid> slot updates"
+    )
+
+    var unreadySnap: RA2RoomStateSnapshot?
+    simService.setReady(false) { res in
+        if case .success(let s) = res { unreadySnap = s }
+    }
+    guard waitUntil(timeout: 1.0, { unreadySnap?.slots[1].ready == false }), let revertedSnap = unreadySnap else {
+        check(false, "guest setReady(false) Unready toggle succeeded")
+        return
+    }
+    let afterUnreadyControl = RA2RoomChatPresentation.resolveGuestReadyControlState(
+        snapshot: revertedSnap,
+        localClientId: simService.clientId,
+        authenticatedHTUid: guestUid,
+        isHost: false,
+        isSubmitting: false
+    )
+    check(
+        !afterUnreadyControl.isReady &&
+        afterUnreadyControl.nextTargetReady == true &&
+        afterUnreadyControl.navBarTitle == "Ready" &&
+        afterUnreadyControl.slotActionTitle == "Ready",
+        "tapping Unready reverts guest slot to Not Ready and restores Ready action on top bar and slot row"
+    )
+
+    // 3. UTF-8 Room Announcement & Room Chat presentation + send/receive lifecycle
+    let utf8Notice = "  \u{6B22}\u{8FCE}\u{6765}\u{5230}\u{51B0}\u{5929}\u{96EA}\u{5730} 4v4\r\nNo SW / Fair Play  "
+    simService.simulateRoomAnnouncement(utf8Notice)
+    pumpMainRunLoop(for: 0.02)
+    let emptyNoticeDisplay = RA2RoomChatPresentation.displayAnnouncementText("   \r\n ")
+    let liveNoticeDisplay = RA2RoomChatPresentation.displayAnnouncementText(simService.currentRoomSnapshot?.roomAnnouncement)
+    let compactNoticeLine = RA2RoomChatPresentation.compactAnnouncementSingleLine(simService.currentRoomSnapshot?.roomAnnouncement)
+    check(
+        emptyNoticeDisplay.isPlaceholder &&
+        emptyNoticeDisplay.text == "No room announcement." &&
+        !liveNoticeDisplay.isPlaceholder &&
+        liveNoticeDisplay.text == "\u{6B22}\u{8FCE}\u{6765}\u{5230}\u{51B0}\u{5929}\u{96EA}\u{5730} 4v4\nNo SW / Fair Play" &&
+        compactNoticeLine == "\u{6B22}\u{8FCE}\u{6765}\u{5230}\u{51B0}\u{5929}\u{96EA}\u{5730} 4v4 / No SW / Fair Play",
+        "RA2RoomChatPresentation preserves UTF-8 multiline announcements and formats compact single-line summaries"
+    )
+
+    var emptySendRejected = false
+    simService.sendRoomChatMessage("   \n\t  ") { res in
+        if case .failure(.invalidConfiguration) = res { emptySendRejected = true }
+    }
+    let utf8ChatText = "GLHF! \u{51C6}\u{5907}\u{5F00}\u{5C40} 1v1"
+    var chatSendOK = false
+    simService.sendRoomChatMessage("  \(utf8ChatText)\r\n") { res in
+        if case .success = res { chatSendOK = true }
+    }
+    let fixedDate = Date(timeIntervalSince1970: 1_798_866_000)
+    simService.receiveSimulatedRoomChatMessage(
+        senderName: "System",
+        text: "Host changed map to Snow Valley",
+        isSystem: true,
+        sentAt: fixedDate
+    )
+    pumpMainRunLoop(for: 0.03)
+
+    let roomMsgs = simService.currentRoomSnapshot?.roomChatMessages ?? []
+    let utc = TimeZone(secondsFromGMT: 0)!
+    let playerHeader = roomMsgs.first.map { RA2RoomChatPresentation.formatChatMessageHeader($0, timeZone: utc) } ?? ""
+    let sysHeader = roomMsgs.last.map { RA2RoomChatPresentation.formatChatMessageHeader($0, timeZone: utc) } ?? ""
+    check(
+        emptySendRejected &&
+        chatSendOK &&
+        roomMsgs.count == 2 &&
+        roomMsgs[0].senderName == "maj_guest" &&
+        roomMsgs[0].text == utf8ChatText &&
+        !roomMsgs[0].isSystem &&
+        roomMsgs[1].isSystem &&
+        playerHeader.hasPrefix("maj_guest · ") &&
+        sysHeader.hasPrefix("System · ") &&
+        RA2RoomChatPresentation.roomChatSectionHeader(messageCount: roomMsgs.count) == "ROOM CHAT (2)" &&
+        RA2RoomChatPresentation.compactChatSegmentTitle(totalCount: 2, unreadCount: 0) == "Room Chat (2)" &&
+        RA2RoomChatPresentation.compactChatSegmentTitle(totalCount: 2, unreadCount: 1) == "Room Chat (1 New)",
+        "Room Chat validates empty input, preserves UTF-8 messages, formats player/system headers, and updates compact tab badges"
+    )
+
+    // Verify logout keeps remembered credentials for prefill, while login with rememberInKeychain=false clears them
+    var loggedOut = false
+    simService.leaveOrCloseRoom {
+        simService.logout {
+            loggedOut = true
+        }
+    }
+    check(
+        waitUntil(timeout: 1.0, { loggedOut }) &&
+        simService.readSavedCredentials()?.password == "KeepMeSaved!88",
+        "logout preserves remembered credentials so reopening Sign In auto-prefills username and password"
+    )
+
+    var loggedInNoRemember = false
+    simService.login(with: RA2HTCredentials(
+        username: "maj_guest",
+        password: "OneTimePassword",
+        verificationCode: nil,
+        rememberInKeychain: false
+    )) { res in
+        if case .success = res { loggedInNoRemember = true }
+    }
+    check(
+        waitUntil(timeout: 1.0, { loggedInNoRemember }) &&
+        simService.readSavedCredentials() == nil &&
+        RA2HTAccountFormDrafts.initialDrafts(
+            savedCredentials: simService.readSavedCredentials(),
+            fallbackUsername: "maj_guest",
+            fallbackRememberInKeychain: false
+        ).password.isEmpty,
+        "signing in with rememberInKeychain=false purges saved credentials so password is not auto-filled afterward"
+    )
+
+    // 4. Structural UIKit wiring audit on RA2RoomViewController.swift & RA2HTPlatformViewControllers.swift
+    if let ipadDirPath = ProcessInfo.processInfo.environment["RA2_IPAD_DIR_PATH"] {
+        let baseURL = URL(fileURLWithPath: ipadDirPath, isDirectory: true)
+        let roomVCSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2RoomViewController.swift"), encoding: .utf8)) ?? ""
+        let htVCSource = (try? String(contentsOf: baseURL.appendingPathComponent("app/Sources/Lobby/RA2HTPlatformViewControllers.swift"), encoding: .utf8)) ?? ""
+
+        let roomChatAndNoticeWired =
+            roomVCSource.contains("\"ROOM ANNOUNCEMENT\"") &&
+            roomVCSource.contains("RA2RoomChatPresentation.roomChatSectionHeader") &&
+            roomVCSource.contains("chatComposeContainer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)") &&
+            roomVCSource.contains("adapter.sendRoomChatMessage(") &&
+            roomVCSource.contains("func textFieldShouldReturn(_ textField: UITextField) -> Bool") &&
+            roomVCSource.contains("\"Players (1-8)\", \"Settings & Rules\", \"Room Chat\"")
+        let unreadyDualEntryWired =
+            roomVCSource.contains("private func toggleGuestReadyState()") &&
+            roomVCSource.contains("onToggleReady:") &&
+            roomVCSource.contains("isLocalGuestSlot(at: indexPath.row)")
+        let signInPrefillWired =
+            htVCSource.contains("service.readSavedCredentials()") &&
+            htVCSource.contains("RA2HTAccountFormDrafts.initialDrafts(savedCredentials:") &&
+            htVCSource.contains("hydrateSignInDraftsFromSavedCredentials(")
+
+        check(
+            roomChatAndNoticeWired && unreadyDualEntryWired && signInPrefillWired,
+            "RA2RoomViewController wires Room Announcement, keyboardLayoutGuide Room Chat, dual-entry Unready toggle, and RA2HTAccountViewController wires readSavedCredentials() auto-prefill"
+        )
+    } else {
+        check(false, "RA2_IPAD_DIR_PATH available for Room Chat / Unready / Sign-In prefill UI audit")
+    }
+}
+
 func runAllIPadLobbyTests() -> Int32 {
     testSourceTreeEnglishOnlyAndNativeGroupedTableRules()
     testAppVersionInfoAndPlistBaseline()
@@ -3275,6 +3634,7 @@ func runAllIPadLobbyTests() -> Int32 {
     testHTPlatformUIBoundaryAndAntiJitterContracts()
     testHTPlatformSignInFormStabilityAndResponsiveSheetRules()
     testClosedSlotsDynamicHostAuthorityAndPrivateRoomContracts()
+    testRoomAnnouncementChatUnreadyAndSavedCredentialPrefill()
 
     if failureLabels.isEmpty {
         print("ALL \(passCount) IPAD NATIVE LOBBY TESTS PASSED")

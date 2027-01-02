@@ -427,6 +427,141 @@ enum RA2HTPlatformPresentation {
     }
 }
 
+// MARK: - Pure-English Room Announcement, Room Chat & Guest Ready Presentation Policy
+
+enum RA2RoomChatPresentation {
+    struct GuestReadyControlState: Equatable {
+        let isLocalGuestInWaitingRoom: Bool
+        let isReady: Bool
+        let nextTargetReady: Bool
+        let navBarTitle: String
+        let slotActionTitle: String?
+        let isEnabled: Bool
+    }
+
+    static func normalizedAnnouncement(_ raw: String?) -> String? {
+        guard let raw = raw else { return nil }
+        let normalizedNewlines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalizedNewlines.isEmpty ? nil : normalizedNewlines
+    }
+
+    static func displayAnnouncementText(_ raw: String?) -> (text: String, isPlaceholder: Bool) {
+        if let cleaned = normalizedAnnouncement(raw) {
+            return (cleaned, false)
+        }
+        return ("No room announcement.", true)
+    }
+
+    static func compactAnnouncementSingleLine(_ raw: String?, maxCharacters: Int = 72) -> String? {
+        guard let cleaned = normalizedAnnouncement(raw) else { return nil }
+        let singleLine = cleaned
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        guard !singleLine.isEmpty else { return nil }
+        if singleLine.count <= max(16, maxCharacters) {
+            return singleLine
+        }
+        return String(singleLine.prefix(max(16, maxCharacters))) + "..."
+    }
+
+    static func roomChatSectionHeader(messageCount: Int) -> String {
+        "ROOM CHAT (\(max(0, messageCount)))"
+    }
+
+    static func compactChatSegmentTitle(totalCount: Int, unreadCount: Int) -> String {
+        if unreadCount > 0 {
+            return "Room Chat (\(unreadCount) New)"
+        }
+        if totalCount > 0 {
+            return "Room Chat (\(totalCount))"
+        }
+        return "Room Chat"
+    }
+
+    static func validateOutgoingChatDraft(_ raw: String) -> String? {
+        let sanitized = raw
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return sanitized.isEmpty ? nil : sanitized
+    }
+
+    static func formatChatMessageHeader(
+        _ message: RA2RoomChatMessage,
+        timeZone: TimeZone? = nil
+    ) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        if let tz = timeZone {
+            formatter.timeZone = tz
+        }
+        formatter.dateFormat = "HH:mm:ss"
+        let timeText = formatter.string(from: message.sentAt)
+        let cleanSender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if message.isSystem {
+            if cleanSender.isEmpty || cleanSender.caseInsensitiveCompare("System") == .orderedSame {
+                return "System · \(timeText)"
+            }
+            return "System (\(cleanSender)) · \(timeText)"
+        }
+        let effectiveSender = cleanSender.isEmpty ? "Player" : cleanSender
+        return "\(effectiveSender) · \(timeText)"
+    }
+
+    static func resolveGuestReadyControlState(
+        snapshot: RA2RoomStateSnapshot,
+        localClientId: String,
+        authenticatedHTUid: Int32?,
+        isHost: Bool,
+        isSubmitting: Bool
+    ) -> GuestReadyControlState {
+        let isReady: Bool
+        if snapshot.isDirectBridgeMode {
+            isReady = snapshot.slots.first?.ready ?? false
+        } else {
+            isReady = snapshot.slots.first(where: {
+                snapshot.matchesLocalHumanSlot(
+                    $0,
+                    localClientId: localClientId,
+                    authenticatedHTUid: authenticatedHTUid
+                )
+            })?.ready ?? false
+        }
+
+        let isWaitingGuest = !isHost && (snapshot.status == .waiting)
+        let navTitle: String
+        if isSubmitting {
+            navTitle = "Updating..."
+        } else {
+            navTitle = isReady ? "Unready" : "Ready"
+        }
+
+        let slotTitle: String?
+        if !isWaitingGuest {
+            slotTitle = nil
+        } else if isSubmitting {
+            slotTitle = "Updating..."
+        } else {
+            slotTitle = isReady ? "Unready" : "Ready"
+        }
+
+        return GuestReadyControlState(
+            isLocalGuestInWaitingRoom: isWaitingGuest,
+            isReady: isReady,
+            nextTargetReady: !isReady,
+            navBarTitle: navTitle,
+            slotActionTitle: slotTitle,
+            isEnabled: isWaitingGuest && !isSubmitting
+        )
+    }
+}
+
 // MARK: - Anti-Jitter Scroll & Search Freeze Gate for UITableView
 
 final class RA2HTPlatformScrollFreezeController {
@@ -647,6 +782,7 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
     private var bufferedUpdatesWhileFrozen = 0
     private var nextSyntheticRoomNumber: Int32 = 8100
     private var chatThreadsByUid: [Int32: [RA2HTChatMessage]] = [:]
+    private var storedSavedCredentials: RA2HTCredentials? = nil
 
     init(clientId: String, enableOfflineSimulation: Bool = false) {
         self.clientId = clientId
@@ -824,14 +960,125 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
             emitOnMain { completion(.failure(.invalidConfiguration("Not currently inside a room."))) }
             return
         }
+        let authUid: Int32?
+        if case .authenticated(let profile) = connectionPhase {
+            authUid = profile.uid
+        } else {
+            authUid = nil
+        }
         snap.rev += 1
-        for idx in snap.slots.indices where snap.slots[idx].kind == .human && snap.slots[idx].clientId == clientId {
+        var matchedAny = false
+        for idx in snap.slots.indices where snap.matchesLocalHumanSlot(
+            snap.slots[idx],
+            localClientId: clientId,
+            authenticatedHTUid: authUid
+        ) {
             snap.slots[idx].ready = snap.slots[idx].isHost ? true : ready
+            matchedAny = true
+        }
+        if !matchedAny {
+            for idx in snap.slots.indices where snap.slots[idx].kind == .human && !snap.slots[idx].isHost {
+                if snap.slots[idx].clientId == clientId {
+                    snap.slots[idx].ready = ready
+                }
+            }
         }
         currentRoomSnapshot = snap
         emitOnMain { [weak self] in
             self?.onRoomStateChanged?(snap)
             completion(.success(snap))
+        }
+    }
+
+    func sendRoomChatMessage(
+        _ text: String,
+        completion: @escaping (Result<Void, RA2LobbyError>) -> Void
+    ) {
+        guard let validText = RA2RoomChatPresentation.validateOutgoingChatDraft(text) else {
+            emitOnMain {
+                completion(.failure(.invalidConfiguration("Enter a room chat message before sending.")))
+            }
+            return
+        }
+        guard var snap = currentRoomSnapshot else {
+            emitOnMain {
+                completion(.failure(.invalidConfiguration("Not currently inside a room.")))
+            }
+            return
+        }
+        guard enableOfflineSimulation else {
+            emitOnMain {
+                completion(.failure(.adapterUnavailable("HTPlatform TCP wire transport is not connected.")))
+            }
+            return
+        }
+
+        let senderName: String
+        if case .authenticated(let profile) = connectionPhase,
+           !profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            senderName = profile.nickname
+        } else if let mySlot = snap.slots.first(where: { $0.kind == .human && $0.clientId == clientId }),
+                  let slotName = mySlot.name,
+                  !slotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            senderName = slotName
+        } else {
+            senderName = "Player"
+        }
+
+        let msg = RA2RoomChatMessage(
+            id: "room-out-\(UUID().uuidString)",
+            senderName: senderName,
+            text: validText,
+            sentAt: Date(),
+            isSystem: false
+        )
+        snap.rev += 1
+        snap.roomChatMessages.append(msg)
+        if snap.roomChatMessages.count > 200 {
+            snap.roomChatMessages.removeFirst(snap.roomChatMessages.count - 200)
+        }
+        currentRoomSnapshot = snap
+        emitOnMain { [weak self] in
+            self?.onRoomStateChanged?(snap)
+            completion(.success(()))
+        }
+    }
+
+    func simulateRoomAnnouncement(_ announcement: String?) {
+        guard var snap = currentRoomSnapshot else { return }
+        snap.rev += 1
+        snap.roomAnnouncement = RA2RoomChatPresentation.normalizedAnnouncement(announcement)
+        currentRoomSnapshot = snap
+        emitOnMain { [weak self] in
+            self?.onRoomStateChanged?(snap)
+        }
+    }
+
+    func receiveSimulatedRoomChatMessage(
+        senderName: String,
+        text: String,
+        isSystem: Bool = false,
+        sentAt: Date = Date()
+    ) {
+        guard var snap = currentRoomSnapshot,
+              let validText = RA2RoomChatPresentation.validateOutgoingChatDraft(text)
+        else {
+            return
+        }
+        let msg = RA2RoomChatMessage(
+            id: "room-in-\(UUID().uuidString)",
+            senderName: senderName,
+            text: validText,
+            sentAt: sentAt,
+            isSystem: isSystem
+        )
+        snap.rev += 1
+        snap.roomChatMessages.append(msg)
+        currentRoomSnapshot = snap
+        emitOnMain { [weak self] in
+            self?.onRoomStateChanged?(snap)
         }
     }
 
@@ -899,6 +1146,14 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
 
     // MARK: - 1. Account & Session
 
+    func seedSavedCredentialsForSimulation(_ credentials: RA2HTCredentials?) {
+        storedSavedCredentials = credentials
+    }
+
+    func readSavedCredentials() -> RA2HTCredentials? {
+        storedSavedCredentials
+    }
+
     func login(
         with credentials: RA2HTCredentials,
         completion: @escaping (Result<RA2HTUserProfile, RA2LobbyError>) -> Void
@@ -930,6 +1185,17 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
                 completion(.failure(.unauthorized))
             }
             return
+        }
+
+        if credentials.rememberInKeychain {
+            storedSavedCredentials = RA2HTCredentials(
+                username: user,
+                password: pass,
+                verificationCode: nil,
+                rememberInKeychain: true
+            )
+        } else {
+            storedSavedCredentials = nil
         }
 
         if user.lowercased().hasPrefix("newuser") {

@@ -5,10 +5,11 @@ import UIKit
 /// by a single 1px `UIColor.separator` divider:
 ///   - Left (~62%): `PLAYERS (1-8)` + `GAME RULES` (13 standard `UISwitch` rows)
 ///   - Right (~38%): `MATCH SETTINGS` (`Map` -> `RA2MapPickerViewController`, `Starting Units`,
-///     `Starting Credits`, `Game Speed`) + `NETWORK & STATUS`
+///     `Starting Credits`, `Game Speed`) + `ROOM ANNOUNCEMENT` + `ROOM CHAT` + `NETWORK & STATUS`,
+///     with a flat native chat compose bar docked above `keyboardLayoutGuide`.
 /// Supports `RA2Cloud Bridge` (Host Mode, Room Guest Mode, Direct Bridge Guest Mode) and `HTPlatform`
-/// (8-slot room mutations, guest own-slot attribute selection, and in-room friend invite sheet).
-final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
+/// (8-slot room mutations, guest Ready/Unready toggling, room announcement/chat, and friend invites).
+final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
     private enum LeftSection: Int, CaseIterable {
         case players = 0
         case gameRules = 1
@@ -16,7 +17,9 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     private enum RightSection: Int, CaseIterable {
         case matchSettings = 0
-        case networkAndStatus = 1
+        case roomAnnouncement = 1
+        case roomChat = 2
+        case networkAndStatus = 3
     }
 
     private enum CompactSettingsSection: Int, CaseIterable {
@@ -25,20 +28,34 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         case networkAndStatus = 2
     }
 
+    private enum CompactChatSection: Int, CaseIterable {
+        case roomAnnouncement = 0
+        case roomChat = 1
+    }
+
     private static let slotCellId = "RA2RoomPlayerSlotCell"
     private static let ruleCellId = "RA2RoomRuleSwitchCell"
     private static let mapPreviewCellId = "RA2RoomMapPreviewCell"
     private static let settingMenuCellId = "RA2RoomSettingMenuCell"
     private static let basicCellId = "RA2RoomBasicValueCell"
+    private static let announcementCellId = "RA2RoomAnnouncementCell"
+    private static let chatMessageCellId = "RA2RoomChatMessageCell"
 
     private let adapter: RA2LobbyProtocolAdapter
     private let htEventHub: RA2HTPlatformEventHub?
     private var htListenerToken: UUID?
+    private var keyboardNotificationTokens: [NSObjectProtocol] = []
     private let initialIsHostHint: Bool
     private var isHost: Bool
+    private var cachedAuthenticatedHTUid: Int32?
     private var snapshot: RA2RoomStateSnapshot
     private var isSubmittingPrimaryAction = false
+    private var isSendingRoomChat = false
     private var isLeavingRoom = false
+
+    private var lastObservedChatMessageId: String?
+    private var lastObservedChatCount = 0
+    private var unreadCompactChatCount = 0
 
     private var loadedPreviewKey = ""
     private var loadedMapPreview: RA2DecodedMapPreview?
@@ -47,13 +64,22 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     private let leftTableView = UITableView(frame: .zero, style: .grouped)
     private let rightTableView = UITableView(frame: .zero, style: .grouped)
+    private let chatTableView = UITableView(frame: .zero, style: .grouped)
     private let verticalSeparator = UIView()
+
+    private let chatComposeDivider = UIView()
+    private let chatComposeContainer = UIView()
+    private let chatInputField = UITextField()
+    private let chatSendButton = UIButton(type: .system)
+    private var chatInputTopConstraint: NSLayoutConstraint?
+    private var chatInputBottomConstraint: NSLayoutConstraint?
+    private var chatInputMinHeightConstraint: NSLayoutConstraint?
 
     private var isCompactLayoutActive = false
     private let compactHeaderContainer = UIView()
     private let compactHeaderSeparator = UIView()
     private lazy var compactTabControl: UISegmentedControl = {
-        let sc = UISegmentedControl(items: ["Players (1-8)", "Settings & Rules"])
+        let sc = UISegmentedControl(items: ["Players (1-8)", "Settings & Rules", "Room Chat"])
         sc.selectedSegmentIndex = 0
         sc.translatesAutoresizingMaskIntoConstraints = false
         sc.addTarget(self, action: #selector(compactTabChanged(_:)), for: .valueChanged)
@@ -72,7 +98,12 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         self.snapshot = initialSnapshot
         self.initialIsHostHint = isHost
         self.isHost = isHost
+        self.lastObservedChatCount = initialSnapshot.roomChatMessages.count
+        self.lastObservedChatMessageId = initialSnapshot.roomChatMessages.last?.id
         if let htService = adapter as? RA2HTPlatformLobbyService {
+            if case .authenticated(let profile) = htService.connectionPhase {
+                self.cachedAuthenticatedHTUid = profile.uid
+            }
             let hub = htEventHub ?? RA2HTPlatformEventHub()
             hub.attach(to: htService)
             self.htEventHub = hub
@@ -89,6 +120,10 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     deinit {
         htEventHub?.removeListener(htListenerToken)
+        let nc = NotificationCenter.default
+        for token in keyboardNotificationTokens {
+            nc.removeObserver(token)
+        }
     }
 
     private var htService: RA2HTPlatformLobbyService? {
@@ -103,9 +138,10 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         if let service = htService,
            case .authenticated(let profile) = service.connectionPhase
         {
+            cachedAuthenticatedHTUid = profile.uid
             return profile.uid
         }
-        return nil
+        return cachedAuthenticatedHTUid
     }
 
     private func isLocalHumanSlot(_ slot: RA2RoomSlot) -> Bool {
@@ -132,8 +168,9 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         navigationItem.hidesBackButton = true
 
         setupSplitGroupedTables()
+        setupKeyboardObservers()
         bindAdapterCallbacks()
-        refreshAllUI()
+        refreshAllUI(scrollChatIfUpdated: true)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -143,7 +180,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             snapshot = latest
         }
         refreshDynamicHostAuthority()
-        refreshAllUI()
+        refreshAllUI(scrollChatIfUpdated: false)
     }
 
     override func viewWillLayoutSubviews() {
@@ -154,6 +191,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
         applyResponsiveLayoutIfNeeded(force: false)
+        updateChatComposeVerticalMetrics()
     }
 
     // MARK: - Layout & Adapter Binding
@@ -162,6 +200,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         leftTableView.translatesAutoresizingMaskIntoConstraints = false
         leftTableView.dataSource = self
         leftTableView.delegate = self
+        leftTableView.keyboardDismissMode = .onDrag
         leftTableView.register(RA2PlayerSlotTableCell.self, forCellReuseIdentifier: Self.slotCellId)
         leftTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.ruleCellId)
         leftTableView.rowHeight = UITableView.automaticDimension
@@ -170,15 +209,55 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         rightTableView.translatesAutoresizingMaskIntoConstraints = false
         rightTableView.dataSource = self
         rightTableView.delegate = self
+        rightTableView.keyboardDismissMode = .interactive
         rightTableView.register(RA2RoomMapPreviewTableCell.self, forCellReuseIdentifier: Self.mapPreviewCellId)
         rightTableView.register(RA2RightMenuTableCell.self, forCellReuseIdentifier: Self.settingMenuCellId)
         rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.ruleCellId)
         rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.basicCellId)
+        rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.announcementCellId)
+        rightTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.chatMessageCellId)
         rightTableView.rowHeight = UITableView.automaticDimension
-        rightTableView.estimatedRowHeight = 44
+        rightTableView.estimatedRowHeight = 48
+
+        chatTableView.translatesAutoresizingMaskIntoConstraints = false
+        chatTableView.dataSource = self
+        chatTableView.delegate = self
+        chatTableView.keyboardDismissMode = .interactive
+        chatTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.announcementCellId)
+        chatTableView.register(UITableViewCell.self, forCellReuseIdentifier: Self.chatMessageCellId)
+        chatTableView.rowHeight = UITableView.automaticDimension
+        chatTableView.estimatedRowHeight = 48
 
         verticalSeparator.translatesAutoresizingMaskIntoConstraints = false
         verticalSeparator.backgroundColor = .separator
+
+        chatComposeDivider.translatesAutoresizingMaskIntoConstraints = false
+        chatComposeDivider.backgroundColor = .separator
+
+        chatComposeContainer.translatesAutoresizingMaskIntoConstraints = false
+        chatComposeContainer.backgroundColor = .secondarySystemGroupedBackground
+
+        chatInputField.translatesAutoresizingMaskIntoConstraints = false
+        chatInputField.borderStyle = .none
+        chatInputField.font = .systemFont(ofSize: 15, weight: .regular)
+        chatInputField.textColor = .label
+        chatInputField.placeholder = "Write a room message..."
+        chatInputField.returnKeyType = .send
+        chatInputField.clearButtonMode = .whileEditing
+        chatInputField.autocorrectionType = .default
+        chatInputField.delegate = self
+        chatInputField.addTarget(self, action: #selector(roomChatDraftEditingChanged), for: .editingChanged)
+
+        chatSendButton.translatesAutoresizingMaskIntoConstraints = false
+        chatSendButton.setTitle("Send", for: .normal)
+        chatSendButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
+        chatSendButton.isEnabled = false
+        chatSendButton.setContentHuggingPriority(.required, for: .horizontal)
+        chatSendButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        chatSendButton.addTarget(self, action: #selector(sendRoomChatTapped), for: .touchUpInside)
+
+        chatComposeContainer.addSubview(chatInputField)
+        chatComposeContainer.addSubview(chatSendButton)
 
         compactHeaderContainer.translatesAutoresizingMaskIntoConstraints = false
         compactHeaderContainer.backgroundColor = .systemGroupedBackground
@@ -192,8 +271,32 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         view.addSubview(leftTableView)
         view.addSubview(verticalSeparator)
         view.addSubview(rightTableView)
+        view.addSubview(chatTableView)
+        view.addSubview(chatComposeDivider)
+        view.addSubview(chatComposeContainer)
 
         let hairlineWidth = 1.0 / max(traitCollection.displayScale, 2.0)
+        let compactBar = RA2LobbyResponsiveLayout.usesCompactVerticalBar(for: self)
+        let verticalPad: CGFloat = compactBar ? 6.0 : 9.0
+        let fieldMinHeight: CGFloat = compactBar ? 28.0 : 32.0
+
+        let inputTop = chatInputField.topAnchor.constraint(equalTo: chatComposeContainer.topAnchor, constant: verticalPad)
+        let inputBottom = chatInputField.bottomAnchor.constraint(equalTo: chatComposeContainer.bottomAnchor, constant: -verticalPad)
+        let inputHeight = chatInputField.heightAnchor.constraint(greaterThanOrEqualToConstant: fieldMinHeight)
+        chatInputTopConstraint = inputTop
+        chatInputBottomConstraint = inputBottom
+        chatInputMinHeightConstraint = inputHeight
+
+        NSLayoutConstraint.activate([
+            chatInputField.leadingAnchor.constraint(equalTo: chatComposeContainer.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            inputTop,
+            inputBottom,
+            inputHeight,
+
+            chatSendButton.leadingAnchor.constraint(equalTo: chatInputField.trailingAnchor, constant: 10),
+            chatSendButton.trailingAnchor.constraint(equalTo: chatComposeContainer.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            chatSendButton.centerYAnchor.constraint(equalTo: chatInputField.centerYAnchor)
+        ])
 
         splitLayoutConstraints = [
             leftTableView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -207,9 +310,18 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             verticalSeparator.widthAnchor.constraint(equalToConstant: hairlineWidth),
 
             rightTableView.topAnchor.constraint(equalTo: view.topAnchor),
-            rightTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            rightTableView.bottomAnchor.constraint(equalTo: chatComposeDivider.topAnchor),
             rightTableView.leadingAnchor.constraint(equalTo: verticalSeparator.trailingAnchor),
-            rightTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            rightTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            chatComposeDivider.leadingAnchor.constraint(equalTo: verticalSeparator.trailingAnchor),
+            chatComposeDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            chatComposeDivider.heightAnchor.constraint(equalToConstant: hairlineWidth),
+            chatComposeDivider.bottomAnchor.constraint(equalTo: chatComposeContainer.topAnchor),
+
+            chatComposeContainer.leadingAnchor.constraint(equalTo: verticalSeparator.trailingAnchor),
+            chatComposeContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            chatComposeContainer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
         ]
 
         compactLayoutConstraints = [
@@ -236,10 +348,46 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             rightTableView.topAnchor.constraint(equalTo: compactHeaderContainer.bottomAnchor),
             rightTableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             rightTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            rightTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            rightTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            chatTableView.topAnchor.constraint(equalTo: compactHeaderContainer.bottomAnchor),
+            chatTableView.bottomAnchor.constraint(equalTo: chatComposeDivider.topAnchor),
+            chatTableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            chatTableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            chatComposeDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            chatComposeDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            chatComposeDivider.heightAnchor.constraint(equalToConstant: hairlineWidth),
+            chatComposeDivider.bottomAnchor.constraint(equalTo: chatComposeContainer.topAnchor),
+
+            chatComposeContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            chatComposeContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            chatComposeContainer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
         ]
 
         applyResponsiveLayoutIfNeeded(force: true)
+    }
+
+    private func setupKeyboardObservers() {
+        let nc = NotificationCenter.default
+        keyboardNotificationTokens.append(nc.addObserver(
+            forName: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.chatInputField.isFirstResponder else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.scrollToLatestRoomChatMessage(animated: true)
+            }
+        })
+    }
+
+    private func updateChatComposeVerticalMetrics() {
+        let compactBar = RA2LobbyResponsiveLayout.usesCompactVerticalBar(for: self)
+        let verticalPad: CGFloat = compactBar ? 6.0 : 9.0
+        chatInputTopConstraint?.constant = verticalPad
+        chatInputBottomConstraint?.constant = -verticalPad
+        chatInputMinHeightConstraint?.constant = compactBar ? 28.0 : 32.0
     }
 
     private func applyResponsiveLayoutIfNeeded(force: Bool) {
@@ -254,18 +402,24 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             verticalSeparator.isHidden = true
             updateCompactTabVisibility()
         } else {
+            unreadCompactChatCount = 0
             NSLayoutConstraint.deactivate(compactLayoutConstraints)
             NSLayoutConstraint.activate(splitLayoutConstraints)
             compactHeaderContainer.isHidden = true
             verticalSeparator.isHidden = false
             leftTableView.isHidden = false
             rightTableView.isHidden = false
+            chatTableView.isHidden = true
+            chatComposeDivider.isHidden = false
+            chatComposeContainer.isHidden = false
         }
 
+        updateCompactChatTabTitle()
         if !force {
             configureNavigationBarItems()
             leftTableView.reloadData()
             rightTableView.reloadData()
+            chatTableView.reloadData()
         }
     }
 
@@ -273,20 +427,48 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         guard isCompactLayoutActive else {
             leftTableView.isHidden = false
             rightTableView.isHidden = false
+            chatTableView.isHidden = true
+            chatComposeDivider.isHidden = false
+            chatComposeContainer.isHidden = false
             return
         }
-        let showPlayers = (compactTabControl.selectedSegmentIndex == 0)
+        let selected = compactTabControl.selectedSegmentIndex
+        let showPlayers = (selected == 0)
+        let showSettings = (selected == 1)
+        let showChat = (selected == 2)
+        if !showChat && chatInputField.isFirstResponder {
+            chatInputField.resignFirstResponder()
+        }
         leftTableView.isHidden = !showPlayers
-        rightTableView.isHidden = showPlayers
+        rightTableView.isHidden = !showSettings
+        chatTableView.isHidden = !showChat
+        chatComposeDivider.isHidden = !showChat
+        chatComposeContainer.isHidden = !showChat
+    }
+
+    private func updateCompactChatTabTitle() {
+        guard compactTabControl.numberOfSegments > 2 else { return }
+        let segTitle = RA2RoomChatPresentation.compactChatSegmentTitle(
+            totalCount: snapshot.roomChatMessages.count,
+            unreadCount: isCompactLayoutActive ? unreadCompactChatCount : 0
+        )
+        if compactTabControl.titleForSegment(at: 2) != segTitle {
+            compactTabControl.setTitle(segTitle, forSegmentAt: 2)
+        }
     }
 
     @objc private func compactTabChanged(_ sender: UISegmentedControl) {
-        _ = sender
         updateCompactTabVisibility()
-        if compactTabControl.selectedSegmentIndex == 0 {
+        switch sender.selectedSegmentIndex {
+        case 0:
             leftTableView.reloadData()
-        } else {
+        case 1:
             rightTableView.reloadData()
+        default:
+            unreadCompactChatCount = 0
+            updateCompactChatTabTitle()
+            chatTableView.reloadData()
+            scrollToLatestRoomChatMessage(animated: false)
         }
     }
 
@@ -300,9 +482,17 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 }
                 return
             }
+            let hadNewChat = (snap.roomChatMessages.last?.id != self.lastObservedChatMessageId)
+                || (snap.roomChatMessages.count > self.lastObservedChatCount)
+            if hadNewChat && self.isCompactLayoutActive && self.compactTabControl.selectedSegmentIndex != 2 {
+                let delta = max(1, snap.roomChatMessages.count - self.lastObservedChatCount)
+                self.unreadCompactChatCount += delta
+            }
+            self.lastObservedChatCount = snap.roomChatMessages.count
+            self.lastObservedChatMessageId = snap.roomChatMessages.last?.id
             self.snapshot = snap
             self.refreshDynamicHostAuthority()
-            self.refreshAllUI()
+            self.refreshAllUI(scrollChatIfUpdated: hadNewChat)
         }
 
         adapter.onRoomError = { [weak self] errorMessage in
@@ -316,6 +506,14 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
         if let hub = htEventHub {
             htListenerToken = hub.addListener(.init(
+                onConnectionPhaseChanged: { [weak self] phase in
+                    guard let self = self else { return }
+                    if case .authenticated(let profile) = phase {
+                        self.cachedAuthenticatedHTUid = profile.uid
+                    }
+                    self.refreshDynamicHostAuthority()
+                    self.refreshAllUI(scrollChatIfUpdated: false)
+                },
                 onFriendsChanged: { [weak self] _ in
                     self?.configureNavigationBarItems()
                 },
@@ -333,11 +531,27 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         isHost && !snapshot.isDirectBridgeMode && snapshot.status == .waiting && !isSubmittingPrimaryAction
     }
 
+    private var currentGuestReadyControlState: RA2RoomChatPresentation.GuestReadyControlState {
+        RA2RoomChatPresentation.resolveGuestReadyControlState(
+            snapshot: snapshot,
+            localClientId: adapter.clientId,
+            authenticatedHTUid: authenticatedHTUid,
+            isHost: isHost,
+            isSubmitting: isSubmittingPrimaryAction
+        )
+    }
+
     private var currentGuestReadyState: Bool {
+        currentGuestReadyControlState.isReady
+    }
+
+    private func isLocalGuestSlot(at index: Int) -> Bool {
+        guard !isHost else { return false }
         if snapshot.isDirectBridgeMode {
-            return snapshot.slots.first?.ready ?? false
+            return index == 0
         }
-        return snapshot.slots.first(where: { isLocalHumanSlot($0) })?.ready ?? false
+        guard index >= 0, index < snapshot.slots.count else { return false }
+        return isLocalHumanSlot(snapshot.slots[index])
     }
 
     private func canEditSlotAttributes(at index: Int) -> Bool {
@@ -363,7 +577,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         return isLocalHumanSlot(slot)
     }
 
-    private func refreshAllUI() {
+    private func refreshAllUI(scrollChatIfUpdated: Bool = false) {
         refreshDynamicHostAuthority()
         if isHTPlatformRoom && !snapshot.roomId.isEmpty {
             title = "#\(snapshot.roomId) · \(snapshot.roomName)"
@@ -371,9 +585,58 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             title = snapshot.roomName
         }
         configureNavigationBarItems()
+        updateCompactChatTabTitle()
+        updateChatComposeAvailability()
         syncCurrentMapPreviewIfNeeded()
         leftTableView.reloadData()
         rightTableView.reloadData()
+        if isCompactLayoutActive {
+            chatTableView.reloadData()
+        }
+        if scrollChatIfUpdated && !snapshot.roomChatMessages.isEmpty {
+            scrollToLatestRoomChatMessage(animated: isViewLoaded && view.window != nil)
+        }
+    }
+
+    private func updateChatComposeAvailability() {
+        let canChat = !snapshot.isDirectBridgeMode
+        chatInputField.isEnabled = canChat
+        chatInputField.placeholder = canChat
+            ? "Write a room message..."
+            : "Room chat unavailable in Direct Bridge mode"
+        roomChatDraftEditingChanged()
+    }
+
+    private func scrollToLatestRoomChatMessage(animated: Bool) {
+        guard isViewLoaded, !snapshot.roomChatMessages.isEmpty else { return }
+        if isCompactLayoutActive {
+            guard compactTabControl.selectedSegmentIndex == 2,
+                  !chatTableView.isDragging,
+                  !chatTableView.isDecelerating
+            else {
+                return
+            }
+            let section = CompactChatSection.roomChat.rawValue
+            guard chatTableView.numberOfSections > section else { return }
+            let count = chatTableView.numberOfRows(inSection: section)
+            guard count > 0 else { return }
+            chatTableView.scrollToRow(
+                at: IndexPath(row: count - 1, section: section),
+                at: .bottom,
+                animated: animated
+            )
+        } else {
+            guard !rightTableView.isDragging, !rightTableView.isDecelerating else { return }
+            let section = RightSection.roomChat.rawValue
+            guard rightTableView.numberOfSections > section else { return }
+            let count = rightTableView.numberOfRows(inSection: section)
+            guard count > 0 else { return }
+            rightTableView.scrollToRow(
+                at: IndexPath(row: count - 1, section: section),
+                at: .bottom,
+                animated: animated
+            )
+        }
     }
 
     private func syncCurrentMapPreviewIfNeeded() {
@@ -457,7 +720,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             target: self,
             action: #selector(leaveTapped)
         )
-        leaveItem.isEnabled = !isSubmittingPrimaryAction
+        leaveItem.isEnabled = !isLeavingRoom
         navigationItem.leftBarButtonItem = leaveItem
 
         let primaryItem: UIBarButtonItem
@@ -471,20 +734,14 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             )
             primaryItem.isEnabled = !isSubmittingPrimaryAction && (snapshot.status == .waiting)
         } else {
-            let ready = currentGuestReadyState
-            let guestTitle: String
-            if isSubmittingPrimaryAction {
-                guestTitle = "Updating..."
-            } else {
-                guestTitle = ready ? "Unready" : "Ready"
-            }
+            let guestControl = currentGuestReadyControlState
             primaryItem = UIBarButtonItem(
-                title: guestTitle,
-                style: ready ? .plain : .done,
+                title: guestControl.navBarTitle,
+                style: guestControl.isReady ? .plain : .done,
                 target: self,
                 action: #selector(primaryActionTapped)
             )
-            primaryItem.isEnabled = !isSubmittingPrimaryAction && (snapshot.status == .waiting)
+            primaryItem.isEnabled = guestControl.isEnabled
         }
 
         if let service = htService {
@@ -565,6 +822,7 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     }
 
     @objc private func primaryActionTapped() {
+        refreshDynamicHostAuthority()
         guard !isSubmittingPrimaryAction else { return }
 
         if isHost {
@@ -585,27 +843,101 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 }
             }
         } else {
-            let targetReady = !currentGuestReadyState
-            isSubmittingPrimaryAction = true
-            configureNavigationBarItems()
+            toggleGuestReadyState()
+        }
+    }
 
-            adapter.setReady(targetReady) { [weak self] result in
-                guard let self = self else { return }
-                self.isSubmittingPrimaryAction = false
-                switch result {
-                case .success(let updated):
+    private func toggleGuestReadyState() {
+        refreshDynamicHostAuthority()
+        let guestControl = currentGuestReadyControlState
+        guard guestControl.isEnabled else { return }
+
+        let targetReady = guestControl.nextTargetReady
+        isSubmittingPrimaryAction = true
+        configureNavigationBarItems()
+        leftTableView.reloadData()
+
+        adapter.setReady(targetReady) { [weak self] result in
+            guard let self = self else { return }
+            self.isSubmittingPrimaryAction = false
+            switch result {
+            case .success(let updated):
+                if let latest = self.adapter.currentRoomSnapshot, latest.rev > updated.rev {
+                    self.snapshot = latest
+                } else {
                     self.snapshot = updated
-                    self.refreshAllUI()
-                case .failure(let err):
-                    self.configureNavigationBarItems()
-                    self.presentErrorAlert(
-                        title: "Unable to Update Ready State",
-                        message: err.localizedDescription,
-                        replaceExistingAlert: true
-                    )
                 }
+                self.refreshAllUI(scrollChatIfUpdated: false)
+            case .failure(let err):
+                if let latest = self.adapter.currentRoomSnapshot {
+                    self.snapshot = latest
+                }
+                self.refreshAllUI(scrollChatIfUpdated: false)
+                self.presentErrorAlert(
+                    title: "Unable to Update Ready State",
+                    message: err.localizedDescription,
+                    replaceExistingAlert: true
+                )
             }
         }
+    }
+
+    // MARK: - Room Chat Input & Sending
+
+    @objc private func roomChatDraftEditingChanged() {
+        let validDraft = RA2RoomChatPresentation.validateOutgoingChatDraft(chatInputField.text ?? "")
+        chatSendButton.isEnabled = !isSendingRoomChat
+            && !snapshot.isDirectBridgeMode
+            && (validDraft != nil)
+    }
+
+    @objc private func sendRoomChatTapped() {
+        guard !isSendingRoomChat, !snapshot.isDirectBridgeMode else { return }
+        guard let validText = RA2RoomChatPresentation.validateOutgoingChatDraft(chatInputField.text ?? "") else {
+            roomChatDraftEditingChanged()
+            return
+        }
+
+        isSendingRoomChat = true
+        chatSendButton.isEnabled = false
+
+        adapter.sendRoomChatMessage(validText) { [weak self] result in
+            guard let self = self else { return }
+            self.isSendingRoomChat = false
+            switch result {
+            case .success:
+                self.chatInputField.text = ""
+                self.roomChatDraftEditingChanged()
+                if let latest = self.adapter.currentRoomSnapshot {
+                    self.snapshot = latest
+                    self.lastObservedChatCount = latest.roomChatMessages.count
+                    self.lastObservedChatMessageId = latest.roomChatMessages.last?.id
+                }
+                self.refreshAllUI(scrollChatIfUpdated: true)
+            case .failure(let err):
+                self.roomChatDraftEditingChanged()
+                self.presentErrorAlert(
+                    title: "Message Not Sent",
+                    message: err.localizedDescription,
+                    replaceExistingAlert: true
+                )
+            }
+        }
+    }
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+        guard textField === chatInputField else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.scrollToLatestRoomChatMessage(animated: true)
+        }
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        if textField === chatInputField {
+            sendRoomChatTapped()
+            return false
+        }
+        return true
     }
 
     // MARK: - Room Mutations
@@ -799,6 +1131,9 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         if tableView === leftTableView {
             return isCompactLayoutActive ? 1 : LeftSection.allCases.count
         }
+        if tableView === chatTableView {
+            return CompactChatSection.allCases.count
+        }
         return isCompactLayoutActive
             ? CompactSettingsSection.allCases.count
             : RightSection.allCases.count
@@ -812,6 +1147,17 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 return "PLAYERS (1-8)"
             case .gameRules:
                 return "GAME RULES"
+            }
+        }
+        if tableView === chatTableView {
+            guard let sec = CompactChatSection(rawValue: section) else { return nil }
+            switch sec {
+            case .roomAnnouncement:
+                return "ROOM ANNOUNCEMENT"
+            case .roomChat:
+                return RA2RoomChatPresentation.roomChatSectionHeader(
+                    messageCount: snapshot.roomChatMessages.count
+                )
             }
         }
         if isCompactLayoutActive {
@@ -829,6 +1175,12 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         switch sec {
         case .matchSettings:
             return "MATCH SETTINGS"
+        case .roomAnnouncement:
+            return "ROOM ANNOUNCEMENT"
+        case .roomChat:
+            return RA2RoomChatPresentation.roomChatSectionHeader(
+                messageCount: snapshot.roomChatMessages.count
+            )
         case .networkAndStatus:
             return "NETWORK & STATUS"
         }
@@ -841,9 +1193,16 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                     return "Connected to a launch-only remote bridge. Player slots and match rules are assigned by the remote server."
                 }
                 if isCompactLayoutActive {
+                    if let compactNotice = RA2RoomChatPresentation.compactAnnouncementSingleLine(snapshot.roomAnnouncement) {
+                        return "Notice: \(compactNotice) · Map: \(snapshot.selectedMapDisplayTitle) · \(readinessStatusText())"
+                    }
                     return "Map: \(snapshot.selectedMapDisplayTitle) · \(readinessStatusText())"
                 }
             }
+            return nil
+        }
+
+        if tableView === chatTableView {
             return nil
         }
 
@@ -875,6 +1234,15 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 return RA2LobbyCatalog.allRuleDescriptors.count
             }
         }
+        if tableView === chatTableView {
+            guard let sec = CompactChatSection(rawValue: section) else { return 0 }
+            switch sec {
+            case .roomAnnouncement:
+                return 1
+            case .roomChat:
+                return max(1, snapshot.roomChatMessages.count)
+            }
+        }
         if isCompactLayoutActive {
             guard let sec = CompactSettingsSection(rawValue: section) else { return 0 }
             switch sec {
@@ -890,6 +1258,10 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         switch sec {
         case .matchSettings:
             return 5
+        case .roomAnnouncement:
+            return 1
+        case .roomChat:
+            return max(1, snapshot.roomChatMessages.count)
         case .networkAndStatus:
             return (snapshot.isDirectBridgeMode || isHTPlatformRoom) ? 3 : 4
         }
@@ -898,6 +1270,9 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         if tableView === leftTableView {
             return configureLeftCell(at: indexPath)
+        }
+        if tableView === chatTableView {
+            return configureCompactChatTabCell(at: indexPath)
         }
         return configureRightCell(at: indexPath)
     }
@@ -920,6 +1295,10 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 ? snapshot.slots[slotIndex]
                 : RA2RoomSlot.emptySlot(number: slotNumber)
             let isWithinMapCapacity = (slotNumber <= mapMaxPlayers)
+            let guestControl = currentGuestReadyControlState
+            let isOwnGuestRow = isLocalGuestSlot(at: slotIndex)
+            let slotToggleTitle = isOwnGuestRow ? guestControl.slotActionTitle : nil
+            let canToggleOwnReady = isOwnGuestRow && guestControl.isEnabled
             cell.configure(
                 slot: slot,
                 compactMetrics: isCompactLayoutActive,
@@ -928,6 +1307,11 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 editableOccupant: canEditRoomSettings && isWithinMapCapacity,
                 editableAttributes: canEditSlotAttributes(at: slotIndex),
                 isDirectBridgeMode: snapshot.isDirectBridgeMode,
+                ownGuestReadyActionTitle: slotToggleTitle,
+                canToggleOwnReady: canToggleOwnReady,
+                onToggleReady: { [weak self] in
+                    self?.toggleGuestReadyState()
+                },
                 onSelectOccupant: { [weak self] action in
                     self?.mutateSlotOccupant(at: slotIndex) { s in
                         switch action {
@@ -1090,6 +1474,12 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
                 return makeReadOnlyRightValueCell(title: "Game Speed", value: valText, at: indexPath)
             }
 
+        case .roomAnnouncement:
+            return configureRoomAnnouncementCell(in: rightTableView, at: indexPath)
+
+        case .roomChat:
+            return configureRoomChatCell(in: rightTableView, at: indexPath)
+
         case .networkAndStatus:
             switch indexPath.row {
             case 0:
@@ -1152,6 +1542,110 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
         }
     }
 
+    private func configureCompactChatTabCell(at indexPath: IndexPath) -> UITableViewCell {
+        guard let sec = CompactChatSection(rawValue: indexPath.section) else {
+            return UITableViewCell()
+        }
+        switch sec {
+        case .roomAnnouncement:
+            return configureRoomAnnouncementCell(in: chatTableView, at: indexPath)
+        case .roomChat:
+            return configureRoomChatCell(in: chatTableView, at: indexPath)
+        }
+    }
+
+    private func configureRoomAnnouncementCell(
+        in tableView: UITableView,
+        at indexPath: IndexPath
+    ) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: Self.announcementCellId, for: indexPath)
+        let display = RA2RoomChatPresentation.displayAnnouncementText(snapshot.roomAnnouncement)
+        var content = UIListContentConfiguration.cell()
+        content.text = display.text
+        content.textProperties.font = .systemFont(ofSize: 14, weight: .regular)
+        content.textProperties.color = display.isPlaceholder ? .secondaryLabel : .label
+        content.textProperties.numberOfLines = 0
+        cell.contentConfiguration = content
+        cell.accessoryView = nil
+        cell.accessoryType = .none
+        cell.selectionStyle = .none
+        return cell
+    }
+
+    private func isLocalChatSender(_ message: RA2RoomChatMessage) -> Bool {
+        guard !message.isSystem else { return false }
+        let sender = message.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sender.isEmpty else { return false }
+        if let service = htService,
+           case .authenticated(let profile) = service.connectionPhase,
+           !profile.nickname.isEmpty,
+           profile.nickname.caseInsensitiveCompare(sender) == .orderedSame
+        {
+            return true
+        }
+        if let mySlot = snapshot.slots.first(where: { isLocalHumanSlot($0) }),
+           let myName = mySlot.name,
+           !myName.isEmpty,
+           myName.caseInsensitiveCompare(sender) == .orderedSame
+        {
+            return true
+        }
+        return false
+    }
+
+    private func configureRoomChatCell(
+        in tableView: UITableView,
+        at indexPath: IndexPath
+    ) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: Self.chatMessageCellId, for: indexPath)
+        cell.accessoryView = nil
+        cell.accessoryType = .none
+        cell.selectionStyle = .none
+
+        let messages = snapshot.roomChatMessages
+        if messages.isEmpty || indexPath.row >= messages.count {
+            var content = UIListContentConfiguration.subtitleCell()
+            content.text = "No Room Messages Yet"
+            content.textProperties.font = .systemFont(ofSize: 14, weight: .medium)
+            content.textProperties.color = .secondaryLabel
+            content.secondaryText = snapshot.isDirectBridgeMode
+                ? "Room chat is unavailable in launch-only Direct Bridge mode."
+                : "Send a message to everyone in this room using the field below."
+            content.secondaryTextProperties.font = .systemFont(ofSize: 13, weight: .regular)
+            content.secondaryTextProperties.color = .secondaryLabel
+            content.secondaryTextProperties.numberOfLines = 0
+            cell.contentConfiguration = content
+            return cell
+        }
+
+        let msg = messages[indexPath.row]
+        let headerText = RA2RoomChatPresentation.formatChatMessageHeader(msg)
+        let headerColor: UIColor
+        if msg.isSystem {
+            headerColor = .systemOrange
+        } else if isLocalChatSender(msg) {
+            headerColor = .systemBlue
+        } else {
+            headerColor = .secondaryLabel
+        }
+
+        var content = UIListContentConfiguration.subtitleCell()
+        content.attributedText = NSAttributedString(
+            string: headerText,
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: headerColor
+            ]
+        )
+        content.secondaryText = msg.text
+        content.secondaryTextProperties.font = .systemFont(ofSize: 15, weight: .regular)
+        content.secondaryTextProperties.color = .label
+        content.secondaryTextProperties.numberOfLines = 0
+        content.textToSecondaryTextVerticalPadding = 3
+        cell.contentConfiguration = content
+        return cell
+    }
+
     private func makeReadOnlyRightValueCell(
         title: String,
         value: String,
@@ -1172,6 +1666,17 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+
+        if tableView === leftTableView {
+            if indexPath.section == LeftSection.players.rawValue,
+               isLocalGuestSlot(at: indexPath.row),
+               currentGuestReadyControlState.isEnabled
+            {
+                toggleGuestReadyState()
+            }
+            return
+        }
+
         guard tableView === rightTableView else {
             return
         }
@@ -1196,6 +1701,8 @@ final class RA2RoomViewController: UIViewController, UITableViewDataSource, UITa
             if (indexPath.row == 0 || indexPath.row == 1) && canEditRoomSettings {
                 pushMapPicker()
             }
+        case .roomAnnouncement, .roomChat:
+            break
         case .networkAndStatus:
             if indexPath.row == 1 && isHTPlatformRoom {
                 copyRoomNumberTapped()
@@ -1239,7 +1746,7 @@ private final class RA2RoomMapPreviewTableCell: UITableViewCell {
         contentView.addSubview(captionLabel)
 
         let guide = contentView.layoutMarginsGuide
-        let imageHeight = previewImageView.heightAnchor.constraint(equalToConstant: 146)
+        let imageHeight = previewImageView.heightAnchor.constraint(equalToConstant: 128)
         imageHeight.priority = .defaultHigh
         imageHeightConstraint = imageHeight
 
@@ -1266,7 +1773,7 @@ private final class RA2RoomMapPreviewTableCell: UITableViewCell {
         tappable: Bool,
         compactHeight: Bool = false
     ) {
-        imageHeightConstraint?.constant = compactHeight ? 104 : 146
+        imageHeightConstraint?.constant = compactHeight ? 104 : 128
         previewImageView.image = image
         captionLabel.text = caption
         selectionStyle = tappable ? .default : .none
@@ -1354,7 +1861,10 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
     private let occupantButton = UIButton(type: .system)
     private let occupantReadOnlyLabel = UILabel()
 
+    private let statusButton = UIButton(type: .system)
     private let statusLabel = UILabel()
+    private var statusContainerView: UIView?
+    private var onToggleReadyHandler: (() -> Void)?
 
     private let countryButton = UIButton(type: .system)
     private let countryReadOnlyLabel = UILabel()
@@ -1404,14 +1914,23 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         occupantContainer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         occupantContainer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
+        statusButton.showsMenuAsPrimaryAction = false
+        statusButton.contentHorizontalAlignment = .leading
+        statusButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+        statusButton.titleLabel?.lineBreakMode = .byTruncatingTail
+        statusButton.addTarget(self, action: #selector(statusActionTapped), for: .touchUpInside)
+
         statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
         statusLabel.textColor = .secondaryLabel
         statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let statusWidth = statusLabel.widthAnchor.constraint(equalToConstant: 68)
+
+        let statusContainer = Self.makeSwappableContainer(button: statusButton, label: statusLabel)
+        statusContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let statusWidth = statusContainer.widthAnchor.constraint(equalToConstant: 72)
         statusWidth.priority = UILayoutPriority(999)
         statusWidth.isActive = true
         statusWidthConstraint = statusWidth
+        statusContainerView = statusContainer
 
         Self.stylePullDownButton(countryButton)
         Self.styleReadOnlyLabel(countryReadOnlyLabel)
@@ -1471,7 +1990,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         for sub in [
             slotNumberLabel,
             occupantContainer,
-            statusLabel,
+            statusContainer,
             countryContainer,
             colorContainer,
             posContainer,
@@ -1508,6 +2027,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
 
         let fontSize: CGFloat = compact ? 12.5 : 13.0
         slotNumberLabel.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .medium)
+        statusButton.titleLabel?.font = .systemFont(ofSize: fontSize, weight: .medium)
         statusLabel.font = .systemFont(ofSize: fontSize, weight: .regular)
 
         for btn in [occupantButton, countryButton, colorButton, posButton, teamButton] {
@@ -1518,7 +2038,7 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         }
 
         slotNumberWidthConstraint?.constant = compact ? 16 : 18
-        statusWidthConstraint?.constant = compact ? 62 : 68
+        statusWidthConstraint?.constant = compact ? 64 : 72
         countryWidthConstraint?.constant = compact ? 86 : 96
         colorWidthConstraint?.constant = compact ? 78 : 86
         posWidthConstraint?.constant = compact ? 52 : 56
@@ -1574,6 +2094,15 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         return box
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        onToggleReadyHandler = nil
+    }
+
+    @objc private func statusActionTapped() {
+        onToggleReadyHandler?()
+    }
+
     private func setAttributeColumnsHidden(_ hidden: Bool) {
         countryContainerView?.isHidden = hidden
         colorContainerView?.isHidden = hidden
@@ -1589,6 +2118,9 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         editableOccupant: Bool,
         editableAttributes: Bool,
         isDirectBridgeMode: Bool,
+        ownGuestReadyActionTitle: String? = nil,
+        canToggleOwnReady: Bool = false,
+        onToggleReady: (() -> Void)? = nil,
         onSelectOccupant: @escaping (OccupantSelection) -> Void,
         onSelectSide: @escaping (Int) -> Void,
         onSelectColor: @escaping (Int) -> Void,
@@ -1598,6 +2130,8 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
         applyResponsiveMetrics(compact: compactMetrics)
         let fontSize: CGFloat = compactMetrics ? 12.5 : 13.0
         slotNumberLabel.text = "\(slot.slot)"
+        onToggleReadyHandler = canToggleOwnReady ? onToggleReady : nil
+        selectionStyle = canToggleOwnReady ? .default : .none
 
         let effectiveKind: RA2RoomSlot.Kind
         if !isWithinMapCapacity && (slot.kind == .closed || slot.kind == .empty) {
@@ -1691,27 +2225,47 @@ private final class RA2PlayerSlotTableCell: UITableViewCell {
 
         // Closed slots render gray "Closed" and hide Country / Color / Position / Team columns completely.
         if effectiveKind == .closed {
+            statusContainerView?.isHidden = true
+            statusButton.isHidden = true
             statusLabel.isHidden = true
             statusLabel.text = ""
+            onToggleReadyHandler = nil
+            selectionStyle = .none
             setAttributeColumnsHidden(true)
             return
         }
 
-        statusLabel.isHidden = false
+        statusContainerView?.isHidden = false
         setAttributeColumnsHidden(false)
 
-        // 2. Status (plain text: Host / Ready / Not Ready / AI / -)
-        statusLabel.text = slot.statusDisplayText
-        switch effectiveKind {
-        case .empty, .closed:
-            statusLabel.textColor = .tertiaryLabel
-        case .ai:
-            statusLabel.textColor = .secondaryLabel
-        case .human:
-            if slot.isHost {
-                statusLabel.textColor = .secondaryLabel
+        // 2. Status (interactive Ready/Unready toggle button for local guest, plain text for others)
+        if let actionTitle = ownGuestReadyActionTitle, effectiveKind == .human, !slot.isHost {
+            if canToggleOwnReady {
+                statusButton.isHidden = false
+                statusLabel.isHidden = true
+                statusButton.setTitle(actionTitle, for: .normal)
+                statusButton.setTitleColor(slot.ready ? .systemOrange : .systemBlue, for: .normal)
             } else {
-                statusLabel.textColor = slot.ready ? .systemGreen : .systemOrange
+                statusButton.isHidden = true
+                statusLabel.isHidden = false
+                statusLabel.text = actionTitle
+                statusLabel.textColor = .secondaryLabel
+            }
+        } else {
+            statusButton.isHidden = true
+            statusLabel.isHidden = false
+            statusLabel.text = slot.statusDisplayText
+            switch effectiveKind {
+            case .empty, .closed:
+                statusLabel.textColor = .tertiaryLabel
+            case .ai:
+                statusLabel.textColor = .secondaryLabel
+            case .human:
+                if slot.isHost {
+                    statusLabel.textColor = .secondaryLabel
+                } else {
+                    statusLabel.textColor = slot.ready ? .systemGreen : .systemOrange
+                }
             }
         }
 
@@ -1877,6 +2431,9 @@ extension RA2RoomViewController {
             "map_preview_height": loadedMapPreview?.height ?? 0,
             "map_preview_spawns": loadedMapPreview?.spawnPoints.count ?? 0,
             "map_preview_caption": currentMapPreviewCaption(),
+            "room_announcement": snapshot.roomAnnouncement ?? "",
+            "room_chat_count": snapshot.roomChatMessages.count,
+            "unread_compact_chat_count": unreadCompactChatCount,
             "room": snapshot.toJSON()
         ]
     }
@@ -1904,6 +2461,38 @@ extension RA2RoomViewController {
             return false
         }
         return UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+    }
+
+    func e2eToggleGuestReadyViaSlotRowUI() -> Bool {
+        guard !isHost, currentGuestReadyControlState.isEnabled else {
+            return false
+        }
+        if isCompactLayoutActive && compactTabControl.selectedSegmentIndex != 0 {
+            compactTabControl.selectedSegmentIndex = 0
+            updateCompactTabVisibility()
+            leftTableView.reloadData()
+        }
+        guard let slotIdx = snapshot.slots.firstIndex(where: { isLocalHumanSlot($0) })
+            ?? (snapshot.isDirectBridgeMode ? 0 : nil)
+        else {
+            return false
+        }
+        let indexPath = IndexPath(row: slotIdx, section: LeftSection.players.rawValue)
+        self.tableView(self.leftTableView, didSelectRowAt: indexPath)
+        return true
+    }
+
+    func e2eSendRoomChatViaUI(_ text: String) -> Bool {
+        guard !isSendingRoomChat,
+              !snapshot.isDirectBridgeMode,
+              RA2RoomChatPresentation.validateOutgoingChatDraft(text) != nil
+        else {
+            return false
+        }
+        chatInputField.text = text
+        roomChatDraftEditingChanged()
+        sendRoomChatTapped()
+        return true
     }
 
     func e2eOpenInRoomInviteFriendsViaUI() -> Bool {
