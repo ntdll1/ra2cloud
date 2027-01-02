@@ -216,6 +216,19 @@ RA2MP_PASSWORD = "Ra2mpMAP!"            # GetRa2mpPassword @ 0x522810 -> DES key
 RA2MP_WIN_MPDAT_PASSWORD = "159-*3PL"   # Windows-only mp.dat re-encrypt @ 0x527483 -> 8cac9cb454cc0a32
 RA2MP_KEY_PREFIX = RA2MP_WIN_MPDAT_PASSWORD
 
+# Unified Engine Variant enum across _304RoomList (tag 5), c2g_CreateRoom (tag 5),
+# _302RoomInfo (tag 4), mtype=102 key=36 (valint2), and _305GameStart (tag 3 GameMode):
+HT_ENGINE_MODE_RA2_CLASSIC = 1   # Classic RA2 ('ra' -> Ra2Mode=Yes, spawner.xdp)
+HT_ENGINE_MODE_YR = 2            # Yuri's Revenge ('yr' -> Ra2Mode=No, spawner.xdp)
+HT_ENGINE_MODE_GONGHUI = 4       # GongHui Mod ('gh' -> MODGH.dat / spawner_GH2.xdp, unsupported on iPadOS)
+
+# Exact 2 pre-bundled extensionless base maps in htesport.beta.1.0.1.1.exe RA2/Map/Official/
+# (out of 174 official 40-char map keys, 172 return HTTP 200 <key>.7z on CDN and only these 2 return 404):
+HT_BUNDLED_OFFICIAL_MAPS: dict[str, tuple[int, int]] = {
+    "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde": (246957, 0x1D78194A),
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": (116383, 0xBC483AB8),
+}
+
 DEFAULT_PARAMS_29 = [
     1,  # [0] ShortGame = Yes
     0,  # [1] Crates = No
@@ -229,27 +242,35 @@ DEFAULT_PARAMS_29 = [
     0,  # [9] No Spawn Previews = Off
     0,  # [10] No Dog Engi Eat = Off
     0, 0, 0, 0, 0,
-    0,  # [16] Faction/unit ban = None
-    1,  # [17] RepairGameBUG = On
-    0, 0, 0, 0, 0, 0, 0,
+    0,  # [16] Reserved Standard.ini no-op
+    1,  # [17] No_France = On
+    0,  # [18] .ra2mp ck1i.txt checkbox 1
+    0,  # [19] .ra2mp ck2i.txt checkbox 2
+    0, 0, 0, 0,
+    0,  # [24] game_version = 0
     0,  # [25] ally_repair = false
     0,  # [26] UnitCount = 0
     10000,  # [27] Credits = 10000
     1,  # [28] GameSpeed = 1
 ]
 
+# Full 30-element params vector including params[29] ([ecx+0x7c] @ 0x5271f4 / 0x528b36 -> i<params[29]+1>.ini)
+DEFAULT_PARAMS_30 = [*DEFAULT_PARAMS_29, 0]
+
 GAME_MODE_INI_NAMES = {
     0: "Standard.ini",
     1: "Standard.ini",
-    2: "Meat Grinder.ini",
-    3: "Naval War.ini",
-    4: "Land Rush.ini",
+    2: "Standard.ini",
+    3: "Cooperative.ini",
+    4: "Unholy Alliance.ini",
     5: "Megawealth.ini",
-    6: "Unholy Alliance.ini",
-    7: "Team Alliance.ini",
-    8: "Cooperative.ini",
-    10: "PickBox.ini",
-    11: "Weeder.ini",
+    6: "Land Rush.ini",
+    7: "Meat Grinder.ini",
+    8: "Naval War.ini",
+    9: "Team Alliance.ini",
+    10: "Standard.ini",
+    11: "PickBox.ini",
+    12: "Weeder.ini",
 }
 
 
@@ -1481,6 +1502,19 @@ def _is_gamestart_ai_entry(p: dict) -> bool:
     return uid == 0 and (SLOT_ISAI_HARD <= is_ai <= SLOT_ISAI_EASY)
 
 
+def resolve_ht_makemap_mode(game_start: dict) -> int:
+    """Resolve authoritative 1..12 scenario ruleset mode from r2g_gameStart.MapMode (tag 4) (@ 0x5243fe -> 0x528c0f)."""
+    mm = int(game_start.get("MapMode", 0) or 0)
+    return mm if mm > 0 else 1
+
+
+def is_ht_room_unsupported_mod(room_or_gamestart: dict) -> bool:
+    """Unified mod guard across _304RoomList, _302RoomInfo, and _305GameStart (Ares != 0 or GameMode == 4)."""
+    ares = int(room_or_gamestart.get("Ares", room_or_gamestart.get("ares", 0)) or 0)
+    gm = int(room_or_gamestart.get("GameMode", room_or_gamestart.get("gamemode", 0)) or 0)
+    return ares != 0 or gm == HT_ENGINE_MODE_GONGHUI
+
+
 def synthesize_ht_spawn_ini(
     game_start: dict,
     local_uid: int,
@@ -1489,8 +1523,9 @@ def synthesize_ht_spawn_ini(
 ) -> str:
     """Synthesize deterministic spawn.ini from r2g_gameStart per Section 3.6 & MakeSpawn (@ 0x528fa0)."""
     ares = int(game_start.get("Ares", 0))
-    map_mode = int(game_start.get("MapMode", 0))
-    if ares != 0 or map_mode == 2:
+    raw_engine_mode = int(game_start.get("GameMode", 0))
+    engine_game_mode = raw_engine_mode if raw_engine_mode > 0 else HT_ENGINE_MODE_YR
+    if ares != 0 or engine_game_mode == HT_ENGINE_MODE_GONGHUI:
         raise ValueError("Unsupported DLL mod (Ares or GongHui) for native iPadOS YR 1.001 engine")
 
     players = list(game_start.get("Players", []))
@@ -1562,8 +1597,7 @@ def synthesize_ht_spawn_ini(
     local_raw_side = int(local_p.get("Side", 0))
     local_is_spec = (local_raw_side == SIDE_SPECTATOR)
 
-    raw_game_mode = int(game_start.get("GameMode", 1))
-    spawn_game_mode = raw_game_mode if raw_game_mode > 0 else 1
+    spawn_game_mode = resolve_ht_makemap_mode(game_start)
 
     lines = [
         "[Settings]",
@@ -1576,7 +1610,7 @@ def synthesize_ht_spawn_ini(
         f"AIPlayers={len(ais)}",
         f"PlayerCount={len(humans)}",
         f"Seed={int(game_start.get('Seed', 12345))}",
-        f"Ra2Mode={'Yes' if map_mode == 1 else 'No'}",
+        f"Ra2Mode={'Yes' if engine_game_mode == HT_ENGINE_MODE_RA2_CLASSIC else 'No'}",
         f"GameMode={spawn_game_mode}",
         "Bases=Yes",
         "FogOfWar=No",
@@ -2078,15 +2112,20 @@ def unpack_ra2mp_archive(
         raise ValueError("Decrypted .ra2mp 1.txt failed RA2 scenario INI validation")
 
     merged_chunks = [map_bytes.rstrip(b"\r\n") + b"\r\n"]
+    cini_files: list[str] = []
     rule_params = list(params) if params is not None else []
-    if len(rule_params) > 18 and (int(rule_params[18]) % 2) == 1 and "ck1i.txt" in lower_lookup:
+    if len(rule_params) > 18 and (int(rule_params[18]) - int(int(rule_params[18]) / 2) * 2) == 1 and "ck1i.txt" in lower_lookup:
+        cini_files.append("ck1i.txt")
         merged_chunks.append(normalize_ra2_map_ini_bytes(lower_lookup["ck1i.txt"]).rstrip(b"\r\n") + b"\r\n")
-    if len(rule_params) > 19 and (int(rule_params[19]) % 2) == 1 and "ck2i.txt" in lower_lookup:
+    if len(rule_params) > 19 and (int(rule_params[19]) - int(int(rule_params[19]) / 2) * 2) == 1 and "ck2i.txt" in lower_lookup:
+        cini_files.append("ck2i.txt")
         merged_chunks.append(normalize_ra2_map_ini_bytes(lower_lookup["ck2i.txt"]).rstrip(b"\r\n") + b"\r\n")
     if "i1.ini" in lower_lookup:
-        idx_24 = int(rule_params[24]) if len(rule_params) > 24 else 0
-        opt_ini = f"i{idx_24 + 1}.ini".lower()
+        # Verified @ 0x5271f4 & 0x528b36: [ecx + 0x7c] in System.Int32[] is 0-based params[29] (30th element)!
+        idx_29 = int(rule_params[29]) if len(rule_params) > 29 else 0
+        opt_ini = f"i{idx_29 + 1}.ini".lower()
         if opt_ini in lower_lookup:
+            cini_files.append(opt_ini)
             merged_chunks.append(normalize_ra2_map_ini_bytes(lower_lookup[opt_ini]).rstrip(b"\r\n") + b"\r\n")
 
     merged_bytes = b"\r\n".join(merged_chunks)
@@ -2096,6 +2135,7 @@ def unpack_ra2mp_archive(
         "ares": ares,
         "map_bytes": map_bytes,
         "merged_map_bytes": merged_bytes,
+        "cini_files": cini_files if ver_upper in ("V4", "V5") else [],
         "entries": entries,
         f"{stem}.map": map_bytes,
     }
@@ -2734,12 +2774,15 @@ class MockRoom:
         )
         return max(1, min(self.mapmaxplayers, 8 - closed))
 
+    def effective_mapmode(self) -> int:
+        return self.mapmode if self.mapmode > 0 else (self.maptype if self.maptype > 0 else 1)
+
     def to_summary_dict(self) -> dict:
         return {
             "roomid": self.roomid,
             "roomname": self.roomname,
             "mapname": self.mapname,
-            "maptype": self.maptype,
+            "maptype": self.effective_mapmode(),
             "gamemode": self.gamemode,
             "roomtype": self.roomtype_wire(),
             "playersNum": self.occupied_count(),
@@ -2759,7 +2802,7 @@ class MockRoom:
             "roomtype": self.roomtype_wire(),
             "map": self.map_key,
             "mapname": self.mapname,
-            "maptype": self.maptype,
+            "maptype": self.effective_mapmode(),
             "params": list(self.params),
             "players": [dict(s) for s in self.slots],
             "datatype": datatype,
@@ -2800,7 +2843,7 @@ class MockRoom:
             "gamemode": self.gamemode,
             "map": self.map_key,
             "mapname": self.mapname,
-            "maptype": self.maptype,
+            "maptype": self.effective_mapmode(),
             "players": [],
             "params": [],
             "datatype": ROOM_INFO_DATATYPE_MAP_ONLY,
@@ -3202,6 +3245,13 @@ class HTPlatformMockCluster:
                 slots[s_idx]["side"] = s_idx % 10
                 slots[s_idx]["color"] = s_idx % 8
                 slots[s_idx]["extraint"] = 1 if s_idx == 0 else 0
+            seeded_engine_mode = (
+                HT_ENGINE_MODE_RA2_CLASSIC,
+                HT_ENGINE_MODE_YR,
+                HT_ENGINE_MODE_YR,
+                HT_ENGINE_MODE_GONGHUI,
+            )[i % 4]
+            seeded_ruleset_mode = (1, 9, 1, 11, 7, 1, 4, 8, 1)[i % 9]
             room = MockRoom(
                 roomid=rid,
                 fakeroomid=fake_id,
@@ -3211,9 +3261,9 @@ class HTPlatformMockCluster:
                 password=pwd,
                 map_key=m_info["key"],
                 mapname=m_info["title"],
-                maptype=0,
-                gamemode=i % 4,
-                mapmode=1 if (i % 9 == 4) else 0,
+                maptype=seeded_ruleset_mode,
+                gamemode=seeded_engine_mode,
+                mapmode=seeded_ruleset_mode,
                 roomtype_category=i % 4,
                 is_public=is_public,
                 is_started=is_started,
@@ -3814,6 +3864,8 @@ class HTPlatformMockCluster:
             while len(params) < 29:
                 params.append(DEFAULT_PARAMS_29[len(params)])
 
+            eff_gamemode = int(req["gamemode"]) if int(req["gamemode"]) > 0 else HT_ENGINE_MODE_YR
+            eff_mapmode = int(req["mapmode"]) if int(req["mapmode"]) > 0 else 1
             room = MockRoom(
                 roomid=rid,
                 fakeroomid=fake_id,
@@ -3823,9 +3875,9 @@ class HTPlatformMockCluster:
                 password=req["password"],
                 map_key=map_key,
                 mapname=map_meta["title"],
-                maptype=0 if map_meta["is_official"] else 1,
-                gamemode=req["gamemode"],
-                mapmode=req["mapmode"],
+                maptype=eff_mapmode,
+                gamemode=eff_gamemode,
+                mapmode=eff_mapmode,
                 roomtype_category=req["roomtype"] & 0x0F,
                 is_public=bool(req["ispublic"]),
                 is_started=False,
@@ -4077,23 +4129,39 @@ class HTPlatformMockCluster:
                     room.slots[my_slot_idx]["isready"] = new_ready
                     info_dict = room.to_slot_delta_dict(my_slot_idx)
             elif key == ROOM_KEY_CHANGE_MAP and is_host:
+                # Verified @ 0x51bbf8 / 0x51c038 / 0x51c094 / 0x51f350 -> 0x52fd90:
+                # valstr = mapKey, valint1 = mapMode (1..12 -> r2g_roominfo.maptype tag 8 & r2g_gameStart.MapMode tag 4),
+                # valint2 = gameMode (1=RA2, 2=YR, 4=GH -> r2g_roominfo.gamemode tag 4 & r2g_gameStart.GameMode tag 3),
+                # valint3 = mapMaxPlayers (2..8, or 0 unchanged).
                 new_key = cp["valstr"] or room.map_key
+                map_changed = (new_key != room.map_key)
                 meta = self.maps_catalog.get(new_key)
                 room.map_key = new_key
-                room.mapname = cp["valstr2"] or (meta["title"] if meta else new_key)
-                new_max = meta["max_players"] if meta else (v1 if 1 <= v1 <= 8 else 8)
-                room.maptype = 0 if (meta and meta["is_official"]) else 1
+                room.mapname = cp["valstr2"] or (meta["title"] if meta else (room.mapname if not map_changed else new_key))
+                v3 = int(cp.get("valint3", 0))
+                if 1 <= v1 <= 12:
+                    room.mapmode = v1
+                    room.maptype = v1
                 if int(cp["valint2"]) > 0:
                     room.gamemode = int(cp["valint2"])
+                if meta is not None:
+                    new_max = meta["max_players"]
+                elif 1 <= v3 <= 8:
+                    new_max = v3
+                elif map_changed and 1 <= v1 <= 8:
+                    new_max = v1
+                else:
+                    new_max = room.mapmaxplayers
                 self._apply_map_slot_cap(room, new_max)
                 # Changing map resets human guest ready flags
-                for s in room.slots:
-                    if (
-                        int(s["occupied"]) == SLOT_OCCUPIED_ACTIVE
-                        and not self._is_ai_slot(s)
-                        and int(s["uid"]) != room.host_uid
-                    ):
-                        s["isready"] = 0
+                if map_changed:
+                    for s in room.slots:
+                        if (
+                            int(s["occupied"]) == SLOT_OCCUPIED_ACTIVE
+                            and not self._is_ai_slot(s)
+                            and int(s["uid"]) != room.host_uid
+                        ):
+                            s["isready"] = 0
                 info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
                 broadcast_list = room.is_public
             elif key == ROOM_KEY_SYNC_MAP_INFO and is_host:
@@ -4420,8 +4488,8 @@ class HTPlatformMockCluster:
         gs_payload = encode_r2g_gamestart({
             "map": room.map_key,
             "Seed": seed,
-            "GameMode": room.gamemode,
-            "MapMode": room.mapmode,
+            "GameMode": room.gamemode if room.gamemode > 0 else HT_ENGINE_MODE_YR,
+            "MapMode": room.effective_mapmode(),
             "Tunnel": self.host,
             "params": list(room.params),
             "Players": start_players,
