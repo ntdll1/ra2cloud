@@ -236,7 +236,28 @@ jobs:
           fi
 
           if [ "$CACHE_HIT" -ne 1 ]; then
-            brew install p7zip innoextract || brew install p7zip
+            brew list p7zip >/dev/null 2>&1 || brew install p7zip
+            INNOEXTRACT_BIN="$(command -v innoextract || true)"
+            if [ -z "$INNOEXTRACT_BIN" ] || ! "$INNOEXTRACT_BIN" --version 2>&1 | grep -q '6\.3'; then
+              brew list cmake >/dev/null 2>&1 || brew install cmake
+              brew list boost >/dev/null 2>&1 || brew install boost
+              brew list xz >/dev/null 2>&1 || brew install xz
+              INNOEXTRACT_COMMIT="6e9e34ed0876014fdb46e684103ef8c3605e382e"
+              INNO_SRC="$RUNNER_TEMP/innoextract-src"
+              rm -rf "$INNO_SRC" && mkdir -p "$INNO_SRC/build"
+              curl -fsSL --retry 3 --retry-delay 2 \
+                "https://github.com/dscharrer/innoextract/archive/${INNOEXTRACT_COMMIT}.tar.gz" \
+                | tar -xz -C "$INNO_SRC" --strip-components=1
+              BOOST_ROOT_PREFIX="$(brew --prefix boost)"
+              XZ_ROOT_PREFIX="$(brew --prefix xz)"
+              cmake -S "$INNO_SRC" -B "$INNO_SRC/build" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DUSE_LTO=OFF \
+                -DCMAKE_PREFIX_PATH="${BOOST_ROOT_PREFIX};${XZ_ROOT_PREFIX}"
+              cmake --build "$INNO_SRC/build" --parallel "$(sysctl -n hw.ncpu)"
+              INNOEXTRACT_BIN="$INNO_SRC/build/innoextract"
+              "$INNOEXTRACT_BIN" --version
+            fi
 
             PROXY_LIST="${INPUT_PROXY:-${RA2OL_PROXY_SECRET:-}}"
             if [ -z "$PROXY_LIST" ]; then
@@ -270,10 +291,10 @@ jobs:
             7z x -y -o"$GAME_DIR" "$DL_DIR/game.7z" >/dev/null
             rm -f "$DL_DIR/game.7z"
 
-            if command -v innoextract >/dev/null 2>&1; then
+            if [ -n "${INNOEXTRACT_BIN:-}" ] && [ -x "$INNOEXTRACT_BIN" ]; then
               download "https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe" "$DL_DIR/htesport.beta.1.0.1.1.exe"
               mkdir -p "$DL_DIR/x_beta"
-              if (cd "$DL_DIR/x_beta" && innoextract -e "$DL_DIR/htesport.beta.1.0.1.1.exe" >/dev/null 2>&1); then
+              if (cd "$DL_DIR/x_beta" && "$INNOEXTRACT_BIN" -e "$DL_DIR/htesport.beta.1.0.1.1.exe" >/dev/null 2>&1); then
                 if [ -d "$DL_DIR/x_beta/app" ]; then
                   cp -R "$DL_DIR/x_beta/app/." "$DL_DIR/x_all/"
                 fi
@@ -684,7 +705,14 @@ jobs:
           PY
           fi
 
-      - name: Fetch HTPlatform INI2 rule overlays from PickBox50.7z (full mode)
+      - name: Cache HTPlatform bundled INI2 rules and Official maps (full mode)
+        if: ${{ env.BUILD_MODE == 'full' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ht-bundled-assets-cache
+          key: ht-bundled-assets-v1-${{ env.RA2_GAMEMD_MD5 }}
+
+      - name: Fetch HTPlatform INI2 rule overlays and Official maps (full mode)
         if: ${{ env.BUILD_MODE == 'full' }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -694,57 +722,127 @@ jobs:
         run: |
           set -euo pipefail
           INI2_STAGE="$RUNNER_TEMP/ht-ini2-stage"
+          ASSET_CACHE="$RUNNER_TEMP/ht-bundled-assets-cache"
           rm -rf "$INI2_STAGE"
-          mkdir -p "$INI2_STAGE"
+          mkdir -p "$INI2_STAGE/Map/Official" "$ASSET_CACHE"
 
-          # Reuse already-extracted PickBox50.7z from Fetch game binaries when available;
-          # otherwise fetch PickBox50.7z (22 KB) independently so lifted-cache HIT runs still bundle RA2/INI2/.
-          if [ -d "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2" ] && [ -f "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2/PickBox.ini" ]; then
+          RESOLVED_PROXIES=""
+          fetch_with_fallback() {
+            local url="$1" out="$2" max_sec="$3"
+            if curl -fSL --retry 3 --connect-timeout 15 --max-time "$max_sec" "$url" -o "$out"; then
+              return 0
+            fi
+            rm -f "$out"
+            if [ -z "$RESOLVED_PROXIES" ]; then
+              RESOLVED_PROXIES="${INPUT_PROXY:-${RA2OL_PROXY_SECRET:-}}"
+              if [ -z "$RESOLVED_PROXIES" ]; then
+                RESOLVED_PROXIES="$(python3 docker/find_free_cn_proxy.py --limit 6 || true)"
+              fi
+              RESOLVED_PROXIES="$(printf '%s' "$RESOLVED_PROXIES" | tr -d '\r\n ')"
+            fi
+            if [ -n "$RESOLVED_PROXIES" ]; then
+              local IFS=','
+              local p
+              for p in $RESOLVED_PROXIES; do
+                [ -n "$p" ] || continue
+                if curl -fSL -x "$p" --retry 2 --connect-timeout 15 --max-time "$max_sec" "$url" -o "$out"; then
+                  return 0
+                fi
+                rm -f "$out"
+              done
+            fi
+            return 1
+          }
+
+          # 1. Stage RA2/INI2 rule overlays (PickBox50.7z, 22 KB) independently of lifted-cache.
+          if [ -d "$ASSET_CACHE/INI2" ] && [ -f "$ASSET_CACHE/INI2/PickBox.ini" ]; then
+            cp -R "$ASSET_CACHE/INI2" "$INI2_STAGE/INI2"
+          elif [ -d "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2" ] && [ -f "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2/PickBox.ini" ]; then
             cp -R "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2" "$INI2_STAGE/INI2"
+            rm -rf "$ASSET_CACHE/INI2"
+            cp -R "$INI2_STAGE/INI2" "$ASSET_CACHE/INI2"
           else
             command -v 7z >/dev/null 2>&1 || brew install p7zip
             PICKBOX_ARCHIVE="$INI2_STAGE/PickBox50.7z"
-            FETCHED=0
-            if curl -fSL --retry 3 --connect-timeout 15 --max-time 120 \
-                 "http://update.htplat.com/30/PickBox50.7z" -o "$PICKBOX_ARCHIVE"; then
-              FETCHED=1
-            else
-              PROXY_LIST="${INPUT_PROXY:-${RA2OL_PROXY_SECRET:-}}"
-              if [ -z "$PROXY_LIST" ]; then
-                PROXY_LIST="$(python3 docker/find_free_cn_proxy.py --limit 6 || true)"
-              fi
-              PROXY_LIST="$(printf '%s' "$PROXY_LIST" | tr -d '\r\n ')"
-              if [ -n "$PROXY_LIST" ]; then
-                IFS=','
-                for p in $PROXY_LIST; do
-                  [ -n "$p" ] || continue
-                  if curl -fSL -x "$p" --retry 2 --connect-timeout 15 --max-time 120 \
-                       "http://update.htplat.com/30/PickBox50.7z" -o "$PICKBOX_ARCHIVE"; then
-                    FETCHED=1
-                    break
-                  fi
-                  rm -f "$PICKBOX_ARCHIVE"
-                done
-                unset IFS
-              fi
-            fi
-            if [ "$FETCHED" -ne 1 ] || [ ! -s "$PICKBOX_ARCHIVE" ]; then
+            if ! fetch_with_fallback "http://update.htplat.com/30/PickBox50.7z" "$PICKBOX_ARCHIVE" 120 || [ ! -s "$PICKBOX_ARCHIVE" ]; then
               echo "::error::Failed to fetch PickBox50.7z for HTPlatform RA2/INI2 rule overlays"
               exit 1
             fi
             7z x -y -o"$INI2_STAGE/extracted" "$PICKBOX_ARCHIVE" >/dev/null
             rm -f "$PICKBOX_ARCHIVE"
             cp -R "$INI2_STAGE/extracted/RA2/INI2" "$INI2_STAGE/INI2"
-            rm -rf "$INI2_STAGE/extracted"
+            rm -rf "$INI2_STAGE/extracted" "$ASSET_CACHE/INI2"
+            cp -R "$INI2_STAGE/INI2" "$ASSET_CACHE/INI2"
           fi
 
-          for req_ini in "Standard.ini" "Allies Allowed.ini" "Brutal AI.ini" "PickBox.ini" "Meat Grinder.ini"; do
+          for req_ini in "Standard.ini" "Allies Allowed.ini" "Brutal AI.ini" "PickBox.ini" "Meat Grinder.ini" "Team Alliance.ini"; do
             if [ ! -e "$INI2_STAGE/INI2/$req_ini" ]; then
               echo "::error::Missing required HTPlatform rule overlay: INI2/$req_ini"
               exit 1
             fi
           done
           echo "Staged $(ls -1 "$INI2_STAGE/INI2" | wc -l | tr -d ' ') HTPlatform INI2 rule files from PickBox50.7z"
+
+          # 2. Stage the 2 pre-installed extensionless RA2/Map/Official maps (363 KB total, excluding thumb_*.jpg)
+          #    that return HTTP 404 on CDN .7z mirrors (aaaa... = 116,383 B, e9536a... = 246,957 B).
+          MAP_A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          MAP_E="e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+          if [ -f "$ASSET_CACHE/Map/Official/$MAP_A" ] && [ -f "$ASSET_CACHE/Map/Official/$MAP_E" ]; then
+            cp "$ASSET_CACHE/Map/Official/$MAP_A" "$INI2_STAGE/Map/Official/$MAP_A"
+            cp "$ASSET_CACHE/Map/Official/$MAP_E" "$INI2_STAGE/Map/Official/$MAP_E"
+          elif [ -f "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/Map/Official/$MAP_A" ] && [ -f "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/Map/Official/$MAP_E" ]; then
+            find "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/Map/Official" -maxdepth 1 -type f \
+              ! -name 'thumb_*' ! -name '*.jpg' ! -name '*.jpeg' ! -name '*.png' \
+              -exec cp {} "$INI2_STAGE/Map/Official/" \;
+            mkdir -p "$ASSET_CACHE/Map/Official"
+            cp -R "$INI2_STAGE/Map/Official/." "$ASSET_CACHE/Map/Official/"
+          else
+            INNOEXTRACT_BIN="$(command -v innoextract || true)"
+            if [ -z "$INNOEXTRACT_BIN" ] || ! "$INNOEXTRACT_BIN" --version 2>&1 | grep -q '6\.3'; then
+              brew list cmake >/dev/null 2>&1 || brew install cmake
+              brew list boost >/dev/null 2>&1 || brew install boost
+              brew list xz >/dev/null 2>&1 || brew install xz
+              INNOEXTRACT_COMMIT="6e9e34ed0876014fdb46e684103ef8c3605e382e"
+              INNO_SRC="$RUNNER_TEMP/innoextract-src"
+              rm -rf "$INNO_SRC" && mkdir -p "$INNO_SRC/build"
+              curl -fsSL --retry 3 --retry-delay 2 \
+                "https://github.com/dscharrer/innoextract/archive/${INNOEXTRACT_COMMIT}.tar.gz" \
+                | tar -xz -C "$INNO_SRC" --strip-components=1
+              BOOST_ROOT_PREFIX="$(brew --prefix boost)"
+              XZ_ROOT_PREFIX="$(brew --prefix xz)"
+              cmake -S "$INNO_SRC" -B "$INNO_SRC/build" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DUSE_LTO=OFF \
+                -DCMAKE_PREFIX_PATH="${BOOST_ROOT_PREFIX};${XZ_ROOT_PREFIX}"
+              cmake --build "$INNO_SRC/build" --parallel "$(sysctl -n hw.ncpu)"
+              INNOEXTRACT_BIN="$INNO_SRC/build/innoextract"
+              "$INNOEXTRACT_BIN" --version
+            fi
+            BETA_EXE="$INI2_STAGE/htesport.beta.1.0.1.1.exe"
+            if ! fetch_with_fallback "https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe" "$BETA_EXE" 360 || [ ! -s "$BETA_EXE" ]; then
+              echo "::error::Failed to fetch htesport.beta.1.0.1.1.exe for built-in RA2/Map/Official maps"
+              exit 1
+            fi
+            mkdir -p "$INI2_STAGE/beta_extract"
+            (cd "$INI2_STAGE/beta_extract" && "$INNOEXTRACT_BIN" -e \
+              -I "app/RA2/Map/Official/$MAP_A" \
+              -I "app/RA2/Map/Official/$MAP_E" \
+              "$BETA_EXE" >/dev/null)
+            rm -f "$BETA_EXE"
+            cp "$INI2_STAGE/beta_extract/app/RA2/Map/Official/$MAP_A" "$INI2_STAGE/Map/Official/$MAP_A"
+            cp "$INI2_STAGE/beta_extract/app/RA2/Map/Official/$MAP_E" "$INI2_STAGE/Map/Official/$MAP_E"
+            rm -rf "$INI2_STAGE/beta_extract"
+            mkdir -p "$ASSET_CACHE/Map/Official"
+            cp -R "$INI2_STAGE/Map/Official/." "$ASSET_CACHE/Map/Official/"
+          fi
+
+          SIZE_A="$(wc -c < "$INI2_STAGE/Map/Official/$MAP_A" | tr -d ' ')"
+          SIZE_E="$(wc -c < "$INI2_STAGE/Map/Official/$MAP_E" | tr -d ' ')"
+          if [ "$SIZE_A" != "116383" ] || [ "$SIZE_E" != "246957" ]; then
+            echo "::error::Unexpected RA2/Map/Official byte sizes: $MAP_A=$SIZE_A (expected 116383), $MAP_E=$SIZE_E (expected 246957)"
+            exit 1
+          fi
+          echo "Staged built-in Official maps ($MAP_A=$SIZE_A B, $MAP_E=$SIZE_E B, 0 thumbnails)"
 
       - name: Build Universal iOS/iPadOS device app (unsigned) and package IPA
         run: |
@@ -773,13 +871,17 @@ jobs:
           mkdir -p "$ART_DIR" "$PKG_DIR/Payload"
           cp -R "$APP_PATH" "$PKG_DIR/Payload/RA2iPad.app"
           if [ "${{ env.BUILD_MODE }}" = "full" ]; then
-            mkdir -p "$PKG_DIR/Payload/RA2iPad.app/RA2Assets"
-            rm -rf "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2"
+            mkdir -p "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map"
+            rm -rf "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2" "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map/Official"
             cp -R "$RUNNER_TEMP/ht-ini2-stage/INI2" "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2"
+            cp -R "$RUNNER_TEMP/ht-ini2-stage/Map/Official" "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map/Official"
             test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/Allies Allowed.ini"
             test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/Brutal AI.ini"
             test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/PickBox.ini"
-            echo "Bundled RA2Assets/INI2 into Payload/RA2iPad.app prior to codesign"
+            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/Team Alliance.ini"
+            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map/Official/e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+            echo "Bundled RA2Assets/INI2 and RA2Assets/Map/Official into Payload/RA2iPad.app prior to codesign"
           fi
           # Ad-hoc sign with RA2iPad.entitlements so TrollStore preserves extended-virtual-addressing
           codesign --force --sign - \
@@ -804,7 +906,8 @@ jobs:
           with open(staged_plist_path, "rb") as f:
               staged_pl = plistlib.load(f)
           with zipfile.ZipFile(ipa_path, "r") as zf:
-              ipa_names = set(zf.namelist())
+              ipa_infos = {info.filename: info.file_size for info in zf.infolist()}
+              ipa_names = set(ipa_infos.keys())
               ipa_pl = plistlib.loads(zf.read("Payload/RA2iPad.app/Info.plist"))
 
           import os
@@ -813,9 +916,25 @@ jobs:
                   "Payload/RA2iPad.app/RA2Assets/INI2/Allies Allowed.ini",
                   "Payload/RA2iPad.app/RA2Assets/INI2/Brutal AI.ini",
                   "Payload/RA2iPad.app/RA2Assets/INI2/PickBox.ini",
+                  "Payload/RA2iPad.app/RA2Assets/INI2/Team Alliance.ini",
               ):
                   if req_entry not in ipa_names:
                       sys.exit(f"::error::Full-mode IPA missing bundled HTPlatform rule overlay: {req_entry}")
+              exp_official_maps = {
+                  "Payload/RA2iPad.app/RA2Assets/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 116383,
+                  "Payload/RA2iPad.app/RA2Assets/Map/Official/e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde": 246957,
+              }
+              for entry_path, exp_sz in exp_official_maps.items():
+                  actual_sz = ipa_infos.get(entry_path)
+                  if actual_sz != exp_sz:
+                      sys.exit(f"::error::Full-mode IPA {entry_path} size={actual_sz!r} != expected {exp_sz}")
+              leaked_thumbs = [
+                  n for n in ipa_names
+                  if n.startswith("Payload/RA2iPad.app/RA2Assets/Map/Official/")
+                  and (n.endswith(".jpg") or "/thumb_" in n)
+              ]
+              if leaked_thumbs:
+                  sys.exit(f"::error::Full-mode IPA unexpectedly bundled Official map thumbnails: {leaked_thumbs[:5]}")
 
           for label, pl in (("staged Payload/RA2iPad.app/Info.plist", staged_pl), ("IPA Payload/RA2iPad.app/Info.plist", ipa_pl)):
               families = [int(x) for x in pl.get("UIDeviceFamily", [])]
