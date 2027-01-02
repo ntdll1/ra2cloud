@@ -17,6 +17,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -2036,6 +2037,133 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             s2.sendto(struct.pack("<HH", 18580, 8361) + b"LOAD_PCT_75", (gs_g1["Tunnel"], gs_g1["TunnelPort"]))
             self.assertEqual(s1.recvfrom(256)[0][4:], b"LOAD_PCT_75")
             self.assertEqual(s3.recvfrom(256)[0][4:], b"LOAD_PCT_75")
+
+    def test_v17_makemap_inifile_byte_exact_serialization_and_tunnel_crc32_vectors(self):
+        """Verify byte-exact HTIniFile, MakeMap INI2 rule order, double-CRLF EOF, and golden CRC32 vectors."""
+        # 1. Asset-free golden vector S1_Synthetic: comments, '+' anonymous keys ($BA$), in-place replace,
+        #    valueless key ('FlagOnly='), case-sensitive sections/keys, and double-CRLF EOF (0x5edf7e + 0x5edfa2).
+        syn_base = (
+            b"; header comment\r\n"
+            b"[Basic]\r\n"
+            b"Name = Test Map ; inline\r\n"
+            b"Player = 1\r\n\r\n"
+            b"[Animations]\r\n"
+            b"+ = ANIM1\r\n"
+            b"+=ANIM2\r\n\r\n"
+            b"[Basic]\r\n"
+            b"Player = 2\r\n"
+            b"FlagOnly\r\n"
+        )
+        syn_overlay = (
+            b"[MultiplayerDialogSettings]\r\n"
+            b"AlliesAllowed=yes\r\n"
+            b"[Basic]\r\n"
+            b"NewKey = 99\r\n"
+        )
+        p_allies = [0] * 29
+        p_allies[8] = 1
+        mp_syn = ht.synthesize_ht_mp_dat(
+            syn_base,
+            params=p_allies,
+            map_mode=1,
+            ini2_overrides={"Allies Allowed.ini": syn_overlay, "Standard.ini": b""},
+        )
+        expected_syn = (
+            b"[Basic]\r\n"
+            b"Name=Test Map\r\n"
+            b"Player=2\r\n"
+            b"FlagOnly=\r\n"
+            b"NewKey=99\r\n\r\n"
+            b"[Animations]\r\n"
+            b"+=ANIM1\r\n"
+            b"+=ANIM2\r\n\r\n"
+            b"[MultiplayerDialogSettings]\r\n"
+            b"AlliesAllowed=yes\r\n\r\n\r\n"
+        )
+        self.assertEqual(mp_syn, expected_syn)
+        self.assertEqual(len(mp_syn), 144)
+        self.assertEqual(zlib.crc32(mp_syn) & 0xFFFFFFFF, 0xA17570D9)
+
+        # 2. BuildIniList exact evaluation order (15, 20, 16, 9, 4, 8, 10, 17 + mapmode; 18/19/22 ignored!)
+        all_ones = [1] * 29
+        self.assertEqual(
+            ht.build_ht_makemap_ini_list(all_ones, map_mode=7),
+            [
+                "Standard.ini",
+                "Standard.ini",
+                "Standard.ini",
+                "No Spawn Previews.ini",
+                "Brutal AI.ini",
+                "Allies Allowed.ini",
+                "No Dog Engi Eat.ini",
+                "No_France.ini",
+                "Meat Grinder.ini",
+            ],
+        )
+        # Map-locked OFF (value 2) and negative -1 must NOT match signed (v % 2 == 1)
+        even_and_neg = [2] * 29
+        even_and_neg[4] = -1
+        self.assertEqual(ht.build_ht_makemap_ini_list(even_and_neg, map_mode=11), ["PickBox.ini"])
+
+        # 3. .ra2mp fake FF FE anti-editor BOM over GB2312 (0x5273b6 + 0x527620)
+        # Pure-ASCII source literal for GB2312 bytes \xba\xec\xbe\xaf ("HongJing")
+        gb_comment_and_body = (
+            b"\xff\xfe; \xbd\xa8\xd4\xec\xb3\xa7\r\n"
+            b"[Basic]\r\nName=\xba\xec\xbe\xaf\r\n"
+        )
+        mp_ra2mp = ht.synthesize_ht_mp_dat(
+            gb_comment_and_body, params=[0] * 29, map_mode=1, is_ra2mp_v2_v3=True
+        )
+        self.assertEqual(mp_ra2mp, b"[Basic]\r\nName=\xba\xec\xbe\xaf\r\n\r\n\r\n")
+
+        # 4. GF(2) crc32_ieee_combine matches direct zlib.crc32 chaining bit-for-bit
+        fake_spawner = b"SPAWNER_XDP_TEST_PAYLOAD" * 31
+        direct_k = ht.compute_cncnet_tunnel_xor_key(mp_syn, fake_spawner, game_id=23171827)
+        combined_k = ht.compute_cncnet_tunnel_xor_key(
+            mp_syn,
+            None,
+            game_id=23171827,
+            spawner_xdp_crc32=zlib.crc32(fake_spawner) & 0xFFFFFFFF,
+            spawner_xdp_size=len(fake_spawner),
+        )
+        self.assertEqual(direct_k, combined_k)
+
+        # 5. Conditional read-only verification against local HTPlatform INI2/Map assets when present
+        ra2_asset_root = os.environ.get("RA2_HT_ASSET_ROOT", "/workspace/ra2-dl/ht/x_all/RA2")
+        ini2_dir = os.path.join(ra2_asset_root, "INI2")
+        off_dir = os.path.join(ra2_asset_root, "Map", "Official")
+        if os.path.isdir(ini2_dir) and os.path.isdir(off_dir):
+            with open(os.path.join(off_dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "rb") as mf:
+                m_aaa = mf.read()
+            for overrides, mm, gid, exp_len, exp_c1, exp_c2, exp_xk in (
+                ({}, 1, 23171827, 115335, 0xB8B74329, 0x4F03B639, 0x4F03B79A),
+                ({8: 1}, 1, 23171827, 115408, 0x100EA82F, 0x33BBA233, 0x33BBA394),
+                ({4: 1, 8: 1, 9: 1, 10: 1, 17: 1}, 7, 23171827, 282755, 0x74A71897, 0x528625CE, 0x5286272F),
+                ({8: 1}, 11, 23156659, 116882, 0x8DB70D5E, 0x8A66C11F, 0x8A66C280),
+            ):
+                par = [0] * 29
+                for k_idx, k_val in overrides.items():
+                    par[k_idx] = k_val
+                mp_out = ht.synthesize_ht_mp_dat(m_aaa, params=par, map_mode=mm, ini2_dir=ini2_dir)
+                self.assertEqual(len(mp_out), exp_len)
+                res = ht.compute_cncnet_tunnel_xor_key(mp_out, None, game_id=gid)
+                self.assertEqual(res["mp_dat_crc32"], exp_c1)
+                self.assertEqual(res["combined_crc32"], exp_c2)
+                self.assertEqual(res["xor_key"], exp_xk)
+
+            with open(os.path.join(off_dir, "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"), "rb") as mf2:
+                m_e95 = mf2.read()
+            for overrides, exp_len, exp_c1 in (
+                ({}, 246961, 0xE87CAAC5),
+                ({8: 1}, 247034, 0x8D5552D7),
+                ({4: 1, 8: 1}, 413210, 0x260CA323),
+            ):
+                par = [0] * 29
+                for k_idx, k_val in overrides.items():
+                    par[k_idx] = k_val
+                mp_out = ht.synthesize_ht_mp_dat(m_e95, params=par, map_mode=1, ini2_dir=ini2_dir)
+                self.assertEqual(len(mp_out), exp_len)
+                self.assertEqual(zlib.crc32(mp_out) & 0xFFFFFFFF, exp_c1)
 
     def test_cli_subprocess_ready_json_manifest(self):
         """Standalone CLI --print-ready-json starts cleanly for Swift/CI cross-process harness."""
