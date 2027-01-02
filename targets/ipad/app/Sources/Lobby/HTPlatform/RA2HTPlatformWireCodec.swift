@@ -1745,6 +1745,424 @@ enum RA2HTSevenZipExtractor {
         return out
     }
 
+    struct InnoRangeSliceSpec: Equatable {
+        let key: String
+        let offset: Int
+        let length: Int
+        let expectedCRC32: UInt32
+    }
+
+    static let innoZlbMagic: [UInt8] = [0x7A, 0x6C, 0x62, 0x1A] // "zlb\x1a"
+
+    /// Streams an Inno Setup `"zlb\x1a"` + 5-byte LZMA1 header (`[propByte, dictSizeLE32]`) range payload
+    /// using an L1-resident flat `UInt16` probability buffer and a bounded power-of-two ring buffer (`8 MiB` for `0x00800000`),
+    /// copying only requested `[offset ..< offset + length]` slices and verifying every slice's `CRC32_IEEE`.
+    static func extractInnoLZMA1RangeSlices(
+        payload: Data,
+        slices: [InnoRangeSliceSpec],
+        maxStreamUnpackBytes: Int = 64 * 1024 * 1024
+    ) throws -> [String: Data] {
+        guard !slices.isEmpty else { return [:] }
+        var targetOutCount = 0
+        var minSliceOffset = Int.max
+        for spec in slices {
+            guard !spec.key.isEmpty,
+                  spec.offset >= 0,
+                  spec.length > 0,
+                  spec.offset <= maxStreamUnpackBytes - spec.length
+            else {
+                throw RA2HTWireError.malformedCompressedPayload("Invalid Inno LZMA1 slice bounds for \(spec.key).")
+            }
+            let endPos = spec.offset + spec.length
+            if endPos > targetOutCount { targetOutCount = endPos }
+            if spec.offset < minSliceOffset { minSliceOffset = spec.offset }
+        }
+        guard payload.count >= 14 else {
+            throw RA2HTWireError.malformedCompressedPayload("Truncated Inno zlb+LZMA1 HTTP 206 Range payload.")
+        }
+
+        return try payload.withUnsafeBytes { rawBuf -> [String: Data] in
+            guard let srcBase = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                throw RA2HTWireError.malformedCompressedPayload("Empty Inno zlb+LZMA1 Range buffer.")
+            }
+            let srcCount = rawBuf.count
+            guard srcBase[0] == innoZlbMagic[0],
+                  srcBase[1] == innoZlbMagic[1],
+                  srcBase[2] == innoZlbMagic[2],
+                  srcBase[3] == innoZlbMagic[3]
+            else {
+                throw RA2HTWireError.malformedCompressedPayload("Missing Inno Setup zlb\\x1a magic header in Range payload.")
+            }
+
+            let propByte = srcBase[4]
+            guard propByte < 225 else {
+                throw RA2HTWireError.malformedCompressedPayload("Invalid LZMA1 properties byte \(propByte) in Inno stream.")
+            }
+            let lc = Int(propByte % 9)
+            let remProp = Int(propByte / 9)
+            let lp = remProp % 5
+            let pb = remProp / 5
+
+            let dictU32 = UInt32(srcBase[5])
+                | (UInt32(srcBase[6]) << 8)
+                | (UInt32(srcBase[7]) << 16)
+                | (UInt32(srcBase[8]) << 24)
+            let rawDictSize = max(4096, Int(dictU32))
+            guard rawDictSize <= 32 * 1024 * 1024 else {
+                throw RA2HTWireError.malformedCompressedPayload("Inno LZMA1 dictionary size \(rawDictSize) exceeds 32 MiB cap.")
+            }
+
+            var ringCap = 4096
+            while ringCap < rawDictSize {
+                ringCap <<= 1
+            }
+            let ringMask = ringCap - 1
+
+            let isMatchOff = 0
+            let isRepOff = 192
+            let isRepG0Off = 204
+            let isRepG1Off = 216
+            let isRepG2Off = 228
+            let isRep0LongOff = 240
+            let posSlotOff = 432
+            let posDecodersOff = 688
+            let alignOff = 803
+            let lenChoiceIdx = 819
+            let lenChoice2Idx = 820
+            let lenLowOff = 821
+            let lenMidOff = 949
+            let lenHighOff = 1077
+            let repLenChoiceIdx = 1333
+            let repLenChoice2Idx = 1334
+            let repLenLowOff = 1335
+            let repLenMidOff = 1463
+            let repLenHighOff = 1591
+            let literalOff = 1847
+            let totalProbs = literalOff + (0x300 << (lc + lp))
+
+            let probs = UnsafeMutablePointer<UInt16>.allocate(capacity: totalProbs)
+            probs.initialize(repeating: 1024, count: totalProbs)
+            let ring = UnsafeMutablePointer<UInt8>.allocate(capacity: ringCap)
+            ring.initialize(repeating: 0, count: ringCap)
+
+            let sliceCount = slices.count
+            let sliceOffsets = UnsafeMutablePointer<Int>.allocate(capacity: sliceCount)
+            let sliceLengths = UnsafeMutablePointer<Int>.allocate(capacity: sliceCount)
+            let slicePtrs = UnsafeMutablePointer<UnsafeMutablePointer<UInt8>>.allocate(capacity: sliceCount)
+            for i in 0..<sliceCount {
+                sliceOffsets[i] = slices[i].offset
+                sliceLengths[i] = slices[i].length
+                let p = UnsafeMutablePointer<UInt8>.allocate(capacity: slices[i].length)
+                p.initialize(repeating: 0, count: slices[i].length)
+                slicePtrs[i] = p
+            }
+
+            defer {
+                for i in 0..<sliceCount {
+                    slicePtrs[i].deallocate()
+                }
+                slicePtrs.deallocate()
+                sliceLengths.deallocate()
+                sliceOffsets.deallocate()
+                ring.deallocate()
+                probs.deallocate()
+            }
+
+            var range: UInt32 = 0xFFFF_FFFF
+            var code: UInt32 = (UInt32(srcBase[10]) << 24)
+                | (UInt32(srcBase[11]) << 16)
+                | (UInt32(srcBase[12]) << 8)
+                | UInt32(srcBase[13])
+            var srcPos = 14
+
+            @inline(__always)
+            func decodeBit(_ idx: Int) -> Int {
+                if range < 0x0100_0000 {
+                    range <<= 8
+                    let b: UInt8 = srcPos < srcCount ? srcBase[srcPos] : 0
+                    if srcPos < srcCount { srcPos += 1 }
+                    code = (code << 8) | UInt32(b)
+                }
+                let ttt = UInt32(probs[idx])
+                let bound = (range >> 11) &* ttt
+                if code < bound {
+                    range = bound
+                    probs[idx] = UInt16(ttt + ((2048 - ttt) >> 5))
+                    return 0
+                } else {
+                    range &-= bound
+                    code &-= bound
+                    probs[idx] = UInt16(ttt - (ttt >> 5))
+                    return 1
+                }
+            }
+
+            @inline(__always)
+            func decodeTree(_ baseOffset: Int, _ numBits: Int) -> Int {
+                var m = 1
+                var rem = numBits
+                while rem > 0 {
+                    m = (m << 1) | decodeBit(baseOffset + m)
+                    rem -= 1
+                }
+                return m - (1 << numBits)
+            }
+
+            @inline(__always)
+            func decodeReverseTree(_ baseOffset: Int, _ numBits: Int) -> Int {
+                var m = 1
+                var symbol = 0
+                var i = 0
+                while i < numBits {
+                    let bit = decodeBit(baseOffset + m)
+                    m = (m << 1) | bit
+                    symbol |= (bit << i)
+                    i += 1
+                }
+                return symbol
+            }
+
+            @inline(__always)
+            func decodeDirectBits(_ count: Int) -> Int {
+                var res = 0
+                var rem = count
+                while rem > 0 {
+                    if range < 0x0100_0000 {
+                        range <<= 8
+                        let b: UInt8 = srcPos < srcCount ? srcBase[srcPos] : 0
+                        if srcPos < srcCount { srcPos += 1 }
+                        code = (code << 8) | UInt32(b)
+                    }
+                    range >>= 1
+                    code = code &- range
+                    let t = 0 &- (code >> 31)
+                    code = code &+ (range & t)
+                    res = (res << 1) | Int(1 &- (t & 1))
+                    rem -= 1
+                }
+                return res
+            }
+
+            @inline(__always)
+            func decodeLength(isRepLen: Bool, posState: Int) -> Int {
+                if isRepLen {
+                    if decodeBit(repLenChoiceIdx) == 0 {
+                        return 2 + decodeTree(repLenLowOff + (posState << 3), 3)
+                    }
+                    if decodeBit(repLenChoice2Idx) == 0 {
+                        return 10 + decodeTree(repLenMidOff + (posState << 3), 3)
+                    }
+                    return 18 + decodeTree(repLenHighOff, 8)
+                } else {
+                    if decodeBit(lenChoiceIdx) == 0 {
+                        return 2 + decodeTree(lenLowOff + (posState << 3), 3)
+                    }
+                    if decodeBit(lenChoice2Idx) == 0 {
+                        return 10 + decodeTree(lenMidOff + (posState << 3), 3)
+                    }
+                    return 18 + decodeTree(lenHighOff, 8)
+                }
+            }
+
+            let pbMask = (1 << pb) - 1
+            let lpMask = (1 << lp) - 1
+            let lcShift = 8 - lc
+            var state = 0
+            var rep0 = 0
+            var rep1 = 0
+            var rep2 = 0
+            var rep3 = 0
+            var totalOut = 0
+            var ringPos = 0
+
+            while totalOut < targetOutCount {
+                let posState = totalOut & pbMask
+                let statePosIdx = (state << 4) + posState
+
+                if decodeBit(isMatchOff + statePosIdx) == 0 {
+                    let prevByte: Int = (totalOut > 0) ? Int(ring[(ringPos - 1) & ringMask]) : 0
+                    let litState = ((totalOut & lpMask) << lc) + (prevByte >> lcShift)
+                    let litBase = literalOff + (0x300 * litState)
+                    var symbol = 1
+                    if state >= 7 {
+                        let availDict = totalOut < rawDictSize ? totalOut : rawDictSize
+                        guard rep0 < availDict else {
+                            throw RA2HTWireError.malformedCompressedPayload("Inno LZMA1 literal match distance out of bounds.")
+                        }
+                        var matchByte = Int(ring[(ringPos - rep0 - 1) & ringMask])
+                        repeat {
+                            matchByte <<= 1
+                            let matchBit = (matchByte >> 8) & 1
+                            let bit = decodeBit(litBase + ((1 + matchBit) << 8) + symbol)
+                            symbol = (symbol << 1) | bit
+                            if matchBit != bit {
+                                break
+                            }
+                        } while symbol < 0x100
+                    }
+                    while symbol < 0x100 {
+                        symbol = (symbol << 1) | decodeBit(litBase + symbol)
+                    }
+                    let outByte = UInt8(truncatingIfNeeded: symbol)
+                    ring[ringPos] = outByte
+                    if totalOut >= minSliceOffset {
+                        var sIdx = 0
+                        while sIdx < sliceCount {
+                            let rel = totalOut - sliceOffsets[sIdx]
+                            if rel >= 0 && rel < sliceLengths[sIdx] {
+                                slicePtrs[sIdx][rel] = outByte
+                            }
+                            sIdx += 1
+                        }
+                    }
+                    ringPos = (ringPos + 1) & ringMask
+                    totalOut += 1
+                    if state < 4 {
+                        state = 0
+                    } else if state < 10 {
+                        state -= 3
+                    } else {
+                        state -= 6
+                    }
+                } else {
+                    var len: Int
+                    if decodeBit(isRepOff + state) == 1 {
+                        if decodeBit(isRepG0Off + state) == 0 {
+                            if decodeBit(isRep0LongOff + statePosIdx) == 0 {
+                                let availDict = totalOut < rawDictSize ? totalOut : rawDictSize
+                                guard availDict > 0 && rep0 < availDict else {
+                                    throw RA2HTWireError.malformedCompressedPayload("Inno LZMA1 short-rep distance out of bounds.")
+                                }
+                                let outByte = ring[(ringPos - rep0 - 1) & ringMask]
+                                ring[ringPos] = outByte
+                                if totalOut >= minSliceOffset {
+                                    var sIdx = 0
+                                    while sIdx < sliceCount {
+                                        let rel = totalOut - sliceOffsets[sIdx]
+                                        if rel >= 0 && rel < sliceLengths[sIdx] {
+                                            slicePtrs[sIdx][rel] = outByte
+                                        }
+                                        sIdx += 1
+                                    }
+                                }
+                                ringPos = (ringPos + 1) & ringMask
+                                totalOut += 1
+                                state = (state < 7) ? 9 : 11
+                                continue
+                            }
+                        } else {
+                            let dist: Int
+                            if decodeBit(isRepG1Off + state) == 0 {
+                                dist = rep1
+                            } else {
+                                if decodeBit(isRepG2Off + state) == 0 {
+                                    dist = rep2
+                                } else {
+                                    dist = rep3
+                                    rep3 = rep2
+                                }
+                                rep2 = rep1
+                            }
+                            rep1 = rep0
+                            rep0 = dist
+                        }
+                        len = decodeLength(isRepLen: true, posState: posState)
+                        state = (state < 7) ? 8 : 11
+                    } else {
+                        rep3 = rep2
+                        rep2 = rep1
+                        rep1 = rep0
+                        len = decodeLength(isRepLen: false, posState: posState)
+                        state = (state < 7) ? 7 : 10
+
+                        let lenToPos = (len - 2) < 3 ? (len - 2) : 3
+                        let slot = decodeTree(posSlotOff + (lenToPos << 6), 6)
+                        if slot >= 4 {
+                            let numDirectBits = (slot >> 1) - 1
+                            var dist = (2 | (slot & 1)) << numDirectBits
+                            if slot < 14 {
+                                dist += decodeReverseTree(posDecodersOff + dist - slot, numDirectBits)
+                            } else {
+                                let hi = decodeDirectBits(numDirectBits - 4)
+                                let lo = decodeReverseTree(alignOff, 4)
+                                dist += (hi << 4) + lo
+                                if UInt32(truncatingIfNeeded: dist) == 0xFFFF_FFFF {
+                                    break
+                                }
+                            }
+                            rep0 = dist
+                        } else {
+                            rep0 = slot
+                        }
+                    }
+
+                    let availDict = totalOut < rawDictSize ? totalOut : rawDictSize
+                    guard rep0 >= 0 && rep0 < availDict else {
+                        throw RA2HTWireError.malformedCompressedPayload("Inno LZMA1 match distance \(rep0) exceeds dictionary \(availDict).")
+                    }
+                    let remTarget = targetOutCount - totalOut
+                    let copyCount = len < remTarget ? len : remTarget
+                    let dist1 = rep0 + 1
+
+                    if totalOut + copyCount <= minSliceOffset {
+                        var rem = copyCount
+                        while rem > 0 {
+                            let b = ring[(ringPos - dist1) & ringMask]
+                            ring[ringPos] = b
+                            ringPos = (ringPos + 1) & ringMask
+                            rem -= 1
+                        }
+                        totalOut += copyCount
+                    } else {
+                        var rem = copyCount
+                        while rem > 0 {
+                            let b = ring[(ringPos - dist1) & ringMask]
+                            ring[ringPos] = b
+                            if totalOut >= minSliceOffset {
+                                var sIdx = 0
+                                while sIdx < sliceCount {
+                                    let rel = totalOut - sliceOffsets[sIdx]
+                                    if rel >= 0 && rel < sliceLengths[sIdx] {
+                                        slicePtrs[sIdx][rel] = b
+                                    }
+                                    sIdx += 1
+                                }
+                            }
+                            ringPos = (ringPos + 1) & ringMask
+                            totalOut += 1
+                            rem -= 1
+                        }
+                    }
+                }
+            }
+
+            guard totalOut == targetOutCount else {
+                throw RA2HTWireError.malformedCompressedPayload(
+                    "Inno LZMA1 stream ended prematurely at \(totalOut) bytes (expected \(targetOutCount))."
+                )
+            }
+
+            var extracted: [String: Data] = [:]
+            for i in 0..<sliceCount {
+                let spec = slices[i]
+                let data = Data(bytes: slicePtrs[i], count: spec.length)
+                let actualCRC = RA2HTCrypto.crc32(data)
+                guard actualCRC == spec.expectedCRC32 else {
+                    throw RA2HTWireError.malformedCompressedPayload(
+                        String(
+                            format: "CRC32_IEEE mismatch for extracted map %@ (0x%08x != expected 0x%08x).",
+                            spec.key,
+                            actualCRC,
+                            spec.expectedCRC32
+                        )
+                    )
+                }
+                extracted[spec.key] = data
+            }
+            return extracted
+        }
+    }
+
     static func decodeLZMA2(
         properties: [UInt8],
         compressed: [UInt8],
@@ -3074,7 +3492,7 @@ enum RA2HTRoomMutationKey {
     static let color: Int32 = 32              // 0x20: valint1 = slotIndex(0..7), valint2 = wireColor
     static let location: Int32 = 33           // 0x21: valint1 = slotIndex(0..7), valint2 = 0..7 or 20(Random)
     static let team: Int32 = 34               // 0x22: valint1 = slotIndex(0..7), valint2 = 0..4
-    static let guestReady: Int32 = 35         // 0x23: valint1 = mySlotIndex(0..7), valint2 = 1
+    static let guestReady: Int32 = 35         // 0x23: valint1 = mySlotIndex(0..7), valint2 = 1 (Set Ready) or 0 (Cancel Ready)
     static let changeMap: Int32 = 36          // 0x24: valstr = mapKey, valint1..3, valstr2 = mapTitle
     static let slotAdmin: Int32 = 38          // 0x26: valint1 = slotIndex(0..7), valint2 = RA2HTSlotAdminAction(1..5)
     static let paramRule: Int32 = 39          // 0x27: valint1 = paramIndex, valint2 = 0/1 (checkbox rule)
@@ -3164,6 +3582,9 @@ enum RA2HTRoomEventCode {
     static let hostDisbanded: Int32 = 1
     static let kicked: Int32 = 2
     static let disbandExtended: Int32 = 3
+    static let noop4: Int32 = 4
+    static let noop5: Int32 = 5
+    static let noop6: Int32 = 6
     static let duplicateLocation: Int32 = 7
     static let duplicateColor: Int32 = 8
     static let duplicateSide: Int32 = 9
@@ -3174,11 +3595,17 @@ enum RA2HTRoomEventCode {
     static let notFound: Int32 = 14
     static let tooManyPlayers: Int32 = 15
     static let chat: Int32 = 16
+    static let antiAfkCaptcha: Int32 = 17
     static let disbandExtendFailed: Int32 = 18
     static let blacklistedOrKicked: Int32 = 19
+    static let experienceRefresh: Int32 = 20
     static let wrongPassword: Int32 = 21
+    static let uiDelegate22: Int32 = 22
     static let announcement: Int32 = 23
+    static let factionConflict: Int32 = 24
+    static let createRoomCompliance: Int32 = 25
     static let expLimit: Int32 = 26
+    static let uiDelegate27: Int32 = 27
     static let disbandWarning: Int32 = 28
     static let mapDisabled: Int32 = 29
 }
