@@ -425,6 +425,242 @@ enum RA2HTPlatformPresentation {
     static func unsupportedModAlertMessage(for room: RA2HTRoomSummary) -> String {
         return "Room #\(room.displayRoomNumber) (\"\(room.roomName)\") uses an external Windows DLL modification (Ares or GongHui) that is not supported by the native iPadOS Yuri's Revenge 1.001 AOT engine."
     }
+
+    // MARK: - Friend Room Invite Clean Presentation & Passwordless Join Policy
+
+    struct RoomInviteDisplay: Equatable {
+        let roomNumber: Int32
+        let senderName: String
+        let hallRowTitle: String
+        let friendsSheetRowTitle: String
+        let detailLine: String?
+        let alertTitle: String
+        let alertMessage: String
+        let hallAcceptActionTitle: String
+        let friendsAcceptActionTitle: String
+    }
+
+    static func effectiveInviteRoomNumber(
+        for invite: RA2HTRoomInvite,
+        directoryRooms: [RA2HTRoomSummary] = []
+    ) -> Int32 {
+        if let matched = matchInviteInDirectory(invite, directoryRooms: directoryRooms),
+           matched.displayRoomNumber > 0
+        {
+            return matched.displayRoomNumber
+        }
+        if invite.displayRoomNumber > 0 {
+            return invite.displayRoomNumber
+        }
+        return max(1, invite.internalRoomId)
+    }
+
+    private static func matchInviteInDirectory(
+        _ invite: RA2HTRoomInvite,
+        directoryRooms: [RA2HTRoomSummary]
+    ) -> RA2HTRoomSummary? {
+        if invite.internalRoomId > 0,
+           let byInternal = directoryRooms.first(where: { $0.internalRoomId == invite.internalRoomId })
+        {
+            return byInternal
+        }
+        if invite.displayRoomNumber > 0,
+           let byDisplay = directoryRooms.first(where: { $0.displayRoomNumber == invite.displayRoomNumber })
+        {
+            return byDisplay
+        }
+        return nil
+    }
+
+    private static let placeholderInviteMapNames: Set<String> = [
+        "multiplayer map",
+        "unknown",
+        "unknown map",
+        "private room",
+        "invited room",
+        "friend invite",
+        "friend invitation",
+        "room invite",
+        "room invitation",
+        "online match",
+        "online room",
+        "n/a",
+        "-",
+        "none"
+    ]
+
+    private static let placeholderInviteModeSummaries: Set<String> = [
+        "unknown",
+        "private room",
+        "invited room",
+        "friend invite",
+        "friend invitation",
+        "room invite",
+        "room invitation",
+        "online match",
+        "online room",
+        "multiplayer",
+        "htplatform",
+        "n/a",
+        "-",
+        "none"
+    ]
+
+    private static func isUnresolvedFortyCharHexMapKey(_ text: String) -> Bool {
+        guard text.utf8.count == 40 else { return false }
+        return text.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x46)
+                || (b >= 0x61 && b <= 0x66)
+        }
+    }
+
+    private static func isPlaceholderOrUnresolvedInviteMapName(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if isUnresolvedFortyCharHexMapKey(trimmed) {
+            return true
+        }
+        return placeholderInviteMapNames.contains(trimmed.lowercased())
+    }
+
+    private static func isPlaceholderInviteModeSummary(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return placeholderInviteModeSummaries.contains(trimmed.lowercased())
+    }
+
+    static func roomInviteDisplay(
+        for invite: RA2HTRoomInvite,
+        directoryRooms: [RA2HTRoomSummary] = []
+    ) -> RoomInviteDisplay {
+        let matchedRoom = matchInviteInDirectory(invite, directoryRooms: directoryRooms)
+        let roomNumber = effectiveInviteRoomNumber(for: invite, directoryRooms: directoryRooms)
+        let cleanSender = invite.senderNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let senderName: String
+        if !cleanSender.isEmpty {
+            senderName = cleanSender
+        } else if invite.senderUid > 0 {
+            senderName = "Friend \(invite.senderUid)"
+        } else {
+            senderName = "Host"
+        }
+
+        let resolvedMapName: String?
+        let resolvedModeSummary: String?
+
+        if let room = matchedRoom {
+            let dirMap = room.mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !isPlaceholderOrUnresolvedInviteMapName(dirMap) {
+                resolvedMapName = dirMap
+            } else {
+                let invMap = invite.mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+                resolvedMapName = isPlaceholderOrUnresolvedInviteMapName(invMap) ? nil : invMap
+            }
+            resolvedModeSummary = "\(variantDisplayTitle(room.variant)) · \(categoryShortTitle(room.category))"
+        } else {
+            let invMap = invite.mapName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasKnownMap = !isPlaceholderOrUnresolvedInviteMapName(invMap)
+            resolvedMapName = hasKnownMap ? invMap : nil
+
+            let invMode = invite.modeSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if hasKnownMap {
+                resolvedModeSummary = isPlaceholderInviteModeSummary(invMode) ? nil : invMode
+            } else if invMode.caseInsensitiveCompare("Hall Broadcast Invite") == .orderedSame {
+                resolvedModeSummary = invMode
+            } else {
+                // When a private room is absent from the public directory, omit unverified mode/map placeholders.
+                resolvedModeSummary = nil
+            }
+        }
+
+        let detailLine: String?
+        if let map = resolvedMapName {
+            if let mode = resolvedModeSummary {
+                detailLine = "Map: \(map) · \(mode)"
+            } else {
+                detailLine = "Map: \(map)"
+            }
+        } else if let mode = resolvedModeSummary {
+            detailLine = mode
+        } else {
+            detailLine = nil
+        }
+
+        let hallRowTitle = "Invite from \(senderName) · Room #\(roomNumber)"
+        let friendsSheetRowTitle = "Room #\(roomNumber) · From \(senderName)"
+        let alertTitle = "Room Invitation (#\(roomNumber))"
+        let baseMessage = "\(senderName) invited you to join Room #\(roomNumber)."
+        let alertMessage = detailLine.map { "\(baseMessage)\n\($0)" } ?? baseMessage
+
+        return RoomInviteDisplay(
+            roomNumber: roomNumber,
+            senderName: senderName,
+            hallRowTitle: hallRowTitle,
+            friendsSheetRowTitle: friendsSheetRowTitle,
+            detailLine: detailLine,
+            alertTitle: alertTitle,
+            alertMessage: alertMessage,
+            hallAcceptActionTitle: "Join Room #\(roomNumber)",
+            friendsAcceptActionTitle: "Accept & Join"
+        )
+    }
+
+    static func shouldFallbackToPasswordPromptOnInviteFailure(
+        error: RA2LobbyError,
+        explicitPassword: String?,
+        connectionPhase: RA2HTConnectionPhase
+    ) -> Bool {
+        guard explicitPassword == nil,
+              case .unauthorized = error,
+              case .authenticated = connectionPhase
+        else {
+            return false
+        }
+        return true
+    }
+
+    static func inviteJoinFailureMessage(
+        for error: RA2LobbyError,
+        roomNumber: Int32,
+        connectionPhase: RA2HTConnectionPhase
+    ) -> String {
+        if case .unauthorized = error,
+           case .authenticated = connectionPhase
+        {
+            return "Incorrect password for Room #\(roomNumber)."
+        }
+        return error.localizedDescription
+    }
+}
+
+// MARK: - Unified Lobby & Room App Version Display Helper
+
+enum RA2LobbyAppVersion {
+    static var displayString: String {
+        RA2AppVersionInfo.formattedTableFooterText()
+    }
+
+    static func displayString(
+        from infoDictionary: [String: Any]?
+    ) -> String {
+        RA2AppVersionInfo.formattedTableFooterText(from: infoDictionary)
+    }
+
+    static func networkAndStatusFooterText(
+        guidanceText: String,
+        versionDisplayString: String = displayString
+    ) -> String {
+        let cleanGuidance = guidanceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVersion = versionDisplayString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanGuidance.isEmpty {
+            return cleanVersion
+        }
+        if cleanVersion.isEmpty {
+            return cleanGuidance
+        }
+        return "\(cleanGuidance)\n\(cleanVersion)"
+    }
 }
 
 // MARK: - Pure-English Room Announcement, Room Chat & Guest Ready Presentation Policy
@@ -806,6 +1042,9 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
     private var nextSyntheticRoomNumber: Int32 = 8100
     private var chatThreadsByUid: [Int32: [RA2HTChatMessage]] = [:]
     private var storedSavedCredentials: RA2HTCredentials? = nil
+    private var simulatedPrivateRoomsByInternalId: [Int32: StoredRoomRecord] = [:]
+    private var invitePasswordHintsById: [String: String] = [:]
+    var simulatedNextSetReadyError: RA2LobbyError? = nil
 
     init(clientId: String, enableOfflineSimulation: Bool = false) {
         self.clientId = clientId
@@ -981,6 +1220,14 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
     ) {
         guard var snap = currentRoomSnapshot else {
             emitOnMain { completion(.failure(.invalidConfiguration("Not currently inside a room."))) }
+            return
+        }
+        if let injectedError = simulatedNextSetReadyError {
+            simulatedNextSetReadyError = nil
+            emitOnMain { [weak self] in
+                completion(.failure(injectedError))
+                self?.onRoomError?(injectedError.localizedDescription)
+            }
             return
         }
         let authUid: Int32?
@@ -1303,6 +1550,8 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
         fakeToInternalRoomId.removeAll()
         friends.removeAll()
         pendingInvites.removeAll()
+        invitePasswordHintsById.removeAll()
+        simulatedPrivateRoomsByInternalId.removeAll()
         chatThreadsByUid.removeAll()
         setConnectionPhase(.disconnected(reason: nil))
         rebuildAndEmitDirectorySnapshot()
@@ -1616,9 +1865,33 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
         }
     }
 
-    func receiveSimulatedRoomInvite(_ invite: RA2HTRoomInvite) {
+    func seedPrivateRoomForSimulation(
+        _ summary: RA2HTRoomSummary,
+        password: String
+    ) {
+        let seq = nextSeenSequence
+        nextSeenSequence += 1
+        simulatedPrivateRoomsByInternalId[summary.internalRoomId] = StoredRoomRecord(
+            summary: summary,
+            firstSeenSequence: seq,
+            password: password
+        )
+        if summary.displayRoomNumber > 0 {
+            fakeToInternalRoomId[summary.displayRoomNumber] = summary.internalRoomId
+        }
+    }
+
+    func receiveSimulatedRoomInvite(
+        _ invite: RA2HTRoomInvite,
+        passwordHint: String? = nil
+    ) {
         pendingInvites.removeAll { $0.id == invite.id }
         pendingInvites.insert(invite, at: 0)
+        if let passwordHint = passwordHint {
+            invitePasswordHintsById[invite.id] = passwordHint
+        } else {
+            invitePasswordHintsById.removeValue(forKey: invite.id)
+        }
         emitOnMain { [weak self] in
             self?.onRoomInviteReceived?(invite)
         }
@@ -1775,13 +2048,158 @@ final class RA2HTPlatformFallbackLobbyService: RA2HTPlatformLobbyService {
         password: String?,
         completion: @escaping (Result<RA2RoomStateSnapshot, RA2LobbyError>) -> Void
     ) {
-        pendingInvites.removeAll { $0.id == invite.id }
+        guard case .authenticated(let profile) = connectionPhase,
+              !profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            emitOnMain {
+                completion(.failure(.unauthorized))
+            }
+            return
+        }
+        guard enableOfflineSimulation else {
+            emitOnMain {
+                completion(.failure(.adapterUnavailable("HTPlatform TCP wire transport is not connected.")))
+            }
+            return
+        }
+
         let targetNumber = invite.displayRoomNumber > 0 ? invite.displayRoomNumber : invite.internalRoomId
-        joinRoomByNumber(targetNumber, password: password, completion: completion)
+        let resolvedInternalId = invite.internalRoomId > 0
+            ? invite.internalRoomId
+            : (fakeToInternalRoomId[targetNumber] ?? targetNumber)
+        let effectivePassword = password ?? invitePasswordHintsById[invite.id]
+
+        let matchedRecord = liveStoreByKey.values.first(where: {
+            $0.summary.internalRoomId == resolvedInternalId || $0.summary.displayRoomNumber == targetNumber
+        }) ?? simulatedPrivateRoomsByInternalId[resolvedInternalId]
+
+        if let record = matchedRecord {
+            if record.summary.variant == .unsupportedMod {
+                pendingInvites.removeAll { $0.id == invite.id }
+                invitePasswordHintsById.removeValue(forKey: invite.id)
+                emitOnMain {
+                    completion(.failure(.invalidConfiguration(
+                        RA2HTPlatformPresentation.unsupportedModAlertMessage(for: record.summary)
+                    )))
+                }
+                return
+            }
+            if record.summary.isStarted {
+                pendingInvites.removeAll { $0.id == invite.id }
+                invitePasswordHintsById.removeValue(forKey: invite.id)
+                emitOnMain {
+                    completion(.failure(.notReady("Room #\(record.summary.displayRoomNumber) has already started a match.")))
+                }
+                return
+            }
+            if record.summary.currentPlayers >= record.summary.maxPlayers {
+                pendingInvites.removeAll { $0.id == invite.id }
+                invitePasswordHintsById.removeValue(forKey: invite.id)
+                emitOnMain {
+                    completion(.failure(.roomFull))
+                }
+                return
+            }
+            if !record.password.isEmpty || record.summary.isPasswordProtected {
+                let supplied = effectivePassword ?? ""
+                if !record.password.isEmpty && supplied != record.password {
+                    pendingInvites.removeAll { $0.id == invite.id }
+                    invitePasswordHintsById.removeValue(forKey: invite.id)
+                    emitOnMain {
+                        completion(.failure(.unauthorized))
+                    }
+                    return
+                }
+            }
+        }
+
+        pendingInvites.removeAll { $0.id == invite.id }
+        invitePasswordHintsById.removeValue(forKey: invite.id)
+
+        if let privateRecord = simulatedPrivateRoomsByInternalId[resolvedInternalId],
+           !liveStoreByKey.values.contains(where: { $0.summary.internalRoomId == resolvedInternalId })
+        {
+            let roomSummary = privateRecord.summary
+            let displayNo = roomSummary.displayRoomNumber > 0 ? roomSummary.displayRoomNumber : targetNumber
+            var slots = (1...8).map { RA2RoomSlot.emptySlot(number: $0) }
+            slots[0] = RA2RoomSlot(
+                slot: 1,
+                kind: .human,
+                clientId: "ht-host-\(resolvedInternalId)",
+                playerId: "\(invite.senderUid > 0 ? invite.senderUid : 10001)",
+                name: invite.senderNickname.isEmpty ? "RoomHost" : invite.senderNickname,
+                platform: "win",
+                isHost: true,
+                ready: true,
+                autoReady: false,
+                online: true,
+                difficulty: nil,
+                side: 1,
+                color: 1,
+                pos: "0",
+                team: 0,
+                lanIP: nil,
+                tunnelIPFormat: "uint32"
+            )
+            slots[1] = RA2RoomSlot(
+                slot: 2,
+                kind: .human,
+                clientId: clientId,
+                playerId: "\(profile.uid)",
+                name: profile.nickname,
+                platform: "ipad",
+                isHost: false,
+                ready: false,
+                autoReady: false,
+                online: true,
+                difficulty: nil,
+                side: 8,
+                color: 2,
+                pos: "",
+                team: 0,
+                lanIP: nil,
+                tunnelIPFormat: "dotted"
+            )
+            var settings = RA2RoomMatchSettings(mapName: roomSummary.mapName)
+            if roomSummary.variant == .classicRA2 {
+                settings.rules.ra2Mode = true
+            }
+            let snap = RA2RoomStateSnapshot(
+                rev: 1,
+                roomId: "\(displayNo)",
+                roomName: roomSummary.roomName,
+                hostName: invite.senderNickname.isEmpty ? "RoomHost" : invite.senderNickname,
+                hostClientId: "ht-host-\(resolvedInternalId)",
+                status: .waiting,
+                networkMode: .tunnel,
+                detectedLanIP: "",
+                availableLanIPs: [],
+                tunnelIP: "",
+                httpPort: 17411,
+                udpPort: 50000,
+                useHTTPS: false,
+                requiresToken: !privateRecord.password.isEmpty || roomSummary.isPasswordProtected,
+                maps: [RA2LobbyMapItem(id: roomSummary.mapName, label: roomSummary.mapName, minPlayers: 2, maxPlayers: roomSummary.maxPlayers)],
+                settings: settings,
+                slots: slots,
+                pendingLaunchForClient: false,
+                serverHostAddress: activeServerHost
+            )
+            isHosting = false
+            currentRoomSnapshot = snap
+            emitOnMain { [weak self] in
+                self?.onRoomStateChanged?(snap)
+                completion(.success(snap))
+            }
+            return
+        }
+
+        joinRoomByNumber(targetNumber, password: effectivePassword, completion: completion)
     }
 
     func dismissRoomInvite(id: String) {
         pendingInvites.removeAll { $0.id == id }
+        invitePasswordHintsById.removeValue(forKey: id)
     }
 
     // MARK: - Internal Snapshot Builder

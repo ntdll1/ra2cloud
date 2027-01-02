@@ -2326,16 +2326,18 @@ final class RA2HTFriendsViewController: UITableViewController {
     }
 
     private func presentInviteActions(_ invite: RA2HTRoomInvite) {
+        let display = RA2HTPlatformPresentation.roomInviteDisplay(
+            for: invite,
+            directoryRooms: service.roomDirectorySnapshot.rooms
+        )
         let alert = UIAlertController(
-            title: "Room Invite (#\(invite.displayRoomNumber))",
-            message: "\(invite.senderNickname) invited you to Room #\(invite.displayRoomNumber)\nMap: \(invite.mapName) · \(invite.modeSummary)",
+            title: display.alertTitle,
+            message: display.alertMessage,
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "Accept & Join", style: .default) { [weak self] _ in
+        alert.overrideUserInterfaceStyle = .light
+        alert.addAction(UIAlertAction(title: display.friendsAcceptActionTitle, style: .default) { [weak self] _ in
             self?.confirmAndAcceptInvite(invite, password: nil)
-        })
-        alert.addAction(UIAlertAction(title: "Join with Password...", style: .default) { [weak self] _ in
-            self?.promptPasswordAndAcceptInvite(invite)
         })
         alert.addAction(UIAlertAction(title: "Dismiss Invite", style: .destructive) { [weak self] _ in
             self?.service.dismissRoomInvite(id: invite.id)
@@ -2345,12 +2347,17 @@ final class RA2HTFriendsViewController: UITableViewController {
         present(alert, animated: true)
     }
 
-    private func promptPasswordAndAcceptInvite(_ invite: RA2HTRoomInvite) {
+    private func promptFallbackPasswordAndAcceptInvite(_ invite: RA2HTRoomInvite) {
+        let roomNumber = RA2HTPlatformPresentation.effectiveInviteRoomNumber(
+            for: invite,
+            directoryRooms: service.roomDirectorySnapshot.rooms
+        )
+        let fallbackMessage = "The invitation password for Room #\(roomNumber) has changed. Enter the current room password to join."
         if RA2LobbyResponsiveLayout.usesCompactPhoneLayout(for: self) {
             let form = RA2CompactFormSheetViewController(
                 title: "Room Password",
-                sectionHeader: "JOIN ROOM #\(invite.displayRoomNumber)",
-                footerMessage: "Enter the password for Room #\(invite.displayRoomNumber).",
+                sectionHeader: "JOIN ROOM #\(roomNumber)",
+                footerMessage: fallbackMessage,
                 submitTitle: "Join",
                 fields: [
                     .init(
@@ -2362,7 +2369,7 @@ final class RA2HTFriendsViewController: UITableViewController {
             ) { [weak self] values, sheet in
                 let pwd = values.first ?? ""
                 sheet.completeAndDismiss { [weak self] in
-                    self?.confirmAndAcceptInvite(invite, password: pwd)
+                    self?.executeAcceptInvite(invite, password: pwd)
                 }
             }
             RA2LobbyResponsiveLayout.presentLightModalNavigation(root: form, from: self)
@@ -2371,9 +2378,10 @@ final class RA2HTFriendsViewController: UITableViewController {
 
         let alert = UIAlertController(
             title: "Room Password",
-            message: "Enter the password for Room #\(invite.displayRoomNumber).",
+            message: fallbackMessage,
             preferredStyle: .alert
         )
+        alert.overrideUserInterfaceStyle = .light
         alert.addTextField { tf in
             RA2LobbyResponsiveLayout.configureAlertSecureTextField(
                 tf,
@@ -2383,7 +2391,7 @@ final class RA2HTFriendsViewController: UITableViewController {
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
             let pwd = alert?.textFields?.first?.text ?? ""
-            self?.confirmAndAcceptInvite(invite, password: pwd)
+            self?.executeAcceptInvite(invite, password: pwd)
         })
         present(alert, animated: true)
     }
@@ -2391,11 +2399,16 @@ final class RA2HTFriendsViewController: UITableViewController {
     private func confirmAndAcceptInvite(_ invite: RA2HTRoomInvite, password: String?) {
         guard !isPerformingRoomJoin else { return }
         if service.isInRoom {
+            let roomNumber = RA2HTPlatformPresentation.effectiveInviteRoomNumber(
+                for: invite,
+                directoryRooms: service.roomDirectorySnapshot.rooms
+            )
             let confirm = UIAlertController(
                 title: "Leave Current Room?",
-                message: "Leave your current room and join Room #\(invite.displayRoomNumber)?",
+                message: "Leave your current room and join Room #\(roomNumber)?",
                 preferredStyle: .alert
             )
+            confirm.overrideUserInterfaceStyle = .light
             confirm.addAction(UIAlertAction(title: "Cancel", style: .cancel))
             confirm.addAction(UIAlertAction(title: "Leave & Join", style: .default) { [weak self] _ in
                 guard let self = self else { return }
@@ -2411,6 +2424,11 @@ final class RA2HTFriendsViewController: UITableViewController {
 
     private func executeAcceptInvite(_ invite: RA2HTRoomInvite, password: String?) {
         isPerformingRoomJoin = true
+        let phaseAtSubmit = service.connectionPhase
+        let roomNumber = RA2HTPlatformPresentation.effectiveInviteRoomNumber(
+            for: invite,
+            directoryRooms: service.roomDirectorySnapshot.rooms
+        )
         service.acceptRoomInvite(invite, password: password) { [weak self] result in
             guard let self = self else { return }
             self.isPerformingRoomJoin = false
@@ -2422,7 +2440,29 @@ final class RA2HTFriendsViewController: UITableViewController {
                     callback?(snapshot)
                 }
             case .failure(let err):
-                self.presentSimpleAlert(title: "Unable to Join Room", message: err.localizedDescription)
+                let latestPhase = self.service.connectionPhase
+                let effectivePhase: RA2HTConnectionPhase
+                if case .authenticated = latestPhase {
+                    effectivePhase = latestPhase
+                } else {
+                    effectivePhase = phaseAtSubmit
+                }
+                if RA2HTPlatformPresentation.shouldFallbackToPasswordPromptOnInviteFailure(
+                    error: err,
+                    explicitPassword: password,
+                    connectionPhase: effectivePhase
+                ) {
+                    self.promptFallbackPasswordAndAcceptInvite(invite)
+                    return
+                }
+                self.presentSimpleAlert(
+                    title: "Unable to Join Room",
+                    message: RA2HTPlatformPresentation.inviteJoinFailureMessage(
+                        for: err,
+                        roomNumber: roomNumber,
+                        connectionPhase: effectivePhase
+                    )
+                )
             }
         }
     }
@@ -2539,14 +2579,18 @@ final class RA2HTFriendsViewController: UITableViewController {
         switch sections[indexPath.section] {
         case .pendingInvites(let invites):
             let invite = invites[indexPath.row]
+            let display = RA2HTPlatformPresentation.roomInviteDisplay(
+                for: invite,
+                directoryRooms: service.roomDirectorySnapshot.rooms
+            )
             let cell = tableView.dequeueReusableCell(withIdentifier: Self.inviteCellId, for: indexPath)
             var content = UIListContentConfiguration.subtitleCell()
-            content.text = "Room #\(invite.displayRoomNumber) · From \(invite.senderNickname)"
-            content.secondaryText = "Map: \(invite.mapName) · \(invite.modeSummary)"
+            content.text = display.friendsSheetRowTitle
+            content.secondaryText = display.detailLine
             content.secondaryTextProperties.color = .secondaryLabel
             cell.contentConfiguration = content
             cell.accessoryType = .disclosureIndicator
-            cell.selectionStyle = .default
+            cell.selectionStyle = isPerformingRoomJoin ? .none : .default
             return cell
 
         case .onlineFriends(let friends):
