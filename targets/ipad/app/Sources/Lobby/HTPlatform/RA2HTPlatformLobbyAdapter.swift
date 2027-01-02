@@ -1684,26 +1684,50 @@ enum RA2HTMakeMapSynthesizer {
         return selected
     }
 
-    static func prioritizedAssetDirectories(_ assetDirectories: [URL]) -> [URL] {
-        let bundled = assetDirectories.filter { $0.lastPathComponent == "RA2Assets" }
-        let others = assetDirectories.filter { $0.lastPathComponent != "RA2Assets" }
-        return bundled + others
+    static func prioritizedAssetDirectories(_ assetDirectories: [URL], userDirectory: URL? = nil) -> [URL] {
+        var ordered: [URL] = []
+        var seen = Set<String>()
+        func appendUnique(_ url: URL) {
+            let key = url.standardizedFileURL.path
+            if seen.insert(key).inserted {
+                ordered.append(url)
+            }
+        }
+        if let userDir = userDirectory {
+            appendUnique(userDir)
+        }
+        for dir in assetDirectories {
+            appendUnique(dir)
+        }
+        return ordered
     }
 
-    static func resolveINI2Directory(in assetDirectories: [URL]) -> URL? {
+    static func resolveINI2Directory(userDirectory: URL? = nil, in assetDirectories: [URL]) -> URL? {
         let fm = FileManager.default
         func hasINI2RuleFiles(_ candidate: URL) -> Bool {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue else {
                 return false
             }
-            return fm.fileExists(atPath: candidate.appendingPathComponent("Allies Allowed.ini").path)
+            return fm.fileExists(atPath: candidate.appendingPathComponent("PickBox.ini").path)
+                || fm.fileExists(atPath: candidate.appendingPathComponent("Allies Allowed.ini").path)
                 || fm.fileExists(atPath: candidate.appendingPathComponent("Standard.ini").path)
-                || fm.fileExists(atPath: candidate.appendingPathComponent("PickBox.ini").path)
+        }
+
+        if let userDir = userDirectory {
+            let dynamicCandidates = [
+                userDir.appendingPathComponent("HTUpdate/RA2/INI2", isDirectory: true),
+                userDir.appendingPathComponent("INI2", isDirectory: true),
+                userDir.appendingPathComponent("RA2/INI2", isDirectory: true)
+            ]
+            for cand in dynamicCandidates where hasINI2RuleFiles(cand) {
+                return cand
+            }
         }
 
         for dir in prioritizedAssetDirectories(assetDirectories) {
             let candidates = [
+                dir.appendingPathComponent("HTUpdate/RA2/INI2", isDirectory: true),
                 dir.appendingPathComponent("INI2", isDirectory: true),
                 dir.appendingPathComponent("RA2/INI2", isDirectory: true),
                 dir,
@@ -2679,6 +2703,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         var userDirectoryProvider: () -> URL
         var mapCacheDirectoryProvider: () -> URL
         var mapMirrorBaseURLs: [String]
+        var updateMirrorBaseURLs: [String]
         var roomListCoalesceInterval: TimeInterval
         var roomChatCooldownSec: TimeInterval
         var connectTimeoutMs: Int
@@ -2701,8 +2726,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             mapCacheDirectoryProvider: @escaping () -> URL = RA2HTPlatformLobbyAdapter.defaultMapCacheDirectory,
             mapMirrorBaseURLs: [String] = [
                 "https://mapdown.htplat.com/",
-                "http://nmap.ra2ol.com/",
-                "http://8.140.28.142:91/"
+                "http://8.140.28.142:91/",
+                "http://nmap.ra2ol.com/"
+            ],
+            updateMirrorBaseURLs: [String] = [
+                "http://update.htplat.com/",
+                "http://8.140.28.142:90/"
             ],
             roomListCoalesceInterval: TimeInterval = 0.5,
             roomChatCooldownSec: TimeInterval = 2.0,
@@ -2736,6 +2765,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             self.userDirectoryProvider = userDirectoryProvider
             self.mapCacheDirectoryProvider = mapCacheDirectoryProvider
             self.mapMirrorBaseURLs = mapMirrorBaseURLs
+            self.updateMirrorBaseURLs = updateMirrorBaseURLs
             self.roomListCoalesceInterval = max(0.05, roomListCoalesceInterval)
             self.roomChatCooldownSec = max(0.0, roomChatCooldownSec)
             self.connectTimeoutMs = max(200, connectTimeoutMs)
@@ -2799,6 +2829,12 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private var activeUserProfile: RA2HTUserProfile?
     private var cachedLoginCredentials: RA2HTCredentials?
     private var dynamicMapBaseURL: String?
+    private var dynamicUpdateBaseURL: String?
+    private var latestWireUpdateData: RA2HTWireUpdateData?
+    private var syncedUpdateSignature: String?
+    private var updateSyncInFlight = false
+    private var pendingUpdateSyncWaiters: [(Result<Void, RA2LobbyError>) -> Void] = []
+    private var pendingGatewayUpdateWaiters: [(Result<RA2HTWireUpdateData, RA2LobbyError>) -> Void] = []
     private var activeProtocolVersionInt: Int32 = RA2HTProtocolDefaults.clientProtocolVersion
     private var activeClientVersionString: String = RA2HTProtocolDefaults.clientVersionString
 
@@ -3618,58 +3654,76 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     ) {
         stateQueue.async { [weak self] in
             guard let self = self else { return }
-            guard let conn = self.activeConnection, self.sessionUid > 0 else {
+            guard self.activeConnection != nil, self.sessionUid > 0 else {
                 self.deliverMain {
                     completion(.failure(.unauthorized))
                 }
                 return
             }
 
-            self.ensureLocalMapsIndexedOnQueue()
-            let defaultMapItem = self.defaultCreateRoomMapItemOnQueue()
-            let defaultMapKey = defaultMapItem?.id ?? ""
-            let trimmedTitle = params.roomName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveTitle = trimmedTitle.isEmpty
-                ? "\((self.activeUserProfile?.nickname ?? "Commander"))'s Room"
-                : trimmedTitle
-            let pwd = params.token.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isPublicRoom = pwd.isEmpty
-            // Verified at 0x50e8d1: playerOpen combo index 0 = auto-adjust open slots to map maxPlayers.
-            let openSlotComboIndex: Int32 = 0
-            let isClassic = defaultMapItem?.isClassicRA2 ?? false
-            let createGameMode: Int32 = isClassic ? 1 : 2
-            let createMapMode: Int32 = 1
-            let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 12))
+            let proceedCreate = { [weak self] in
+                guard let self = self else { return }
+                guard let conn = self.activeConnection, self.sessionUid > 0 else {
+                    self.deliverMain {
+                        completion(.failure(.unauthorized))
+                    }
+                    return
+                }
 
-            let createReq = RA2HTWireCreateRoomRequest(
-                roomname: effectiveTitle,
-                password: pwd,
-                map: defaultMapKey,
-                params: RA2HTProtocolDefaults.defaultParams29,
-                gamemode: createGameMode,
-                mapmode: createMapMode,
-                roomtype: 0,
-                ispublic: isPublicRoom,
-                ares: 0,
-                sideonly: 0,
-                hostVer: self.activeProtocolVersionInt,
-                expLimit: 0,
-                playerOpen: openSlotComboIndex,
-                delay: delayMs,
-                oldstyle: 0
-            )
+                self.ensureLocalMapsIndexedOnQueue()
+                let defaultMapItem = self.defaultCreateRoomMapItemOnQueue()
+                let defaultMapKey = defaultMapItem?.id ?? ""
+                let trimmedTitle = params.roomName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveTitle = trimmedTitle.isEmpty
+                    ? "\((self.activeUserProfile?.nickname ?? "Commander"))'s Room"
+                    : trimmedTitle
+                let pwd = params.token.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isPublicRoom = pwd.isEmpty
+                // Verified at 0x50e8d1: playerOpen combo index 0 = auto-adjust open slots to map maxPlayers.
+                let openSlotComboIndex: Int32 = 0
+                let isClassic = defaultMapItem?.isClassicRA2 ?? false
+                let createGameMode: Int32 = isClassic ? 1 : 2
+                let createMapMode: Int32 = 1
+                let delayMs = Int32(max(1, self.currentActiveServerNodeOnQueue()?.latencyMs ?? 12))
 
-            self.pendingRoomEntryIsHost = true
-            self.pendingRoomEntryPassword = pwd
-            self.pendingRoomEntryIsPublic = isPublicRoom
-            self.registerPendingRoomEntryOnQueue(completion)
-            if !self.sendAuthenticatedBagOnQueue(
-                conn: conn,
-                mtype: RA2HTOpcode.c2gCreateRoom,
-                anyType: "c2g_CreateRoom",
-                payload: createReq.encode()
-            ) {
-                self.failPendingRoomEntryOnQueue(.networkError("Failed to send create room request."))
+                let createReq = RA2HTWireCreateRoomRequest(
+                    roomname: effectiveTitle,
+                    password: pwd,
+                    map: defaultMapKey,
+                    params: RA2HTProtocolDefaults.defaultParams29,
+                    gamemode: createGameMode,
+                    mapmode: createMapMode,
+                    roomtype: 0,
+                    ispublic: isPublicRoom,
+                    ares: 0,
+                    sideonly: 0,
+                    hostVer: self.activeProtocolVersionInt,
+                    expLimit: 0,
+                    playerOpen: openSlotComboIndex,
+                    delay: delayMs,
+                    oldstyle: 0
+                )
+
+                self.pendingRoomEntryIsHost = true
+                self.pendingRoomEntryPassword = pwd
+                self.pendingRoomEntryIsPublic = isPublicRoom
+                self.registerPendingRoomEntryOnQueue(completion)
+                if !self.sendAuthenticatedBagOnQueue(
+                    conn: conn,
+                    mtype: RA2HTOpcode.c2gCreateRoom,
+                    anyType: "c2g_CreateRoom",
+                    payload: createReq.encode()
+                ) {
+                    self.failPendingRoomEntryOnQueue(.networkError("Failed to send create room request."))
+                }
+            }
+
+            if self.updateSyncInFlight || (self.latestWireUpdateData != nil && self.syncedUpdateSignature == nil) {
+                self.ensureDynamicUpdateSyncedOnQueue { _ in
+                    proceedCreate()
+                }
+            } else {
+                proceedCreate()
             }
         }
     }
@@ -4541,14 +4595,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
 
             case RA2HTOpcode.g2cUpdateData:
                 let upd = try RA2HTWireUpdateData.decode(bagRet.anyPayload)
-                if upd.version > 0 {
-                    activeProtocolVersionInt = upd.version
-                    activeClientVersionString = String(upd.version)
-                }
-                let mapURL = upd.mapURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !mapURL.isEmpty {
-                    dynamicMapBaseURL = mapURL
-                }
+                handleUpdateDataOnQueue(upd)
 
             case RA2HTOpcode.g2cGenericReturn:
                 let gen = try RA2HTWireGenericReturn.decode(bagRet.anyPayload)
@@ -5598,118 +5645,129 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         let displayRoomId = self.currentRoomSnapshot?.roomId ?? String(latestWireRoomInfo?.roomid ?? 0)
         let wireRoomId = latestWireRoomInfo?.roomid ?? 0
 
-        // 2. Resolve raw base map, run 1:1 HTEsport.Client MakeMap + IniFile GB2312/INI2 rule merge
-        //    so CRC32_IEEE(mp.dat) + SPAWNER.XDP matches Windows PC peers byte-for-byte, validate
-        //    RA2 scenario INI, write launch files, and emit launch context.
-        resolveMapDataAsync(
-            mapKey: gameStart.map,
-            matchParams: gameStart.params,
-            allowRemoteDownload: true,
-            mergePackageRuleFragments: false
-        ) { [weak self] mapResult in
+        // 2. Ensure `mtype=306 (UpdateData)` runtime dynamic hot-update (`Application Support/RA2/INI2/`
+        //    and `spawner.xdp`) has completed before resolving map & running 1:1 `MakeMap` synthesis.
+        ensureDynamicUpdateSyncedOnQueue { [weak self] syncResult in
             guard let self = self else { return }
-            let rawBaseMapBytes: Data
-            switch mapResult {
-            case .success(let bytes):
-                rawBaseMapBytes = bytes
-            case .failure(let err):
+            if case .failure(let syncErr) = syncResult {
                 self.deliverMain {
-                    startCB?(.failure(err))
-                    self.onRoomError?(err.localizedDescription)
+                    startCB?(.failure(syncErr))
+                    self.onRoomError?(syncErr.localizedDescription)
                 }
                 return
             }
 
-            // Disassembled at 0x5243fe -> 0x528c0f -> MapModeGetFileName (0x528e28):
-            // r2g_gameStart tag 4 `mapMode` (1..12) drives INI2/<Mode>.ini selection; tag 3 `gameMode`
-            // is the engine variant (1=RA2, 2=YR, 4=GH) and MUST NEVER override `mapMode`!
-            let effectiveModeId: Int32 = (gameStart.mapMode > 0) ? gameStart.mapMode : 1
-            let ini2Dir = RA2HTMakeMapSynthesizer.resolveINI2Directory(
-                in: self.config.assetDirectoriesProvider()
-            )
-            let mpDatBytes: Data
-            if let rawArchive = self.findRawMapArchiveIfPresent(mapKey: gameStart.map),
-               let v456Bytes = try? RA2HTRA2MPArchiveCodec.synthesizeV456LaunchMpDatIfApplicable(
-                   mapId: gameStart.map,
-                   archiveData: rawArchive,
-                   decryptedBaseMap: rawBaseMapBytes,
-                   params: gameStart.params,
-                   mode: effectiveModeId,
-                   ini2Directory: ini2Dir
-               )
-            {
-                mpDatBytes = v456Bytes
-            } else {
-                mpDatBytes = RA2HTMakeMapSynthesizer.synthesizeMpDat(
-                    baseMapData: rawBaseMapBytes,
-                    params: gameStart.params,
-                    mode: effectiveModeId,
-                    ini2Directory: ini2Dir
-                )
-            }
-
-            guard RA2HTMapValidator.isValidRA2MapINI(mpDatBytes) else {
-                let err = RA2LobbyError.assetsUnavailable(
-                    "Downloaded map \(gameStart.map) is corrupt or missing required Red Alert 2 scenario sections."
-                )
-                self.deliverMain {
-                    startCB?(.failure(err))
-                    self.onRoomError?(err.localizedDescription)
-                }
-                return
-            }
-
-            guard let xdpBytes = self.resolveSpawnerXDPData(mapMode: gameStart.mapMode) else {
-                let err = RA2LobbyError.assetsUnavailable(
-                    "Missing Yuri's Revenge rules archive (ra2md.mix / spawner.xdp) in the game assets directory."
-                )
-                self.deliverMain {
-                    startCB?(.failure(err))
-                    self.onRoomError?(err.localizedDescription)
-                }
-                return
-            }
-
-            let launchFiles: [String: Data] = [
-                "spawn.ini": Data(spawnIniText.utf8),
-                "mp.dat": mpDatBytes,
-                "spawner.xdp": xdpBytes
-            ]
-            let userDir = self.config.userDirectoryProvider().path
-            guard RA2BridgeWireContract.commitLaunchFiles(launchFiles, userDir: userDir) else {
-                let err = RA2LobbyError.assetsUnavailable("Failed to write HTPlatform match files into \(userDir).")
-                self.deliverMain {
-                    startCB?(.failure(err))
-                    self.onRoomError?(err.localizedDescription)
-                }
-                return
-            }
-
-            self.stateQueue.async { [weak self] in
+            self.resolveMapDataAsync(
+                mapKey: gameStart.map,
+                matchParams: gameStart.params,
+                allowRemoteDownload: true,
+                mergePackageRuleFragments: false
+            ) { [weak self] mapResult in
                 guard let self = self else { return }
-                if let conn = self.activeConnection, self.sessionUid > 0 {
-                    let inGame = RA2HTWireStatusChanged(status: 1, inGaming: true, roomid: wireRoomId)
-                    _ = self.sendAuthenticatedBagOnQueue(
-                        conn: conn,
-                        mtype: RA2HTOpcode.c2gStatusChanged,
-                        anyType: "c2g_StatusChanged",
-                        payload: inGame.encode()
+                let rawBaseMapBytes: Data
+                switch mapResult {
+                case .success(let bytes):
+                    rawBaseMapBytes = bytes
+                case .failure(let err):
+                    self.deliverMain {
+                        startCB?(.failure(err))
+                        self.onRoomError?(err.localizedDescription)
+                    }
+                    return
+                }
+
+                // Disassembled at 0x5243fe -> 0x528c0f -> MapModeGetFileName (0x528e28):
+                // r2g_gameStart tag 4 `mapMode` (1..12) drives INI2/<Mode>.ini selection; tag 3 `gameMode`
+                // is the engine variant (1=RA2, 2=YR, 4=GH) and MUST NEVER override `mapMode`!
+                let effectiveModeId: Int32 = (gameStart.mapMode > 0) ? gameStart.mapMode : 1
+                let ini2Dir = RA2HTMakeMapSynthesizer.resolveINI2Directory(
+                    userDirectory: self.config.userDirectoryProvider(),
+                    in: self.config.assetDirectoriesProvider()
+                )
+                let mpDatBytes: Data
+                if let rawArchive = self.findRawMapArchiveIfPresent(mapKey: gameStart.map),
+                   let v456Bytes = try? RA2HTRA2MPArchiveCodec.synthesizeV456LaunchMpDatIfApplicable(
+                       mapId: gameStart.map,
+                       archiveData: rawArchive,
+                       decryptedBaseMap: rawBaseMapBytes,
+                       params: gameStart.params,
+                       mode: effectiveModeId,
+                       ini2Directory: ini2Dir
+                   )
+                {
+                    mpDatBytes = v456Bytes
+                } else {
+                    mpDatBytes = RA2HTMakeMapSynthesizer.synthesizeMpDat(
+                        baseMapData: rawBaseMapBytes,
+                        params: gameStart.params,
+                        mode: effectiveModeId,
+                        ini2Directory: ini2Dir
                     )
                 }
-                let jobId = "ht-\(max(1, gameStart.gameID))"
-                let ctx = RA2LobbyLaunchContext(
-                    job: RA2BridgeSession.LaunchJob(
-                        jobId: jobId,
-                        commandLine: "-SPAWN",
-                        filesWritten: 3
-                    ),
-                    adapterId: self.descriptor.id,
-                    isHost: isHostFlag,
-                    roomId: displayRoomId
-                )
-                self.deliverMain {
-                    startCB?(.success(()))
-                    self.onMatchLaunch?(ctx)
+
+                guard RA2HTMapValidator.isValidRA2MapINI(mpDatBytes) else {
+                    let err = RA2LobbyError.assetsUnavailable(
+                        "Downloaded map \(gameStart.map) is corrupt or missing required Red Alert 2 scenario sections."
+                    )
+                    self.deliverMain {
+                        startCB?(.failure(err))
+                        self.onRoomError?(err.localizedDescription)
+                    }
+                    return
+                }
+
+                guard let xdpBytes = self.resolveSpawnerXDPData(mapMode: gameStart.mapMode) else {
+                    let err = RA2LobbyError.assetsUnavailable(
+                        "Missing Yuri's Revenge rules archive (ra2md.mix / spawner.xdp) in the game assets directory."
+                    )
+                    self.deliverMain {
+                        startCB?(.failure(err))
+                        self.onRoomError?(err.localizedDescription)
+                    }
+                    return
+                }
+
+                let launchFiles: [String: Data] = [
+                    "spawn.ini": Data(spawnIniText.utf8),
+                    "mp.dat": mpDatBytes,
+                    "spawner.xdp": xdpBytes
+                ]
+                let userDir = self.config.userDirectoryProvider().path
+                guard RA2BridgeWireContract.commitLaunchFiles(launchFiles, userDir: userDir) else {
+                    let err = RA2LobbyError.assetsUnavailable("Failed to write HTPlatform match files into \(userDir).")
+                    self.deliverMain {
+                        startCB?(.failure(err))
+                        self.onRoomError?(err.localizedDescription)
+                    }
+                    return
+                }
+
+                self.stateQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    if let conn = self.activeConnection, self.sessionUid > 0 {
+                        let inGame = RA2HTWireStatusChanged(status: 1, inGaming: true, roomid: wireRoomId)
+                        _ = self.sendAuthenticatedBagOnQueue(
+                            conn: conn,
+                            mtype: RA2HTOpcode.c2gStatusChanged,
+                            anyType: "c2g_StatusChanged",
+                            payload: inGame.encode()
+                        )
+                    }
+                    let jobId = "ht-\(max(1, gameStart.gameID))"
+                    let ctx = RA2LobbyLaunchContext(
+                        job: RA2BridgeSession.LaunchJob(
+                            jobId: jobId,
+                            commandLine: "-SPAWN",
+                            filesWritten: 3
+                        ),
+                        adapterId: self.descriptor.id,
+                        isHost: isHostFlag,
+                        roomId: displayRoomId
+                    )
+                    self.deliverMain {
+                        startCB?(.success(()))
+                        self.onMatchLaunch?(ctx)
+                    }
                 }
             }
         }
@@ -6005,6 +6063,16 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         if pendingRoomEntryCompletion != nil {
             failPendingRoomEntryOnQueue(.networkError(reason ?? "Connection closed while entering room."))
         }
+        if !pendingGatewayUpdateWaiters.isEmpty && latestWireUpdateData == nil {
+            let waiters = pendingGatewayUpdateWaiters
+            pendingGatewayUpdateWaiters.removeAll()
+            let err = RA2LobbyError.networkError(reason ?? "Connection closed before receiving UpdateData.")
+            deliverMain {
+                for cb in waiters {
+                    cb(.failure(err))
+                }
+            }
+        }
 
         if wasIntentional {
             return
@@ -6125,16 +6193,539 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         return conn.sendBag(bag)
     }
 
-    // MARK: - 8. Map Resolution (Bundled Map/Official -> Validated Cache -> CDN .7z / .ra2mp Download)
+    // MARK: - 8. Dynamic Update (`mtype=306`) & Map Resolution
 
     private static let authoritativeSpawnerXDPSize = 743_207
     private static let authoritativeSpawnerXDPCRC32: UInt32 = 0xc3f6_b9bb
     private static let legacySpawner2XDPSize = 542_708
+    private static let baselineInstallNDatCRC32: UInt32 = 3_018_711_040
+    private static let requiredDynamicINI2RuleFiles = [
+        "PickBox.ini",
+        "Allies Allowed.ini",
+        "Brutal AI.ini",
+        "Team Alliance.ini",
+        "nmap.ini"
+    ]
 
-    private static func findBundledOfficialMapFile(key: String, in assetDirectories: [URL]) -> Data? {
+    static func normalizeUpdateRelativePath(_ rawPath: String) -> String {
+        var cleaned = rawPath
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix("/") {
+            cleaned.removeFirst()
+        }
+        return cleaned
+    }
+
+    static func buildUpdateDownloadURLs(
+        downPath: String,
+        primaryBase: String?,
+        mirrorBases: [String]
+    ) -> [URL] {
+        var trimmedDown = downPath
+            .replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDown.isEmpty else { return [] }
+
+        var urls: [URL] = []
+        var seen = Set<String>()
+        func appendURL(_ candidate: String) {
+            guard let u = URL(string: candidate), seen.insert(u.absoluteString).inserted else { return }
+            urls.append(u)
+        }
+
+        if trimmedDown.lowercased().hasPrefix("http://") || trimmedDown.lowercased().hasPrefix("https://") {
+            appendURL(trimmedDown)
+            if let directURL = URL(string: trimmedDown) {
+                var rel = directURL.path
+                while rel.hasPrefix("/") { rel.removeFirst() }
+                trimmedDown = rel
+            }
+        }
+        while trimmedDown.hasPrefix("/") {
+            trimmedDown.removeFirst()
+        }
+        guard !trimmedDown.isEmpty else { return urls }
+
+        var bases: [String] = []
+        if let primary = primaryBase?.trimmingCharacters(in: .whitespacesAndNewlines), !primary.isEmpty {
+            bases.append(primary)
+        }
+        bases.append(contentsOf: mirrorBases)
+
+        for rawBase in bases {
+            var base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !base.isEmpty else { continue }
+            if !base.hasSuffix("/") {
+                base.append("/")
+            }
+            appendURL(base + trimmedDown)
+        }
+        return urls
+    }
+
+    /// Connects to the active HTPlatform `:17411` gateway (falling back across built-in nodes on TCP failure),
+    /// awaits the server's initial `mtype=306 (UpdateData)` packet, and synchronizes `Application Support/RA2/INI2/`
+    /// (and `InstallN.dat -> spawner.xdp` when updated/needed) before completing.
+    func syncDynamicUpdatesFromGateway(
+        timeoutSec: TimeInterval = 25.0,
+        completion: @escaping (Result<RA2HTWireUpdateData, RA2LobbyError>) -> Void
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let existingUpd = self.latestWireUpdateData {
+                self.ensureDynamicUpdateSyncedOnQueue { res in
+                    switch res {
+                    case .success:
+                        self.deliverMain { completion(.success(existingUpd)) }
+                    case .failure(let err):
+                        self.deliverMain { completion(.failure(err)) }
+                    }
+                }
+                return
+            }
+
+            guard let targetNode = self.currentActiveServerNodeOnQueue() else {
+                self.deliverMain {
+                    completion(.failure(.invalidEndpoint("No active HTPlatform gateway is selected.")))
+                }
+                return
+            }
+
+            self.pendingGatewayUpdateWaiters.append(completion)
+            var fallbacks: [RA2HTServerNode] = []
+            if !targetNode.isCustom {
+                self.snapshotLock.lock()
+                fallbacks = self._serverNodes.filter { !$0.isCustom && $0.id != targetNode.id }
+                self.snapshotLock.unlock()
+            }
+
+            func connectWithFallbacks(_ node: RA2HTServerNode, remaining: [RA2HTServerNode]) {
+                self.ensureConnectedOnQueue(to: node) { [weak self] connRes in
+                    guard let self = self else { return }
+                    if case .failure(let err) = connRes {
+                        if let next = remaining.first {
+                            self.teardownActiveConnectionOnQueue()
+                            self.selectFallbackServerOnQueue(next)
+                            connectWithFallbacks(next, remaining: Array(remaining.dropFirst()))
+                            return
+                        }
+                        let waiters = self.pendingGatewayUpdateWaiters
+                        self.pendingGatewayUpdateWaiters.removeAll()
+                        self.deliverMain {
+                            for cb in waiters { cb(.failure(err)) }
+                        }
+                    }
+                }
+            }
+
+            connectWithFallbacks(targetNode, remaining: fallbacks)
+
+            let effectiveTimeout = max(2.0, timeoutSec)
+            self.stateQueue.asyncAfter(deadline: .now() + effectiveTimeout) { [weak self] in
+                guard let self = self, !self.pendingGatewayUpdateWaiters.isEmpty else { return }
+                let waiters = self.pendingGatewayUpdateWaiters
+                self.pendingGatewayUpdateWaiters.removeAll()
+                let err = RA2LobbyError.networkError("Timed out waiting for HTPlatform mtype=306 UpdateData synchronization.")
+                self.deliverMain {
+                    for cb in waiters { cb(.failure(err)) }
+                }
+            }
+        }
+    }
+
+    private func handleUpdateDataOnQueue(_ upd: RA2HTWireUpdateData) {
+        if upd.version > 0 {
+            activeProtocolVersionInt = upd.version
+            activeClientVersionString = String(upd.version)
+        }
+        let mapURL = upd.mapURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mapURL.isEmpty {
+            dynamicMapBaseURL = mapURL
+        }
+        let dlURL = upd.downloadURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if dlURL.isEmpty == false {
+            dynamicUpdateBaseURL = dlURL
+        }
+        // Replicates `_306UpdateDataRecv` (`0x52c2bc..0x52c2d3`): skip redundant hot-update checks
+        // if an authenticated session token is already active and the initial UpdateData has synced.
+        if !sessionTokenBytes.isEmpty && syncedUpdateSignature != nil {
+            if !pendingGatewayUpdateWaiters.isEmpty {
+                let waiters = pendingGatewayUpdateWaiters
+                pendingGatewayUpdateWaiters.removeAll()
+                deliverMain {
+                    for cb in waiters { cb(.success(upd)) }
+                }
+            }
+            return
+        }
+        latestWireUpdateData = upd
+
+        ensureDynamicUpdateSyncedOnQueue { [weak self] res in
+            guard let self = self, !self.pendingGatewayUpdateWaiters.isEmpty else { return }
+            let waiters = self.pendingGatewayUpdateWaiters
+            self.pendingGatewayUpdateWaiters.removeAll()
+            self.deliverMain {
+                for cb in waiters {
+                    switch res {
+                    case .success:
+                        cb(.success(upd))
+                    case .failure(let err):
+                        cb(.failure(err))
+                    }
+                }
+            }
+        }
+    }
+
+    private static func updateManifestSignature(_ upd: RA2HTWireUpdateData) -> String {
+        let relevant = upd.files
+            .map { spec -> String in
+                let norm = normalizeUpdateRelativePath(spec.path).lowercased()
+                return "\(norm):\(spec.crc):\(spec.down):\(spec.ifExistThenUpdate ? 1 : 0)"
+            }
+            .sorted()
+            .joined(separator: "|")
+        return "v\(upd.version)|dl=\(upd.downloadURL)|\(relevant)"
+    }
+
+    private func ensureDynamicUpdateSyncedOnQueue(
+        completion: ((Result<Void, RA2LobbyError>) -> Void)?
+    ) {
+        guard let upd = latestWireUpdateData else {
+            completion?(.success(()))
+            return
+        }
+
+        let pickBoxSpec = upd.files.first { spec in
+            let norm = Self.normalizeUpdateRelativePath(spec.path).lowercased()
+            return norm == "ra2/ini2/pickbox.ini" || norm.hasSuffix("/ini2/pickbox.ini")
+        }
+        let installNSpec = upd.files.first { spec in
+            let norm = Self.normalizeUpdateRelativePath(spec.path).lowercased()
+            return norm == "ra2/res/installn.dat" || norm.hasSuffix("/res/installn.dat")
+        }
+
+        if pickBoxSpec == nil && installNSpec == nil {
+            syncedUpdateSignature = Self.updateManifestSignature(upd)
+            completion?(.success(()))
+            return
+        }
+
+        let targetSignature = Self.updateManifestSignature(upd)
+        let userDir = config.userDirectoryProvider()
+        let assetDirs = config.assetDirectoriesProvider()
         let fm = FileManager.default
-        let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirectories)
-        for dir in orderedDirs {
+
+        if !updateSyncInFlight, syncedUpdateSignature == targetSignature {
+            let pickBoxReady: Bool = {
+                guard let spec = pickBoxSpec else { return true }
+                let ini2Dir = userDir.appendingPathComponent("HTUpdate/RA2/INI2", isDirectory: true)
+                let pickBoxURL = ini2Dir.appendingPathComponent("PickBox.ini")
+                if spec.ifExistThenUpdate && !fm.fileExists(atPath: pickBoxURL.path) {
+                    return true
+                }
+                guard let data = try? Data(contentsOf: pickBoxURL),
+                      RA2HTCrypto.crc32(data) == spec.crc
+                else {
+                    return false
+                }
+                return Self.requiredDynamicINI2RuleFiles.allSatisfy {
+                    fm.fileExists(atPath: ini2Dir.appendingPathComponent($0).path)
+                }
+            }()
+            if pickBoxReady {
+                completion?(.success(()))
+                return
+            }
+        }
+
+        if let completion = completion {
+            pendingUpdateSyncWaiters.append(completion)
+        }
+        guard !updateSyncInFlight else { return }
+        updateSyncInFlight = true
+
+        let primaryBase = dynamicUpdateBaseURL ?? upd.downloadURL
+        let mirrorBases = config.updateMirrorBaseURLs
+        let allowSyntheticSpawner = config.allowSyntheticSpawnerXDPFallback
+
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let syncOutcome = self.performDynamicUpdateSyncIO(
+                pickBoxSpec: pickBoxSpec,
+                installNSpec: installNSpec,
+                primaryBase: primaryBase,
+                mirrorBases: mirrorBases,
+                userDir: userDir,
+                assetDirs: assetDirs,
+                allowSyntheticSpawner: allowSyntheticSpawner
+            )
+
+            self.stateQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.updateSyncInFlight = false
+                let finalResult: Result<Void, RA2LobbyError>
+                switch syncOutcome {
+                case .success(let didMutate):
+                    self.syncedUpdateSignature = targetSignature
+                    if didMutate || !self.localMapsIndexed || self.localMapItemsCache.isEmpty {
+                        self.localMapsIndexed = false
+                        self.ensureLocalMapsIndexedOnQueue()
+                        if self.latestWireRoomInfo != nil {
+                            self.publishActiveRoomSnapshotOnQueue()
+                        }
+                    }
+                    finalResult = .success(())
+                case .failure(let err):
+                    finalResult = .failure(err)
+                }
+
+                let waiters = self.pendingUpdateSyncWaiters
+                self.pendingUpdateSyncWaiters.removeAll()
+                for waiter in waiters {
+                    waiter(finalResult)
+                }
+            }
+        }
+    }
+
+    private func performDynamicUpdateSyncIO(
+        pickBoxSpec: RA2HTWireUpdateFile?,
+        installNSpec: RA2HTWireUpdateFile?,
+        primaryBase: String?,
+        mirrorBases: [String],
+        userDir: URL,
+        assetDirs: [URL],
+        allowSyntheticSpawner: Bool
+    ) -> Result<Bool, RA2LobbyError> {
+        let fm = FileManager.default
+        var didMutate = false
+
+        // 1. Synchronize `\RA2\INI2\PickBox.ini` -> `PickBox<ver>.7z` into
+        //    `Application Support/RA2/HTUpdate/RA2/INI2/` (with per-file `:90` fallback).
+        if let spec = pickBoxSpec, !spec.down.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let ini2Dir = userDir.appendingPathComponent("HTUpdate/RA2/INI2", isDirectory: true)
+            let pickBoxURL = ini2Dir.appendingPathComponent("PickBox.ini")
+            let pickBoxExists = fm.fileExists(atPath: pickBoxURL.path)
+
+            if !(spec.ifExistThenUpdate && !pickBoxExists) {
+                let companionsPresent = Self.requiredDynamicINI2RuleFiles.allSatisfy {
+                    fm.fileExists(atPath: ini2Dir.appendingPathComponent($0).path)
+                }
+                let currentCRCMatches: Bool = {
+                    guard pickBoxExists,
+                          companionsPresent,
+                          let existing = try? Data(contentsOf: pickBoxURL)
+                    else {
+                        return false
+                    }
+                    return RA2HTCrypto.crc32(existing) == spec.crc
+                }()
+
+                if !currentCRCMatches {
+                    let candidateURLs = Self.buildUpdateDownloadURLs(
+                        downPath: spec.down,
+                        primaryBase: primaryBase,
+                        mirrorBases: mirrorBases
+                    )
+                    var updatedINI2 = false
+                    for url in candidateURLs {
+                        guard case .success(let (code, body)) = fetchHTTPResourceSync(url: url, timeoutSec: 6),
+                              (code == 200 || code == 206),
+                              !body.isEmpty,
+                              let entries = try? RA2HTSevenZipExtractor.extractEntries(body)
+                        else {
+                            continue
+                        }
+
+                        var stagedFiles: [String: Data] = [:]
+                        for (rawEntryName, entryBytes) in entries {
+                            let norm = Self.normalizeUpdateRelativePath(rawEntryName)
+                            guard !norm.isEmpty, !norm.hasSuffix("/"), !norm.contains("..") else { continue }
+                            let lower = norm.lowercased()
+                            let fileName: String
+                            if lower.hasPrefix("ra2/ini2/") {
+                                fileName = String(norm.dropFirst("ra2/ini2/".count))
+                            } else if lower.hasPrefix("ini2/") {
+                                fileName = String(norm.dropFirst("ini2/".count))
+                            } else if !norm.contains("/") && lower.hasSuffix(".ini") {
+                                fileName = norm
+                            } else {
+                                continue
+                            }
+                            guard !fileName.isEmpty, !fileName.contains("/") else { continue }
+                            stagedFiles[fileName] = entryBytes
+                        }
+
+                        guard let newPickBox = stagedFiles.first(where: {
+                            $0.key.caseInsensitiveCompare("PickBox.ini") == .orderedSame
+                        })?.value,
+                              RA2HTCrypto.crc32(newPickBox) == spec.crc
+                        else {
+                            continue
+                        }
+
+                        do {
+                            try fm.createDirectory(at: ini2Dir, withIntermediateDirectories: true)
+                            for (fileName, fileBytes) in stagedFiles {
+                                try fileBytes.write(
+                                    to: ini2Dir.appendingPathComponent(fileName),
+                                    options: .atomic
+                                )
+                            }
+                            updatedINI2 = true
+                            didMutate = true
+                            break
+                        } catch {
+                            continue
+                        }
+                    }
+
+                    if !updatedINI2 {
+                        return .failure(.assetsUnavailable(
+                            "Failed to download or verify HTPlatform dynamic rule pack (\(spec.down))."
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 2. Synchronize `\RA2\Res\InstallN.dat` -> `InstallN<ver>.7z` -> `spawner.xdp` into
+        //    `Application Support/RA2/HTUpdate/RA2/Res/` when server CRC advances beyond baseline
+        //    `InstallN89.7z` (`0xb3ede000` = `3018711040`) or when local MIX synthesis is unavailable.
+        if let spec = installNSpec, !spec.down.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let resDir = userDir.appendingPathComponent("HTUpdate/RA2/Res", isDirectory: true)
+            let syncedSpawnerURL = resDir.appendingPathComponent("spawner.xdp")
+            let crcStampURL = resDir.appendingPathComponent("InstallN.crc32")
+            let stampMatches: Bool = {
+                guard fm.fileExists(atPath: syncedSpawnerURL.path),
+                      let stampText = try? String(contentsOf: crcStampURL, encoding: .utf8)
+                else {
+                    return false
+                }
+                return stampText.trimmingCharacters(in: .whitespacesAndNewlines) == String(spec.crc)
+            }()
+
+            if !stampMatches {
+                let hasBaselineLocalSpawner = Self.hasAuthoritativeBaselineSpawnerXDP(
+                    userDir: userDir,
+                    assetDirs: assetDirs
+                )
+                let shouldFetchInstallN: Bool
+                if spec.ifExistThenUpdate && !fm.fileExists(atPath: crcStampURL.path) && !fm.fileExists(atPath: syncedSpawnerURL.path) {
+                    shouldFetchInstallN = false
+                } else if spec.crc == Self.baselineInstallNDatCRC32 && (hasBaselineLocalSpawner || allowSyntheticSpawner) {
+                    shouldFetchInstallN = false
+                } else if spec.crc != Self.baselineInstallNDatCRC32 {
+                    shouldFetchInstallN = true
+                } else {
+                    shouldFetchInstallN = !hasBaselineLocalSpawner && !allowSyntheticSpawner
+                }
+
+                if shouldFetchInstallN {
+                    let candidateURLs = Self.buildUpdateDownloadURLs(
+                        downPath: spec.down,
+                        primaryBase: primaryBase,
+                        mirrorBases: mirrorBases
+                    )
+                    var updatedSpawner = false
+                    for url in candidateURLs {
+                        guard case .success(let (code, body)) = fetchHTTPResourceSync(url: url, timeoutSec: 12),
+                              (code == 200 || code == 206),
+                              !body.isEmpty,
+                              let outerEntries = try? RA2HTSevenZipExtractor.extractEntries(body)
+                        else {
+                            continue
+                        }
+
+                        guard let installNDat = outerEntries.first(where: { entry in
+                            let low = Self.normalizeUpdateRelativePath(entry.key).lowercased()
+                            return low == "ra2/res/installn.dat" || low.hasSuffix("/installn.dat") || low == "installn.dat"
+                        })?.value,
+                              RA2HTCrypto.crc32(installNDat) == spec.crc,
+                              let innerEntries = try? RA2HTSevenZipExtractor.extractEntries(installNDat)
+                        else {
+                            continue
+                        }
+
+                        guard let spawnerBytes = innerEntries.first(where: { entry in
+                            Self.normalizeUpdateRelativePath(entry.key).lowercased() == "spawner.xdp"
+                        })?.value,
+                              !spawnerBytes.isEmpty
+                        else {
+                            continue
+                        }
+
+                        do {
+                            try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+                            try spawnerBytes.write(to: syncedSpawnerURL, options: .atomic)
+                            if let spawner2Bytes = innerEntries.first(where: { entry in
+                                Self.normalizeUpdateRelativePath(entry.key).lowercased() == "spawner2.xdp"
+                            })?.value, !spawner2Bytes.isEmpty {
+                                try spawner2Bytes.write(
+                                    to: resDir.appendingPathComponent("spawner2.xdp"),
+                                    options: .atomic
+                                )
+                            }
+                            try Data(String(spec.crc).utf8).write(to: crcStampURL, options: .atomic)
+                            updatedSpawner = true
+                            didMutate = true
+                            break
+                        } catch {
+                            continue
+                        }
+                    }
+
+                    if !updatedSpawner && !hasBaselineLocalSpawner && !allowSyntheticSpawner {
+                        return .failure(.assetsUnavailable(
+                            "Failed to download or verify HTPlatform spawner rules pack (\(spec.down))."
+                        ))
+                    }
+                }
+            }
+        }
+
+        return .success(didMutate)
+    }
+
+    private static func hasAuthoritativeBaselineSpawnerXDP(userDir: URL, assetDirs: [URL]) -> Bool {
+        let searchDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirs, userDirectory: userDir)
+        for dir in searchDirs {
+            for rel in ["HTUpdate/RA2/Res/spawner.xdp", "Res/spawner.xdp", "spawner.xdp"] {
+                let url = dir.appendingPathComponent(rel)
+                if let raw = try? Data(contentsOf: url),
+                   raw.count == authoritativeSpawnerXDPSize,
+                   RA2HTCrypto.crc32(raw) == authoritativeSpawnerXDPCRC32
+                {
+                    return true
+                }
+            }
+        }
+        if let assembled = RA2MixCatalog.shared.assembledSpawnerXDP(in: searchDirs),
+           assembled.count == authoritativeSpawnerXDPSize,
+           RA2HTCrypto.crc32(assembled) == authoritativeSpawnerXDPCRC32
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func findUserOfficialMapFile(
+        key: String,
+        userDirectory: URL? = nil,
+        in assetDirectories: [URL]
+    ) -> Data? {
+        let fm = FileManager.default
+        // User-imported game directory (`Documents/RA2`) first, followed by sandbox userDirectory.
+        var searchDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirectories)
+        if let userDir = userDirectory {
+            let p = userDir.standardizedFileURL.path
+            if !searchDirs.contains(where: { $0.standardizedFileURL.path == p }) {
+                searchDirs.append(userDir)
+            }
+        }
+        for dir in searchDirs {
             for rel in ["Map/Official/\(key)", "RA2/Map/Official/\(key)"] {
                 let fileURL = dir.appendingPathComponent(rel)
                 guard fm.fileExists(atPath: fileURL.path),
@@ -6157,17 +6748,17 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
         localMapsIndexed = true
 
         let fm = FileManager.default
+        let userDir = config.userDirectoryProvider()
         let assetDirs = config.assetDirectoriesProvider()
         let cacheDir = config.mapCacheDirectoryProvider()
-        let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirs)
+        let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirs, userDirectory: userDir)
         var items: [RA2LobbyMapItem] = []
         var shaIndex: [String: Data] = [:]
         var seenIds = Set<String>()
 
-        // 1. Pre-index built-in extensionless official maps (`RA2Assets/Map/Official/<40-char>`, e.g.
-        //    `e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde` 246,957 B and `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` 116,383 B)
-        //    strictly by their 40-char filename key so CDN-404 built-in maps always resolve locally,
-        //    purging any stale/poisoned disk cache entry for those bundled keys immediately.
+        // 1. Pre-index any local extensionless official maps (`Map/Official/<40-char>` or `RA2/Map/Official/<40-char>`
+        //    under user Application Support / Documents directories) by their 40-char filename key,
+        //    purging any stale/poisoned disk cache entry for those keys immediately.
         var bundledOfficialByKey: [String: Data] = [:]
         for dir in orderedDirs {
             for relDir in ["Map/Official", "RA2/Map/Official"] {
@@ -6196,9 +6787,10 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             }
         }
 
-        // 2. Authoritative HTPlatform official map catalog (`RA2/INI2/nmap.ini` from PickBox50.7z),
-        //    ensuring `c2g_CreateRoom.map` and the room map selector use genuine 40-char HTPlatform map IDs.
-        if let ini2Dir = RA2HTMakeMapSynthesizer.resolveINI2Directory(in: assetDirs) {
+        // 2. Authoritative HTPlatform official map catalog (`Application Support/RA2/INI2/nmap.ini` dynamically
+        //    hot-updated via `mtype=306` `PickBox<ver>.7z`), ensuring `c2g_CreateRoom.map` and the room map
+        //    selector use genuine 40-char HTPlatform map IDs without bundling any assets into the IPA.
+        if let ini2Dir = RA2HTMakeMapSynthesizer.resolveINI2Directory(userDirectory: userDir, in: assetDirs) {
             let nmapURL = ini2Dir.appendingPathComponent("nmap.ini")
             if let nmapBytes = try? Data(contentsOf: nmapURL), !nmapBytes.isEmpty {
                 let parsed = RA2HTIniFile().parseBytes(nmapBytes, defaultEncoding: .cp936)
@@ -6306,6 +6898,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             self.ensureLocalMapsIndexedOnQueue()
             let lowerBaseKey = trimmedKey.lowercased()
             let lowerKey = lowerBaseKey + overlaySuffix
+            let userDir = self.config.userDirectoryProvider()
             let assetDirs = self.config.assetDirectoriesProvider()
             let cacheDir = self.config.mapCacheDirectoryProvider()
             let dynBase = self.dynamicMapBaseURL
@@ -6328,9 +6921,15 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     ? baseCachedMapURL
                     : cacheDir.appendingPathComponent("\(safeStem)\(overlaySuffix).map")
 
-                // 1. Priority 1: Direct lookup in `RA2Assets/Map/Official/<key>` / `RA2/Map/Official/<key>`
-                //    (and loose non-MIX files for custom map stems), healing any stale disk cache entry.
-                if isSHA1Key, let officialBytes = Self.findBundledOfficialMapFile(key: lowerBaseKey, in: assetDirs) {
+                // 1. Priority 1: Direct lookup in `<gameDir>/Map/Official/<key>` / `<gameDir>/RA2/Map/Official/<key>`
+                //    under user-imported Documents/RA2 directory (zero bundled IPA assets), healing any stale disk cache entry.
+                if isSHA1Key,
+                   let officialBytes = Self.findUserOfficialMapFile(
+                       key: lowerBaseKey,
+                       userDirectory: userDir,
+                       in: assetDirs
+                   )
+                {
                     if fm.fileExists(atPath: baseCachedMapURL.path),
                        (try? Data(contentsOf: baseCachedMapURL)) != officialBytes
                     {
@@ -6341,7 +6940,10 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     return
                 }
 
-                let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(assetDirs)
+                let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(
+                    assetDirs,
+                    userDirectory: userDir
+                )
                 for dir in orderedDirs {
                     let candidates: [String] = isSHA1Key
                         ? ["Map/Official/\(trimmedKey)", "RA2/Map/Official/\(trimmedKey)", trimmedKey, "\(trimmedKey).map"]
@@ -6434,7 +7036,7 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                 let candidateURLs = Self.buildMapDownloadURLs(mapKey: trimmedKey, bases: baseList)
                 for url in candidateURLs {
                     guard case .success(let (code, body)) = self.fetchHTTPResourceSync(url: url),
-                          code == 200,
+                          (code == 200 || code == 206),
                           !body.isEmpty
                     else {
                         continue
@@ -6489,9 +7091,15 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
                     return
                 }
 
-                completion(.failure(.assetsUnavailable(
-                    "Could not download a valid Red Alert 2 map (\(trimmedKey)) from HTPlatform map servers."
-                )))
+                if isSHA1Key {
+                    completion(.failure(.assetsUnavailable(
+                        "Official map \(lowerBaseKey) is unavailable on HTPlatform CDN mirrors and was not found locally. Copy RA2/Map/Official/\(lowerBaseKey) from a PC HTEsport client into Documents/RA2/Map/Official/ and try again."
+                    )))
+                } else {
+                    completion(.failure(.assetsUnavailable(
+                        "Could not download a valid Red Alert 2 map (\(trimmedKey)) from HTPlatform map servers."
+                    )))
+                }
             }
         }
     }
@@ -6499,7 +7107,10 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     private func findRawMapArchiveIfPresent(mapKey: String) -> Data? {
         let trimmed = mapKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.lowercased().hasSuffix(".ra2mp") else { return nil }
-        let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(config.assetDirectoriesProvider())
+        let orderedDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(
+            config.assetDirectoriesProvider(),
+            userDirectory: config.userDirectoryProvider()
+        )
         for dir in orderedDirs {
             let fURL = dir.appendingPathComponent(trimmed)
             if let data = try? Data(contentsOf: fURL), RA2HTRA2MPArchiveCodec.isArchivePayload(data) {
@@ -6583,7 +7194,17 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
     /// heals any corrupt or `542,708 B` `spawner2.xdp` loose file via `RA2MixCatalog.assembledSpawnerXDP`.
     private func resolveSpawnerXDPData(mapMode: Int32) -> Data? {
         _ = mapMode
-        let assetDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(config.assetDirectoriesProvider())
+        let userDir = config.userDirectoryProvider()
+        for rel in ["HTUpdate/RA2/Res/spawner.xdp", "Res/spawner.xdp"] {
+            let syncedSpawnerURL = userDir.appendingPathComponent(rel)
+            if let synced = try? Data(contentsOf: syncedSpawnerURL), !synced.isEmpty {
+                return synced
+            }
+        }
+        let assetDirs = RA2HTMakeMapSynthesizer.prioritizedAssetDirectories(
+            config.assetDirectoriesProvider(),
+            userDirectory: userDir
+        )
         var looseFallback: Data?
         for dir in assetDirs {
             let fURL = dir.appendingPathComponent("spawner.xdp")
@@ -7328,9 +7949,6 @@ final class RA2HTPlatformLobbyAdapter: RA2HTPlatformLobbyService {
             urls.append(docs.appendingPathComponent("RA2", isDirectory: true))
             urls.append(docs)
         }
-        let bundleBase = Bundle.main.resourceURL ?? Bundle.main.bundleURL
-        urls.append(bundleBase.appendingPathComponent("RA2Assets", isDirectory: true))
-        urls.append(Bundle.main.bundleURL.appendingPathComponent("GameAssets", isDirectory: true))
         return urls
     }
 

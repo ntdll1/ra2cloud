@@ -707,150 +707,6 @@ jobs:
           PY
           fi
 
-      - name: Cache HTPlatform bundled INI2 rules and Official maps (full mode)
-        if: ${{ env.BUILD_MODE == 'full' }}
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/ht-bundled-assets-cache
-          key: ht-bundled-assets-v1-${{ env.RA2_GAMEMD_MD5 }}
-
-      - name: Fetch HTPlatform INI2 rule overlays and Official maps (full mode)
-        if: ${{ env.BUILD_MODE == 'full' }}
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-          INPUT_PROXY: ${{ inputs.proxy }}
-          RA2OL_PROXY_SECRET: ${{ secrets.RA2OL_PROXY }}
-        run: |
-          set -euo pipefail
-          INI2_STAGE="$RUNNER_TEMP/ht-ini2-stage"
-          ASSET_CACHE="$RUNNER_TEMP/ht-bundled-assets-cache"
-          rm -rf "$INI2_STAGE"
-          mkdir -p "$INI2_STAGE/Map/Official" "$ASSET_CACHE"
-
-          RESOLVED_PROXIES=""
-          fetch_with_fallback() {
-            local url="$1" out="$2" max_sec="$3"
-            if curl -fSL --retry 3 --connect-timeout 15 --max-time "$max_sec" "$url" -o "$out"; then
-              return 0
-            fi
-            rm -f "$out"
-            if [ -z "$RESOLVED_PROXIES" ]; then
-              RESOLVED_PROXIES="${INPUT_PROXY:-${RA2OL_PROXY_SECRET:-}}"
-              if [ -z "$RESOLVED_PROXIES" ]; then
-                RESOLVED_PROXIES="$(python3 docker/find_free_cn_proxy.py --limit 6 || true)"
-              fi
-              RESOLVED_PROXIES="$(printf '%s' "$RESOLVED_PROXIES" | tr -d '\r\n ')"
-            fi
-            if [ -n "$RESOLVED_PROXIES" ]; then
-              local IFS=','
-              local p
-              for p in $RESOLVED_PROXIES; do
-                [ -n "$p" ] || continue
-                if curl -fSL -x "$p" --retry 2 --connect-timeout 15 --max-time "$max_sec" "$url" -o "$out"; then
-                  return 0
-                fi
-                rm -f "$out"
-              done
-            fi
-            return 1
-          }
-
-          # 1. Stage RA2/INI2 rule overlays (PickBox50.7z, 22 KB) independently of lifted-cache.
-          if [ -d "$ASSET_CACHE/INI2" ] && [ -f "$ASSET_CACHE/INI2/PickBox.ini" ]; then
-            cp -R "$ASSET_CACHE/INI2" "$INI2_STAGE/INI2"
-          elif [ -d "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2" ] && [ -f "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2/PickBox.ini" ]; then
-            cp -R "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/INI2" "$INI2_STAGE/INI2"
-            rm -rf "$ASSET_CACHE/INI2"
-            cp -R "$INI2_STAGE/INI2" "$ASSET_CACHE/INI2"
-          else
-            command -v 7z >/dev/null 2>&1 || brew install p7zip
-            PICKBOX_ARCHIVE="$INI2_STAGE/PickBox50.7z"
-            if ! fetch_with_fallback "http://update.htplat.com/30/PickBox50.7z" "$PICKBOX_ARCHIVE" 120 || [ ! -s "$PICKBOX_ARCHIVE" ]; then
-              echo "::error::Failed to fetch PickBox50.7z for HTPlatform RA2/INI2 rule overlays"
-              exit 1
-            fi
-            7z x -y -o"$INI2_STAGE/extracted" "$PICKBOX_ARCHIVE" >/dev/null
-            rm -f "$PICKBOX_ARCHIVE"
-            cp -R "$INI2_STAGE/extracted/RA2/INI2" "$INI2_STAGE/INI2"
-            rm -rf "$INI2_STAGE/extracted" "$ASSET_CACHE/INI2"
-            cp -R "$INI2_STAGE/INI2" "$ASSET_CACHE/INI2"
-          fi
-
-          for req_ini in "Standard.ini" "Allies Allowed.ini" "Brutal AI.ini" "PickBox.ini" "Meat Grinder.ini" "Team Alliance.ini"; do
-            if [ ! -e "$INI2_STAGE/INI2/$req_ini" ]; then
-              echo "::error::Missing required HTPlatform rule overlay: INI2/$req_ini"
-              exit 1
-            fi
-          done
-          echo "Staged $(ls -1 "$INI2_STAGE/INI2" | wc -l | tr -d ' ') HTPlatform INI2 rule files from PickBox50.7z"
-
-          # 2. Stage the 2 pre-installed extensionless RA2/Map/Official maps (363 KB total, excluding thumb_*.jpg)
-          #    that return HTTP 404 on CDN .7z mirrors (aaaa... = 116,383 B, e9536a... = 246,957 B).
-          MAP_A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-          MAP_E="e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
-          if [ -f "$ASSET_CACHE/Map/Official/$MAP_A" ] && [ -f "$ASSET_CACHE/Map/Official/$MAP_E" ]; then
-            cp "$ASSET_CACHE/Map/Official/$MAP_A" "$INI2_STAGE/Map/Official/$MAP_A"
-            cp "$ASSET_CACHE/Map/Official/$MAP_E" "$INI2_STAGE/Map/Official/$MAP_E"
-          elif [ -f "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/Map/Official/$MAP_A" ] && [ -f "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/Map/Official/$MAP_E" ]; then
-            find "${DL_DIR:-$RUNNER_TEMP/dl}/x_all/RA2/Map/Official" -maxdepth 1 -type f \
-              ! -name 'thumb_*' ! -name '*.jpg' ! -name '*.jpeg' ! -name '*.png' \
-              -exec cp {} "$INI2_STAGE/Map/Official/" \;
-            mkdir -p "$ASSET_CACHE/Map/Official"
-            cp -R "$INI2_STAGE/Map/Official/." "$ASSET_CACHE/Map/Official/"
-          else
-            INNOEXTRACT_BIN="$RUNNER_TEMP/innoextract-src/build/innoextract"
-            if [ ! -x "$INNOEXTRACT_BIN" ]; then
-              INNOEXTRACT_BIN="$(command -v innoextract || true)"
-            fi
-            if [ -z "$INNOEXTRACT_BIN" ] || ! "$INNOEXTRACT_BIN" --version 2>&1 | grep -q '6\.3'; then
-              brew list cmake >/dev/null 2>&1 || brew install cmake
-              brew list boost >/dev/null 2>&1 || brew install boost
-              brew list xz >/dev/null 2>&1 || brew install xz
-              INNOEXTRACT_COMMIT="6e9e34ed0876014fdb46e684103ef8c3605e382e"
-              INNO_SRC="$RUNNER_TEMP/innoextract-src"
-              rm -rf "$INNO_SRC" && mkdir -p "$INNO_SRC/build"
-              curl -fsSL --retry 3 --retry-delay 2 \
-                "https://github.com/dscharrer/innoextract/archive/${INNOEXTRACT_COMMIT}.tar.gz" \
-                | tar -xz -C "$INNO_SRC" --strip-components=1
-              # Boost >= 1.89 removed the compiled boost_system stub library (dscharrer/innoextract#199 / 882796e)
-              python3 -c 'import pathlib, re, sys; p = pathlib.Path(sys.argv[1]); s = p.read_text(); t, n = re.subn(r"(find_package\(Boost REQUIRED COMPONENTS\b[^)]*?)\s+\bsystem\b", r"\1", s, count=1, flags=re.S); assert n == 1; p.write_text(t)' "$INNO_SRC/CMakeLists.txt"
-              BOOST_ROOT_PREFIX="$(brew --prefix boost)"
-              XZ_ROOT_PREFIX="$(brew --prefix xz)"
-              cmake -S "$INNO_SRC" -B "$INNO_SRC/build" \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DUSE_LTO=OFF \
-                -DCMAKE_PREFIX_PATH="${BOOST_ROOT_PREFIX};${XZ_ROOT_PREFIX}"
-              cmake --build "$INNO_SRC/build" --parallel "$(sysctl -n hw.ncpu)"
-              INNOEXTRACT_BIN="$INNO_SRC/build/innoextract"
-              "$INNOEXTRACT_BIN" --version
-            fi
-            BETA_EXE="$INI2_STAGE/htesport.beta.1.0.1.1.exe"
-            if ! fetch_with_fallback "https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe" "$BETA_EXE" 360 || [ ! -s "$BETA_EXE" ]; then
-              echo "::error::Failed to fetch htesport.beta.1.0.1.1.exe for built-in RA2/Map/Official maps"
-              exit 1
-            fi
-            mkdir -p "$INI2_STAGE/beta_extract"
-            (cd "$INI2_STAGE/beta_extract" && "$INNOEXTRACT_BIN" -e \
-              -I "app/RA2/Map/Official/$MAP_A" \
-              -I "app/RA2/Map/Official/$MAP_E" \
-              "$BETA_EXE" >/dev/null)
-            rm -f "$BETA_EXE"
-            cp "$INI2_STAGE/beta_extract/app/RA2/Map/Official/$MAP_A" "$INI2_STAGE/Map/Official/$MAP_A"
-            cp "$INI2_STAGE/beta_extract/app/RA2/Map/Official/$MAP_E" "$INI2_STAGE/Map/Official/$MAP_E"
-            rm -rf "$INI2_STAGE/beta_extract"
-            mkdir -p "$ASSET_CACHE/Map/Official"
-            cp -R "$INI2_STAGE/Map/Official/." "$ASSET_CACHE/Map/Official/"
-          fi
-
-          SIZE_A="$(wc -c < "$INI2_STAGE/Map/Official/$MAP_A" | tr -d ' ')"
-          SIZE_E="$(wc -c < "$INI2_STAGE/Map/Official/$MAP_E" | tr -d ' ')"
-          if [ "$SIZE_A" != "116383" ] || [ "$SIZE_E" != "246957" ]; then
-            echo "::error::Unexpected RA2/Map/Official byte sizes: $MAP_A=$SIZE_A (expected 116383), $MAP_E=$SIZE_E (expected 246957)"
-            exit 1
-          fi
-          echo "Staged built-in Official maps ($MAP_A=$SIZE_A B, $MAP_E=$SIZE_E B, 0 thumbnails)"
-
       - name: Build Universal iOS/iPadOS device app (unsigned) and package IPA
         run: |
           set -euo pipefail
@@ -877,19 +733,6 @@ jobs:
           rm -rf "$ART_DIR" "$PKG_DIR"
           mkdir -p "$ART_DIR" "$PKG_DIR/Payload"
           cp -R "$APP_PATH" "$PKG_DIR/Payload/RA2iPad.app"
-          if [ "${{ env.BUILD_MODE }}" = "full" ]; then
-            mkdir -p "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map"
-            rm -rf "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2" "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map/Official"
-            cp -R "$RUNNER_TEMP/ht-ini2-stage/INI2" "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2"
-            cp -R "$RUNNER_TEMP/ht-ini2-stage/Map/Official" "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map/Official"
-            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/Allies Allowed.ini"
-            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/Brutal AI.ini"
-            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/PickBox.ini"
-            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/INI2/Team Alliance.ini"
-            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            test -f "$PKG_DIR/Payload/RA2iPad.app/RA2Assets/Map/Official/e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
-            echo "Bundled RA2Assets/INI2 and RA2Assets/Map/Official into Payload/RA2iPad.app prior to codesign"
-          fi
           # Ad-hoc sign with RA2iPad.entitlements so TrollStore preserves extended-virtual-addressing
           codesign --force --sign - \
             --entitlements targets/ipad/app/RA2iPad.entitlements \
@@ -907,41 +750,38 @@ jobs:
           (cd "$PKG_DIR" && zip -qry "$ART_DIR/RA2iPad-unsigned.ipa" Payload)
 
           python3 - "$PKG_DIR/Payload/RA2iPad.app/Info.plist" "$ART_DIR/RA2iPad-unsigned.ipa" "$APP_SHORT_VERSION" "$APP_BUILD_VERSION" <<'PY'
-          import plistlib, re, sys, zipfile
+          import os, plistlib, re, sys, zipfile
 
           staged_plist_path, ipa_path, exp_short, exp_build = sys.argv[1:5]
           with open(staged_plist_path, "rb") as f:
               staged_pl = plistlib.load(f)
           with zipfile.ZipFile(ipa_path, "r") as zf:
-              ipa_infos = {info.filename: info.file_size for info in zf.infolist()}
-              ipa_names = set(ipa_infos.keys())
+              ipa_names = sorted(info.filename for info in zf.infolist())
               ipa_pl = plistlib.loads(zf.read("Payload/RA2iPad.app/Info.plist"))
 
-          import os
-          if os.environ.get("BUILD_MODE") == "full":
-              for req_entry in (
-                  "Payload/RA2iPad.app/RA2Assets/INI2/Allies Allowed.ini",
-                  "Payload/RA2iPad.app/RA2Assets/INI2/Brutal AI.ini",
-                  "Payload/RA2iPad.app/RA2Assets/INI2/PickBox.ini",
-                  "Payload/RA2iPad.app/RA2Assets/INI2/Team Alliance.ini",
-              ):
-                  if req_entry not in ipa_names:
-                      sys.exit(f"::error::Full-mode IPA missing bundled HTPlatform rule overlay: {req_entry}")
-              exp_official_maps = {
-                  "Payload/RA2iPad.app/RA2Assets/Map/Official/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 116383,
-                  "Payload/RA2iPad.app/RA2Assets/Map/Official/e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde": 246957,
-              }
-              for entry_path, exp_sz in exp_official_maps.items():
-                  actual_sz = ipa_infos.get(entry_path)
-                  if actual_sz != exp_sz:
-                      sys.exit(f"::error::Full-mode IPA {entry_path} size={actual_sz!r} != expected {exp_sz}")
-              leaked_thumbs = [
-                  n for n in ipa_names
-                  if n.startswith("Payload/RA2iPad.app/RA2Assets/Map/Official/")
-                  and (n.endswith(".jpg") or "/thumb_" in n)
-              ]
-              if leaked_thumbs:
-                  sys.exit(f"::error::Full-mode IPA unexpectedly bundled Official map thumbnails: {leaked_thumbs[:5]}")
+          # Pure-code IPA red-line gate: forbid any bundled game assets, rules, MIXes, maps, or baked images.
+          forbidden_exts = (
+              ".map", ".mpr", ".yrm", ".ra2mp", ".ra2pk",
+              ".ini", ".mix", ".xdp", ".fnt", ".wav",
+              ".7z", ".dat", ".bin", ".exe", ".dll",
+          )
+          forbidden_dir_tokens = ("/ra2assets/", "/gameassets/", "/ini2/", "/map/official/")
+          hex40_re = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
+          forbidden_entries = []
+          for entry in ipa_names:
+              low = entry.lower()
+              base = os.path.basename(entry.rstrip("/"))
+              if any(tok in low for tok in forbidden_dir_tokens):
+                  forbidden_entries.append(entry)
+                  continue
+              if not entry.endswith("/") and (low.endswith(forbidden_exts) or hex40_re.match(base)):
+                  forbidden_entries.append(entry)
+          if forbidden_entries:
+              sys.exit(
+                  f"::error::Pure-code IPA boundary violation: forbidden game/map/INI assets bundled into IPA: "
+                  f"{forbidden_entries[:10]}"
+              )
+          print(f"Verified pure-code IPA boundary ({len(ipa_names)} entries, 0 game/map/INI/MIX/XDP assets)")
 
           for label, pl in (("staged Payload/RA2iPad.app/Info.plist", staged_pl), ("IPA Payload/RA2iPad.app/Info.plist", ipa_pl)):
               families = [int(x) for x in pl.get("UIDeviceFamily", [])]
