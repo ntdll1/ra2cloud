@@ -430,12 +430,20 @@ enum RA2HTPlatformPresentation {
 // MARK: - Pure-English Room Announcement, Room Chat & Guest Ready Presentation Policy
 
 enum RA2RoomChatPresentation {
+    enum GuestSlotStatusTone: String, Equatable {
+        case notReady
+        case ready
+        case updating
+    }
+
     struct GuestReadyControlState: Equatable {
         let isLocalGuestInWaitingRoom: Bool
         let isReady: Bool
         let nextTargetReady: Bool
         let navBarTitle: String
-        let slotActionTitle: String?
+        let navBarUsesDoneStyle: Bool
+        let slotStatusTitle: String?
+        let slotStatusTone: GuestSlotStatusTone?
         let isEnabled: Bool
     }
 
@@ -536,19 +544,32 @@ enum RA2RoomChatPresentation {
 
         let isWaitingGuest = !isHost && (snapshot.status == .waiting)
         let navTitle: String
+        let navUsesDoneStyle: Bool
         if isSubmitting {
             navTitle = "Updating..."
+            navUsesDoneStyle = false
+        } else if isReady {
+            navTitle = "Cancel Ready"
+            navUsesDoneStyle = false
         } else {
-            navTitle = isReady ? "Unready" : "Ready"
+            navTitle = "Set Ready"
+            navUsesDoneStyle = true
         }
 
         let slotTitle: String?
+        let slotTone: GuestSlotStatusTone?
         if !isWaitingGuest {
             slotTitle = nil
+            slotTone = nil
         } else if isSubmitting {
             slotTitle = "Updating..."
+            slotTone = .updating
+        } else if isReady {
+            slotTitle = "Ready"
+            slotTone = .ready
         } else {
-            slotTitle = isReady ? "Unready" : "Ready"
+            slotTitle = "Not Ready"
+            slotTone = .notReady
         }
 
         return GuestReadyControlState(
@@ -556,7 +577,9 @@ enum RA2RoomChatPresentation {
             isReady: isReady,
             nextTargetReady: !isReady,
             navBarTitle: navTitle,
-            slotActionTitle: slotTitle,
+            navBarUsesDoneStyle: navUsesDoneStyle,
+            slotStatusTitle: slotTitle,
+            slotStatusTone: slotTone,
             isEnabled: isWaitingGuest && !isSubmitting
         )
     }
