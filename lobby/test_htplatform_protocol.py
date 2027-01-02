@@ -1789,15 +1789,15 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         )
         self.assertEqual(guest.drain_mtype(ht.MTYPE_R2G_ROOM_INFO, quiet_sec=0.06), [])
 
-        # 2. Authentic Ready -> Unready -> Ready cycle (all using key=35, valint1=1, valint2=1, is_public=True!)
-        for expected_ready in (1, 0, 1):
+        # 2. Authentic v2.0 Ready (key=35, valint2=1) -> duplicate valint2=1 no-op -> Unready (valint2=0) -> Ready
+        for send_v2, expected_ready in ((1, 1), (0, 0), (1, 1)):
             guest.send_bag(
                 ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
                 "c2g_ChangeParam",
                 ht.encode_c2g_change_param(
                     ht.ROOM_KEY_GUEST_READY,
                     valint1=1,
-                    valint2=1,
+                    valint2=send_v2,
                     is_public=guest_state["isPublic"],
                 ),
             )
@@ -2691,6 +2691,263 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             bink_out,
             b"[Basic]\r\nName=  SpacedVal  \r\n[Animations]\r\n+=A1\r\n+=A2\r\n",
         )
+
+    def test_v20_unready_semantics_roomevent_table_reconnect_and_makespawn_protocol_parity(self):
+        """v2.0 live idempotent key=35 + key=31..34 Unready, 303 eventid 1..29, key=21 rebind, and MakeSpawn Protocol=1."""
+        # 1. Verify live server idempotent key=35 (valint2=1 -> Ready, duplicate valint2=1 -> no-op, valint2=0 -> Unready)
+        #    plus guest slot mutation (key=31..34) auto-resetting isready=0!
+        cluster = self._make_cluster(
+            seed_massive_rooms=0,
+            strict_room_is_public_routing=True,
+        )
+        host = self._connect(cluster.host, cluster.primary_tcp_port)
+        guest = self._connect(cluster.host, cluster.primary_tcp_port)
+        host.login("commander_alpha", "mock-alpha-password")
+        guest.login("commander_bravo", "mock-bravo-password")
+        host.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+        guest.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        off_map = next(m for m in cluster.maps_catalog.values() if m["is_official"] and m["max_players"] == 8)
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room("v20 Ice Room", off_map["key"], gamemode=ht.HT_ENGINE_MODE_RA2_CLASSIC),
+        )
+        h_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        guest.send_bag(
+            ht.MTYPE_C2G_JOIN_ROOM,
+            "c2g_JoinRoom",
+            ht.encode_c2g_join_room(h_init["fakeroomid"]),
+        )
+        g_init = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        guest_state = ht.apply_r2g_roominfo_delta(None, g_init)
+        self.assertEqual(guest_state["players"][1]["isready"], 0)
+
+        # Guest selects Side = 2 (France) while Not Ready
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_SIDE, valint1=1, valint2=2, is_public=True),
+        )
+        guest_state = ht.apply_r2g_roominfo_delta(
+            guest_state, ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        )
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        self.assertEqual(guest_state["players"][1]["side"], 2)
+        self.assertEqual(guest_state["players"][1]["isready"], 0)
+
+        # Guest clicks Ready -> key=35, valint1=1, valint2=1 -> isready becomes 1
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1, is_public=True),
+        )
+        guest_state = ht.apply_r2g_roominfo_delta(
+            guest_state, ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        )
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        self.assertEqual(guest_state["players"][1]["isready"], 1)
+
+        # Sending key=35, valint2=1 AGAIN when already isready==1 emits ZERO 302 deltas (live v0.3.80 timeout repro!)
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1, is_public=True),
+        )
+        self.assertEqual(guest.drain_mtype(ht.MTYPE_R2G_ROOM_INFO, quiet_sec=0.06), [])
+        self.assertEqual(cluster.rooms_by_id[h_init["roomid"]].slots[1]["isready"], 1)
+
+        # Live-verified Cancel Ready (rid=534713): key=35, valint1=1, valint2=0 -> immediate 302 (datatype=1, isready=0)!
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=0, is_public=True),
+        )
+        unrdy0_delta = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        guest_state = ht.apply_r2g_roominfo_delta(guest_state, unrdy0_delta)
+        self.assertEqual(guest_state["players"][1]["isready"], 0)
+
+        # Re-ready -> modifying own slot side (key=31) ALSO resets isready=0 on the server
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1, is_public=True),
+        )
+        guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_SIDE, valint1=1, valint2=2, is_public=True),
+        )
+        unrdy_delta = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        guest_state = ht.apply_r2g_roominfo_delta(guest_state, unrdy_delta)
+        self.assertEqual(guest_state["players"][1]["side"], 2)
+        self.assertEqual(guest_state["players"][1]["isready"], 0)
+
+        # Re-set Ready, simulate abrupt TCP drop, and verify 3-attempt OnClose key=21 auto-rebind restores room & ready=1
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1, is_public=True),
+        )
+        guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        g_uid, g_tok = guest.uid, guest.token
+        guest.close()
+
+        guest_rebound = self._connect(cluster.host, cluster.primary_tcp_port)
+        guest_rebound.wait_for(ht.MTYPE_G2C_UPDATE_DATA)
+        guest_rebound.send_bag(
+            ht.MTYPE_C2G_GLOBAL_OP,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.GLOBAL_KEY_RECONNECT_REBIND, valint1=g_uid, valstr=g_tok),
+        )
+        rb_ret = ht.decode_g2c_generic_return(guest_rebound.wait_for(ht.MTYPE_G2C_GENERIC_RETURN)["any_bytes"])
+        self.assertEqual(rb_ret["returncode"], 0)
+        rebound_ri = ht.decode_r2g_roominfo(guest_rebound.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertEqual(rebound_ri["roomid"], h_init["roomid"])
+        self.assertEqual(rebound_ri["players"][1]["uid"], g_uid)
+        self.assertEqual(rebound_ri["players"][1]["isready"], 1)
+
+        # 2. Verify complete _303RoomEvent 1..29 opcode constants & wire round-trip for newly documented events
+        expected_events = {
+            1: ht.ROOM_EVENT_HOST_DISBANDED,
+            2: ht.ROOM_EVENT_KICKED,
+            3: ht.ROOM_EVENT_DISBAND_EXTENDED,
+            4: ht.ROOM_EVENT_NOOP_4,
+            5: ht.ROOM_EVENT_NOOP_5,
+            6: ht.ROOM_EVENT_NOOP_6,
+            7: ht.ROOM_EVENT_DUP_LOCATION,
+            8: ht.ROOM_EVENT_DUP_COLOR,
+            9: ht.ROOM_EVENT_DUP_SIDE,
+            10: ht.ROOM_EVENT_NOT_READY,
+            11: ht.ROOM_EVENT_PRELAUNCH_HANDSHAKE,
+            12: ht.ROOM_EVENT_STARTING,
+            13: ht.ROOM_EVENT_FULL_OR_STARTED,
+            14: ht.ROOM_EVENT_NOT_FOUND,
+            15: ht.ROOM_EVENT_TOO_MANY_PLAYERS,
+            16: ht.ROOM_EVENT_CHAT,
+            17: ht.ROOM_EVENT_DISBAND_CAPTCHA,
+            18: ht.ROOM_EVENT_DISBAND_EXTEND_RESULT,
+            19: ht.ROOM_EVENT_BLACKLISTED_OR_KICKED,
+            20: ht.ROOM_EVENT_EXP_UPDATED,
+            21: ht.ROOM_EVENT_WRONG_PASSWORD,
+            22: ht.ROOM_EVENT_UI_CALLBACK_22,
+            23: ht.ROOM_EVENT_ANNOUNCEMENT,
+            24: ht.ROOM_EVENT_SIDE_BAN_CONFLICT,
+            25: ht.ROOM_EVENT_CREATE_COMPLIANCE,
+            26: ht.ROOM_EVENT_EXP_LIMIT,
+            27: ht.ROOM_EVENT_UI_CALLBACK_27,
+            28: ht.ROOM_EVENT_DISBAND_WARNING,
+            29: ht.ROOM_EVENT_MAP_DISABLED,
+        }
+        for code, const_val in expected_events.items():
+            self.assertEqual(const_val, code)
+        ev20 = ht.decode_r2g_roomevent(ht.encode_r2g_roomevent(ht.ROOM_EVENT_EXP_UPDATED, eventint=1580))
+        self.assertEqual(ev20["eventid"], 20)
+        self.assertEqual(ev20["eventint"], 1580)
+
+        # 3. Verify MakeSpawn [Settings] parity: Protocol=1 iff (!isSinglePlayer and params[23]==1) + all timeout/ext keys
+        base_params = list(ht.DEFAULT_PARAMS_30)
+        gs_common = {
+            "Seed": 77777,
+            "GameMode": ht.HT_ENGINE_MODE_RA2_CLASSIC,
+            "MapMode": 1,
+            "Tunnel": "101.200.231.187",
+            "TunnelPort": 50000,
+            "PlayerCount": 2,
+            "AIPlayers": 0,
+            "Ares": 0,
+            "isSinglePlayer": False,
+            "gameID": 23199999,
+            "Players": [
+                {"UID": 10001, "Nick": "HostPC", "Side": 0, "Color": 0, "Location": 0, "Team": 1, "isai": -1, "Port": 18580},
+                {"UID": 10002, "Nick": "GuestPad", "Side": 2, "Color": 1, "Location": 1, "Team": 2, "isai": -1, "Port": 12009},
+            ],
+        }
+        # Default params[23] == 0 -> Protocol MUST be omitted so gamemd-spawn.exe [0x00bb3340] == 1 (v2 FrameSendRate=2)
+        ini_p0 = ht.synthesize_ht_spawn_ini({**gs_common, "params": base_params}, local_uid=10002)
+        self.assertNotIn("\nProtocol=", ini_p0)
+        self.assertIn("Ra2Mode=Yes", ini_p0)
+        self.assertIn("AttackNeutralUnits=Yes", ini_p0)
+        self.assertIn("ConnTimeout=600", ini_p0)
+        self.assertIn("ReconnectTimeout=400", ini_p0)
+        self.assertIn("DisableChat=False", ini_p0)
+        self.assertIn("disable_reconn=False", ini_p0)
+        self.assertIn("clicks=10", ini_p0)
+        self.assertIn("quick_match=False", ini_p0)
+        self.assertIn("fix_bug=True", ini_p0)
+        self.assertIn("AST=True", ini_p0)
+        self.assertIn("UU=10002", ini_p0)
+        self.assertIn("block_t=false", ini_p0)
+
+        # Multiplayer params[23] == 1 + params[12, 14, 21] == 1 -> Protocol=1 MUST be emitted!
+        p23_params = list(base_params)
+        p23_params[12] = 1
+        p23_params[14] = 1
+        p23_params[17] = 0
+        p23_params[21] = 1
+        p23_params[23] = 1
+        ini_p1 = ht.synthesize_ht_spawn_ini({**gs_common, "params": p23_params}, local_uid=10002)
+        self.assertIn("\nProtocol=1\n", ini_p1.replace("\r\n", "\n"))
+        self.assertIn("DisableChat=True", ini_p1)
+        self.assertIn("disable_reconn=True", ini_p1)
+        self.assertIn("quick_match=True", ini_p1)
+        self.assertIn("fix_bug=False", ini_p1)
+        self.assertIn("AST=False", ini_p1)
+
+        # Single-player with params[23] == 1 MUST still omit Protocol=1 (@ 0x52944a: cmp byte ptr [esi+0x14], 0; jne 0x529492)
+        gs_sp = {
+            **gs_common,
+            "params": p23_params,
+            "PlayerCount": 1,
+            "isSinglePlayer": True,
+            "Players": [gs_common["Players"][1]],
+        }
+        ini_sp = ht.synthesize_ht_spawn_ini(gs_sp, local_uid=10002)
+        self.assertNotIn("Protocol=", ini_sp)
+
+        # 4. Verify v2.0 HTTP 206 Partial Content (Range: bytes=...) zlb+LZMA1 on-demand official map extraction
+        with tempfile.TemporaryDirectory(prefix="ht_v20_range_") as td:
+            c_dir = os.path.join(td, "cache")
+            ice_key = "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
+            alamo_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ice_raw, ice_src = ht.resolve_ht_official_map_zero_bundled(
+                ice_key,
+                user_game_dir=None,
+                cache_dir=c_dir,
+                map_url=f"{cluster.http_base_url}/maps/",
+                backup_map_url=f"{cluster.http_base_url}/maps/",
+                installer_url=f"{cluster.http_base_url}/ndown/htesport.beta.1.0.1.1.exe",
+                installer_range=cluster.mock_installer_range,
+                installer_slice_table=cluster.mock_installer_slices,
+            )
+            self.assertEqual(ice_src, "installer_http_206_range")
+            self.assertTrue(ht.is_valid_ra2_map_ini(ice_raw))
+            # Both CDN-404 maps are cached in a single HTTP 206 Range pass -> second lookup hits disk_cache!
+            alamo_raw, alamo_src = ht.resolve_ht_official_map_zero_bundled(
+                alamo_key,
+                user_game_dir=None,
+                cache_dir=c_dir,
+                map_url=f"{cluster.http_base_url}/maps/",
+                backup_map_url=f"{cluster.http_base_url}/maps/",
+            )
+            self.assertEqual(alamo_src, "disk_cache")
+            self.assertTrue(ht.is_valid_ra2_map_ini(alamo_raw))
+
+        # Conditional read-only verification against real htesport.beta.1.0.1.1.exe range 845824..21359999 on box
+        real_inst = "/workspace/ra2-dl/ht/htesport.beta.1.0.1.1.exe"
+        if os.path.isfile(real_inst):
+            with open(real_inst, "rb") as inf:
+                inf.seek(ht.HT_INSTALLER_RANGE_START)
+                real_slice = inf.read(ht.HT_INSTALLER_RANGE_END - ht.HT_INSTALLER_RANGE_START + 1)
+            real_maps = ht.extract_ht_bundled_maps_from_zlb_lzma1_range(real_slice)
+            self.assertEqual(len(real_maps["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]), 116383)
+            self.assertEqual(len(real_maps["e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"]), 246957)
 
 
 if __name__ == "__main__":
