@@ -208,7 +208,9 @@ FRIEND_KEY_ROOM_INVITE = 7
 FRIEND_KEY_QUERY_BLACKLIST = 8
 FRIEND_KEY_SET_BLACKLIST = 9
 
-RA2MP_KEY_PREFIX = "159-*3PL"
+RA2MP_PASSWORD = "Ra2mpMAP!"            # GetRa2mpPassword @ 0x522810 -> DES key ce864cb60eb2820a
+RA2MP_WIN_MPDAT_PASSWORD = "159-*3PL"   # Windows-only mp.dat re-encrypt @ 0x527483 -> 8cac9cb454cc0a32
+RA2MP_KEY_PREFIX = RA2MP_WIN_MPDAT_PASSWORD
 
 DEFAULT_PARAMS_29 = [
     1,  # [0] ShortGame = Yes
@@ -1472,7 +1474,8 @@ def synthesize_ht_spawn_ini(
         params.append(DEFAULT_PARAMS_29[len(params)])
 
     def yn(flag: int) -> str:
-        return "Yes" if int(flag) != 0 else "No"
+        # MakeSpawn @ 0x52972c..0x52974a: enabled iff value is 1 (on) or 3 (locked on); 2 = locked off!
+        return "Yes" if int(flag) in (1, 3) else "No"
 
     raw_humans = [(idx, p) for idx, p in enumerate(players) if not _is_gamestart_ai_entry(p)]
     raw_ais = [(idx, p) for idx, p in enumerate(players) if _is_gamestart_ai_entry(p)]
@@ -1512,6 +1515,9 @@ def synthesize_ht_spawn_ini(
     local_raw_side = int(local_p.get("Side", 0))
     local_is_spec = (local_raw_side == SIDE_SPECTATOR)
 
+    raw_game_mode = int(game_start.get("GameMode", 1))
+    spawn_game_mode = raw_game_mode if raw_game_mode > 0 else 1
+
     lines = [
         "[Settings]",
         f"Name={local_p.get('Nick', 'Player')}",
@@ -1524,7 +1530,7 @@ def synthesize_ht_spawn_ini(
         f"PlayerCount={len(humans)}",
         f"Seed={int(game_start.get('Seed', 12345))}",
         f"Ra2Mode={'Yes' if map_mode == 1 else 'No'}",
-        "GameMode=1",
+        f"GameMode={spawn_game_mode}",
         "Bases=Yes",
         "FogOfWar=No",
         "SidebarHack=Yes",
@@ -1536,13 +1542,13 @@ def synthesize_ht_spawn_ini(
         f"MultiEngineer={yn(params[6])}",
         f"BridgeDestroy={yn(params[7])}",
         f"AlliesAllowed={yn(params[8])}",
-        f"ally_repair={'true' if int(params[25]) != 0 else 'false'}",
+        f"ally_repair={'true' if int(params[25]) == 1 else 'false'}",
         f"UnitCount={int(params[26])}",
         f"Credits={int(params[27])}",
         f"GameSpeed={int(params[28])}",
         f"Port={int(local_p.get('Port', 28581))}",
         f"GameID={int(game_start.get('gameID', 1))}",
-        "game_version=0",
+        f"game_version={1 if int(params[24]) == 1 else 0}",
         "",
     ]
 
@@ -1586,6 +1592,7 @@ def synthesize_ht_spawn_ini(
     ordered_houses = [*ordered_humans, *raw_ais]
 
     spawn_locs: list[str] = []
+    spectators: list[str] = []
     handicaps: list[str] = []
     countries: list[str] = []
     colors: list[str] = []
@@ -1595,6 +1602,8 @@ def synthesize_ht_spawn_ini(
         multi_idx = house_order + 1
         is_ai_entry = _is_gamestart_ai_entry(p)
         is_spec = (not is_ai_entry) and int(p.get("Side", 0)) == SIDE_SPECTATOR
+        if is_spec:
+            spectators.append(f"Multi{multi_idx}=Yes")
         loc = int(p.get("Location", LOCATION_RANDOM))
         if 0 <= loc <= 7 and not is_spec:
             spawn_locs.append(f"Multi{multi_idx}={loc}")
@@ -1609,6 +1618,8 @@ def synthesize_ht_spawn_ini(
         if team > 0 and not is_spec:
             team_by_multi[multi_idx] = team
 
+    if spectators:
+        lines.extend(["[IsSpectator]", *spectators, ""])
     if spawn_locs:
         lines.extend(["[SpawnLocations]", *spawn_locs, ""])
     if handicaps:
@@ -1642,53 +1653,380 @@ def build_synthetic_map_bytes(title: str, max_players: int = 8) -> tuple[str, by
         f"MaxPlayer={max_players}\r\n"
         "Official=yes\r\n"
         "\r\n"
+        "[Map]\r\n"
+        "Theater=TEMPERATE\r\n"
+        "Size=0,0,60,60\r\n"
+        "LocalSize=2,4,56,52\r\n"
+        "\r\n"
         "[Header]\r\n"
-        "Width=100\r\n"
-        "Height=100\r\n"
-        "StartX=10\r\n"
-        "StartY=10\r\n"
+        "Width=60\r\n"
+        "Height=60\r\n"
+        "StartX=2\r\n"
+        "StartY=4\r\n"
         f"NumberStartingPoints={max_players}\r\n"
         "\r\n"
         "[Waypoints]\r\n"
         + "".join(f"{i}={1000 + i * 101}\r\n" for i in range(max_players))
+        + "\r\n"
+        "[IsoMapPack5]\r\n"
+        "1=AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKKKKLLLLMMMMNNNNOOOOPPPP\r\n"
     ).encode("utf-8")
     sha1_hex = hashlib.sha1(content).hexdigest()
     return sha1_hex, content
 
 
-def derive_ra2mp_key(map_id: str) -> bytes:
-    """Derive deterministic XOR/package key using static prefix 159-*3PL."""
-    return hashlib.sha256((RA2MP_KEY_PREFIX + map_id).encode("utf-8")).digest()
+# Pure-Python FIPS 46-3 64-bit DES-ECB tables matching HTEsport.Client.exe (0x522810..0x522db7)
+_DES_IP = (
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
+    62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+    61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+)
+_DES_FP = (
+    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
+    38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+    36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+)
+_DES_E = (
+    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9,
+    8, 9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
+    16, 17, 18, 19, 20, 21, 20, 21, 22, 23, 24, 25,
+    24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+)
+_DES_P = (
+    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
+    2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
+)
+_DES_PC1 = (
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18,
+    10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22,
+    14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+)
+_DES_PC2 = (
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10,
+    23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48,
+    44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+)
+_DES_SHIFTS = (1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1)
+_DES_SBOXES = (
+    (
+        14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7,
+        0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
+        4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0,
+        15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
+    ),
+    (
+        15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10,
+        3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5,
+        0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15,
+        13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
+    ),
+    (
+        10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8,
+        13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
+        13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7,
+        1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
+    ),
+    (
+        7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15,
+        13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
+        10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4,
+        3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
+    ),
+    (
+        2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9,
+        14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
+        4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14,
+        11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
+    ),
+    (
+        12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11,
+        10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
+        9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
+        4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
+    ),
+    (
+        4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
+        13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
+        1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
+        6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
+    ),
+    (
+        13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
+        1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
+        7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
+        2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
+    ),
+)
 
 
-def pack_ra2mp_archive(map_id: str, map_bytes: bytes, map_title: str) -> bytes:
-    """Build an offline .ra2mp custom map package (RA2MP1 header + XOR-keyed ZIP)."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"{map_id}.map", map_bytes)
-        zf.writestr(
-            "info.ini",
-            f"[Map]\r\nName={map_title}\r\nMaxPlayers=8\r\nSHA1={hashlib.sha1(map_bytes).hexdigest()}\r\n",
-        )
-    raw_zip = buf.getvalue()
-    key = derive_ra2mp_key(map_id)
-    encrypted = bytes(b ^ key[i % len(key)] for i, b in enumerate(raw_zip))
-    return b"RA2MP1\x00\x00" + encrypted
-
-
-def unpack_ra2mp_archive(map_id: str, package_bytes: bytes) -> dict[str, bytes]:
-    """Unpack an offline .ra2mp archive (supports RA2MP1 XOR-ZIP or plain ZIP)."""
-    if package_bytes.startswith(b"RA2MP1\x00\x00"):
-        enc = package_bytes[8:]
-        key = derive_ra2mp_key(map_id)
-        zip_bytes = bytes(b ^ key[i % len(key)] for i, b in enumerate(enc))
-    else:
-        zip_bytes = package_bytes
-    out: dict[str, bytes] = {}
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        for name in zf.namelist():
-            out[name] = zf.read(name)
+def _des_perm(val: int, in_bits: int, table: tuple[int, ...]) -> int:
+    out = 0
+    for pos in table:
+        out = (out << 1) | ((val >> (in_bits - pos)) & 1)
     return out
+
+
+def _des_subkeys(key8: bytes) -> list[int]:
+    k64 = struct.unpack(">Q", key8)[0]
+    k56 = _des_perm(k64, 64, _DES_PC1)
+    c = (k56 >> 28) & 0x0FFFFFFF
+    d = k56 & 0x0FFFFFFF
+    subkeys: list[int] = []
+    for sh in _DES_SHIFTS:
+        c = ((c << sh) | (c >> (28 - sh))) & 0x0FFFFFFF
+        d = ((d << sh) | (d >> (28 - sh))) & 0x0FFFFFFF
+        subkeys.append(_des_perm((c << 28) | d, 56, _DES_PC2))
+    return subkeys
+
+
+def des_ecb_crypt(data: bytes, key8: bytes, *, decrypt: bool = False) -> bytes:
+    """Pure-Python 64-bit DES-ECB (CipherMode.ECB, PaddingMode.Zeros) per 0x522a7c/0x522b38."""
+    if len(key8) != 8:
+        raise ValueError(f"DES key must be 8 bytes, got {len(key8)}")
+    if len(data) % 8 != 0:
+        if decrypt:
+            raise ValueError(f"DES ciphertext length {len(data)} is not a multiple of 8")
+        data = data + (b"\x00" * (8 - (len(data) % 8)))
+    subkeys = _des_subkeys(key8)
+    if decrypt:
+        subkeys = list(reversed(subkeys))
+    out = bytearray(len(data))
+    for off in range(0, len(data), 8):
+        blk = _des_perm(struct.unpack_from(">Q", data, off)[0], 64, _DES_IP)
+        left = (blk >> 32) & 0xFFFFFFFF
+        right = blk & 0xFFFFFFFF
+        for sk in subkeys:
+            exp = _des_perm(right, 32, _DES_E) ^ sk
+            s_out = 0
+            for s_idx in range(8):
+                chunk = (exp >> (42 - 6 * s_idx)) & 0x3F
+                row = ((chunk & 0x20) >> 4) | (chunk & 0x01)
+                col = (chunk >> 1) & 0x0F
+                s_out = (s_out << 4) | _DES_SBOXES[s_idx][(row << 4) | col]
+            left, right = right, left ^ _des_perm(s_out, 32, _DES_P)
+        struct.pack_into(">Q", out, off, _des_perm((right << 32) | left, 64, _DES_FP))
+    return bytes(out)
+
+
+def derive_ra2mp_des_key(password: str = RA2MP_PASSWORD) -> bytes:
+    """Derive 8-byte DES key via 8-byte XOR fold + per-byte bit reversal (@ 0x522a20 & 0x522860)."""
+    acc = [0] * 8
+    for idx, b in enumerate(password.encode("latin-1")):
+        acc[idx % 8] ^= b
+    return bytes(int(f"{byte_val:08b}"[::-1], 2) for byte_val in acc)
+
+
+def derive_ra2mp_key(password: str = RA2MP_PASSWORD) -> bytes:
+    """Alias for derive_ra2mp_des_key returning the 8-byte DES-ECB key."""
+    return derive_ra2mp_des_key(password)
+
+
+def ra2mp_des_encrypt_payload(payload: bytes, password: str = RA2MP_PASSWORD) -> bytes:
+    """Encrypt 1.txt payload with [uint32_le length] prefix + ZeroPadding DES-ECB (@ 0x522c58)."""
+    framed = struct.pack("<I", len(payload)) + payload
+    rem = len(framed) % 8
+    if rem:
+        framed += b"\x00" * (8 - rem)
+    return des_ecb_crypt(framed, derive_ra2mp_des_key(password), decrypt=False)
+
+
+def ra2mp_des_decrypt_payload(ciphertext: bytes, password: str = RA2MP_PASSWORD) -> bytes:
+    """Decrypt 1.txt DES-ECB payload and slice [4 : 4 + uint32_le_len] (@ 0x522bf4)."""
+    if len(ciphertext) < 8 or (len(ciphertext) % 8) != 0:
+        raise ValueError(f"Invalid .ra2mp DES payload length: {len(ciphertext)}")
+    dec = des_ecb_crypt(ciphertext, derive_ra2mp_des_key(password), decrypt=True)
+    plain_len = struct.unpack_from("<I", dec, 0)[0]
+    if plain_len > len(dec) - 4:
+        raise ValueError(
+            f"Corrupt .ra2mp DES length header {plain_len} > available {len(dec) - 4}"
+        )
+    return dec[4 : 4 + plain_len]
+
+
+def ra2mp_v3_compress(raw_map: bytes, header_tag: int = 0) -> bytes:
+    """Build V3 inner payload [uint32_le tag, uint32_le uncomp_len, RFC1950 zlib] (@ 0x522d70)."""
+    return struct.pack("<II", header_tag & 0xFFFFFFFF, len(raw_map)) + zlib.compress(raw_map)
+
+
+def ra2mp_v3_decompress(stage1: bytes) -> bytes:
+    """Unpack V3 inner payload [4B tag + uint32_le uncomp_len + RFC1950 zlib] (@ 0x522c98)."""
+    if len(stage1) <= 8:
+        raise ValueError(f"Truncated Ra2mpVer=V3 stage1 payload ({len(stage1)} B)")
+    expected_len = struct.unpack_from("<I", stage1, 4)[0]
+    out = zlib.decompress(stage1[8:])
+    if len(out) != expected_len:
+        raise ValueError(f"Ra2mpVer=V3 length mismatch: got {len(out)}, expected {expected_len}")
+    return out
+
+
+def normalize_ra2_map_ini_bytes(raw_bytes: bytes) -> bytes:
+    """Normalize UTF-16LE BOM (FF FE @ 0x5273b6) or UTF-8 BOM map INI bytes to UTF-8."""
+    if raw_bytes.startswith(b"\xff\xfe"):
+        return raw_bytes[2:].decode("utf-16-le").encode("utf-8")
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes[3:]
+    return raw_bytes
+
+
+def is_valid_ra2_map_ini(raw_bytes: bytes) -> bool:
+    """Validate that candidate mp.dat bytes form a real RA2/YR scenario INI, never HTML/ZIP/7z."""
+    if not raw_bytes or len(raw_bytes) < 32:
+        return False
+    if raw_bytes.startswith((b"PK\x03\x04", b"7z\xbc\xaf\x27\x1c", b"Rar!", b"RA2MP1")):
+        return False
+    norm = normalize_ra2_map_ini_bytes(raw_bytes)
+    if b"\x00" in norm[:256]:
+        return False
+    text = decode_wire_text(norm)
+    head_lower = text[:512].lstrip().lower()
+    if head_lower.startswith(("<!doctype", "<html", "<?xml", "{\"error\"")):
+        return False
+    has_map = bool(re.search(r"(?im)^\s*\[map\]\s*$", text))
+    has_isomap = bool(re.search(r"(?im)^\s*\[isomappack5\]\s*$", text))
+    has_basic = bool(re.search(r"(?im)^\s*\[basic\]\s*$", text))
+    has_waypoints = bool(re.search(r"(?im)^\s*\[waypoints\]\s*$", text))
+    return has_map and (has_isomap or (has_basic and has_waypoints))
+
+
+def parse_ra2mp_3txt_meta(raw_3txt: bytes) -> dict:
+    """Parse 3.txt [basic] Ra2mpVer (default 'V2' @ 0x527310) and Ares (@ 0x527b3a)."""
+    ver = "V2"
+    ares = 0
+    if not raw_3txt:
+        return {"Ra2mpVer": ver, "Ares": ares}
+    text = decode_wire_text(normalize_ra2_map_ini_bytes(raw_3txt))
+    in_basic = False
+    for raw_line in text.splitlines():
+        line = raw_line.split(";", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_basic = (line[1:-1].strip().lower() == "basic")
+            continue
+        if in_basic and "=" in line:
+            k, v = line.split("=", 1)
+            kl = k.strip().lower()
+            vs = v.strip()
+            if kl == "ra2mpver" and vs:
+                ver = vs
+            elif kl == "ares" and vs:
+                try:
+                    ares = int(vs)
+                except ValueError:
+                    ares = 1 if vs.lower() in ("true", "yes") else 0
+    return {"Ra2mpVer": ver, "Ares": ares}
+
+
+def pack_ra2mp_archive(
+    map_id: str,
+    map_bytes: bytes,
+    map_title: str = "",
+    *,
+    ra2mp_ver: str = "V2",
+    ares: int = 0,
+    extra_files: dict[str, bytes] | None = None,
+    compression: int = zipfile.ZIP_DEFLATED,
+    include_3txt: bool = True,
+) -> bytes:
+    """Build an authentic unencrypted PKZIP .ra2mp package (3.txt + DES-ECB/V3/plain 1.txt)."""
+    ver_clean = (ra2mp_ver or "V2").strip()
+    ver_upper = ver_clean.upper()
+    if ver_upper == "V2":
+        payload_1txt = ra2mp_des_encrypt_payload(map_bytes, RA2MP_PASSWORD)
+    elif ver_upper == "V3":
+        payload_1txt = ra2mp_des_encrypt_payload(ra2mp_v3_compress(map_bytes), RA2MP_PASSWORD)
+    else:
+        payload_1txt = map_bytes
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=compression) as zf:
+        if include_3txt:
+            meta_lines = ["[basic]", f"Ra2mpVer={ver_clean}"]
+            if ares != 0:
+                meta_lines.append(f"Ares={int(ares)}")
+            if map_title:
+                meta_lines.append(f"Name={map_title}")
+            zf.writestr("3.txt", ("\r\n".join(meta_lines) + "\r\n").encode("utf-8"))
+        zf.writestr("1.txt", payload_1txt)
+        for name, raw in (extra_files or {}).items():
+            zf.writestr(name, raw)
+    return buf.getvalue()
+
+
+def unpack_ra2mp_archive(
+    map_id_or_bytes: str | bytes,
+    package_bytes: bytes | None = None,
+    *,
+    params: list[int] | None = None,
+) -> dict:
+    """Unpack an authentic .ra2mp PKZIP archive (1.txt + optional 3.txt + ck1i/ck2i/i<N>.ini)."""
+    if isinstance(map_id_or_bytes, (bytes, bytearray)):
+        map_id = "custom"
+        raw_pkg = bytes(map_id_or_bytes)
+    else:
+        map_id = str(map_id_or_bytes)
+        if package_bytes is None:
+            raise ValueError("package_bytes is required when map_id is provided")
+        raw_pkg = package_bytes
+
+    entries: dict[str, bytes] = {}
+    lower_lookup: dict[str, bytes] = {}
+    with zipfile.ZipFile(io.BytesIO(raw_pkg), "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            base_name = os.path.basename(info.filename.replace("\\", "/"))
+            data = zf.read(info.filename)
+            entries[base_name] = data
+            lower_lookup[base_name.lower()] = data
+
+    meta = parse_ra2mp_3txt_meta(lower_lookup.get("3.txt", b""))
+    ver = meta["Ra2mpVer"]
+    ver_upper = ver.upper()
+    ares = int(meta["Ares"])
+
+    if "1.txt" not in lower_lookup:
+        raise ValueError("Invalid .ra2mp package: missing required 1.txt entry")
+    raw_1txt = lower_lookup["1.txt"]
+
+    if ver_upper == "V2":
+        stage1 = ra2mp_des_decrypt_payload(raw_1txt, RA2MP_PASSWORD)
+        map_bytes = normalize_ra2_map_ini_bytes(stage1)
+    elif ver_upper == "V3":
+        stage1 = ra2mp_des_decrypt_payload(raw_1txt, RA2MP_PASSWORD)
+        map_bytes = normalize_ra2_map_ini_bytes(ra2mp_v3_decompress(stage1))
+    else:
+        map_bytes = normalize_ra2_map_ini_bytes(raw_1txt)
+
+    if not is_valid_ra2_map_ini(map_bytes):
+        raise ValueError("Decrypted .ra2mp 1.txt failed RA2 scenario INI validation")
+
+    merged_chunks = [map_bytes.rstrip(b"\r\n") + b"\r\n"]
+    rule_params = list(params) if params is not None else []
+    if len(rule_params) > 18 and (int(rule_params[18]) % 2) == 1 and "ck1i.txt" in lower_lookup:
+        merged_chunks.append(normalize_ra2_map_ini_bytes(lower_lookup["ck1i.txt"]).rstrip(b"\r\n") + b"\r\n")
+    if len(rule_params) > 19 and (int(rule_params[19]) % 2) == 1 and "ck2i.txt" in lower_lookup:
+        merged_chunks.append(normalize_ra2_map_ini_bytes(lower_lookup["ck2i.txt"]).rstrip(b"\r\n") + b"\r\n")
+    if "i1.ini" in lower_lookup:
+        idx_24 = int(rule_params[24]) if len(rule_params) > 24 else 0
+        opt_ini = f"i{idx_24 + 1}.ini".lower()
+        if opt_ini in lower_lookup:
+            merged_chunks.append(normalize_ra2_map_ini_bytes(lower_lookup[opt_ini]).rstrip(b"\r\n") + b"\r\n")
+
+    merged_bytes = b"\r\n".join(merged_chunks)
+    stem = map_id[:-6] if map_id.lower().endswith(".ra2mp") else map_id
+    return {
+        "ra2mp_ver": ver,
+        "ares": ares,
+        "map_bytes": map_bytes,
+        "merged_map_bytes": merged_bytes,
+        "entries": entries,
+        f"{stem}.map": map_bytes,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2344,29 +2682,38 @@ class HTPlatformMockCluster:
     # --- Seeding ---
 
     def _seed_maps(self) -> None:
-        # Official SHA-1 maps (including 2P map) + custom .ra2mp map (CJK titles via \uXXXX escapes only)
+        # Official SHA-1 maps (including 2P map) + custom .ra2mp V2/V3/V1 maps (CJK titles via \uXXXX escapes only)
         specs = [
-            ("Arctic Circle [8]", 8, True, None),
-            ("\u51b0\u5929\u96ea\u5730 [8]", 8, True, None),
-            ("Tour of Egypt [6]", 6, True, None),
-            ("The Alamo [2]", 2, True, None),
-            ("Custom Urban Duel [4]", 4, False, "custom_urban_duel"),
+            ("Arctic Circle [8]", 8, True, None, "V2"),
+            ("\u51b0\u5929\u96ea\u5730 [8]", 8, True, None, "V2"),
+            ("Tour of Egypt [6]", 6, True, None, "V2"),
+            ("The Alamo [2]", 2, True, None, "V2"),
+            ("Custom Urban Duel [4]", 4, False, "custom_urban_duel", "V2"),
+            ("Custom Desert Clash V3 [4]", 4, False, "custom_desert_v3.ra2mp", "V3"),
+            ("Custom Plain Arena V1 [2]", 2, False, "custom_plain_v1.ra2mp", "V1"),
         ]
-        for title, max_p, is_off, custom_id in specs:
+        for title, max_p, is_off, custom_id, ra2mp_ver in specs:
             sha1_hex, raw_map = build_synthetic_map_bytes(title, max_players=max_p)
             key = sha1_hex if is_off else (custom_id or sha1_hex)
-            ra2mp = pack_ra2mp_archive(key, raw_map, title)
-            self.maps_catalog[key] = {
+            ra2mp = pack_ra2mp_archive(key, raw_map, title, ra2mp_ver=ra2mp_ver)
+            entry = {
                 "key": key,
                 "sha1": sha1_hex,
                 "title": title,
                 "max_players": max_p,
                 "is_official": is_off,
+                "ra2mp_ver": ra2mp_ver,
                 "map_bytes": raw_map,
                 "ra2mp_bytes": ra2mp,
             }
-            if key != sha1_hex:
-                self.maps_catalog[sha1_hex] = self.maps_catalog[key]
+            self.maps_catalog[key] = entry
+            if not is_off:
+                # Register both bare stem and explicit .ra2mp key aliases for room/HTTP lookup
+                stem = key[:-6] if key.endswith(".ra2mp") else key
+                self.maps_catalog[stem] = entry
+                self.maps_catalog[f"{stem}.ra2mp"] = entry
+            elif key != sha1_hex:
+                self.maps_catalog[sha1_hex] = entry
 
     def _seed_accounts(self) -> None:
         # Pure synthetic test accounts; zero real credentials.
@@ -3955,26 +4302,39 @@ class HTPlatformMockCluster:
                     self._send_json(200, st)
                     return
                 if path == "/Map.aspx":
-                    fn = (qs.get("fn") or [""])[0].strip()
-                    key = fn[:-4] if fn.endswith(".map") else fn
-                    meta = cluster.maps_catalog.get(key)
-                    if meta is None:
-                        self._send_json(404, {"error": "map_not_found"})
-                        return
-                    self._send_bytes(200, meta["map_bytes"])
+                    # Simulates legacy map.ra2ol.com/Map.aspx 3,647-byte HTTP 200 HTML response
+                    # that MUST NEVER be queried by HTPlatform clients or accepted as mp.dat!
+                    html_head = (
+                        b"<!DOCTYPE html><html><head><title>Legacy Map Endpoint</title></head>"
+                        b"<body><p>Error: Map.aspx is not an HTPlatform CDN endpoint.</p><!-- "
+                    )
+                    html_tail = b" --></body></html>\r\n"
+                    pad_len = 3647 - len(html_head) - len(html_tail)
+                    trap_body = html_head + (b"X" * max(0, pad_len)) + html_tail
+                    self._send_bytes(200, trap_body, ctype="text/html; charset=utf-8")
                     return
                 if path.startswith("/maps/"):
-                    fname = path[len("/maps/") :]
-                    if fname.endswith(".ra2mp"):
-                        key = fname[: -len(".ra2mp")]
-                        meta = cluster.maps_catalog.get(key)
+                    fname = urllib.parse.unquote(path[len("/maps/") :])
+                    lower_fn = fname.lower()
+                    # Reject double-extension URL bugs (e.g. foo.ra2mp.map or foo.ra2mp.ra2mp)
+                    if lower_fn.endswith((".ra2mp.ra2mp", ".ra2mp.map", ".yrm.map", ".yrm.ra2mp", ".7z.map")):
+                        self._send_json(404, {"error": "double_extension_invalid"})
+                        return
+                    if lower_fn.endswith(".ra2mp"):
+                        meta = cluster.maps_catalog.get(fname) or cluster.maps_catalog.get(fname[:-6])
                         if meta is not None:
                             self._send_bytes(200, meta["ra2mp_bytes"])
                             return
-                    elif fname.endswith(".map"):
-                        key = fname[: -len(".map")]
+                    elif lower_fn.endswith(".map"):
+                        key = fname[:-4]
                         meta = cluster.maps_catalog.get(key)
-                        if meta is not None:
+                        # Serve raw .map ONLY for official maps so custom .ra2mp maps never bypass DES-ECB unpacking!
+                        if meta is not None and meta.get("is_official"):
+                            self._send_bytes(200, meta["map_bytes"])
+                            return
+                    elif len(fname) == 40:
+                        meta = cluster.maps_catalog.get(fname)
+                        if meta is not None and meta.get("is_official"):
                             self._send_bytes(200, meta["map_bytes"])
                             return
                     self._send_json(404, {"error": "asset_not_found"})
