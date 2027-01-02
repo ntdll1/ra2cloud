@@ -250,13 +250,114 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         "RA2HTCrypto.sha256Hex matches FIPS 180-4 test vector"
     )
 
-    // 2.2 GB_18030_2000 <-> UTF-8 transcoding (constructed via Unicode escapes)
+    // 2.2 UTF-8 primary wire decoding with GB_18030_2000 / GBK legacy fallback (constructed via Unicode escapes)
     let cnMapTitle = "\u{51b0}\u{5929}\u{96ea}\u{5730} [8]" // GB2312: B1 F9 CC EC D1 A9 B5 D8 20 5B 38 5D
     let gbEncoded = RA2HTGB18030Codec.encode(cnMapTitle)
+    let utf8MapBytes = Data(cnMapTitle.utf8)
     let expectedPrefix = Data([0xB1, 0xF9, 0xCC, 0xEC, 0xD1, 0xA9, 0xB5, 0xD8])
     check(
-        gbEncoded.prefix(8) == expectedPrefix && RA2HTGB18030Codec.decode(gbEncoded) == cnMapTitle,
-        "RA2HTGB18030Codec encodes UTF-8 to exact GB2312/GB18030 wire bytes and decodes back losslessly"
+        gbEncoded.prefix(8) == expectedPrefix
+            && RA2HTGB18030Codec.decode(utf8MapBytes) == cnMapTitle
+            && RA2HTGB18030Codec.decode(gbEncoded) == cnMapTitle,
+        "RA2HTGB18030Codec decodes valid UTF-8 wire bytes first and falls back cleanly to legacy GB2312/GB18030 bytes"
+    )
+
+    // 2.2b Live UTF-8 vs legacy GBK dual-encoding regression for "password error" (code 0), room names, and nicknames
+    let cnPasswordError = "\u{5bc6}\u{7801}\u{9519}\u{8bef}"
+    let liveUTF8PwdErrBytes = Data([0xE5, 0xAF, 0x86, 0xE7, 0xA0, 0x81, 0xE9, 0x94, 0x99, 0xE8, 0xAF, 0xAF])
+    let legacyGBKPwdErrBytes = Data([0xC3, 0xDC, 0xC2, 0xEB, 0xB4, 0xED, 0xCE, 0xF3])
+    check(
+        Data(cnPasswordError.utf8) == liveUTF8PwdErrBytes
+            && RA2HTGB18030Codec.encode(cnPasswordError) == legacyGBKPwdErrBytes
+            && RA2HTGB18030Codec.isValidUTF8(liveUTF8PwdErrBytes)
+            && !RA2HTGB18030Codec.isValidUTF8(legacyGBKPwdErrBytes)
+            && RA2HTGB18030Codec.decode(liveUTF8PwdErrBytes) == cnPasswordError
+            && RA2HTGB18030Codec.decode(legacyGBKPwdErrBytes) == cnPasswordError,
+        "RA2HTGB18030Codec decodes both 12-byte live UTF-8 and 8-byte GBK password-error payloads without 0xe780b5 Mojibake"
+    )
+
+    let utf8LoginRejectWire = RA2HTWireLoginReturn(
+        loginres: RA2HTWireLoginReturn.resultPasswordError,
+        restext: cnPasswordError
+    ).encode()
+    var gbkLoginRejectWriter = RA2HTProtobufWriter()
+    gbkLoginRejectWriter.writeInt32(1, RA2HTWireLoginReturn.resultPasswordError)
+    gbkLoginRejectWriter.writeGBString(2, cnPasswordError)
+    let decodedUTF8Reject = try! RA2HTWireLoginReturn.decode(utf8LoginRejectWire)
+    let decodedGBKReject = try! RA2HTWireLoginReturn.decode(gbkLoginRejectWriter.data)
+    let translatedUTF8Reject = RA2HTPlatformLobbyAdapter.translateLoginRejectionToEnglish(
+        code: decodedUTF8Reject.loginres,
+        rawRestext: decodedUTF8Reject.restext,
+        fallback: "fallback"
+    )
+    let translatedGBKReject = RA2HTPlatformLobbyAdapter.translateLoginRejectionToEnglish(
+        code: decodedGBKReject.loginres,
+        rawRestext: decodedGBKReject.restext,
+        fallback: "fallback"
+    )
+    check(
+        utf8LoginRejectWire.range(of: liveUTF8PwdErrBytes) != nil
+            && gbkLoginRejectWriter.data.range(of: legacyGBKPwdErrBytes) != nil
+            && decodedUTF8Reject.restext == cnPasswordError
+            && decodedGBKReject.restext == cnPasswordError
+            && translatedUTF8Reject == "Sign-in failed: incorrect HTPlatform username or password."
+            && translatedGBKReject == "Sign-in failed: incorrect HTPlatform username or password."
+            && !translatedUTF8Reject.contains("0xe780b5")
+            && !containsCJKOrFullwidth(translatedUTF8Reject)
+            && !containsCJKOrFullwidth(translatedGBKReject),
+        "g2c_LoginReturn(code=0) decodes both UTF-8 and GBK restext and maps to clear pure-English password error message"
+    )
+
+    let cnRoomTitle = "\u{9e3f}\u{56fe}\u{6df7}\u{6218}\u{623f}"
+    let cnNickAlpha = "\u{6307}\u{6325}\u{5b98}Alpha"
+    let cnRemark = "\u{4e3b}\u{529b}\u{961f}\u{53cb}"
+    let utf8CreateRoomWire = RA2HTWireCreateRoomRequest(roomname: cnRoomTitle, map: "0123456789abcdef0123456789abcdef01234567").encode()
+    let utf8SetNickWire = RA2HTWireChangeParam(key: RA2HTGlobalOpKey.setNickname, valstr: cnNickAlpha).encode()
+
+    var gbkRoomItemW = RA2HTProtobufWriter()
+    gbkRoomItemW.writeInt32(1, 3099)
+    gbkRoomItemW.writeGBString(2, cnRoomTitle)
+    gbkRoomItemW.writeGBString(3, cnMapTitle)
+    gbkRoomItemW.writeInt32(10, 68888)
+    let decodedGBKRoomItem = try! RA2HTWireRoomListItem.decode(gbkRoomItemW.data)
+    let utf8RoomItemWire = RA2HTWireRoomListItem(roomid: 3099, roomname: cnRoomTitle, mapname: cnMapTitle, fakeroomid: 68888).encode()
+    let decodedUTF8RoomItem = try! RA2HTWireRoomListItem.decode(utf8RoomItemWire)
+
+    var gbkPlayerW = RA2HTProtobufWriter()
+    gbkPlayerW.writeInt32(1, 10001)
+    gbkPlayerW.writeGBString(2, cnNickAlpha)
+    var gbkRoomInfoW = RA2HTProtobufWriter()
+    gbkRoomInfoW.writeInt32(1, 3099)
+    gbkRoomInfoW.writeGBString(3, cnRoomTitle)
+    gbkRoomInfoW.writeGBString(7, cnMapTitle)
+    gbkRoomInfoW.writeBytes(10, gbkPlayerW.data, emitDefault: true)
+    let decodedGBKRoomInfo = try! RA2HTWireRoomInfo.decode(gbkRoomInfoW.data)
+
+    var gbkFriendW = RA2HTProtobufWriter()
+    gbkFriendW.writeInt32(1, 10002)
+    gbkFriendW.writeGBString(2, cnNickAlpha)
+    gbkFriendW.writeGBString(3, cnRemark)
+    let decodedGBKFriend = try! RA2HTWireFriendInfo.decode(gbkFriendW.data)
+    let utf8FriendWire = RA2HTWireFriendInfo(uid: 10002, nick: cnNickAlpha, remark: cnRemark).encode()
+    let decodedUTF8Friend = try! RA2HTWireFriendInfo.decode(utf8FriendWire)
+
+    check(
+        utf8CreateRoomWire.range(of: Data(cnRoomTitle.utf8)) != nil
+            && utf8SetNickWire.range(of: Data(cnNickAlpha.utf8)) != nil
+            && utf8RoomItemWire.range(of: Data(cnRoomTitle.utf8)) != nil
+            && utf8FriendWire.range(of: Data(cnNickAlpha.utf8)) != nil
+            && decodedUTF8RoomItem.roomname == cnRoomTitle
+            && decodedUTF8RoomItem.mapname == cnMapTitle
+            && decodedGBKRoomItem.roomname == cnRoomTitle
+            && decodedGBKRoomItem.mapname == cnMapTitle
+            && decodedGBKRoomInfo.roomname == cnRoomTitle
+            && decodedGBKRoomInfo.mapname == cnMapTitle
+            && decodedGBKRoomInfo.players.first?.nick == cnNickAlpha
+            && decodedUTF8Friend.nick == cnNickAlpha
+            && decodedUTF8Friend.remark == cnRemark
+            && decodedGBKFriend.nick == cnNickAlpha
+            && decodedGBKFriend.remark == cnRemark,
+        "CreateRoom, SetNick, _304RoomList, _302RoomInfo, and _308FriendInfo encode UTF-8 and decode both UTF-8 and GBK room names/nicknames"
     )
 
     // 2.3 HP-Socket 4-byte Little-Endian framing (1-byte fragmentation, coalescing & error bounds)
@@ -363,18 +464,20 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         "NetBag + google.protobuf.Any + c2g_ChangeParam round-trips GB18030, clientver=\"50\", and metadata fields"
     )
 
-    // 2.4b Live auth wire parity: RFC 1321 MD5 lowercase hex password, clientver="50", hostVer=50, and restext error mapping
-    let gbPwdText = "Pass\u{7ea2}\u{8b66}123"
-    let expectedGBPwdMD5 = RA2HTCrypto.md5Hex(RA2HTGB18030Codec.encode(gbPwdText))
+    // 2.4b Live auth wire parity: RFC 1321 MD5(UTF-8(password)) lowercase hex, clientver="50", hostVer=50, and restext error mapping
+    let utf8PwdText = "Pass\u{7ea2}\u{8b66}123"
+    let expectedUTF8PwdMD5 = RA2HTCrypto.md5Hex(Data(utf8PwdText.utf8))
+    let legacyGBPwdMD5 = RA2HTCrypto.md5Hex(RA2HTGB18030Codec.encode(utf8PwdText))
     check(
         RA2HTCrypto.md5Hex(Data()) == "d41d8cd98f00b204e9800998ecf8427e"
             && RA2HTCrypto.md5Hex(Data("abc".utf8)) == "900150983cd24fb0d6963f7d28e17f72"
             && RA2HTCrypto.md5Hex(Data("123456".utf8)) == "e10adc3949ba59abbe56e057f20f883e"
             && RA2HTCrypto.passwordWireMD5Hex("123456") == "e10adc3949ba59abbe56e057f20f883e"
             && RA2HTCrypto.passwordWireMD5Hex("E10ADC3949BA59ABBE56E057F20F883E") == "e10adc3949ba59abbe56e057f20f883e"
-            && RA2HTCrypto.passwordWireMD5Hex(gbPwdText) == expectedGBPwdMD5
-            && expectedGBPwdMD5.utf8.count == 32,
-        "RA2HTCrypto.md5Hex and passwordWireMD5Hex match HTEsport.Client 0x52e080 32-char lowercase MD5(GB18030(password))"
+            && RA2HTCrypto.passwordWireMD5Hex(utf8PwdText) == expectedUTF8PwdMD5
+            && expectedUTF8PwdMD5 != legacyGBPwdMD5
+            && expectedUTF8PwdMD5.utf8.count == 32,
+        "RA2HTCrypto.md5Hex and passwordWireMD5Hex match HTEsport.Client 0x52e080 32-char lowercase MD5(UTF-8(password))"
     )
 
     let defaultLoginReq = RA2HTWireLoginRequest(
@@ -598,9 +701,9 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         tunnel: "47.93.190.3",
         params: RA2HTProtocolDefaults.defaultParams29,
         players: [
-            RA2HTWireGameStartPlayer(nick: "AlphaPad", side: 1, color: 0, location: 2, team: 1, isai: 0, port: 28581, uid: 10001),
-            RA2HTWireGameStartPlayer(nick: "BravoPC", side: 8, color: 1, location: 5, team: 1, isai: 0, port: 28582, uid: 10002),
-            RA2HTWireGameStartPlayer(nick: "HardAI", side: 9, color: 3, location: 7, team: 2, isai: 1, port: 0, uid: 0)
+            RA2HTWireGameStartPlayer(nick: "AlphaPad", side: 1, color: 0, location: 2, team: 1, isai: -1, port: 28581, uid: 10001),
+            RA2HTWireGameStartPlayer(nick: "BravoPC", side: 8, color: 1, location: 5, team: 1, isai: -1, port: 28582, uid: 10002),
+            RA2HTWireGameStartPlayer(nick: "HardAI", side: 9, color: 3, location: 7, team: 2, isai: 0, port: 0, uid: 0)
         ],
         playerCount: 2,
         aiPlayers: 1,
@@ -647,7 +750,7 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         "RA2HTSpawnSynthesizer blocks Ares!=0 and GongHui MapMode==2 rooms with English invalidConfiguration error"
     )
 
-    // 2.6b Global Color-sorted Multi1..MultiN order (reverse human Color, interleaved AI, random location=-1, spectator side=10, duplicate Color & location checks)
+    // 2.6b Global Color-sorted Multi1..MultiN order (reverse human Color, interleaved AI, random location=-1/20, spectator side=10 -> Side=0, duplicate Color & location checks)
     let gsReverse = RA2HTWireGameStart(
         map: "0123456789abcdef0123456789abcdef01234567",
         seed: 555_666,
@@ -656,10 +759,10 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         tunnel: "39.107.112.123",
         params: RA2HTProtocolDefaults.defaultParams29,
         players: [
-            RA2HTWireGameStartPlayer(nick: "HostHi", side: 1, color: 6, location: 4, team: 1, isai: 0, port: 28581, uid: 10001),
-            RA2HTWireGameStartPlayer(nick: "NormalAI", side: 7, color: 3, location: 7, team: 2, isai: 2, port: 0, uid: 0),
-            RA2HTWireGameStartPlayer(nick: "GuestLow", side: 5, color: 1, location: -1, team: 1, isai: 0, port: 28582, uid: 10002),
-            RA2HTWireGameStartPlayer(nick: "ObsZero", side: 10, color: 0, location: 4, team: 1, isai: 0, port: 28583, uid: 10003)
+            RA2HTWireGameStartPlayer(nick: "HostHi", side: 1, color: 6, location: 4, team: 1, isai: -1, port: 28581, uid: 10001),
+            RA2HTWireGameStartPlayer(nick: "NormalAI", side: 7, color: 3, location: 7, team: 2, isai: 1, port: 0, uid: 0),
+            RA2HTWireGameStartPlayer(nick: "GuestLow", side: 5, color: 1, location: 20, team: 1, isai: -1, port: 28582, uid: 10002),
+            RA2HTWireGameStartPlayer(nick: "ObsZero", side: 10, color: 0, location: 4, team: 1, isai: -1, port: 28583, uid: 10003)
         ],
         playerCount: 3,
         aiPlayers: 1,
@@ -677,14 +780,15 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         return String(ini[r.lowerBound...])
     }
     // Global Houses[] order:
-    //   Multi1 = ObsZero  (Color=0, Spectator side=10 -> omitted from SpawnLocations & Alliances)
-    //   Multi2 = GuestLow (Color=1, location=-1       -> omitted from SpawnLocations, team=1 -> ally 2)
+    //   Multi1 = ObsZero  (Color=0, Spectator side=10 -> Side=0, omitted from SpawnLocations & Alliances)
+    //   Multi2 = GuestLow (Color=1, location=20       -> omitted from SpawnLocations, team=1 -> ally 2)
     //   Multi3 = HostHi   (Color=6, location=4        -> Multi3=4, team=1 -> ally 1)
-    //   Multi4 = NormalAI (isai=2 -> handicap=1,      -> Multi4=7, HouseHandicaps Multi4=1)
+    //   Multi4 = NormalAI (isai=1 -> handicap=1,      -> Multi4=7, HouseHandicaps Multi4=1)
     check(
         !htSharedTail(iniRevHost).isEmpty
             && htSharedTail(iniRevHost) == htSharedTail(iniRevGuest)
             && htSharedTail(iniRevHost) == htSharedTail(iniRevObs)
+            && iniRevObs.contains("Side=0\r\nIsSpectator=True\r\n")
             && iniRevHost.contains("[SpawnLocations]\r\nMulti3=4\r\nMulti4=7\r\n\r\n[HouseHandicaps]\r\nMulti4=1\r\n")
             && iniRevHost.contains("[HouseCountries]\r\nMulti4=7\r\n")
             && iniRevHost.contains("[HouseColors]\r\nMulti4=3\r\n")
@@ -693,11 +797,12 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
             && !iniRevHost.contains("[Multi1_Alliances]")
             && !iniRevHost.contains("Multi1=")
             && !iniRevHost.contains("Multi2=")
+            && !iniRevHost.contains("=20")
             && !iniRevHost.contains("=-1"),
-        "RA2HTSpawnSynthesizer orders Multi1..Multi4 by ascending human Color + AI order, omits random/spectator SpawnLocations, and matches across all peers"
+        "RA2HTSpawnSynthesizer orders Multi1..Multi4 by ascending human Color + AI order, omits Location=20/spectator SpawnLocations, and writes Spectator Side=0"
     )
 
-    // All-random (-1) spawn locations omit [SpawnLocations] entirely; duplicate human colors deduplicate deterministically.
+    // All-random (Location=20 / -1) spawn locations omit [SpawnLocations] entirely; duplicate human colors deduplicate deterministically.
     let gsAllRandomDupColor = RA2HTWireGameStart(
         map: "0123456789abcdef0123456789abcdef01234567",
         seed: 123_987,
@@ -706,8 +811,8 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         tunnel: "39.107.112.123",
         params: RA2HTProtocolDefaults.defaultParams29,
         players: [
-            RA2HTWireGameStartPlayer(nick: "PeerA", side: 1, color: 2, location: -1, team: 0, isai: 0, port: 28581, uid: 20001),
-            RA2HTWireGameStartPlayer(nick: "PeerB", side: 3, color: 2, location: -1, team: 0, isai: 0, port: 28582, uid: 20002)
+            RA2HTWireGameStartPlayer(nick: "PeerA", side: 1, color: 2, location: 20, team: 0, isai: -1, port: 28581, uid: 20001),
+            RA2HTWireGameStartPlayer(nick: "PeerB", side: 3, color: 2, location: 20, team: 0, isai: -1, port: 28582, uid: 20002)
         ],
         playerCount: 2,
         aiPlayers: 0,
@@ -742,6 +847,750 @@ private func testWireCodecFramingRA2MPAndSpawnSynthesis() {
         dupHTLocBlocked,
         "RA2HTSpawnSynthesizer rejects duplicate explicit starting locations across active participants"
     )
+
+    // 2.7 Bidirectional side/color/location wire <-> UI mapping & _302RoomInfo incremental datatype=0..7/20/21/22 + closed slots + key=38/43/44 contract
+    let sidePairs: [(wire: Int32, ui: Int)] = [
+        (20, 0),  // Random
+        (21, 21), // Random Allies
+        (22, 22), // Random Soviet
+        (0, 1),   // America
+        (1, 2),   // Korea
+        (2, 3),   // France
+        (3, 4),   // Germany
+        (4, 5),   // Great Britain
+        (5, 6),   // Libya
+        (6, 7),   // Iraq
+        (7, 9),   // Cuba (wire 7 <-> UI 9)
+        (8, 8),   // Russia (wire 8 <-> UI 8)
+        (9, 10),  // Yuri (wire 9 <-> UI 10)
+        (10, 11)  // Spectator (wire 10 <-> UI 11)
+    ]
+    let allSidesBijective = sidePairs.allSatisfy { pair in
+        RA2HTPlatformLobbyAdapter.wireSideToUISide(pair.wire) == pair.ui
+            && RA2HTPlatformLobbyAdapter.uiSideToWireSide(pair.ui) == pair.wire
+    }
+    let allColorsBijective = (0...7).allSatisfy { c in
+        RA2HTPlatformLobbyAdapter.wireColorToUIColor(Int32(c)) == c
+            && RA2HTPlatformLobbyAdapter.uiColorToWireColor(c) == Int32(c)
+    } && RA2HTPlatformLobbyAdapter.wireColorToUIColor(20) == -1
+        && RA2HTPlatformLobbyAdapter.uiColorToWireColor(-1) == 20
+    let allLocsBijective = (0...7).allSatisfy { loc in
+        RA2HTPlatformLobbyAdapter.wireLocationToUIPos(Int32(loc)) == String(loc)
+            && RA2HTPlatformLobbyAdapter.uiPosToWireLocation(String(loc)) == Int32(loc)
+    } && RA2HTPlatformLobbyAdapter.wireLocationToUIPos(20) == ""
+        && RA2HTPlatformLobbyAdapter.uiPosToWireLocation("") == 20
+    check(
+        allSidesBijective && allColorsBijective && allLocsBijective,
+        "wireSide/wireColor/wireLocation map bijectively with UI htPlatformCountries (Cuba=7<->9, Russia=8<->8, Yuri=9<->10, Spectator=10<->11, Random=20<->0/-1/empty)"
+    )
+
+    testIncrementalRoomInfoClosedSlotsAnd1Pvs1AIWireContract()
+}
+
+private func testIncrementalRoomInfoClosedSlotsAnd1Pvs1AIWireContract() {
+    #if canImport(Darwin)
+    let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+    #else
+    let listenFD = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+    #endif
+    guard listenFD >= 0 else {
+        check(false, "created loopback listener socket for _302RoomInfo incremental state machine test")
+        return
+    }
+    defer { _ = close(listenFD) }
+    var yes: Int32 = 1
+    _ = setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr = in_addr(s_addr: UInt32(0x7F00_0001).bigEndian)
+    let bindRC = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bindRC == 0, listen(listenFD, 4) == 0 else {
+        check(false, "bound loopback listener socket for _302RoomInfo incremental state machine test")
+        return
+    }
+    var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(listenFD, $0, &boundLen)
+        }
+    }
+    let port = UInt16(bigEndian: addr.sin_port)
+
+    let workDir = makeTempDir("ht-inc302")
+    defer { try? FileManager.default.removeItem(at: workDir) }
+    let assetsDir = workDir.appendingPathComponent("Assets", isDirectory: true)
+    let userDir = workDir.appendingPathComponent("User", isDirectory: true)
+    let cacheDir = workDir.appendingPathComponent("Cache", isDirectory: true)
+    for d in [assetsDir, userDir, cacheDir] {
+        try! FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+    }
+    let mapData = Data("[Basic]\r\nName=(2) The Alamo\r\nMaxPlayer=2\r\n".utf8)
+    let mapSHA1 = RA2HTCrypto.sha1Hex(mapData)
+    try! mapData.write(to: cacheDir.appendingPathComponent("\(mapSHA1).map"))
+    try! Data("; Test spawner.xdp\r\n[General]\r\n".utf8).write(to: assetsDir.appendingPathComponent("spawner.xdp"))
+
+    final class Box<T> {
+        let lock = NSLock()
+        var value: T
+        init(_ v: T) { self.value = v }
+    }
+    let capturedCreate = Box<RA2HTWireCreateRoomRequest?>(nil)
+    let capturedMutations = Box<[RA2HTWireChangeParam]>([])
+
+    DispatchQueue.global(qos: .userInitiated).async {
+        let clientFD = accept(listenFD, nil, nil)
+        guard clientFD >= 0 else { return }
+        defer { _ = close(clientFD) }
+
+        let decoder = RA2HTFrameStreamDecoder()
+        func sendReturn(_ mtype: Int32, _ typeName: String, _ payload: Data) {
+            let ret = RA2HTWireNetBagReturn(mtype: mtype, anyTypeName: typeName, anyPayload: payload)
+            guard let frame = try? RA2HTPackFrameCodec.encodeFrame(ret.encode()) else { return }
+            _ = frame.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return send(clientFD, base, raw.count, 0)
+            }
+        }
+
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = recv(clientFD, &buf, buf.count, 0)
+            if n <= 0 { break }
+            guard let frames = try? decoder.feed(Data(buf[0..<n])) else { break }
+            for f in frames {
+                guard let bag = try? RA2HTWireNetBag.decode(f) else { continue }
+                switch bag.mtype {
+                case RA2HTOpcode.c2gLogin:
+                    let lr = RA2HTWireLoginReturn(
+                        loginres: 1,
+                        restext: "OK",
+                        tokenBytes: Data("tok".utf8),
+                        uid: 50001,
+                        nick: "LiveHostPad"
+                    )
+                    sendReturn(RA2HTOpcode.g2cLoginReturn, "g2c_LoginReturn", lr.encode())
+
+                case RA2HTOpcode.c2gCreateRoom:
+                    if let cr = try? RA2HTWireCreateRoomRequest.decode(bag.anyPayload) {
+                        capturedCreate.lock.lock()
+                        capturedCreate.value = cr
+                        capturedCreate.lock.unlock()
+
+                        // Live server 2P room snapshot: Slot 1 Host (side=20, color=20, loc=20, isai=-1),
+                        // Slot 2 Open (occupied=0, side=20, color=20, loc=20, isai=-1),
+                        // Slots 3..8 Closed (occupied=2, uid=0, isai=-1, side=20, color=20, loc=20).
+                        var pList: [RA2HTWireRoomPlayerInfo] = [
+                            RA2HTWireRoomPlayerInfo(
+                                uid: 50001,
+                                nick: "LiveHostPad",
+                                delay: 12,
+                                side: 20,
+                                color: 20,
+                                location: 20,
+                                team: 0,
+                                isready: 1,
+                                isai: -1,
+                                occupied: 1
+                            ),
+                            RA2HTWireRoomPlayerInfo(
+                                uid: 0,
+                                nick: "",
+                                side: 20,
+                                color: 20,
+                                location: 20,
+                                team: 0,
+                                isready: 0,
+                                isai: -1,
+                                occupied: 0
+                            )
+                        ]
+                        for slotIdx in 2..<8 {
+                            // Mirror live HTPlatform: initial 2P room response may leave slots 2..6 open (occupied=0)
+                            // and slot 7 closed (occupied=2), expecting host key=38(closeSlot) to lock excess slots.
+                            pList.append(RA2HTWireRoomPlayerInfo(
+                                uid: 0,
+                                nick: "",
+                                side: 20,
+                                color: 20,
+                                location: 20,
+                                team: 0,
+                                isready: 0,
+                                isai: -1,
+                                occupied: (slotIdx == 7) ? 2 : 0
+                            ))
+                        }
+                        let initInfo = RA2HTWireRoomInfo(
+                            roomid: 7701,
+                            password: cr.password,
+                            roomname: cr.roomname,
+                            gamemode: cr.gamemode,
+                            roomtype: 0,
+                            map: mapSHA1,
+                            mapname: "(2) The Alamo",
+                            maptype: 0,
+                            params: cr.params,
+                            players: pList,
+                            datatype: 20,
+                            isInit: true,
+                            mapmaxplayers: 2,
+                            isPublic: cr.ispublic,
+                            isStarted: false,
+                            fakeroomid: 97701
+                        )
+                        sendReturn(RA2HTOpcode.r2gRoomInfo, "r2g_roominfo", initInfo.encode())
+
+                        // Push live-style incremental packets:
+                        // 1) datatype = 0 (single-slot delay update, players.count == 1)
+                        let incSlot0 = RA2HTWireRoomInfo(
+                            roomid: 7701,
+                            params: [],
+                            players: [
+                                RA2HTWireRoomPlayerInfo(
+                                    uid: 50001,
+                                    nick: "LiveHostPad",
+                                    delay: 19,
+                                    side: 20,
+                                    color: 20,
+                                    location: 20,
+                                    team: 0,
+                                    isready: 1,
+                                    isai: -1,
+                                    occupied: 1
+                                )
+                            ],
+                            datatype: 0,
+                            isInit: false
+                        )
+                        sendReturn(RA2HTOpcode.r2gRoomInfo, "r2g_roominfo", incSlot0.encode())
+
+                        // 2) datatype = 21 (params-only update with empty players & empty map!)
+                        var customParams = RA2HTProtocolDefaults.defaultParams29
+                        customParams[27] = 15000
+                        let incParams = RA2HTWireRoomInfo(
+                            roomid: 7701,
+                            params: customParams,
+                            players: [],
+                            datatype: 21,
+                            isInit: false
+                        )
+                        sendReturn(RA2HTOpcode.r2gRoomInfo, "r2g_roominfo", incParams.encode())
+
+                        // 3) datatype = 22 (map/mode-only update with empty players & empty params!)
+                        let incMap = RA2HTWireRoomInfo(
+                            roomid: 7701,
+                            gamemode: 2,
+                            map: mapSHA1,
+                            mapname: "(2) The Alamo",
+                            params: [],
+                            players: [],
+                            datatype: 22,
+                            isInit: false
+                        )
+                        sendReturn(RA2HTOpcode.r2gRoomInfo, "r2g_roominfo", incMap.encode())
+                    }
+
+                case RA2HTOpcode.c2gChangeParamRoom:
+                    if let cp = try? RA2HTWireChangeParam.decode(bag.anyPayload) {
+                        capturedMutations.lock.lock()
+                        capturedMutations.value.append(cp)
+                        capturedMutations.lock.unlock()
+
+                        if cp.key == RA2HTRoomMutationKey.slotAdmin
+                            && cp.valint1 == 1
+                            && cp.valint2 == RA2HTSlotAdminAction.addAIHard
+                        {
+                            // Single-slot incremental response (datatype = 1, Hard AI isai = 0, uid = 0)
+                            let aiSlot1 = RA2HTWireRoomInfo(
+                                roomid: 7701,
+                                params: [],
+                                players: [
+                                    RA2HTWireRoomPlayerInfo(
+                                        uid: 0,
+                                        nick: "",
+                                        side: 20,
+                                        color: 20,
+                                        location: 20,
+                                        team: 0,
+                                        isready: 1,
+                                        isai: 0,
+                                        occupied: 1
+                                    )
+                                ],
+                                datatype: 1,
+                                isInit: false
+                            )
+                            sendReturn(RA2HTOpcode.r2gRoomInfo, "r2g_roominfo", aiSlot1.encode())
+                        } else if cp.key == RA2HTRoomMutationKey.startMatch {
+                            // Live HTPlatform server behavior: respond to key=43 in 1P+AI room with
+                            // mtype=303, eventid=11 (startHandshake), eventint=1 ("Start single-player match?").
+                            let hs = RA2HTWireRoomEvent(
+                                eventid: RA2HTRoomEventCode.startHandshake,
+                                eventint: 1
+                            )
+                            sendReturn(RA2HTOpcode.r2gRoomEvent, "r2g_roomevent", hs.encode())
+                        } else if cp.key == RA2HTRoomMutationKey.startConfirmOrTunnel
+                            && cp.valint1 == 0
+                            && cp.valint2 == 0
+                            && cp.valstr == "0"
+                        {
+                            let gs = RA2HTWireGameStart(
+                                map: mapSHA1,
+                                seed: 424_242,
+                                gameMode: 0,
+                                mapMode: 0,
+                                tunnel: "",
+                                params: RA2HTProtocolDefaults.defaultParams29,
+                                players: [
+                                    RA2HTWireGameStartPlayer(nick: "LiveHostPad", side: 0, color: 1, location: 20, team: 0, isai: -1, port: 0, uid: 50001),
+                                    RA2HTWireGameStartPlayer(nick: "", side: 8, color: 2, location: 20, team: 0, isai: 0, port: 0, uid: 0)
+                                ],
+                                playerCount: 1,
+                                aiPlayers: 1,
+                                tunnelPort: 0,
+                                ares: 0,
+                                isSinglePlayer: true,
+                                gameID: 88001,
+                                oldstyle: 0
+                            )
+                            sendReturn(RA2HTOpcode.r2gGameStart, "r2g_gameStart", gs.encode())
+                        }
+                    }
+
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    let node = RA2HTServerNode(
+        id: "local-inc302",
+        displayName: "Local Inc302",
+        host: "127.0.0.1",
+        port: port,
+        latencyMs: 5,
+        isCustom: false
+    )
+    let suite = UserDefaults(suiteName: "com.ra2ipad.httest.inc302.\(UUID().uuidString)")!
+    let adapter = RA2HTPlatformLobbyAdapter(configuration: .init(
+        clientId: "ipad-local-host",
+        initialServerNodes: [node],
+        initialActiveServerId: node.id,
+        keychainStore: RA2HTInMemoryKeychainStore(),
+        userDefaults: suite,
+        assetDirectoriesProvider: { [assetsDir] },
+        userDirectoryProvider: { userDir },
+        mapCacheDirectoryProvider: { cacheDir },
+        mapMirrorBaseURLs: []
+    ))
+
+    var loggedIn = false
+    adapter.login(with: RA2HTCredentials(username: "u", password: "p", verificationCode: nil, rememberInKeychain: false)) { res in
+        if case .success = res { loggedIn = true }
+    }
+    guard waitUntil(timeout: 3.0, { loggedIn }) else {
+        check(false, "logged in to loopback _302RoomInfo server")
+        return
+    }
+
+    var createdOK = false
+    adapter.createRoom(RA2LobbyCreateRoomParams(
+        roomName: "Alamo Private",
+        hostNickname: "LiveHostPad",
+        token: "pw9876"
+    )) { res in
+        if case .success = res { createdOK = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) {
+            createdOK && (adapter.currentRoomSnapshot?.settings.credits == 15000)
+        },
+        "ingested isInit=true 2P snapshot followed by datatype=0, datatype=21, and datatype=22 incremental _302RoomInfo packets"
+    )
+
+    capturedCreate.lock.lock()
+    let crReq = capturedCreate.value
+    capturedCreate.lock.unlock()
+
+    let postIncSnap = adapter.currentRoomSnapshot
+    check(
+        crReq?.ispublic == false
+            && crReq?.password == "pw9876"
+            && crReq?.gamemode == 2
+            && adapter.isHosting == true
+            && postIncSnap?.requiresToken == true
+            && postIncSnap?.hostClientId == "ipad-local-host"
+            && postIncSnap?.slots[0].kind == .human
+            && postIncSnap?.slots[0].isHost == true
+            && postIncSnap?.slots[0].clientId == "ipad-local-host"
+            && postIncSnap?.slots[0].side == 0
+            && postIncSnap?.slots[0].color == -1
+            && postIncSnap?.slots[0].pos == ""
+            && postIncSnap?.slots[1].kind == .empty
+            && (2..<8).allSatisfy({ postIncSnap?.slots[$0].kind == .closed }),
+        "private room keeps isHosting=true, local clientId, Random side=0/color=-1, Slot 2 Open, and Slots 3..8 Closed across incremental 302 packets"
+    )
+
+    // Add Hard AI to Slot 2 (difficulty=0 -> key=38 valint1=1 valint2=5)
+    var slotsWithAI = postIncSnap!.slots
+    slotsWithAI[1] = RA2RoomSlot.aiSlot(number: 2, difficulty: 0, side: 0, color: -1)
+    var aiAdded = false
+    adapter.updateRoom(RA2LobbyRoomUpdateMutation(slots: slotsWithAI)) { res in
+        if case .success = res { aiAdded = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) {
+            aiAdded
+                && adapter.currentRoomSnapshot?.slots[1].kind == .ai
+                && adapter.currentRoomSnapshot?.slots[1].difficulty == 0
+                && (2..<8).allSatisfy({ adapter.currentRoomSnapshot?.slots[$0].kind == .closed })
+        },
+        "adding Hard AI sends key=38 (valint2=5) and merges datatype=1 single-slot AI response without disturbing Slots 1 or 3..8"
+    )
+
+    // Start 1P vs 1AI match -> key=43 -> _305GameStart (isSinglePlayer=true, Location=20)
+    var launchedCtx: RA2LobbyLaunchContext?
+    adapter.onMatchLaunch = { ctx in launchedCtx = ctx }
+    var startOK = false
+    adapter.startMatch { res in
+        if case .success = res { startOK = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { startOK && launchedCtx != nil },
+        "startMatch sends key=43 and commits 1P vs 1AI launch files on _305GameStart with Location=20 random positions"
+    )
+
+    capturedMutations.lock.lock()
+    let sentCPs = capturedMutations.value
+    capturedMutations.lock.unlock()
+    let spawn1P1AI = (try? String(contentsOf: userDir.appendingPathComponent("spawn.ini"), encoding: .utf8)) ?? ""
+    check(
+        crReq?.playerOpen == 0
+            && sentCPs.contains(where: { $0.key == RA2HTRoomMutationKey.slotAdmin && $0.valint1 == 2 && $0.valint2 == RA2HTSlotAdminAction.closeSlot })
+            && sentCPs.contains(where: { $0.key == RA2HTRoomMutationKey.slotAdmin && $0.valint1 == 1 && $0.valint2 == 5 })
+            && sentCPs.contains(where: { $0.key == RA2HTRoomMutationKey.startMatch && $0.valint1 == 0 })
+            && sentCPs.contains(where: {
+                $0.key == RA2HTRoomMutationKey.startConfirmOrTunnel
+                    && $0.valint1 == 0
+                    && $0.valint2 == 0
+                    && $0.valstr == "0"
+            })
+            && spawn1P1AI.contains("PlayerCount=1\r\n")
+            && spawn1P1AI.contains("AIPlayers=1\r\n")
+            && spawn1P1AI.contains("[HouseHandicaps]\r\nMulti2=0\r\n")
+            && !spawn1P1AI.contains("[SpawnLocations]")
+            && !spawn1P1AI.contains("[Tunnel]"),
+        "1P vs 1AI emits playerOpen=0, excess-slot key=38(closeSlot), key=38(v2=5), key=43 -> eventid=11(eventint=1) -> key=42(valstr=\"0\") -> _305GameStart"
+    )
+
+    var loggedOut = false
+    adapter.logout { loggedOut = true }
+    _ = waitUntil(timeout: 2.0) { loggedOut }
+
+    testMultiplayerTunnelStartHandshakeAndRoomEventMessages(
+        assetsDir: assetsDir,
+        userDir: userDir,
+        cacheDir: cacheDir,
+        mapSHA1: mapSHA1
+    )
+}
+
+private func testMultiplayerTunnelStartHandshakeAndRoomEventMessages(
+    assetsDir: URL,
+    userDir: URL,
+    cacheDir: URL,
+    mapSHA1: String
+) {
+    // 1. Verify pure-English room event translations for eventid = 7, 8, 9, 10, 12, 15, 29
+    let eventCodes: [Int32] = [7, 8, 9, 10, 12, 15, 29]
+    var allEnglishEventsValid = true
+    for code in eventCodes {
+        let msg = RA2HTPlatformLobbyAdapter.englishRoomEventMessage(RA2HTWireRoomEvent(eventid: code))
+        if msg.isEmpty || msg.hasPrefix("Room event (") {
+            allEnglishEventsValid = false
+        }
+        for scalar in msg.unicodeScalars where scalar.value >= 0x80 {
+            allEnglishEventsValid = false
+        }
+    }
+    check(allEnglishEventsValid, "_303RoomEvent eventid 7/8/9/10/12/15/29 map to pure-English messages")
+
+    // 2. Verify multiplayer tunnel URL construction & percent encoding
+    let builtURL = RA2HTPlatformLobbyAdapter.buildMultiplayerTunnelRequestURL(
+        endpoint: "203.0.113.10:50001",
+        clients: 2,
+        token: "tk+1/2",
+        timestamp: 1_798_846_500,
+        uid: 50001,
+        r: 7702,
+        u: "50001,50002"
+    )
+    check(
+        builtURL?.absoluteString == "http://203.0.113.10:50001/request?clients=2&token=tk%2B1%2F2&timestamp=1798846500&uid=50001&r=7702&u=50001%2C50002",
+        "buildMultiplayerTunnelRequestURL formats /request query parameters with RFC 3986 encoding"
+    )
+
+    // 3. Verify 2-human multiplayer eventid=11 (eventint=2) primary tunnel failure -> backup tunnel (tag 5, valint2=1) failover -> key=42 -> _305GameStart
+    #if canImport(Darwin)
+    let sockStreamType = SOCK_STREAM
+    #else
+    let sockStreamType = Int32(SOCK_STREAM.rawValue)
+    #endif
+    let listenFD = socket(AF_INET, sockStreamType, 0)
+    guard listenFD >= 0 else {
+        check(false, "created loopback socket for multiplayer eventid=11 tunnel test")
+        return
+    }
+    var reuse: Int32 = 1
+    _ = setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let bindRC = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bindRC == 0, listen(listenFD, 4) == 0 else {
+        close(listenFD)
+        check(false, "bound loopback socket for multiplayer eventid=11 tunnel test")
+        return
+    }
+    var bound = sockaddr_in()
+    var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &bound) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(listenFD, $0, &boundLen)
+        }
+    }
+    let port = UInt16(bigEndian: bound.sin_port)
+
+    final class Box<T> {
+        let lock = NSLock()
+        var value: T
+        init(_ value: T) { self.value = value }
+    }
+    let capturedTunnelCP = Box<RA2HTWireChangeParam?>(nil)
+    let capturedHTTPURLs = Box<[String]>([])
+
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer { close(listenFD) }
+        var pAddr = sockaddr_in()
+        var pLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let clientFD = withUnsafeMutablePointer(to: &pAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                accept(listenFD, $0, &pLen)
+            }
+        }
+        guard clientFD >= 0 else { return }
+        defer { close(clientFD) }
+
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        func sendReturn(_ mtype: Int32, _ typeName: String, _ payload: Data) {
+            let ret = RA2HTWireNetBagReturn(mtype: mtype, anyTypeName: typeName, anyPayload: payload)
+            guard let frame = try? RA2HTPackFrameCodec.encodeFrame(ret.encode()) else { return }
+            _ = frame.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return send(clientFD, base, raw.count, 0)
+            }
+        }
+
+        let decoder = RA2HTFrameStreamDecoder()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = recv(clientFD, &buf, buf.count, 0)
+            if n <= 0 { break }
+            guard let frames = try? decoder.feed(Data(buf[0..<n])) else { break }
+            for f in frames {
+                guard let bag = try? RA2HTWireNetBag.decode(f) else { continue }
+                switch bag.mtype {
+                case RA2HTOpcode.c2gLogin:
+                    let lr = RA2HTWireLoginReturn(
+                        loginres: 1,
+                        restext: "OK",
+                        tokenBytes: Data("tok2p".utf8),
+                        uid: 60001,
+                        nick: "HostTwoP"
+                    )
+                    sendReturn(RA2HTOpcode.g2cLoginReturn, "g2c_LoginReturn", lr.encode())
+
+                case RA2HTOpcode.c2gCreateRoom:
+                    if let cr = try? RA2HTWireCreateRoomRequest.decode(bag.anyPayload) {
+                        var pList: [RA2HTWireRoomPlayerInfo] = [
+                            RA2HTWireRoomPlayerInfo(uid: 60001, nick: "HostTwoP", delay: 10, side: 0, color: 0, location: 0, team: 1, isready: 1, isai: -1, occupied: 1),
+                            RA2HTWireRoomPlayerInfo(uid: 60002, nick: "GuestTwoP", delay: 14, side: 8, color: 1, location: 1, team: 2, isready: 1, isai: -1, occupied: 1)
+                        ]
+                        for _ in 2..<8 {
+                            pList.append(RA2HTWireRoomPlayerInfo(uid: 0, nick: "", side: 20, color: 20, location: 20, team: 0, isready: 0, isai: -1, occupied: 2))
+                        }
+                        let initInfo = RA2HTWireRoomInfo(
+                            roomid: 7702,
+                            password: cr.password,
+                            roomname: cr.roomname,
+                            gamemode: cr.gamemode,
+                            roomtype: 0,
+                            map: mapSHA1,
+                            mapname: "(2) The Alamo",
+                            maptype: 0,
+                            params: cr.params,
+                            players: pList,
+                            datatype: 20,
+                            isInit: true,
+                            mapmaxplayers: 2,
+                            isPublic: cr.ispublic,
+                            isStarted: false,
+                            fakeroomid: 97702
+                        )
+                        sendReturn(RA2HTOpcode.r2gRoomInfo, "r2g_roominfo", initInfo.encode())
+                    }
+
+                case RA2HTOpcode.c2gChangeParamRoom:
+                    if let cp = try? RA2HTWireChangeParam.decode(bag.anyPayload) {
+                        if cp.key == RA2HTRoomMutationKey.startMatch {
+                            let hs = RA2HTWireRoomEvent(
+                                eventid: RA2HTRoomEventCode.startHandshake,
+                                eventtext: "198.51.100.10:50000",
+                                eventint: 2,
+                                eventtext2: "tkn_abc",
+                                eventint2: "198.51.100.11:50001",
+                                eventint3: 60001,
+                                eventint4: 7702,
+                                eventlong1: 1_798_846_600,
+                                eventtext3: "60001,60002"
+                            )
+                            sendReturn(RA2HTOpcode.r2gRoomEvent, "r2g_roomevent", hs.encode())
+                        } else if cp.key == RA2HTRoomMutationKey.startConfirmOrTunnel {
+                            capturedTunnelCP.lock.lock()
+                            capturedTunnelCP.value = cp
+                            capturedTunnelCP.lock.unlock()
+
+                            let gs = RA2HTWireGameStart(
+                                map: mapSHA1,
+                                seed: 515_151,
+                                gameMode: 0,
+                                mapMode: 0,
+                                tunnel: "198.51.100.11",
+                                params: RA2HTProtocolDefaults.defaultParams29,
+                                players: [
+                                    RA2HTWireGameStartPlayer(nick: "HostTwoP", side: 0, color: 0, location: 0, team: 1, isai: -1, port: 51201, uid: 60001),
+                                    RA2HTWireGameStartPlayer(nick: "GuestTwoP", side: 8, color: 1, location: 1, team: 2, isai: -1, port: 51202, uid: 60002)
+                                ],
+                                playerCount: 2,
+                                aiPlayers: 0,
+                                tunnelPort: 50001,
+                                ares: 0,
+                                isSinglePlayer: false,
+                                gameID: 88002,
+                                oldstyle: 0
+                            )
+                            sendReturn(RA2HTOpcode.r2gGameStart, "r2g_gameStart", gs.encode())
+                        }
+                    }
+
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    let node2P = RA2HTServerNode(
+        id: "local-mp-tunnel",
+        displayName: "Local MP Tunnel",
+        host: "127.0.0.1",
+        port: port,
+        latencyMs: 6,
+        isCustom: false
+    )
+    let suite2P = UserDefaults(suiteName: "com.ra2ipad.httest.mptunnel.\(UUID().uuidString)")!
+    let mpUserDir = userDir.appendingPathComponent("mp2p")
+    try? FileManager.default.createDirectory(at: mpUserDir, withIntermediateDirectories: true)
+
+    let adapter2P = RA2HTPlatformLobbyAdapter(configuration: .init(
+        clientId: "ipad-mp-host",
+        initialServerNodes: [node2P],
+        initialActiveServerId: node2P.id,
+        keychainStore: RA2HTInMemoryKeychainStore(),
+        userDefaults: suite2P,
+        assetDirectoriesProvider: { [assetsDir] },
+        userDirectoryProvider: { mpUserDir },
+        mapCacheDirectoryProvider: { cacheDir },
+        mapMirrorBaseURLs: [],
+        httpFetcher: { url in
+            capturedHTTPURLs.lock.lock()
+            capturedHTTPURLs.value.append(url.absoluteString)
+            capturedHTTPURLs.lock.unlock()
+            if url.host == "198.51.100.10" {
+                // Simulate primary tunnel failure -> triggers backup tunnel (tag 5, valint2=1)
+                return .failure(.networkError("Primary tunnel timeout"))
+            }
+            if url.host == "198.51.100.11" {
+                return .success((200, Data("  [51201,51202] \r\n".utf8)))
+            }
+            return .failure(.invalidEndpoint("Unexpected URL"))
+        }
+    ))
+
+    var loggedIn2P = false
+    adapter2P.login(with: RA2HTCredentials(username: "u2", password: "p2", verificationCode: nil, rememberInKeychain: false)) { res in
+        if case .success = res { loggedIn2P = true }
+    }
+    guard waitUntil(timeout: 3.0, { loggedIn2P }) else {
+        check(false, "logged in to loopback multiplayer tunnel test server")
+        return
+    }
+
+    var created2P = false
+    adapter2P.createRoom(RA2LobbyCreateRoomParams(roomName: "MP Tunnel Room", hostNickname: "HostTwoP", token: "mp123")) { res in
+        if case .success = res { created2P = true }
+    }
+    guard waitUntil(timeout: 3.0, { created2P }) else {
+        check(false, "created 2P room on loopback multiplayer tunnel test server")
+        return
+    }
+
+    var mpLaunchedCtx: RA2LobbyLaunchContext?
+    adapter2P.onMatchLaunch = { ctx in mpLaunchedCtx = ctx }
+    var mpStartOK = false
+    adapter2P.startMatch { res in
+        if case .success = res { mpStartOK = true }
+    }
+    check(
+        waitUntil(timeout: 3.0) { mpStartOK && mpLaunchedCtx != nil },
+        "multiplayer eventid=11 (eventint=2) fails over from primary tag-2 to backup tag-5 tunnel HTTP /request and completes _305GameStart"
+    )
+
+    capturedTunnelCP.lock.lock()
+    let tunnelCP = capturedTunnelCP.value
+    capturedTunnelCP.lock.unlock()
+    capturedHTTPURLs.lock.lock()
+    let urls = capturedHTTPURLs.value
+    capturedHTTPURLs.lock.unlock()
+
+    check(
+        urls.count == 2
+            && urls[0] == "http://198.51.100.10:50000/request?clients=2&token=tkn_abc&timestamp=1798846600&uid=60001&r=7702&u=60001%2C60002"
+            && urls[1] == "http://198.51.100.11:50001/request?clients=2&token=tkn_abc&timestamp=1798846600&uid=60001&r=7702&u=60001%2C60002"
+            && tunnelCP?.key == RA2HTRoomMutationKey.startConfirmOrTunnel
+            && tunnelCP?.valint1 == 0
+            && tunnelCP?.valint2 == 1
+            && tunnelCP?.valstr == "[51201,51202]"
+            && tunnelCP?.isPublic == false,
+        "multiplayer tunnel failover sends key=42 with valint1=0, valint2=1 (backup), and trimmed HTTP response body in valstr"
+    )
+
+    var out2P = false
+    adapter2P.logout { out2P = true }
+    _ = waitUntil(timeout: 2.0) { out2P }
 }
 
 // MARK: - 3. Section 5.4 Room Directory Anti-Jitter Store Unit Tests

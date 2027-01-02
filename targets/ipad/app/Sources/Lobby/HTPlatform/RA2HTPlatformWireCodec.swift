@@ -325,20 +325,96 @@ enum RA2HTCrypto {
         return true
     }
 
-    /// Replicates `HTEsport.Client` `DoLogin` (`0x52148d -> 0x52e080`):
-    /// hashes `GB2312/GB18030(password)` into a 32-character lowercase MD5 hex string,
+    /// Replicates `HTEsport.Client` `DoLogin` -> `GetMD5` (`0x521495 -> 0x52e080`, `ds:0x28de1fc = Encoding.UTF8`):
+    /// hashes `UTF-8(password)` into a 32-character lowercase MD5 hex string,
     /// or normalizes an already-hashed 32-character hex digest to lowercase.
     static func passwordWireMD5Hex(_ rawPassword: String) -> String {
         if is32CharHexMD5(rawPassword) {
             return rawPassword.lowercased()
         }
-        return md5Hex(RA2HTGB18030Codec.encode(rawPassword))
+        return md5Hex(Data(rawPassword.utf8))
     }
 }
 
-// MARK: - 1. GB18030 / GB2312 <-> UTF-8 Transcoding
+// MARK: - 1. UTF-8 Primary Wire Text Codec with GB18030 / GB2312 Legacy Fallback
 
 enum RA2HTGB18030Codec {
+    /// Strict RFC 3629 UTF-8 byte sequence validator so valid UTF-8 wire strings
+    /// (such as 12-byte `g2c_LoginReturn.restext` `E5 AF 86 E7 A0 81 E9 94 99 E8 AF AF`)
+    /// are always decoded as UTF-8 before falling back to legacy GB18030/GBK.
+    static func isValidUTF8(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        let bytes = [UInt8](data)
+        var i = 0
+        let n = bytes.count
+        while i < n {
+            let b0 = bytes[i]
+            if b0 < 0x80 {
+                i += 1
+            } else if b0 >= 0xC2 && b0 <= 0xDF {
+                guard i + 1 < n else { return false }
+                let b1 = bytes[i + 1]
+                guard (b1 & 0xC0) == 0x80 else { return false }
+                i += 2
+            } else if b0 == 0xE0 {
+                guard i + 2 < n else { return false }
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                guard (b1 >= 0xA0 && b1 <= 0xBF) && ((b2 & 0xC0) == 0x80) else { return false }
+                i += 3
+            } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+                guard i + 2 < n else { return false }
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                guard ((b1 & 0xC0) == 0x80) && ((b2 & 0xC0) == 0x80) else { return false }
+                i += 3
+            } else if b0 == 0xED {
+                guard i + 2 < n else { return false }
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                guard (b1 >= 0x80 && b1 <= 0x9F) && ((b2 & 0xC0) == 0x80) else { return false }
+                i += 3
+            } else if b0 == 0xF0 {
+                guard i + 3 < n else { return false }
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                let b3 = bytes[i + 3]
+                guard (b1 >= 0x90 && b1 <= 0xBF)
+                    && ((b2 & 0xC0) == 0x80)
+                    && ((b3 & 0xC0) == 0x80)
+                else { return false }
+                i += 4
+            } else if b0 >= 0xF1 && b0 <= 0xF3 {
+                guard i + 3 < n else { return false }
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                let b3 = bytes[i + 3]
+                guard ((b1 & 0xC0) == 0x80)
+                    && ((b2 & 0xC0) == 0x80)
+                    && ((b3 & 0xC0) == 0x80)
+                else { return false }
+                i += 4
+            } else if b0 == 0xF4 {
+                guard i + 3 < n else { return false }
+                let b1 = bytes[i + 1]
+                let b2 = bytes[i + 2]
+                let b3 = bytes[i + 3]
+                guard (b1 >= 0x80 && b1 <= 0x8F)
+                    && ((b2 & 0xC0) == 0x80)
+                    && ((b3 & 0xC0) == 0x80)
+                else { return false }
+                i += 4
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func encodeWireText(_ text: String) -> Data {
+        Data(text.utf8)
+    }
+
     #if canImport(Darwin)
     static let gb18030Encoding: String.Encoding = {
         let iana = CFStringConvertIANACharSetNameToEncoding("GB18030" as CFString)
@@ -357,11 +433,11 @@ enum RA2HTGB18030Codec {
 
     static func decode(_ data: Data) -> String {
         guard !data.isEmpty else { return "" }
+        if isValidUTF8(data), let utf8Str = String(data: data, encoding: .utf8) {
+            return utf8Str
+        }
         if let gbStr = String(data: data, encoding: gb18030Encoding) {
             return gbStr
-        }
-        if let utf8Str = String(data: data, encoding: .utf8) {
-            return utf8Str
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -420,16 +496,13 @@ enum RA2HTGB18030Codec {
 
     static func decode(_ data: Data) -> String {
         guard !data.isEmpty else { return "" }
-        if data.allSatisfy({ $0 < 0x80 }) {
-            return String(decoding: data, as: UTF8.self)
+        if isValidUTF8(data), let utf8Str = String(data: data, encoding: .utf8) {
+            return utf8Str
         }
         if let utf8Out = transcodeIconv(data, fromEncoding: "GB18030", toEncoding: "UTF-8"),
            let str = String(data: utf8Out, encoding: .utf8)
         {
             return str
-        }
-        if let utf8Str = String(data: data, encoding: .utf8) {
-            return utf8Str
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -1238,8 +1311,12 @@ struct RA2HTProtobufReader {
         return String(decoding: raw, as: UTF8.self)
     }
 
-    func gbString(_ fieldNumber: Int) -> String {
+    func wireString(_ fieldNumber: Int) -> String {
         RA2HTGB18030Codec.decode(bytes(fieldNumber))
+    }
+
+    func gbString(_ fieldNumber: Int) -> String {
+        wireString(fieldNumber)
     }
 
     func repeatedInt32(_ fieldNumber: Int) throws -> [Int32] {
@@ -1326,34 +1403,64 @@ enum RA2HTOpcode {
 }
 
 enum RA2HTRoomMutationKey {
-    static let side: Int32 = 31          // 0x1F
-    static let color: Int32 = 32         // 0x20
-    static let location: Int32 = 33      // 0x21
-    static let team: Int32 = 34          // 0x22
-    static let mapMode: Int32 = 35       // 0x23
-    static let changeMap: Int32 = 36     // 0x24
-    static let slotAdmin: Int32 = 38     // 0x26
-    static let paramRule: Int32 = 39     // 0x27
-    static let readyOrStart: Int32 = 40  // 0x28
-    static let extendCode: Int32 = 42    // 0x2A
-    static let gameMode: Int32 = 43      // 0x2B
-    static let starMap: Int32 = 44       // 0x2C
-    static let gameEnd: Int32 = 45       // 0x2D
-    static let chat: Int32 = 46          // 0x2E
-    static let hostOp: Int32 = 47        // 0x2F
-    static let announce: Int32 = 49      // 0x31
-    static let closeEmpty: Int32 = 50    // 0x32
-    static let toPublic: Int32 = 52      // 0x34
+    static let side: Int32 = 31               // 0x1F: valint1 = slotIndex(0..7), valint2 = wireSide
+    static let color: Int32 = 32              // 0x20: valint1 = slotIndex(0..7), valint2 = wireColor
+    static let location: Int32 = 33           // 0x21: valint1 = slotIndex(0..7), valint2 = 0..7 or 20(Random)
+    static let team: Int32 = 34               // 0x22: valint1 = slotIndex(0..7), valint2 = 0..4
+    static let guestReady: Int32 = 35         // 0x23: valint1 = mySlotIndex(0..7), valint2 = 1
+    static let changeMap: Int32 = 36          // 0x24: valstr = mapKey, valint1..3, valstr2 = mapTitle
+    static let slotAdmin: Int32 = 38          // 0x26: valint1 = slotIndex(0..7), valint2 = RA2HTSlotAdminAction(1..5)
+    static let paramRule: Int32 = 39          // 0x27: valint1 = paramIndex, valint2 = 0/1 (checkbox rule)
+    static let paramNumericRule: Int32 = 40   // 0x28: valint1 = paramIndex(26..28), valint2 = value
+    static let startConfirmOrTunnel: Int32 = 42 // 0x2A: valint1 = isAres(0), valint2 = 0/1, valstr = "0" or tunnel port reply
+    static let extendCode: Int32 = 42         // 0x2A (legacy alias)
+    static let startMatch: Int32 = 43         // 0x2B: valint1 = isAres ? 1 : 0 (0 on iPad), valint2 = 0
+    static let syncMapMaxPlayers: Int32 = 44  // 0x2C: valstr = mapDisplayName, valint1 = mapMaxPlayers, valint2 = hasCustomINI, valint3 = isAres
+    static let gameEnd: Int32 = 45            // 0x2D
+    static let chat: Int32 = 46               // 0x2E
+    static let hostOp: Int32 = 47             // 0x2F
+    static let announce: Int32 = 49           // 0x31
+    static let closeEmpty: Int32 = 50         // 0x32
+    static let toPublic: Int32 = 52           // 0x34
+
+    // Source-compatible aliases
+    static let mapMode: Int32 = 35
+    static let readyOrStart: Int32 = 40
+    static let gameMode: Int32 = 43
+    static let starMap: Int32 = 44
 }
 
 enum RA2HTSlotAdminAction {
-    static let openSlot: Int32 = 0
-    static let addAIHard: Int32 = 1
-    static let addAINormal: Int32 = 2
-    static let addAIEasy: Int32 = 3
-    static let removeAI: Int32 = 4
-    static let closeSlot: Int32 = 5
-    static let kickPlayer: Int32 = 6
+    static let openSlot: Int32 = 1      // Open slot (also removes AI / kicks human -> occupied = 0)
+    static let closeSlot: Int32 = 2     // Close slot (also removes AI / kicks human -> occupied = 2)
+    static let addAIEasy: Int32 = 3     // Add Easy AI (isai = 2)
+    static let addAINormal: Int32 = 4   // Add Normal AI (isai = 1)
+    static let addAIHard: Int32 = 5     // Add Hard AI (isai = 0)
+}
+
+enum RA2HTRoomInfoDataType {
+    static let fullSnapshot: Int32 = 20     // 0x14: Full 8-slot room snapshot
+    static let paramsOnly: Int32 = 21       // 0x15: Incremental 29-item params rule update only
+    static let mapAndModeOnly: Int32 = 22   // 0x16: Incremental map / mapname / maptype / gamemode update only
+}
+
+enum RA2HTWireSlotState {
+    static let occupiedOpen: Int32 = 0
+    static let occupiedActive: Int32 = 1
+    static let occupiedClosed: Int32 = 2
+
+    static let isaiHuman: Int32 = -1
+    static let isaiHard: Int32 = 0
+    static let isaiNormal: Int32 = 1
+    static let isaiEasy: Int32 = 2
+
+    static let sideSpectator: Int32 = 10
+    static let sideRandom: Int32 = 20
+    static let sideRandomAllies: Int32 = 21
+    static let sideRandomSoviet: Int32 = 22
+
+    static let colorRandom: Int32 = 20
+    static let locationRandom: Int32 = 20
 }
 
 enum RA2HTGlobalOpKey {
@@ -1394,6 +1501,7 @@ enum RA2HTRoomEventCode {
     static let duplicateColor: Int32 = 8
     static let duplicateSide: Int32 = 9
     static let notReady: Int32 = 10
+    static let startHandshake: Int32 = 11
     static let starting: Int32 = 12
     static let fullOrStarted: Int32 = 13
     static let notFound: Int32 = 14
@@ -1481,7 +1589,7 @@ struct RA2HTWireNetBag: Equatable {
             w.writeBytes(5, anyBytes, emitDefault: true)
         }
         w.writeInt32(6, crc)
-        w.writeGBString(7, clientVersion)
+        w.writeUTF8String(7, clientVersion)
         return w.data
     }
 
@@ -1584,15 +1692,15 @@ struct RA2HTWireLoginRequest: Equatable {
 
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 192)
-        w.writeGBString(1, username)
-        w.writeGBString(2, password)
-        w.writeGBString(3, verifycode)
-        w.writeGBString(4, machinecode)
-        w.writeGBString(5, sku)
+        w.writeUTF8String(1, username)
+        w.writeUTF8String(2, password)
+        w.writeUTF8String(3, verifycode)
+        w.writeUTF8String(4, machinecode)
+        w.writeUTF8String(5, sku)
         w.writeInt32(6, system)
-        w.writeGBString(7, systemver)
+        w.writeUTF8String(7, systemver)
         w.writeInt32(8, systemmaxmemory)
-        w.writeGBString(9, systemvideo)
+        w.writeUTF8String(9, systemvideo)
         return w.data
     }
 
@@ -1634,7 +1742,7 @@ struct RA2HTWireCreateRoomRequest: Equatable {
         password: String = "",
         map: String,
         params: [Int32] = RA2HTProtocolDefaults.defaultParams29,
-        gamemode: Int32 = 0,
+        gamemode: Int32 = 2,
         mapmode: Int32 = 0,
         roomtype: Int32 = 0,
         ispublic: Bool = true,
@@ -1665,9 +1773,9 @@ struct RA2HTWireCreateRoomRequest: Equatable {
 
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 256)
-        w.writeGBString(1, roomname)
-        w.writeGBString(2, password)
-        w.writeGBString(3, map)
+        w.writeUTF8String(1, roomname)
+        w.writeUTF8String(2, password)
+        w.writeUTF8String(3, map)
         w.writePackedInt32(4, params)
         w.writeInt32(5, gamemode)
         w.writeInt32(6, mapmode)
@@ -1718,12 +1826,12 @@ struct RA2HTWireChangeParam: Equatable {
 
     var valstr: String {
         get { RA2HTGB18030Codec.decode(valstrBytes) }
-        set { valstrBytes = RA2HTGB18030Codec.encode(newValue) }
+        set { valstrBytes = Data(newValue.utf8) }
     }
 
     var valstr2: String {
         get { RA2HTGB18030Codec.decode(valstr2Bytes) }
-        set { valstr2Bytes = RA2HTGB18030Codec.encode(newValue) }
+        set { valstr2Bytes = Data(newValue.utf8) }
     }
 
     init(
@@ -1740,11 +1848,11 @@ struct RA2HTWireChangeParam: Equatable {
         self.key = key
         self.valint1 = valint1
         self.valint2 = valint2
-        self.valstrBytes = RA2HTGB18030Codec.encode(valstr)
+        self.valstrBytes = Data(valstr.utf8)
         self.isPublic = isPublic
         self.valint3 = valint3
         self.valint4 = valint4
-        self.valstr2Bytes = RA2HTGB18030Codec.encode(valstr2)
+        self.valstr2Bytes = Data(valstr2.utf8)
         self.isStarted = isStarted
     }
 
@@ -1830,7 +1938,7 @@ struct RA2HTWireJoinRoomRequest: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 64)
         w.writeInt32(1, roomID)
-        w.writeGBString(2, password)
+        w.writeUTF8String(2, password)
         w.writeBool(3, isStarted)
         w.writeBool(4, isPublic)
         w.writeInt32(5, myVer)
@@ -1945,15 +2053,15 @@ struct RA2HTWireDynamicData: Equatable {
         guard !data.isEmpty else { return RA2HTWireDynamicData() }
         let r = try RA2HTProtobufReader(data: data)
         return RA2HTWireDynamicData(
-            voiceIP: r.utf8String(1),
+            voiceIP: r.wireString(1),
             voicePort: r.int32(2),
             voiceVer: r.int32(3),
-            voiceDownFile: r.utf8String(4),
-            downHead: r.utf8String(5),
+            voiceDownFile: r.wireString(4),
+            downHead: r.wireString(5),
             disableAutoSS: r.int32(6),
             enableFreeVIP: r.int32(7),
             enableADVIP: r.int32(8),
-            ghDownFile: r.utf8String(9),
+            ghDownFile: r.wireString(9),
             jsonBytes: r.bytes(10)
         )
     }
@@ -1988,13 +2096,13 @@ struct RA2HTWireLoginReturn: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 256)
         w.writeInt32(1, loginres)
-        w.writeGBString(2, restext)
+        w.writeUTF8String(2, restext)
         w.writeBytes(3, tokenBytes)
         w.writeInt32(4, uid)
         w.writeInt64(5, vipexpire)
         w.writeInt64(6, svipexpire)
         w.writeInt32(7, experience)
-        w.writeGBString(8, nick)
+        w.writeUTF8String(8, nick)
         w.writeInt32(9, olduid)
         w.writeInt32(10, headimg)
         w.writeInt32(11, extratitle)
@@ -2004,7 +2112,7 @@ struct RA2HTWireLoginReturn: Equatable {
         }
         w.writeInt32(13, muteRemainMatch)
         w.writeInt64(14, muteRemainTime)
-        w.writeGBString(15, inRoomWarningReason)
+        w.writeUTF8String(15, inRoomWarningReason)
         return w.data
     }
 
@@ -2039,9 +2147,9 @@ struct RA2HTWireGenericReturn: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 96)
         w.writeInt32(1, returncode)
-        w.writeGBString(2, returntext)
+        w.writeUTF8String(2, returntext)
         w.writeInt32(3, flag)
-        w.writeGBString(4, flagtext)
+        w.writeUTF8String(4, flagtext)
         return w.data
     }
 
@@ -2074,18 +2182,18 @@ struct RA2HTWireUpdateData: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 192)
         w.writeInt32(1, version)
-        w.writeGBString(2, verText)
-        w.writeGBString(3, downloadURL)
-        w.writeGBString(4, mapURL)
+        w.writeUTF8String(2, verText)
+        w.writeUTF8String(3, downloadURL)
+        w.writeUTF8String(4, mapURL)
         for f in files {
             var fw = RA2HTProtobufWriter(capacity: 64)
-            fw.writeGBString(1, f.path)
+            fw.writeUTF8String(1, f.path)
             fw.writeUInt32(2, f.crc)
-            fw.writeGBString(3, f.down)
+            fw.writeUTF8String(3, f.down)
             fw.writeBool(4, f.ifExistThenUpdate)
             w.writeBytes(5, fw.data, emitDefault: true)
         }
-        w.writeGBString(6, mainexeDown)
+        w.writeUTF8String(6, mainexeDown)
         return w.data
     }
 
@@ -2127,8 +2235,8 @@ struct RA2HTWireRoomListItem: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 128)
         w.writeInt32(1, roomid)
-        w.writeGBString(2, roomname)
-        w.writeGBString(3, mapname)
+        w.writeUTF8String(2, roomname)
+        w.writeUTF8String(3, mapname)
         w.writeInt32(4, maptype)
         w.writeInt32(5, gamemode)
         w.writeInt32(6, roomtype)
@@ -2220,9 +2328,9 @@ struct RA2HTWireRoomPlayerInfo: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 128)
         w.writeInt32(1, uid)
-        w.writeGBString(2, nick)
+        w.writeUTF8String(2, nick)
         w.writeInt32(3, delay)
-        w.writeGBString(4, card)
+        w.writeUTF8String(4, card)
         w.writeInt32(5, side)
         w.writeInt32(6, color)
         w.writeInt32(7, location)
@@ -2234,11 +2342,11 @@ struct RA2HTWireRoomPlayerInfo: Equatable {
         w.writeInt32(13, extratitle)
         w.writeInt32(14, extraint)
         w.writeInt32(15, headbadge)
-        w.writeGBString(16, warning)
+        w.writeUTF8String(16, warning)
         w.writePackedInt32(17, recentGameID)
         w.writeInt32(18, ip)
         w.writeInt32(19, ouid)
-        w.writeGBString(20, acco)
+        w.writeUTF8String(20, acco)
         return w.data
     }
 
@@ -2292,12 +2400,12 @@ struct RA2HTWireRoomInfo: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 768)
         w.writeInt32(1, roomid)
-        w.writeGBString(2, password)
-        w.writeGBString(3, roomname)
+        w.writeUTF8String(2, password)
+        w.writeUTF8String(3, roomname)
         w.writeInt32(4, gamemode)
         w.writeInt32(5, roomtype)
-        w.writeGBString(6, map)
-        w.writeGBString(7, mapname)
+        w.writeUTF8String(6, map)
+        w.writeUTF8String(7, mapname)
         w.writeInt32(8, maptype)
         w.writePackedInt32(9, params)
         for p in players {
@@ -2308,7 +2416,7 @@ struct RA2HTWireRoomInfo: Equatable {
         w.writeInt32(13, mapmaxplayers)
         w.writeBool(14, isPublic)
         w.writeBool(15, isStarted)
-        w.writeGBString(16, announce)
+        w.writeUTF8String(16, announce)
         w.writeInt32(17, oldstyle)
         w.writeInt32(18, fakeroomid)
         return w.data
@@ -2330,7 +2438,7 @@ struct RA2HTWireRoomInfo: Equatable {
             players: parsedPlayers,
             datatype: r.int32(11),
             isInit: r.bool(12),
-            mapmaxplayers: r.int32(13, default: 8),
+            mapmaxplayers: (r.fields[13] != nil) ? r.int32(13) : 0,
             isPublic: r.bool(14),
             isStarted: r.bool(15),
             announce: r.gbString(16),
@@ -2355,15 +2463,15 @@ struct RA2HTWireRoomEvent: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 160)
         w.writeInt32(1, eventid)
-        w.writeGBString(2, eventtext)
+        w.writeUTF8String(2, eventtext)
         w.writeInt32(3, eventint)
-        w.writeGBString(4, eventtext2)
-        w.writeGBString(5, eventint2)
+        w.writeUTF8String(4, eventtext2)
+        w.writeUTF8String(5, eventint2)
         w.writeInt32(6, eventint3)
         w.writeInt32(7, eventint4)
         w.writeInt64(8, eventlong1)
         w.writeInt64(9, eventlong2)
-        w.writeGBString(10, eventtext3)
+        w.writeUTF8String(10, eventtext3)
         return w.data
     }
 
@@ -2398,7 +2506,7 @@ struct RA2HTWireGameStartPlayer: Equatable {
 
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 96)
-        w.writeGBString(1, nick)
+        w.writeUTF8String(1, nick)
         w.writeInt32(2, side)
         w.writeInt32(3, color)
         w.writeInt32(4, location)
@@ -2407,7 +2515,7 @@ struct RA2HTWireGameStartPlayer: Equatable {
         w.writeInt32(7, port)
         w.writeInt32(8, uid)
         w.writeInt32(9, ouid)
-        w.writeGBString(10, acco)
+        w.writeUTF8String(10, acco)
         return w.data
     }
 
@@ -2446,11 +2554,11 @@ struct RA2HTWireGameStart: Equatable {
 
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 512)
-        w.writeGBString(1, map)
+        w.writeUTF8String(1, map)
         w.writeInt32(2, seed)
         w.writeInt32(3, gameMode)
         w.writeInt32(4, mapMode)
-        w.writeGBString(5, tunnel)
+        w.writeUTF8String(5, tunnel)
         w.writePackedInt32(6, params)
         for p in players {
             w.writeBytes(7, p.encode(), emitDefault: true)
@@ -2494,7 +2602,7 @@ struct RA2HTWireFriendChat: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: chatdata.utf8.count + 16)
         w.writeInt64(1, senddate)
-        w.writeGBString(2, chatdata)
+        w.writeUTF8String(2, chatdata)
         return w.data
     }
 
@@ -2522,8 +2630,8 @@ struct RA2HTWireFriendInfo: Equatable {
     func encode() -> Data {
         var w = RA2HTProtobufWriter(capacity: 160)
         w.writeInt32(1, uid)
-        w.writeGBString(2, nick)
-        w.writeGBString(3, remark)
+        w.writeUTF8String(2, nick)
+        w.writeUTF8String(3, remark)
         w.writeInt32(4, headimg)
         w.writeInt32(5, status)
         w.writeInt64(6, lastlogin)
@@ -2532,7 +2640,7 @@ struct RA2HTWireFriendInfo: Equatable {
         }
         w.writeInt32(8, roomid)
         w.writeInt32(9, extraTitle)
-        w.writeGBString(10, gatesid)
+        w.writeUTF8String(10, gatesid)
         return w.data
     }
 
@@ -2591,7 +2699,7 @@ struct RA2HTWireBlackLists: Equatable {
         for u in blackUsers {
             var uw = RA2HTProtobufWriter(capacity: 32)
             uw.writeInt32(1, u.uid)
-            uw.writeGBString(2, u.nick)
+            uw.writeUTF8String(2, u.nick)
             w.writeBytes(1, uw.data, emitDefault: true)
         }
         w.writeInt32(2, msgType)
@@ -2624,8 +2732,8 @@ struct RA2HTWireMapData: Equatable {
         w.writeInt32(1, msgType)
         for m in mapLists {
             var mw = RA2HTProtobufWriter(capacity: 64)
-            mw.writeGBString(1, m.mapName)
-            mw.writeGBString(2, m.mapFile)
+            mw.writeUTF8String(1, m.mapName)
+            mw.writeUTF8String(2, m.mapFile)
             mw.writeInt32(3, m.rid)
             w.writeBytes(2, mw.data, emitDefault: true)
         }
