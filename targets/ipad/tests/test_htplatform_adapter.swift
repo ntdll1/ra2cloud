@@ -3055,20 +3055,21 @@ private func testMakeMapIniFileAndGoldenCRC32Vectors() {
         }
     }
 
-    // 5.7 Asset-free regression:
-    //  (a) `RA2Assets/Map/Official/<40-char>` takes priority over stale `HTMaps/<40-char>.map` and heals cache;
+    // 5.7 Pure-code IPA zero-RA2Assets map resolution regression:
+    //  (a) User-imported `Documents/RA2/Map/Official/<40-char>` takes priority over stale `HTMaps/<40-char>.map` and heals cache;
     //  (b) Vanilla `multimd.mix` maps NEVER satisfy HTPlatform 40-char map keys and any vanilla-MIX-polluted
     //      `HTMaps/<40-char>.map` cache file is evicted automatically before downloading the genuine CDN map;
-    //  (c) Non-MIX CDN official maps whose `SHA1(raw)` differs from their 40-char catalog ID are preserved in cache!
+    //  (c) Non-MIX CDN official maps whose `SHA1(raw)` differs from their 40-char catalog ID are preserved in cache;
+    //  (d) CDN-404 40-char official maps missing from `Documents/RA2/Map/Official/` NEVER fall back to `multimd.mix`
+    //      and surface clear pure-English `Documents/RA2/Map/Official/` import guidance!
     let isoRoot = fm.temporaryDirectory.appendingPathComponent("ra2-ht-mix-isolation-\(UUID().uuidString)", isDirectory: true)
-    let ra2AssetsDir = isoRoot.appendingPathComponent("RA2Assets", isDirectory: true)
+    let userAppSupportDir = isoRoot.appendingPathComponent("ApplicationSupport/RA2", isDirectory: true)
     let userDocsRA2Dir = isoRoot.appendingPathComponent("Documents/RA2", isDirectory: true)
     let htCacheDir = isoRoot.appendingPathComponent("Caches/RA2/HTMaps", isDirectory: true)
     defer { try? fm.removeItem(at: isoRoot) }
     for d in [
-        ra2AssetsDir.appendingPathComponent("Map/Official", isDirectory: true),
-        ra2AssetsDir.appendingPathComponent("INI2", isDirectory: true),
-        userDocsRA2Dir,
+        userAppSupportDir,
+        userDocsRA2Dir.appendingPathComponent("Map/Official", isDirectory: true),
         htCacheDir
     ] {
         try! fm.createDirectory(at: d, withIntermediateDirectories: true)
@@ -3097,15 +3098,15 @@ private func testMakeMapIniFileAndGoldenCRC32Vectors() {
 
     let bundledKeyE = "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"
     let bundledOfficialBytes = Data((
-        "[Basic]\r\nName=HT Bundled Snow [8]\r\nMaxPlayer=8\r\n\r\n"
+        "[Basic]\r\nName=HT User Imported Snow [8]\r\nMaxPlayer=8\r\n\r\n"
         + "[Map]\r\nTheater=SNOW\r\nSize=0,0,110,110\r\nLocalSize=2,4,106,102\r\n\r\n"
         + "[Waypoints]\r\n0=1111\r\n1=2222\r\n\r\n"
-        + "[IsoMapPack5]\r\n1=HTBUNDLEDOFFICIALMAP8888\r\n"
+        + "[IsoMapPack5]\r\n1=HTUSERIMPORTEDOFFICIALMAP8888\r\n"
     ).utf8)
     try! bundledOfficialBytes.write(
-        to: ra2AssetsDir.appendingPathComponent("Map/Official/\(bundledKeyE)")
+        to: userDocsRA2Dir.appendingPathComponent("Map/Official/\(bundledKeyE)")
     )
-    // Poison HTMaps/e9536a...map with vanilla multimd.mix bytes to verify Map/Official wins and purges poison!
+    // Poison HTMaps/e9536a...map with vanilla multimd.mix bytes to verify Documents/RA2/Map/Official wins and purges poison!
     let poisonedBundledCacheURL = htCacheDir.appendingPathComponent("\(bundledKeyE).map")
     try! vanillaMixMapBytes.write(to: poisonedBundledCacheURL)
 
@@ -3125,12 +3126,16 @@ private func testMakeMapIniFileAndGoldenCRC32Vectors() {
         clientId: "mix-iso-test",
         keychainStore: RA2HTInMemoryKeychainStore(),
         userDefaults: UserDefaults(suiteName: "com.ra2ipad.mixiso.\(UUID().uuidString)")!,
-        assetDirectoriesProvider: { [userDocsRA2Dir, ra2AssetsDir] },
+        assetDirectoriesProvider: { [userDocsRA2Dir] },
+        userDirectoryProvider: { userAppSupportDir },
         mapCacheDirectoryProvider: { htCacheDir },
-        mapMirrorBaseURLs: ["http://cdn.ht-test.invalid/"],
+        mapMirrorBaseURLs: ["https://mapdown.ht-test.invalid/", "http://8.140.28.142:91/"],
         httpFetcher: { url in
-            if url.absoluteString == "http://cdn.ht-test.invalid/\(cdnKeyBbf).7z"
-                || url.absoluteString == "http://cdn.ht-test.invalid/\(cdnKeyBbf).map"
+            if url.absoluteString == "https://mapdown.ht-test.invalid/\(cdnKeyBbf).7z" {
+                return .failure(.networkError("Simulated SSL EOF on primary map mirror"))
+            }
+            if url.absoluteString == "http://8.140.28.142:91/\(cdnKeyBbf).7z"
+                || url.absoluteString == "http://8.140.28.142:91/\(cdnKeyBbf).map"
             {
                 if url.path.hasSuffix(".map") {
                     cdnFetchHits += 1
@@ -3151,7 +3156,21 @@ private func testMakeMapIniFileAndGoldenCRC32Vectors() {
         waitUntil(timeout: 2.0) { resolvedBundled != nil }
             && resolvedBundled == bundledOfficialBytes
             && !fm.fileExists(atPath: poisonedBundledCacheURL.path),
-        "RA2Assets/Map/Official/<key> overrides user Documents and purges poisoned vanilla-MIX cache entry"
+        "Documents/RA2/Map/Official/<key> resolves locally with zero RA2Assets and purges poisoned vanilla-MIX cache entry"
+    )
+
+    let missingOfficialKeyA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    var missingOfficialErrText: String?
+    isoAdapter.fetchAndValidateMapData(mapKey: missingOfficialKeyA, allowRemoteDownload: true) { res in
+        if case .failure(let err) = res {
+            missingOfficialErrText = err.localizedDescription
+        }
+    }
+    check(
+        waitUntil(timeout: 2.0) { missingOfficialErrText != nil }
+            && (missingOfficialErrText ?? "").contains("Documents/RA2/Map/Official/")
+            && (missingOfficialErrText ?? "").unicodeScalars.allSatisfy({ $0.value < 0x80 }),
+        "CDN-404 40-char official map missing from Documents/RA2/Map/Official/ never falls back to multimd.mix and emits pure-English import guidance"
     )
 
     var resolvedCdn: Data?
@@ -3235,6 +3254,577 @@ private func testMakeMapIniFileAndGoldenCRC32Vectors() {
             && RA2HTRoomDirectoryStore.classifyVariant(maptype: 9, gamemode: 1, roomtype: 0) == .classicRA2
             && RA2HTRoomDirectoryStore.classifyVariant(maptype: 1, gamemode: 4, roomtype: 0) == .unsupportedMod,
         ".ra2mp V4/V5/V6 DES+0x033e0f0d decryption, Binkw64 CINI= merger, and v1.8 classifyVariant(gamemode=1/2/4 vs maptype=1..12)"
+    )
+
+    // 5.9 v1.9 `mtype=306 (UpdateData)` runtime dynamic hot-updater:
+    //  (a) Cold-start blank `Application Support/RA2` (`0` `RA2Assets`, `0` static `INI2`) pulls `PickBox50.7z`
+    //      with per-file fallback to `http://8.140.28.142:90/` when `http://update.htplat.com/` fails/stalls;
+    //  (b) Unpacks all `RA2/INI2/*.ini` (including 0-byte `Standard.ini`) into `HTUpdate/RA2/INI2/` and indexes `nmap.ini`;
+    //  (c) Second connect with matching `PickBox.ini` `CRC32_IEEE` + baseline `InstallN.dat` (`0xb3ede000`) makes 0 HTTP downloads;
+    //  (d) Server bump to `PickBox51.7z` (new `PickBox.ini` CRC) + `InstallN90.7z` (new `InstallN.dat` CRC != `0xb3ede000`)
+    //      hot-updates `HTUpdate/RA2/INI2/` and `HTUpdate/RA2/Res/spawner.xdp` before `MakeMap` match launch!
+    func buildTestCopy7z(files: [(String, Data)]) -> Data {
+        func u64Var(_ v: UInt64) -> [UInt8] {
+            var b: [UInt8] = [0xFF]
+            for shift in stride(from: 0, through: 56, by: 8) {
+                b.append(UInt8((v >> UInt64(shift)) & 0xFF))
+            }
+            return b
+        }
+        func u32LE(_ v: UInt32) -> [UInt8] {
+            [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)]
+        }
+        func u64LE(_ v: UInt64) -> [UInt8] {
+            u32LE(UInt32(v & 0xFFFF_FFFF)) + u32LE(UInt32((v >> 32) & 0xFFFF_FFFF))
+        }
+        func packBits(_ flags: [Bool]) -> [UInt8] {
+            var out: [UInt8] = []
+            var cur: UInt8 = 0
+            var mask: UInt8 = 0x80
+            for f in flags {
+                if f { cur |= mask }
+                mask >>= 1
+                if mask == 0 {
+                    out.append(cur)
+                    cur = 0
+                    mask = 0x80
+                }
+            }
+            if mask != 0x80 { out.append(cur) }
+            return out
+        }
+
+        let nonEmpty = files.filter { !$0.1.isEmpty }
+        var packedStream = Data()
+        for (_, d) in nonEmpty { packedStream.append(d) }
+        let totalUnpack = UInt64(packedStream.count)
+        let folderCRC = RA2HTCrypto.crc32([UInt8](packedStream))
+
+        var hdr: [UInt8] = [0x01] // kHeader
+        if !nonEmpty.isEmpty {
+            hdr.append(0x04) // kMainStreamsInfo
+            // kPackInfo
+            hdr.append(0x06)
+            hdr.append(contentsOf: u64Var(0)) // packPos = 0
+            hdr.append(contentsOf: u64Var(1)) // numPackStreams = 1
+            hdr.append(0x09) // kSize
+            hdr.append(contentsOf: u64Var(totalUnpack))
+            hdr.append(0x00) // kEnd PackInfo
+            // kUnpackInfo
+            hdr.append(0x07)
+            hdr.append(0x0B) // kFolder
+            hdr.append(contentsOf: u64Var(1)) // numFolders = 1
+            hdr.append(0x00) // external = 0
+            hdr.append(contentsOf: u64Var(1)) // numCoders = 1
+            hdr.append(0x01) // idSize = 1, simple, no props
+            hdr.append(0x00) // methodId = 0x00 (Copy)
+            hdr.append(0x0C) // kCodersUnpackSize
+            hdr.append(contentsOf: u64Var(totalUnpack))
+            hdr.append(0x0A) // kCRC
+            hdr.append(0x01) // allDefined = true
+            hdr.append(contentsOf: u32LE(folderCRC))
+            hdr.append(0x00) // kEnd UnpackInfo
+            // kSubStreamsInfo
+            if nonEmpty.count > 1 {
+                hdr.append(0x08)
+                hdr.append(0x0D) // kNumUnpackStream
+                hdr.append(contentsOf: u64Var(UInt64(nonEmpty.count)))
+                hdr.append(0x09) // kSize
+                for i in 0..<(nonEmpty.count - 1) {
+                    hdr.append(contentsOf: u64Var(UInt64(nonEmpty[i].1.count)))
+                }
+                hdr.append(0x0A) // kCRC
+                hdr.append(0x01) // allDefined = true
+                for (_, d) in nonEmpty {
+                    hdr.append(contentsOf: u32LE(RA2HTCrypto.crc32(d)))
+                }
+                hdr.append(0x00) // kEnd SubStreamsInfo
+            }
+            hdr.append(0x00) // kEnd MainStreamsInfo
+        }
+
+        // kFilesInfo
+        hdr.append(0x05)
+        hdr.append(contentsOf: u64Var(UInt64(files.count)))
+        let emptyFlags = files.map { $0.1.isEmpty }
+        let emptyCount = emptyFlags.filter { $0 }.count
+        if emptyCount > 0 {
+            let esPayload = packBits(emptyFlags)
+            hdr.append(0x0E) // kEmptyStream
+            hdr.append(contentsOf: u64Var(UInt64(esPayload.count)))
+            hdr.append(contentsOf: esPayload)
+
+            let efPayload = packBits([Bool](repeating: true, count: emptyCount))
+            hdr.append(0x0F) // kEmptyFile
+            hdr.append(contentsOf: u64Var(UInt64(efPayload.count)))
+            hdr.append(contentsOf: efPayload)
+        }
+        var nameBytes: [UInt8] = [0x00] // external = 0
+        for (name, _) in files {
+            for u16 in name.utf16 {
+                nameBytes.append(UInt8(u16 & 0xFF))
+                nameBytes.append(UInt8((u16 >> 8) & 0xFF))
+            }
+            nameBytes.append(0x00)
+            nameBytes.append(0x00)
+        }
+        hdr.append(0x11) // kName
+        hdr.append(contentsOf: u64Var(UInt64(nameBytes.count)))
+        hdr.append(contentsOf: nameBytes)
+        hdr.append(0x00) // kEnd FilesInfo
+        hdr.append(0x00) // kEnd Header
+
+        let nextHeaderOffset = UInt64(packedStream.count)
+        let nextHeaderSize = UInt64(hdr.count)
+        let nextHeaderCRC = RA2HTCrypto.crc32(hdr)
+        let startHeaderBody = u64LE(nextHeaderOffset) + u64LE(nextHeaderSize) + u32LE(nextHeaderCRC)
+        let startHeaderCRC = RA2HTCrypto.crc32(startHeaderBody)
+
+        var archive = Data([0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04])
+        archive.append(contentsOf: u32LE(startHeaderCRC))
+        archive.append(contentsOf: startHeaderBody)
+        archive.append(packedStream)
+        archive.append(contentsOf: hdr)
+        return archive
+    }
+
+    let dynRoot = fm.temporaryDirectory.appendingPathComponent("ra2-ht-dynupdate-\(UUID().uuidString)", isDirectory: true)
+    let dynUserDir = dynRoot.appendingPathComponent("ApplicationSupport/RA2", isDirectory: true)
+    let dynDocsDir = dynRoot.appendingPathComponent("Documents/RA2", isDirectory: true)
+    let dynCacheDir = dynRoot.appendingPathComponent("Caches/RA2/HTMaps", isDirectory: true)
+    defer { try? fm.removeItem(at: dynRoot) }
+    try! fm.createDirectory(at: dynDocsDir, withIntermediateDirectories: true)
+
+    let pb50Bytes = Data("[MultiplayerDialogSettings]\r\nPickBoxVersion=50\r\n".utf8)
+    let ta50Bytes = Data("[General]\r\nTeamAllianceRule=50\r\n".utf8)
+    let nmap50Key = "7f2aa8e6edff4dcff7ccb1f2ff94268ee2c5d5bd"
+    let nmap50Bytes = Data("[\(nmap50Key)]\r\nDescription=Dynamic ColdStart Map [4]\r\nMaxPlayers=4\r\nGameModes=Standard\r\n".utf8)
+    let pickBox50Archive = buildTestCopy7z(files: [
+        ("RA2/INI2/Standard.ini", Data()),
+        ("RA2/INI2/Cooperative.ini", Data()),
+        ("RA2/INI2/Allies Allowed.ini", Data("[MultiplayerDialogSettings]\r\nAlliesAllowed=yes\r\n".utf8)),
+        ("RA2/INI2/Brutal AI.ini", Data("[AI]\r\nAttackInterval=1\r\n".utf8)),
+        ("RA2/INI2/PickBox.ini", pb50Bytes),
+        ("RA2/INI2/Team Alliance.ini", ta50Bytes),
+        ("RA2/INI2/nmap.ini", nmap50Bytes)
+    ])
+
+    let pb51Bytes = Data("[MultiplayerDialogSettings]\r\nPickBoxVersion=51\r\n".utf8)
+    let ta51Bytes = Data("[General]\r\nTeamAllianceRule=51\r\n".utf8)
+    let pickBox51Archive = buildTestCopy7z(files: [
+        ("RA2/INI2/Standard.ini", Data()),
+        ("RA2/INI2/Allies Allowed.ini", Data("[MultiplayerDialogSettings]\r\nAlliesAllowed=yes\r\n".utf8)),
+        ("RA2/INI2/Brutal AI.ini", Data("[AI]\r\nAttackInterval=1\r\n".utf8)),
+        ("RA2/INI2/PickBox.ini", pb51Bytes),
+        ("RA2/INI2/Team Alliance.ini", ta51Bytes),
+        ("RA2/INI2/nmap.ini", nmap50Bytes)
+    ])
+
+    let updatedSpawnerBytes = Data("; Hot-Updated spawner.xdp v90\r\n[General]\r\nSpawnerPatch=90\r\n".utf8)
+    let innerInstallN90 = buildTestCopy7z(files: [
+        ("Ares.dll", Data([0x4D, 0x5A, 0x90, 0x00])),
+        ("spawner.xdp", updatedSpawnerBytes)
+    ])
+    let outerInstallN90 = buildTestCopy7z(files: [
+        ("RA2/Res/InstallN.dat", innerInstallN90)
+    ])
+
+    let mockDynMapBytes = Data((
+        "[Basic]\r\nName=Dynamic ColdStart Map [4]\r\nMaxPlayer=4\r\n\r\n"
+        + "[Map]\r\nTheater=SNOW\r\nSize=0,0,80,80\r\nLocalSize=2,4,76,72\r\n\r\n"
+        + "[Waypoints]\r\n0=1100\r\n1=2200\r\n\r\n"
+        + "[IsoMapPack5]\r\n1=COLDDYNMAP7777\r\n"
+    ).utf8)
+    let mockDynMap7z = buildTestCopy7z(files: [(nmap50Key, mockDynMapBytes)])
+
+    let mockUpd50 = RA2HTWireUpdateData(
+        version: 50,
+        verText: "1",
+        downloadURL: "http://update.htplat.com/",
+        mapURL: "https://mapdown.htplat.com/",
+        files: [
+            RA2HTWireUpdateFile(
+                path: "\\RA2\\Res\\pnew.dat",
+                crc: 0x1234_5678,
+                down: "30/pnew39.7z",
+                ifExistThenUpdate: false
+            ),
+            RA2HTWireUpdateFile(
+                path: "\\RA2\\INI2\\PickBox.ini",
+                crc: RA2HTCrypto.crc32(pb50Bytes),
+                down: "30/PickBox50.7z",
+                ifExistThenUpdate: false
+            ),
+            RA2HTWireUpdateFile(
+                path: "\\RA2\\Res\\InstallN.dat",
+                crc: 3_018_711_040,
+                down: "22/InstallN89.7z",
+                ifExistThenUpdate: false
+            )
+        ],
+        mainexeDown: "50/HTEsport.Client17.7z"
+    )
+
+    final class LocalUpdateMockGateway {
+        private let lock = NSLock()
+        private var listenFD: Int32 = -1
+        private var stopped = false
+        let port: UInt16
+        private var _greetingUpdateData = RA2HTWireUpdateData()
+
+        var greetingUpdateData: RA2HTWireUpdateData {
+            get { lock.lock(); defer { lock.unlock() }; return _greetingUpdateData }
+            set { lock.lock(); _greetingUpdateData = newValue; lock.unlock() }
+        }
+
+        init() {
+            #if canImport(Glibc)
+            let sockType = Int32(SOCK_STREAM.rawValue)
+            #else
+            let sockType = SOCK_STREAM
+            #endif
+            let fd = socket(AF_INET, sockType, 0)
+            precondition(fd >= 0, "socket() failed")
+            var yes: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            #if canImport(Darwin)
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            #endif
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr.s_addr = UInt32(0x7F00_0001).bigEndian
+            let bindRC = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            precondition(bindRC == 0, "bind() failed")
+            precondition(listen(fd, 16) == 0, "listen() failed")
+            var bound = sockaddr_in()
+            var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &bound) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &boundLen)
+                }
+            }
+            self.listenFD = fd
+            self.port = UInt16(bigEndian: bound.sin_port)
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.acceptLoop()
+            }
+        }
+
+        func stop() {
+            lock.lock()
+            guard !stopped else { lock.unlock(); return }
+            stopped = true
+            let fd = listenFD
+            listenFD = -1
+            lock.unlock()
+            if fd >= 0 { _ = close(fd) }
+        }
+
+        private func sendPacket(_ cfd: Int32, mtype: Int32, anyType: String, payload: Data) {
+            let ret = RA2HTWireNetBagReturn(mtype: mtype, anyTypeName: anyType, anyPayload: payload, extra: 0)
+            guard let frame = try? RA2HTPackFrameCodec.encodeFrame(ret.encode()) else { return }
+            frame.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var sent = 0
+                while sent < frame.count {
+                    #if canImport(Glibc)
+                    let n = Glibc.send(cfd, base.advanced(by: sent), frame.count - sent, Int32(MSG_NOSIGNAL))
+                    #else
+                    let n = Darwin.send(cfd, base.advanced(by: sent), frame.count - sent, 0)
+                    #endif
+                    if n <= 0 { break }
+                    sent += n
+                }
+            }
+        }
+
+        private func acceptLoop() {
+            while true {
+                lock.lock()
+                let fd = listenFD
+                let isStopped = stopped
+                lock.unlock()
+                if isStopped || fd < 0 { break }
+                var caddr = sockaddr_in()
+                var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &caddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        accept(fd, $0, &clen)
+                    }
+                }
+                if cfd < 0 { continue }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.handleClient(cfd)
+                }
+            }
+        }
+
+        private func handleClient(_ cfd: Int32) {
+            defer { _ = close(cfd) }
+            #if canImport(Darwin)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            #endif
+            let greet = greetingUpdateData
+            sendPacket(cfd, mtype: RA2HTOpcode.g2cUpdateData, anyType: "UpdateData", payload: greet.encode())
+
+            let decoder = RA2HTFrameStreamDecoder()
+            var buf = [UInt8](repeating: 0, count: 8192)
+            var activeMap = ""
+            var activeGameMode: Int32 = 2
+            var activeMapMode: Int32 = 9
+            var activeParams = RA2HTProtocolDefaults.defaultParams29
+
+            while true {
+                let n = recv(cfd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                guard let frames = try? decoder.feed(Data(buf[0..<n])) else { break }
+                for frame in frames {
+                    guard let bag = try? RA2HTWireNetBag.decode(frame) else { continue }
+                    if bag.mtype == RA2HTOpcode.c2gLogin {
+                        let lr = RA2HTWireLoginReturn(
+                            loginres: RA2HTWireLoginReturn.resultSuccess,
+                            restext: "OK",
+                            tokenBytes: Data("tok-dyn-51".utf8),
+                            uid: 9001,
+                            nick: "Commander"
+                        )
+                        sendPacket(cfd, mtype: RA2HTOpcode.g2cLoginReturn, anyType: "g2c_LoginReturn", payload: lr.encode())
+                    } else if bag.mtype == RA2HTOpcode.c2gCreateRoom,
+                              let cr = try? RA2HTWireCreateRoomRequest.decode(bag.anyPayload)
+                    {
+                        activeMap = cr.map
+                        activeGameMode = cr.gamemode > 0 ? cr.gamemode : 2
+                        activeMapMode = 9
+                        activeParams = cr.params.isEmpty ? RA2HTProtocolDefaults.defaultParams29 : cr.params
+                        let hostSlot = RA2HTWireRoomPlayerInfo(
+                            uid: 9001, nick: "Commander", side: 0, color: 0, location: 0, team: 1,
+                            isready: 1, isai: -1, occupied: RA2HTWireSlotState.occupiedActive, extraint: 1
+                        )
+                        let aiSlot = RA2HTWireRoomPlayerInfo(
+                            uid: 0, nick: "AI", side: 1, color: 1, location: 1, team: 2,
+                            isready: 1, isai: 2, occupied: RA2HTWireSlotState.occupiedActive, extraint: 0
+                        )
+                        let ri = RA2HTWireRoomInfo(
+                            roomid: 777, roomname: cr.roomname, gamemode: activeGameMode, map: activeMap,
+                            mapname: "Dynamic ColdStart Map [4]", maptype: activeMapMode, params: activeParams,
+                            players: [hostSlot, aiSlot], isInit: true, mapmaxplayers: 4, isPublic: true, fakeroomid: 777
+                        )
+                        sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_RoomInfo", payload: ri.encode())
+                    } else if bag.mtype == RA2HTOpcode.c2gChangeParamRoom,
+                              let cp = try? RA2HTWireChangeParam.decode(bag.anyPayload)
+                    {
+                        if cp.key == 36 {
+                            if !cp.valstr.isEmpty { activeMap = cp.valstr }
+                            if cp.valint1 > 0 { activeMapMode = cp.valint1 }
+                            if cp.valint2 > 0 { activeGameMode = cp.valint2 }
+                            let hostSlot = RA2HTWireRoomPlayerInfo(
+                                uid: 9001, nick: "Commander", side: 0, color: 0, location: 0, team: 1,
+                                isready: 1, isai: -1, occupied: RA2HTWireSlotState.occupiedActive, extraint: 1
+                            )
+                            let aiSlot = RA2HTWireRoomPlayerInfo(
+                                uid: 0, nick: "AI", side: 1, color: 1, location: 1, team: 2,
+                                isready: 1, isai: 2, occupied: RA2HTWireSlotState.occupiedActive, extraint: 0
+                            )
+                            let ri = RA2HTWireRoomInfo(
+                                roomid: 777, roomname: "HotUpdate Room", gamemode: activeGameMode, map: activeMap,
+                                mapname: "Dynamic ColdStart Map [4]", maptype: activeMapMode, params: activeParams,
+                                players: [hostSlot, aiSlot], isInit: false, mapmaxplayers: 4, isPublic: true, fakeroomid: 777
+                            )
+                            sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomInfo, anyType: "r2g_RoomInfo", payload: ri.encode())
+                        } else if cp.key == 43 {
+                            let evt = RA2HTWireRoomEvent(eventid: 11, eventint: 1)
+                            sendPacket(cfd, mtype: RA2HTOpcode.r2gRoomEvent, anyType: "r2g_RoomEvent", payload: evt.encode())
+                        } else if cp.key == 42 {
+                            let gs = RA2HTWireGameStart(
+                                map: activeMap, seed: 4242, gameMode: activeGameMode, mapMode: activeMapMode,
+                                tunnel: "", params: activeParams,
+                                players: [
+                                    RA2HTWireGameStartPlayer(nick: "Commander", side: 0, color: 0, location: 0, team: 1, isai: -1, port: 0, uid: 9001),
+                                    RA2HTWireGameStartPlayer(nick: "AI", side: 1, color: 1, location: 1, team: 2, isai: 2, port: 0, uid: 0)
+                                ],
+                                playerCount: 1, aiPlayers: 1, tunnelPort: 0, ares: 0, isSinglePlayer: true, gameID: 99001
+                            )
+                            sendPacket(cfd, mtype: RA2HTOpcode.r2gGameStart, anyType: "r2g_GameStart", payload: gs.encode())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dynServer = LocalUpdateMockGateway()
+    defer { dynServer.stop() }
+    dynServer.greetingUpdateData = mockUpd50
+
+    var primaryPickBox50Attempts = 0
+    var backupPickBox50Hits = 0
+    var pickBox51Hits = 0
+    var installN90Hits = 0
+    var pnewIgnoredHits = 0
+    let httpCounterLock = NSLock()
+
+    let makeDynConfig: (String) -> RA2HTPlatformLobbyAdapter.Configuration = { cid in
+        RA2HTPlatformLobbyAdapter.Configuration(
+            clientId: cid,
+            initialServerNodes: [
+                RA2HTServerNode(
+                    id: "mock-dyn",
+                    displayName: "Mock Dynamic Gateway",
+                    host: "127.0.0.1",
+                    port: dynServer.port,
+                    latencyMs: 1,
+                    isCustom: false
+                )
+            ],
+            initialActiveServerId: "mock-dyn",
+            keychainStore: RA2HTInMemoryKeychainStore(),
+            userDefaults: UserDefaults(suiteName: "com.ra2ipad.dynupd.\(UUID().uuidString)")!,
+            assetDirectoriesProvider: { [dynDocsDir] },
+            userDirectoryProvider: { dynUserDir },
+            mapCacheDirectoryProvider: { dynCacheDir },
+            mapMirrorBaseURLs: ["https://mapdown.htplat.com/", "http://8.140.28.142:91/"],
+            updateMirrorBaseURLs: ["http://update.htplat.com/", "http://8.140.28.142:90/"],
+            allowSyntheticSpawnerXDPFallback: true,
+            httpFetcher: { url in
+                let s = url.absoluteString
+                httpCounterLock.lock()
+                defer { httpCounterLock.unlock() }
+                if s.contains("pnew39.7z") {
+                    pnewIgnoredHits += 1
+                    return .success((200, Data()))
+                }
+                if s == "http://update.htplat.com/30/PickBox50.7z" {
+                    primaryPickBox50Attempts += 1
+                    return .failure(.networkError("Simulated overseas timeout on update.htplat.com"))
+                }
+                if s == "http://8.140.28.142:90/30/PickBox50.7z" {
+                    backupPickBox50Hits += 1
+                    return .success((200, pickBox50Archive))
+                }
+                if s == "http://update.htplat.com/31/PickBox51.7z" || s == "http://8.140.28.142:90/31/PickBox51.7z" {
+                    pickBox51Hits += 1
+                    return .success((200, pickBox51Archive))
+                }
+                if s == "http://update.htplat.com/23/InstallN90.7z" || s == "http://8.140.28.142:90/23/InstallN90.7z" {
+                    installN90Hits += 1
+                    return .success((200, outerInstallN90))
+                }
+                if s == "https://mapdown.htplat.com/\(nmap50Key).7z" {
+                    return .failure(.networkError("Simulated SSL EOF on mapdown.htplat.com"))
+                }
+                if s == "http://8.140.28.142:91/\(nmap50Key).7z" {
+                    return .success((200, mockDynMap7z))
+                }
+                return .success((404, Data()))
+            }
+        )
+    }
+
+    let dynAdapter1 = RA2HTPlatformLobbyAdapter(configuration: makeDynConfig("dyn-cold-1"))
+    var syncedUpd1: RA2HTWireUpdateData?
+    dynAdapter1.syncDynamicUpdatesFromGateway(timeoutSec: 5.0) { res in
+        if case .success(let u) = res { syncedUpd1 = u }
+    }
+    let extractedPickBoxURL = dynUserDir.appendingPathComponent("HTUpdate/RA2/INI2/PickBox.ini")
+    let extractedStandardURL = dynUserDir.appendingPathComponent("HTUpdate/RA2/INI2/Standard.ini")
+    check(
+        waitUntil(timeout: 3.0) { syncedUpd1 != nil }
+            && primaryPickBox50Attempts == 1
+            && backupPickBox50Hits == 1
+            && pnewIgnoredHits == 0
+            && (try? Data(contentsOf: extractedPickBoxURL)) == pb50Bytes
+            && (try? Data(contentsOf: extractedStandardURL)) == Data(),
+        "Cold-start mtype=306 falls back per-file to :90, extracts INI2 (including 0B Standard.ini) into HTUpdate/RA2/INI2, and ignores Windows DLL packs"
+    )
+
+    // Second adapter boot against unchanged server CRC must verify local PickBox.ini CRC32_IEEE and make 0 HTTP downloads.
+    let dynAdapter2 = RA2HTPlatformLobbyAdapter(configuration: makeDynConfig("dyn-warm-2"))
+    var syncedUpd2: RA2HTWireUpdateData?
+    dynAdapter2.syncDynamicUpdatesFromGateway(timeoutSec: 5.0) { res in
+        if case .success(let u) = res { syncedUpd2 = u }
+    }
+    check(
+        waitUntil(timeout: 3.0) { syncedUpd2 != nil }
+            && primaryPickBox50Attempts == 1
+            && backupPickBox50Hits == 1,
+        "Warm-start mtype=306 CRC32_IEEE match skips redundant PickBox50.7z and baseline 0xb3ede000 InstallN89.7z downloads"
+    )
+
+    // Server hot-upgrades to PickBox51.7z + InstallN90.7z; login + match launch must apply updated INI2 & spawner.xdp!
+    let mockUpd51 = RA2HTWireUpdateData(
+        version: 50,
+        verText: "1",
+        downloadURL: "http://update.htplat.com/",
+        mapURL: "https://mapdown.htplat.com/",
+        files: [
+            RA2HTWireUpdateFile(
+                path: "\\RA2\\INI2\\PickBox.ini",
+                crc: RA2HTCrypto.crc32(pb51Bytes),
+                down: "31/PickBox51.7z",
+                ifExistThenUpdate: false
+            ),
+            RA2HTWireUpdateFile(
+                path: "\\RA2\\Res\\InstallN.dat",
+                crc: RA2HTCrypto.crc32(innerInstallN90),
+                down: "23/InstallN90.7z",
+                ifExistThenUpdate: false
+            )
+        ],
+        mainexeDown: "50/HTEsport.Client17.7z"
+    )
+    dynServer.greetingUpdateData = mockUpd51
+
+    let dynAdapter3 = RA2HTPlatformLobbyAdapter(configuration: makeDynConfig("dyn-upgrade-3"))
+    var dynLaunchedCtx: RA2LobbyLaunchContext?
+    dynAdapter3.onMatchLaunch = { ctx in dynLaunchedCtx = ctx }
+
+    var dynLoggedIn = false
+    dynAdapter3.login(
+        with: RA2HTCredentials(username: "commander", password: "secret", verificationCode: nil, rememberInKeychain: false)
+    ) { res in
+        if case .success = res { dynLoggedIn = true }
+    }
+    check(waitUntil(timeout: 3.0) { dynLoggedIn }, "Login succeeds while mtype=306 PickBox51 + InstallN90 hot-update runs")
+
+    var dynRoomCreated = false
+    dynAdapter3.createRoom(
+        RA2LobbyCreateRoomParams(roomName: "HotUpdate Room", hostNickname: "Commander", token: "")
+    ) { res in
+        if case .success = res { dynRoomCreated = true }
+    }
+    check(waitUntil(timeout: 3.0) { dynRoomCreated }, "Room creation awaits hot-updated nmap.ini catalog from PickBox51.7z")
+
+    // Switch room to hot-updated map and trigger r2g_gameStart (mapMode=9 Team Alliance) via startMatch
+    var switchedToDynMap = false
+    var dynSettings = dynAdapter3.currentRoomSnapshot!.settings
+    dynSettings.mapName = nmap50Key
+    dynAdapter3.updateRoom(
+        RA2LobbyRoomUpdateMutation(settings: dynSettings)
+    ) { res in
+        if case .success = res { switchedToDynMap = true }
+    }
+    _ = waitUntil(timeout: 2.0) { switchedToDynMap }
+
+    dynAdapter3.startMatch { _ in }
+    let wroteMpDat = waitUntil(timeout: 4.0) { dynLaunchedCtx != nil }
+    let writtenMpDatText = (try? String(contentsOf: dynUserDir.appendingPathComponent("mp.dat"), encoding: .utf8)) ?? ""
+    let writtenSpawnerBytes = (try? Data(contentsOf: dynUserDir.appendingPathComponent("spawner.xdp"))) ?? Data()
+    let leakedDLLExists = fm.fileExists(atPath: dynUserDir.appendingPathComponent("HTUpdate/RA2/Res/Ares.dll").path)
+    check(
+        wroteMpDat
+            && pickBox51Hits == 1
+            && installN90Hits == 1
+            && writtenMpDatText.contains("TeamAllianceRule=51")
+            && writtenSpawnerBytes == updatedSpawnerBytes
+            && !leakedDLLExists,
+        "Server bump to PickBox51.7z + InstallN90.7z hot-updates MakeMap mp.dat & spawner.xdp before launch and strips Windows DLLs"
     )
 }
 
