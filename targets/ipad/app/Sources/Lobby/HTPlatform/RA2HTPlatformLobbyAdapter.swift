@@ -213,10 +213,12 @@ final class RA2HTEncryptedFileKeychainStore: RA2HTKeychainStore {
 
         let targetURL = directoryURL.appendingPathComponent(fileName, isDirectory: false)
         do {
-            #if os(iOS) || os(tvOS) || os(watchOS)
-            try blob.write(to: targetURL, options: [.atomic, .completeUntilFirstUserAuthentication])
-            #else
             try blob.write(to: targetURL, options: [.atomic])
+            #if os(iOS)
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: targetURL.path
+            )
             #endif
             _ = targetURL.path.withCString { chmod($0, 0o600) }
             return true
