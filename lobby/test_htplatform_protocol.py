@@ -889,15 +889,22 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertEqual(after_map["players"][1]["isready"], 0)
         self.assertEqual(after_map["players"][4]["occupied"], ht.SLOT_OCCUPIED_CLOSED)
 
-        # 5. Guest downloads & unpacks custom_urban_duel.ra2mp over companion HTTP
+        # 5. Guest downloads & unpacks authentic PKZIP + 3.txt + DES-ECB 1.txt custom_urban_duel.ra2mp over HTTP
+        st_404, _ = http_bytes(f"{cluster.http_base_url}/maps/custom_urban_duel.map")
+        self.assertEqual(st_404, 404)
         st_code, ra2mp_raw = http_bytes(f"{cluster.http_base_url}/maps/custom_urban_duel.ra2mp")
         self.assertEqual(st_code, 200)
-        self.assertTrue(ra2mp_raw.startswith(b"RA2MP1\x00\x00"))
+        self.assertTrue(ra2mp_raw.startswith(b"PK\x03\x04"))
+        self.assertFalse(ht.is_valid_ra2_map_ini(ra2mp_raw))
         unpacked = ht.unpack_ra2mp_archive("custom_urban_duel", ra2mp_raw)
-        self.assertIn("custom_urban_duel.map", unpacked)
-        self.assertIn("info.ini", unpacked)
+        self.assertEqual(unpacked["ra2mp_ver"], "V2")
+        self.assertEqual(unpacked["ares"], 0)
+        self.assertIn("1.txt", unpacked["entries"])
+        self.assertIn("3.txt", unpacked["entries"])
+        self.assertNotIn(b"[Basic]", unpacked["entries"]["1.txt"])
+        self.assertTrue(ht.is_valid_ra2_map_ini(unpacked["map_bytes"]))
         expected_sha1 = cluster.maps_catalog["custom_urban_duel"]["sha1"]
-        self.assertEqual(hashlib.sha1(unpacked["custom_urban_duel.map"]).hexdigest(), expected_sha1)
+        self.assertEqual(hashlib.sha1(unpacked["map_bytes"]).hexdigest(), expected_sha1)
 
         # Room chat & announcement events
         guest.send_bag(
@@ -1006,6 +1013,7 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertIn(f"[Tunnel]\r\nIp=127.0.0.1\r\nPort={cluster.udp_relay.port}\r\n", ini_host)
         self.assertIn(f"[Tunnel]\r\nIp=2130706433\r\nPort={cluster.udp_relay.port}\r\n", ini_win)
         self.assertIn("Side=0\r\n", ini_host)
+        self.assertIn("GameMode=2\r\n", ini_host)
         self.assertIn("Port=28581\r\n", ini_host)
         self.assertIn("[Other1]\r\n", ini_host)
         self.assertIn("Port=28582\r\n", ini_host.split("[Other1]", 1)[1])
@@ -1496,6 +1504,198 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         )
         bl = ht.decode_g2c_black_lists(bravo.wait_for(ht.MTYPE_G2C_BLACK_LISTS)["any_bytes"])
         self.assertEqual([u["uid"] for u in bl["BlackUsers"]], [charlie.uid])
+
+    def test_ra2mp_des_key_derivation_v2_v3_v1_ares_rules_and_corrupt_html_rejection(self):
+        """Verifies exact Ra2mpMAP! DES-ECB key (ce864cb60eb2820a), V2/V3/V1/UTF16/rules, and 3,647 B HTML rejection."""
+        # 1. Disassembled key derivation (0x522a20 XOR fold + 0x522860 bit-reverse) & NIST FIPS 46-3 vector
+        self.assertEqual(ht.derive_ra2mp_des_key("Ra2mpMAP!"), bytes.fromhex("ce864cb60eb2820a"))
+        self.assertEqual(ht.derive_ra2mp_des_key("159-*3PL"), bytes.fromhex("8cac9cb454cc0a32"))
+        nist_ct = ht.des_ecb_crypt(bytes.fromhex("0123456789ABCDEF"), bytes.fromhex("133457799BBCDFF1"))
+        self.assertEqual(nist_ct, bytes.fromhex("85E813540F0AB405"))
+        self.assertEqual(
+            ht.des_ecb_crypt(nist_ct, bytes.fromhex("133457799BBCDFF1"), decrypt=True),
+            bytes.fromhex("0123456789ABCDEF"),
+        )
+
+        _, raw_map = ht.build_synthetic_map_bytes("Ra2mp Cipher Suite [4]", max_players=4)
+        self.assertTrue(ht.is_valid_ra2_map_ini(raw_map))
+
+        # 2. V2 without 3.txt defaults to Ra2mpVer="V2" (@ 0x527310) + UTF-16LE BOM 1.txt (@ 0x5273b6)
+        utf16_map = b"\xff\xfe" + raw_map.decode("utf-8").encode("utf-16-le")
+        pkg_v2_no3 = ht.pack_ra2mp_archive("utf16_v2.ra2mp", utf16_map, ra2mp_ver="V2", include_3txt=False)
+        unp_v2 = ht.unpack_ra2mp_archive(pkg_v2_no3)
+        self.assertEqual(unp_v2["ra2mp_ver"], "V2")
+        self.assertEqual(unp_v2["map_bytes"], raw_map)
+
+        # 3. V3 (DES-ECB + 8-byte [tag, uint32_le uncomp_len] + RFC 1950 zlib) + ck1i/ck2i/i2.ini rule merges
+        pkg_v3 = ht.pack_ra2mp_archive(
+            "rules_v3.ra2mp",
+            raw_map,
+            "Rules V3 [4]",
+            ra2mp_ver="V3",
+            ares=1,
+            extra_files={
+                "ck1i.txt": b"[General]\r\nCustomRuleCK1=yes\r\n",
+                "ck2i.txt": b"[General]\r\nCustomRuleCK2=yes\r\n",
+                "i1.ini": b"[General]\r\nTierMode=1\r\n",
+                "i2.ini": b"[General]\r\nTierMode=2\r\n",
+            },
+        )
+        params_rules = list(ht.DEFAULT_PARAMS_29)
+        params_rules[18] = 1
+        params_rules[19] = 1
+        params_rules[24] = 1
+        unp_v3 = ht.unpack_ra2mp_archive("rules_v3.ra2mp", pkg_v3, params=params_rules)
+        self.assertEqual(unp_v3["ra2mp_ver"], "V3")
+        self.assertEqual(unp_v3["ares"], 1)
+        self.assertEqual(unp_v3["map_bytes"], raw_map)
+        self.assertIn(b"CustomRuleCK1=yes", unp_v3["merged_map_bytes"])
+        self.assertIn(b"CustomRuleCK2=yes", unp_v3["merged_map_bytes"])
+        self.assertIn(b"TierMode=2", unp_v3["merged_map_bytes"])
+        self.assertNotIn(b"TierMode=1", unp_v3["merged_map_bytes"])
+
+        # 4. V1 plaintext 1.txt (@ 0x5273fc)
+        pkg_v1 = ht.pack_ra2mp_archive("plain_v1.ra2mp", raw_map, ra2mp_ver="V1")
+        unp_v1 = ht.unpack_ra2mp_archive(pkg_v1)
+        self.assertEqual(unp_v1["ra2mp_ver"], "V1")
+        self.assertIn(b"[Map]", unp_v1["entries"]["1.txt"])
+        self.assertEqual(unp_v1["map_bytes"], raw_map)
+
+        # 5. Legacy /Map.aspx returns 3,647-byte HTTP 200 HTML trap and MUST fail is_valid_ra2_map_ini
+        cluster = self._make_cluster(seed_massive_rooms=0)
+        trap_code, trap_raw = http_bytes(f"{cluster.http_base_url}/Map.aspx?fn=custom_desert_v3.ra2mp")
+        self.assertEqual(trap_code, 200)
+        self.assertEqual(len(trap_raw), 3647)
+        self.assertFalse(ht.is_valid_ra2_map_ini(trap_raw))
+
+    def test_4p_multiplayer_guest_join_verbatim_ra2mp_url_spectator_and_locked_params(self):
+        """Reproduces 4P guest join on '*.ra2mp' room, verbatim URL fetch, [IsSpectator], and params[i]==2/3."""
+        cluster = self._make_cluster(seed_massive_rooms=2)
+        host = self._connect(cluster.host, cluster.primary_tcp_port)
+        g1 = self._connect(cluster.host, cluster.primary_tcp_port)
+        g2 = self._connect(cluster.host, cluster.primary_tcp_port)
+        g3 = self._connect(cluster.host, cluster.primary_tcp_port)
+
+        host.login("commander_alpha", "mock-alpha-password")
+        g1.login("commander_bravo", "mock-bravo-password")
+        g2.login("commander_charlie", "mock-charlie-password")
+        g3.login("guest_delta_4p", md5_hex := hashlib.md5(b"mock-delta-password").hexdigest())
+        for c in (host, g1, g2, g3):
+            c.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        # Host creates 4P room with mapKey ALREADY ending in '.ra2mp' and locked rules (params[1]=2 off, params[3]=3 on)
+        locked_params = list(ht.DEFAULT_PARAMS_29)
+        locked_params[1] = 2   # Map-locked Crates = OFF -> MUST emit Crates=No (@ 0x52972c)!
+        locked_params[3] = 3   # Map-locked Superweapons = ON -> MUST emit Superweapons=Yes!
+        locked_params[24] = 1  # game_version = 1 (@ 0x529570)
+        locked_params[25] = 1  # ally_repair = true (@ 0x5295f8)
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room(
+                "4P Verbatim RA2MP Room",
+                "custom_desert_v3.ra2mp",
+                gamemode=4,
+                params=locked_params,
+                player_open=4,
+            ),
+        )
+        r_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertEqual(r_init["map"], "custom_desert_v3.ra2mp")
+
+        # All 3 guests join by display fakeroomid
+        for guest in (g1, g2, g3):
+            guest.send_bag(
+                ht.MTYPE_C2G_JOIN_ROOM,
+                "c2g_JoinRoom",
+                ht.encode_c2g_join_room(r_init["fakeroomid"]),
+            )
+            gi = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+            self.assertEqual(gi["map"], "custom_desert_v3.ra2mp")
+
+        # Double-extension URLs MUST 404; verbatim <MapURL><mapKey> MUST 200 and unpack V3 DES-ECB + Zlib
+        c_bad1, _ = http_bytes(f"{cluster.http_base_url}/maps/custom_desert_v3.ra2mp.map")
+        c_bad2, _ = http_bytes(f"{cluster.http_base_url}/maps/custom_desert_v3.ra2mp.ra2mp")
+        self.assertEqual(c_bad1, 404)
+        self.assertEqual(c_bad2, 404)
+        c_ok, v3_pkg = http_bytes(f"{cluster.http_base_url}/maps/{r_init['map']}")
+        self.assertEqual(c_ok, 200)
+        v3_unpacked = ht.unpack_ra2mp_archive(r_init["map"], v3_pkg)
+        self.assertEqual(v3_unpacked["ra2mp_ver"], "V3")
+        self.assertTrue(ht.is_valid_ra2_map_ini(v3_unpacked["map_bytes"]))
+
+        # Assign colors matching BOSS Match 2 non-monotonic colors (3, 7, 1, 2) + make g2 (Color=1 -> Multi1!) Spectator (Side=10)
+        for cli, slot_idx, side, color in (
+            (host, 0, 2, 3),
+            (g1, 1, 8, 7),
+            (g2, 2, ht.SIDE_SPECTATOR, 1),
+            (g3, 3, 2, 2),
+        ):
+            cli.send_bag(
+                ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(ht.ROOM_KEY_SIDE, valint1=slot_idx, valint2=side),
+            )
+            cli.send_bag(
+                ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(ht.ROOM_KEY_COLOR, valint1=slot_idx, valint2=color),
+            )
+        for idx, guest in enumerate((g1, g2, g3), start=1):
+            guest.send_bag(
+                ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=idx, valint2=1),
+            )
+        time.sleep(0.08)
+        for c in (host, g1, g2, g3):
+            c.drain_mtype(ht.MTYPE_R2G_ROOM_INFO)
+
+        # Host runs 2-step 4P launch (key=43 -> eventid=11 clients=4 -> HTTP /request -> key=42 -> 305)
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_START_MATCH, valint1=0, valint2=0),
+        )
+        pre4 = ht.decode_r2g_roomevent(
+            host.wait_for(
+                ht.MTYPE_R2G_ROOM_EVENT,
+                predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                == ht.ROOM_EVENT_PRELAUNCH_HANDSHAKE,
+            )["any_bytes"]
+        )
+        self.assertEqual(pre4["eventint"], 4)
+        _, t_body = http_bytes(
+            f"http://{pre4['eventtext']}/request?clients=4&token={pre4['eventtext2']}"
+            f"&timestamp={pre4['eventlong1']}&uid={pre4['eventint3']}&r={pre4['eventint4']}&u=Alpha"
+        )
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_CONFIRM_START, valint1=0, valint2=0, valstr=t_body.decode("utf-8").strip()
+            ),
+        )
+
+        gs_by_uid = {
+            c.uid: ht.decode_r2g_gamestart(c.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
+            for c in (host, g1, g2, g3)
+        }
+        # Color order ascending: g2(Color=1 -> Multi1, Spectator!), g3(Color=2 -> Multi2), host(Color=3 -> Multi3), g1(Color=7 -> Multi4)
+        ini_g3 = ht.synthesize_ht_spawn_ini(gs_by_uid[g3.uid], g3.uid, platform="ipad")
+        ini_spec = ht.synthesize_ht_spawn_ini(gs_by_uid[g2.uid], g2.uid, platform="ipad")
+        for ini_txt in (ini_g3, ini_spec):
+            self.assertIn("PlayerCount=4\r\n", ini_txt)
+            self.assertIn("GameMode=4\r\n", ini_txt)
+            self.assertIn("Crates=No\r\n", ini_txt)
+            self.assertIn("Superweapons=Yes\r\n", ini_txt)
+            self.assertIn("game_version=1\r\n", ini_txt)
+            self.assertIn("ally_repair=true\r\n", ini_txt)
+            self.assertNotIn("[SpawnLocations]", ini_txt)
+            self.assertIn("[IsSpectator]\r\nMulti1=Yes\r\n", ini_txt)
+        self.assertIn("IsSpectator=False\r\nColor=2\r\n", ini_g3.split("[Other1]", 1)[0])
+        self.assertIn("Side=0\r\nIsSpectator=True\r\nColor=1\r\n", ini_spec.split("[Other1]", 1)[0])
+        self.assertIn("[Other3]\r\n", ini_g3)
 
     def test_cli_subprocess_ready_json_manifest(self):
         """Standalone CLI --print-ready-json starts cleanly for Swift/CI cross-process harness."""

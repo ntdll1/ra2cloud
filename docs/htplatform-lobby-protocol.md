@@ -1,6 +1,6 @@
 # HTPlatform Native Lobby Protocol & iPad Frontend Boundary Specification
 
-- **Status**: v1.4 (Live-verified against `HTEsport.Client` `1.1.1.0` NativeAOT disassembly and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411`, covering 100% `UTF-8` wire encoding across all `NetBag` / `NetBagReturn` `bytes` text fields and `MD5(UTF-8(password))`, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData`, RFC 1950 zlib `NetBagReturn.databytes` for `mtype = 304`, `_302RoomInfo` `datatype` (`0..7` single-slot, `20` full, `21` params-only, `22` map-only) incremental state machine, exact `occupied`/`isai`/`side`/`color`/`location` integer tables, and the two-step Start Match handshake `mtype = 102, key = 43` -> `mtype = 303, eventid = 11` -> `mtype = 102, key = 42` -> `mtype = 305` `_305GameStart` for both `1P vs AI` and `2P..8P` HTTP tunnel allocation)
+- **Status**: v1.5 (Live-verified against `HTEsport.Client` `1.1.1.0` NativeAOT disassembly and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411` & CDN `https://mapdown.htplat.com/`, covering 100% `UTF-8` wire encoding across all `NetBag` / `NetBagReturn` `bytes` text fields and `MD5(UTF-8(password))`, integer `NetBag.clientver = "50"`, unsolicited `mtype = 306` `UpdateData`, RFC 1950 zlib `NetBagReturn.databytes` for `mtype = 304`, `_302RoomInfo` `datatype` (`0..7` single-slot, `20` full, `21` params-only, `22` map-only) incremental state machine, exact `occupied`/`isai`/`side`/`color`/`location` integer tables, three-way `RA2MapDownloader` URL rules (`<sha1>.7z` / verbatim `*.ra2mp` / verbatim `*.yrm` with zero `Map.aspx` HTML fallback), unencrypted PKZIP `.ra2mp` + `3.txt` (`Ra2mpVer` `V2`/`V3`/plaintext & `Ares`) + `1.txt` 64-bit DES-ECB (`"Ra2mpMAP!"` -> `CE 86 4C B6 0E B2 82 0A`) & `V3` RFC 1950 zlib decryption, bidirectional `[Map]` + `[IsoMapPack5]` scenario INI validation, the two-step Start Match handshake `mtype = 102, key = 43` -> `mtype = 303, eventid = 11` -> `mtype = 102, key = 42` -> `mtype = 305` `_305GameStart`, and full multiplayer `MakeSpawn` parity including `[IsSpectator]`, `(params[0..8] & 1) == 1`, and `GameMode`)
 - **Target Integration Branch**: `feat/ipad-htplatform-lobby`
 - **Module Ownership**:
   - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, UTF-8 wire codec (with GB18030 decode fallback), auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
@@ -516,13 +516,59 @@ Every in-room action sends `c2g_ChangeParam` (`0x52fc80 / 0x52fce8 / 0x52fd90`) 
 - Verified at `0x52fe34` (`SendQuitRoomMsg`): Sends `NetBag(mtype = 104)` with `c2g_NotifyMessage(datatype = 1, isPublic = room.isPublic, isStarted = room.isStarted)`, followed immediately by `NetBag(mtype = 105, c2g_StatusChanged(status = 0, inGaming = false, roomid = 0))`.
 - If the sender is the room host and no successor remains (or host confirms disband), the server disbands the room and notifies peers via `mtype = 303` (`r2g_roomevent`).
 
-### 3.5 Map Resolution, SHA-1 Catalog & Custom `.ra2mp` Download
+### 3.5 Map Download URL Rules (`RA2MapDownloader`), `.ra2mp` DES-ECB / Zlib Container & Scenario INI Validation
 
-1. **Official Maps (`40-char SHA-1`)**:
-   - Official HTPlatform maps are indexed by their lowercase 40-hex-character SHA-1 digest in `RA2/INI2/nmap.ini` (`[<sha1>] MaxPlayers=... Description=... GameModes=...`) and stored on disk as `RA2/Map/Official/<sha1>.map`.
-   - On iPadOS, the adapter maps known HTPlatform SHA-1 entries to local MIX-extracted maps (`RA2MixCatalog`) or cached `.map` files in `Library/Caches/RA2/HTMaps/`, falling back to downloading from `UpdateData.MapURL` (**field 4**, live `https://mapdown.htplat.com/`), `http://nmap.ra2ol.com/`, `http://8.140.28.142:91/`, and `https://map.ra2ol.com/Map.aspx?fn=<mapKey>`.
-2. **Custom Encrypted Map Packages (`.ra2mp`)**:
-   - Custom maps use `.ra2mp` archives unpacked with static key prefix `159-*3PL` (`GetRa2mpPassword` @ `0x527483`). Note: HTPlatform restricts creating rooms with non-official maps to VIP accounts (`"非官方地图需要赞助会员才可以使用。"`), while guests in the room auto-download missing maps before marking Ready.
+Verified instruction-by-instruction in `RA2MapDownloader` (`0x5622e0..0x562768`, `0x5265b4..0x526963`), `RA2SpawnLoader.CheckRa2mpFileLeagle` (`0x526b40..0x526f43`), `RA2SpawnLoader.MakeMap` (`0x526f50..0x5275f5`), `SharpCompress` archive wrappers (`0x52e56c..0x52ea20`, `0x6397e8`), and the DES-ECB / Zlib codec (`0x522810..0x522db7`):
+
+1. **Exact Three-Way Map Download URL Construction (`0x5622e0..0x562768`, `0x5267b0..0x526963`)**:
+   - **Authoritative Base URL**: `UpdateData.MapURL` (`field 4` from `mtype = 306`, live value `https://mapdown.htplat.com/`; static fallbacks `http://nmap.ra2ol.com/` and `http://8.140.28.142:91/` @ `0x514380`, `0x5267a4`). Ensure trailing `/`.
+   - **Case 1 — Official 40-char Hex SHA-1 Map (`mapKey.Length == 0x28` @ `0x562307`, `0x562516..0x562557`)**:
+     - Official maps are indexed by their 40-hex-character SHA-1 digest in `RA2/INI2/nmap.ini`.
+     - If not already resolved from local MIX (`RA2MixCatalog`) or valid disk cache, the official client requests **`<MapURL><40-char-sha1>.7z`** (`String.Concat(MapURL, mapKey, ".7z")`) and extracts the archive entry to `RA2\Map\Official\<40-char-sha1>` (plain RA2 map INI). *(For offline mock servers without `.7z` encoders, `<MapURL><40-char-sha1>.map` may be tried as a secondary fallback, validated strictly as an RA2 map INI before caching.)*
+   - **Case 2 — Custom `.ra2mp` Package (`mapKey.EndsWith(".ra2mp")` @ `0x56238d`, `0x562604..0x562642`)**:
+     - On live HTPlatform, `r2g_roominfo.map` and `r2g_gameStart.map` for custom maps **already carry the `.ra2mp` extension** (e.g. `"foo.ra2mp"`).
+     - The official client requests **`<MapURL><mapKey>` verbatim** (e.g. `https://mapdown.htplat.com/foo.ra2mp`) — **NEVER** append `.map` (`foo.ra2mp.map`) or a second `.ra2mp` (`foo.ra2mp.ra2mp`) when `mapKey` already ends in `.ra2mp`! *(Only append `.ra2mp` when resolving a bare non-SHA-1 stem that has no `.ra2mp`/`.yrm`/`.map` extension.)*
+   - **Case 3 — Custom `.yrm` Map (`mapKey.EndsWith(".yrm")` @ `0x562412`, `0x5626e7..0x562725`)**:
+     - `mapKey` already ends in `.yrm`; request **`<MapURL><mapKey>` verbatim** (extracting if PKZIP/7z-wrapped, otherwise plain scenario INI).
+   - **Forbidden Legacy `Map.aspx` Fallback**:
+     - `HTEsport.Client.exe` `1.1.1.0` contains **zero** `Map.aspx` URLs. Querying `https://map.ra2ol.com/Map.aspx?fn=<mapKey>` returns HTTP `200` with a `3,647 B` non-INI HTML/error body, which corrupts `mp.dat` and triggers `IsoMapPack5::Read` failure -> `caller_ret=0x0063ff50` (`PlayerPtr == NULL`) crash in `gamemd-spawn.exe`. Clients MUST NOT query `Map.aspx`.
+
+2. **Outer `.ra2mp` Archive & Inner `3.txt` / `1.txt` Format (`0x526b40..0x527575`)**:
+   - **Outer Container**: Standard **unencrypted** PKZIP (`50 4B 03 04`, Store method `0` or DEFLATE method `8`; or 7z via `SharpCompress.Archives.ArchiveFactory.Open(path, ReaderOptions = null)` @ `0x52e56c` -> `0x6397e8`, **no archive password**).
+   - **Inner Entries**:
+     - **`3.txt`** (optional metadata INI):
+       - `[basic] Ra2mpVer` (`0x527310`): Format version string; **defaults to `"V2"`** whenever `3.txt` or `Ra2mpVer` is absent!
+       - `[basic] Ares` (`0x527b3a`): Non-zero integer means the map requires Ares DLL (`gamemd-ares`) and MUST be rejected cleanly with an English error on iPadOS.
+     - **`1.txt`** (mandatory map scenario payload):
+       - When `Ra2mpVer` is `"V2"` or `"V3"` (`0x527330..0x5273f1`): encrypted with static password **`"Ra2mpMAP!"`** (`GetRa2mpPassword` @ `0x522810` -> UTF-16 string literal @ `0x29b3c74`).
+       - Otherwise (`"V1"`, `"V4"`, `"V5"`, etc. @ `0x5273fc`): `1.txt` is **plaintext RA2 scenario INI** (copied directly without DES decryption).
+       - If the resulting `1.txt` bytes start with UTF-16LE BOM `FF FE` (`0x5273b6`), strip the BOM / transcode UTF-16LE to UTF-8/GB18030 INI text before writing `mp.dat`.
+     - **Optional Rule Override Entries (`MakeSpawn` @ `0x528a34..0x528c0f`)**:
+       - `ck1i.txt` (merged when `params[18] % 2 == 1`), `ck2i.txt` (merged when `params[19] % 2 == 1`), and `i<params[24] + 1>.ini` (merged when `i1.ini` is present in the `.ra2mp` archive).
+     - **Role of `"159-*3PL"` (`0x527483`)**:
+       - `"159-*3PL"` is **NOT** the `.ra2mp` archive/download password! On Windows, after `HTEsport.Client.exe` decrypts `1.txt` using `"Ra2mpMAP!"` and merges mode/rule INIs into `\mp.dat`, it calls `EEncrypt(mpDatBytes, "159-*3PL")` (`0x527483` -> `0x522c58`) to re-encrypt `mp.dat` on disk for Windows `HTEsport.dll` (writing `pack=V2`/`V3` into `spawn.ini`). **On iPadOS (which runs native YR 1.001 AOT without `HTEsport.dll`), NEVER re-encrypt `mp.dat` with `"159-*3PL"` and NEVER emit `pack=` in `spawn.ini`; always write plaintext scenario INI to `mp.dat`.**
+
+3. **Exact `"Ra2mpMAP!"` 64-Bit DES-ECB Key Derivation & `V2` / `V3` Decryption (`0x522810..0x522db7`)**:
+   - **8-Byte Key Derivation (`0x522a20` + `0x522860`)**:
+     1. Zero-initialize `uint8_t acc[8] = {0}`; for each character byte `pw[i]` of the ASCII password (`i = 0..len-1`), compute `acc[i % 8] ^= pw[i]`.
+     2. Bit-reverse each byte (`b7..b0 -> b0..b7`): `key[j] = bit_reverse_8(acc[j])` for `j = 0..7`.
+     3. For **`"Ra2mpMAP!"`** (`52 61 32 6D 70 4D 41 50 21`, `acc[0] = 0x52 ^ 0x21 = 0x73`, `acc = 73 61 32 6D 70 4D 41 50`):
+        **Exact 8-byte DES key = `CE 86 4C B6 0E B2 82 0A`**.
+        *(For reference, Windows-only `"159-*3PL"` derives `8C AC 9C B4 54 CC 0A 32`.)*
+   - **DES-ECB Framing (`EDecrypt` @ `0x522a7c`, `decrypt` @ `0x522bf4`, `encrypt` @ `0x522c58`)**:
+     - Cipher: Standard FIPS 46-3 **64-bit DES in ECB mode** (`CipherMode.ECB = 2`, `PaddingMode.Zeros = 3`, 8-byte block size, no IV).
+     - Encryption prepends `uint32_le(len(stage1))` to `stage1`, zero-pads to an 8-byte multiple, and runs DES-ECB encrypt.
+     - Decryption runs DES-ECB decrypt on `1.txt` -> `dec`, reads `L1 = uint32_le(dec[0..4])` (`0 <= L1 <= len(dec) - 4`), and slices `stage1 = dec[4 : 4 + L1]`.
+   - **`V2` vs `V3` Inner Payload (`0x527358..0x5273f1`, `0x522d70` -> `0x522c98`)**:
+     - **`Ra2mpVer == "V2"`**: `stage1` is directly the uncompressed scenario INI byte stream (`mapBytes = stage1`).
+     - **`Ra2mpVer == "V3"`**: `stage1` has an 8-byte header followed by an RFC 1950 `zlib` stream (`0x78 0x9C` / `0x78 0xDA`):
+       - `stage1[0..4]`: 4-byte tag/header (`uint32_le`).
+       - `stage1[4..8]`: `uncompressedLen` (`uint32_le`).
+       - `stage1[8..]`: RFC 1950 zlib-compressed scenario INI bytes (`zlib.decompress(stage1[8:])` MUST yield `uncompressedLen` bytes).
+
+4. **Mandatory Scenario INI Validation & Corrupt-Cache Self-Healing**:
+   - Before writing any downloaded map to `Library/Caches/RA2/HTMaps/` or `mp.dat` — **and whenever reading an existing cached file from `Library/Caches/RA2/HTMaps/`** — the adapter MUST verify that the decoded text is a valid RA2/YR scenario INI containing **`[Map]`** and **`[IsoMapPack5]`** (or **`[Map]`**, **`[Basic]`**, and **`[Waypoints]`**), and MUST reject PKZIP/7z headers or HTML/XML responses.
+   - If a cached file fails validation (e.g. a historical `3,647 B` corrupt cache entry from an older build), the adapter MUST automatically delete the corrupt cache file and re-download/unpack cleanly.
 
 ### 3.6 Two-Step Match Launch Handshake (`key = 43` -> `303 eventid = 11` -> `key = 42` -> `305 r2g_gameStart`), `spawn.ini` & UDP Tunnel Relay
 
@@ -593,7 +639,7 @@ message r2g_gameStart {
    - Merge selected map file + active `RA2/INI2/<Mode>.ini` + optional rule INIs (`Allies Allowed.ini`, `Brutal AI.ini`, etc.) into `mp.dat`.
 3. **Perspective-Rotated `spawn.ini` Generation**:
    - Locate local human player entry in `r2g_gameStart.Players` where `UID == currentUser.uid` (and `UID > 0` / `isai < 0`):
-     - `[Settings]`: `Name=<Nick>`, `Scenario=mp.dat`, `Side=<0 if Side==10 else Side>`, `IsSpectator=<True if Side==10 else False>`, `Color=<Color>`, `PlayerCount=<humanCount>`, `AIPlayers=<AIPlayers>`, `Seed=<Seed>`, `Ra2Mode=<Yes/No>`, `GameMode=1`, `Bases=Yes`, `FogOfWar=No`, `SidebarHack=Yes`, `GameSpeed=<params[28]>`, `Credits=<params[27]>`, `UnitCount=<params[26]>`, `ShortGame..AlliesAllowed` from `params[0..8]`, `Port=<localPlayer.Port>`, `game_version=0`, `ally_repair=<true/false>`.
+     - `[Settings]`: `Name=<Nick>`, `Scenario=mp.dat`, `Side=<0 if Side==10 else Side>`, `IsSpectator=<True if Side==10 else False>`, `Color=<Color>`, `PlayerCount=<humanCount>`, `AIPlayers=<AIPlayers>`, `Seed=<Seed>`, `Ra2Mode=<Yes/No>`, **`GameMode=<GameMode if GameMode > 0 else 1>`** (`0x529149`), `Bases=Yes`, `FogOfWar=No`, `SidebarHack=Yes`, `GameSpeed=<params[28]>`, `Credits=<params[27]>`, `UnitCount=<params[26]>`, **`ShortGame..AlliesAllowed` from `params[0..8]` enabled iff `params[i] in (1, 3)` (`(params[i] & 1) == 1` @ `0x52972c..0x52974a` — `2` means map-locked OFF and MUST emit `No`!)**, `Port=<localPlayer.Port>`, `GameID=<gameID>`, **`game_version=<1 if params[24] == 1 else 0>`** (`0x529570`), **`ally_repair=<true if params[25] == 1 else false>`** (`0x5295f8`).
      - `[Tunnel]`:
        - Written **only** when `!isSinglePlayer && humanCount > 1` (omitted for `1P vs AI` single-player matches!).
        - **CRITICAL IP FORMAT DIFFERENCE (`ConvertIpToInt` @ `0x5298c4`)**: Windows `HTEsport.Client` converts `Tunnel` (`"a.b.c.d"`) via `Array.Reverse(GetAddressBytes()) -> BitConverter.ToInt32` into a **big-endian signed 32-bit decimal integer** for Windows `Binkw64.dll`. **On iPadOS**, `aot/runtime` expects **standard dotted-quad IPv4 (`Ip=a.b.c.d`)** and `Port=<TunnelPort>`! Therefore, the iPad native HTPlatform adapter writes `Tunnel` directly as dotted IPv4 (`Ip=a.b.c.d`, `Port=<TunnelPort>`).
@@ -601,6 +647,7 @@ message r2g_gameStart {
      - **Global Deterministic `Multi1..Multi8` Mapping (`Assign_Houses` @ `0x00687f10`, `GetInt` @ `0x00b7eb70` & `MakeSpawn` @ `0x529ad6..0x529cf5`)**:
        - Ensure every human entry in `Players` has a unique `Color` in `0..7` (deterministically deduplicating any unset/duplicate human colors in `Players` slot order across `0..7`).
        - Build perspective-independent `orderedHouses = orderedHumans + orderedAIs`, where `orderedHumans` contains all human entries (`UID > 0` / `isai < 0`) sorted strictly by **`Color` ascending (`0 < 1 < ... < 7`)** and `orderedAIs` contains all AI entries (`UID == 0 && (0...2).contains(isai)`) in `Players` array order.
+       - **`[IsSpectator]` (`0x529c75..0x529cce`)**: For every `1`-based `m` (`1..orderedHouses.count`) whose entry is a human Spectator (`Side == 10`), write `Multi<m>=Yes` under `[IsSpectator]` (omitting `[IsSpectator]` if no spectators are present). Required across all peers so `Assign_Houses` marks the identical `Multi<m>` house as Spectator without OOS!
        - `[HouseHandicaps]`, `[HouseCountries]`, `[HouseColors]` (`0x529ad6..0x529b50`): Written for `orderedAIs` using keys `Multi<nHumans + 1> .. Multi<nHumans + nAIs>`, writing **`isai` (`0=Hard, 1=Normal, 2=Easy`) directly as the `[HouseHandicaps]` value**, 0-based `Side` (`0..9`) to `[HouseCountries]`, and `Color` (`0..7`) to `[HouseColors]`.
        - `[SpawnLocations]` (`0x529cf5: cmp dword ptr [ecx+0x18], 0x14`): For `1`-based `m` (`1..orderedHouses.count`), write `Multi<m>=<0..7>` **only** when `Location` is an explicit `0..7` waypoint (and player is not Spectator, with no duplicate explicit `Location` across participants). **CRITICAL**: When `Location == 20` (`0x14`, live server's Random Location value in `r2g_gameStart`!) or `Location < 0` or Spectator, **omit** `Multi<m>` (and omit `[SpawnLocations]` altogether if empty) so `CCINIClass::GetInt(..., default=-2)` returns `-2` (`0xfffffffe`); **never** reject `Location == 20` as out-of-range and **never** emit empty `Multi<m>=` or `Multi<m>=-1`.
        - `[Multi1_Alliances]..[Multi8_Alliances]`: Computed over `orderedHouses`, where `HouseAllyOne..HouseAllySeven` store the `0`-based indices (`0..total-1`) in `orderedHouses` sharing the same `Team > 0` (100% byte-identical across all peers, 0 OOS).
