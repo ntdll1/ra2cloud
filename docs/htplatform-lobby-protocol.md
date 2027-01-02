@@ -1,6 +1,6 @@
 # HTPlatform Native Lobby Protocol & iPad Frontend Boundary Specification
 
-- **Status**: v2.0 (Live-verified against `HTEsport.Client` `1.1.1.0` (`clientver = "50"`) NativeAOT disassembly (`Button_StartOrReady` @ `0x51b7e0..0x51b913`, all 15 `SendRoomChangeParam` call sites @ `0x517ac1..0x562f86`, `UpdateSinglePlayerSlot` @ `0x51facc..0x520450`, `_302RoomInfo` @ `0x52a940 -> 0x51d008..0x51d2a4`, complete `_303RoomEvent` jump table @ `0x52aa50` / `0x0230abe8` `eventid = 1..29`, `HPSocket` TCP wrapper @ `0x4fdb80..0x4fe800`, `OnClose` 3-attempt jittered `key = 21` session re-bind @ `0x513598..0x5137e3` & `0x5618cc`, `_306UpdateDataRecv` @ `0x52c26c`, `AutoUpdater.UpdateFunc` @ `0x563d80..0x5644d0`, `RA2MapDownloader` @ `0x5622ac..0x562930`, `MakeMap` @ `0x526f4c..0x528f03`, `CopySpawner` @ `0x5283d0..0x528410`, `MakeSpawn` @ `0x528f04..0x529ee4`, `IniFile` @ `0x5ed740..0x5eecc0`), `gamemd-spawn.exe` (`[Settings]` parser @ `0x00b7cf5e..0x00b7d547`, `Protocol` `[0x00bb3340]` frame-sync mode switch @ `0x00b7d353..0x00b7e695`, `SPAWNER.XDP` Tunnel XOR key @ `0x00b7bb56` vs `Ra2Mode=Yes` `SPAWNER2.XDP` rules loader @ `0x00b7b250`) + native `Binkw64.dll` / `HTEsport.dll` Wine 10.0 live memory & `[Tunnel]` verification, and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411` & CDNs, enforcing a **100% pure-code `.ipa` boundary (`0` bundled `RA2Assets/`)** alongside v2.0 Guest Cancel Ready (`Unready`), TCP `SO_KEEPALIVE` + `key = 21` auto-reconnect, and full `MakeSpawn` `[Settings]` (`Protocol=1`, `ConnTimeout=600`, `ReconnectTimeout=400`, `DisableChat`, `AttackNeutralUnits=Yes`, etc.) crossplay parity)
+- **Status**: v2.1 (Live-verified against `HTEsport.Client` `1.1.1.0` (`clientver = "50"`) NativeAOT disassembly (`SendFriendRoomInvite` `mtype = 108, key = 7` @ `0x50cfc8..0x50d0a5`, `_308FriendInfo` `MSGType = 6` @ `0x52c9cc -> 0x52ca77 -> 0x52f3e4`, `FriendControl.AddInvite` `<mapName><isPublic><isStarted>` parser @ `0x50d918..0x50da50`, `OnInviteItemClick` passwordless `SendJoinRoom` @ `0x50dcbc..0x50dd66 -> 0x521c5c`, `SendCreateRoom` public vs private password room flags @ `0x50e860..0x50ea38`, `Button_StartOrReady` @ `0x51b7e0..0x51b913`, all 15 `SendRoomChangeParam` call sites @ `0x517ac1..0x562f86`, `UpdateSinglePlayerSlot` @ `0x51facc..0x520450`, `_302RoomInfo` @ `0x52a940 -> 0x51d008..0x51d2a4`, complete `_303RoomEvent` jump table @ `0x52aa50` / `0x0230abe8` `eventid = 1..29`, `HPSocket` TCP wrapper @ `0x4fdb80..0x4fe800`, `OnClose` 3-attempt jittered `key = 21` session re-bind @ `0x513598..0x5137e3` & `0x5618cc`, `_306UpdateDataRecv` @ `0x52c26c`, `AutoUpdater.UpdateFunc` @ `0x563d80..0x5644d0`, `RA2MapDownloader` @ `0x5622ac..0x562930`, `MakeMap` @ `0x526f4c..0x528f03`, `CopySpawner` @ `0x5283d0..0x528410`, `MakeSpawn` @ `0x528f04..0x529ee4`, `IniFile` @ `0x5ed740..0x5eecc0`), `gamemd-spawn.exe` (`[Settings]` parser @ `0x00b7cf5e..0x00b7d547`, `Protocol` `[0x00bb3340]` frame-sync mode switch @ `0x00b7d353..0x00b7e695`, `SPAWNER.XDP` Tunnel XOR key @ `0x00b7bb56` vs `Ra2Mode=Yes` `SPAWNER2.XDP` rules loader @ `0x00b7b250`) + native `Binkw64.dll` / `HTEsport.dll` Wine 10.0 live memory & `[Tunnel]` verification, and live HTPlatform gateway `svr.htplat.com:17411` / `39.107.112.123:17411` & CDNs, enforcing a **100% pure-code `.ipa` boundary (`0` bundled `RA2Assets/`)** alongside v2.1 passwordless friend room invites (`MSGType = 6` `remark` + plaintext `chatdata`), public vs private password-protected room `isPublic` routing, Guest Cancel Ready (`key = 35, valint2 = 0`), signed-`Int16` virtual tunnel port normalization, TCP `SO_KEEPALIVE` + `key = 21` auto-reconnect, and full `MakeSpawn` `[Settings]` crossplay parity)
 - **Target Integration Branch**: `feat/ipad-htplatform-lobby`
 - **Module Ownership**:
   - **Protocol & Transport Layer (`ra2-lobby`)**: `HPSocket` TCP framing, Protobuf `NetBag` codec, UTF-8 wire codec (with GB18030 decode fallback), auth/reconnect state machine, multi-server probing, background massive-room coalescing store, SHA-1/`.ra2mp` map sync, `spawn.ini` synthesis, and CnCNet/RA2OL UDP tunnel relay adaptation.
@@ -382,13 +382,13 @@ message r2g_roomlist {
 ```protobuf
 message c2g_CreateRoom {
   bytes roomname = 1;         // Room title (UTF-8; non-empty)
-  bytes password = 2;         // Empty for public room; UTF-8 password bytes when ispublic == false
+  bytes password = 2;         // Optional UTF-8 room password (allowed on BOTH ispublic == true and ispublic == false!)
   bytes map = 3;              // 40-char SHA-1 map ID or custom map filename
   repeated int32 params = 4;  // 30-slot (params[0..29]) match rule & numeric parameter vector (see Table 3.2.1)
   int32 gamemode = 5;         // Engine variant (@ 0x54380b..0x543855): 1 = Classic RA2, 2 = Yuri's Revenge (YR), 4 = GongHui (GH, unsupported on iPadOS)
   int32 mapmode = 6;          // Scenario ruleset mode (1..12, default 1 = Standard; see Table 3.2.2)
   int32 roomtype = 7;         // Room category tag (0 = PvP, 1 = Mission/Co-op, 2 = Defense, 3 = Casual)
-  bool ispublic = 8;          // true = public hall room (password empty), false = private / password-protected room
+  bool ispublic = 8;          // true = public hall room (listed in _304RoomList, even with password!), false = private/hidden unlisted room
   int32 ares = 9;             // 0 = standard gamemd-spawn.exe, 1 = Ares required
   int32 sideonly = 10;        // Map faction restriction mask
   int32 HostVer = 11;         // Client protocol/build integer ("50" -> 50; must match joiners' myVer)
@@ -398,6 +398,11 @@ message c2g_CreateRoom {
   int32 oldstyle = 15;        // 1 = classic 1.006 rule style, 0 = standard
 }
 ```
+
+- **Public Password-Protected vs Private/Hidden Password-Protected Room Creation (`SendCreateRoom` @ `0x50e860..0x50ea38`)**:
+  - **Public Password-Protected Room**: `ispublic = true` (`tag 8`), `password = "<ROOM_PWD>"` (`tag 2`). Broadcast in `_304RoomList` (`roomtype & 0x200 != 0` lock icon) and returns `_302RoomInfo.isPublic == true` (`tag 14`), `_302RoomInfo.password == "<ROOM_PWD>"` (`tag 2`).
+  - **Private / Hidden Room**: `ispublic = false` (`tag 8`), optional `password = "<ROOM_PWD>"` (`tag 2`). Omitted from `_304RoomList` (reachable only via 6-digit room-number lookup, Follow Friend, or 1-on-1 Friend Room Invite) and returns `_302RoomInfo.isPublic == false` (`tag 14`), `_302RoomInfo.password == "<ROOM_PWD>"` (`tag 2`).
+  - **Mandatory Password Caching for Outgoing Invites**: Clients MUST retain `_302RoomInfo.password` (`tag 2`, falling back to the password used during `createRoom`/`joinRoom` across `datatype != 20` delta packets) so outgoing `mtype = 108, key = 7` friend room invites always populate `valstr2 = currentRoom.password`!
 
 3. **Create Room Response & Post-Entry Map Limit Sync**:
    - Failure: `mtype = 307` (`g2c_genericreturn_class` with `flag = createroomresult (0)`, `returncode != 0`, `returntext` = UTF-8 error message).
@@ -477,9 +482,13 @@ message c2g_JoinRoom {
 }
 ```
 
+- **All 6 Native `SendJoinRoom` (`0x521c5c`) Call-Site `isPublic` / `isStarted` Semantics**:
+  1. **Public Room List Click (`0x54726e`)** & **Hall Broadcast Invite Click**: `isPublic = true`, `isStarted = false` (prompts for password only when room summary indicates password lock).
+  2. **6-Digit Room-Number Direct Lookup (`0x547e37` / `0x547e6d`)** & **Follow Friend (`0x50d2e3`)**: `isPublic = false`, `isStarted = false`.
+  3. **Accept 1-on-1 Friend Room Invite (`0x50dd66`, Section 4.3.1)**: Passes `roomID = invite.roomid` (6-digit authoritative internal `roomid`), `password = invite.password` (from `_308FriendInfo` `MSGType = 6` `Friends[0].chats[0].chatdata`, with **zero** password dialog!), `isPublic = invite.isPublic` (`true` for public password-protected rooms, `false` for private/hidden password-protected rooms, decoded from `remark[len - 2] == '1'`), and `isStarted = invite.isStarted` (`remark[len - 1] == '1'`). *(Defensive fallback: if `eventid = 14` `NOT_FOUND` occurs because the host converted a private room via `key = 52` `PrivateToPublic` after sending the invite, retry once with `!isPublic`.)*
 - **Join Outcomes**:
-  - Success: `mtype = 302` (`r2g_roominfo` with `isInit = true`), followed by `c2g_StatusChanged(status = 1, inGaming = false, roomid = roomID)`.
-  - Errors (delivered via `mtype = 303` `r2g_roomevent` or `mtype = 307` `g2c_genericreturn_class`): room does not exist (`"房间不存在！"`), room full or already started (`"房间已满，或已经开始！"`), wrong password, EXP below `expLimit`, or client version mismatch (`HostVer != myVer`).
+  - Success: `mtype = 302` (`r2g_roominfo` with `isInit = true`, carrying authoritative `isPublic` in `tag 14` and `password` in `tag 2`), followed by `c2g_StatusChanged(status = 1, inGaming = false, roomid = roomID)`. Once `_302RoomInfo (isInit = true)` arrives, **every** subsequent in-room `mtype = 102` (`c2g_ChangeParam.isPublic`, `tag 5` — including `key = 35, valint2 = 1/0` Set/Cancel Ready) and room-exit `mtype = 104` (`c2g_NotifyMessage.isPublic`, `tag 2`) MUST echo `_302RoomInfo.isPublic` (`tag 14`) verbatim!
+  - Errors (delivered via `mtype = 303` `r2g_roomevent` or `mtype = 307` `g2c_genericreturn_class`): room does not exist (`eventid = 14`, `"房间不存在！"`), room full or already started (`eventid = 13`, `"房间已满，或已经开始！"`), wrong password (`eventid = 21`, `"房间密码有误！"`), kicked/blacklisted (`eventid = 19`), EXP below `expLimit` (`eventid = 26`), or client version mismatch (`HostVer != myVer`).
 
 ### 3.4 In-Room State (`mtype = 302`), Incremental `datatype` Merger, Events (`mtype = 303`) & 8-Slot Mutations (`mtype = 102`)
 
@@ -798,7 +807,8 @@ message r2g_gameStart {
 
 1. **Zero Pre-Launch UDP Packets & Ephemeral Virtual Tunnel Ports**:
    - **No Lobby-Side UDP Pre-Registration**: `HTEsport.Client.exe` opens **zero** UDP sockets (`HPSocket` TCP `:17411` + Host HTTP `GET /request` only). Neither the Host nor any Guest sends any pre-launch UDP punch/keepalive packet to `[Tunnel] Ip:Port` before `gamemd-spawn.exe` starts.
-   - **Ephemeral Virtual Port Assignment**: Live CnCNet/HTPlatform tunnel servers allocate **non-sequential ephemeral 16-bit virtual ports** per human player during the Host's `GET /request?clients=<N>&...` call (for example `18580`, `12009`, `8361` in live 3P captures — never assume sequential `28581 + i`!) and deliver them in `r2g_gameStart.Players[i].Port` (`tag 7`).
+   - **Ephemeral Virtual Port Assignment & Signed `Int16 -> Int32` Sign-Extension Rule**: Live CnCNet/HTPlatform tunnel servers allocate **non-sequential ephemeral 16-bit virtual ports** (`1..65535`) per human player during the Host's `GET /request?clients=<N>&...` call (for example `18580`, `12009`, `8361` in live 3P captures — never assume sequential `28581 + i`!) and deliver them in `r2g_gameStart.Players[i].Port` (`tag 7`).
+     - **CRITICAL LIVE WIRE QUIRK (`Port >= 32768` Sign-Extended as Negative `int32`)**: Because the live HTPlatform gateway casts 16-bit virtual ports through signed `int16` before placing them in `int32 Port = 7`, any allocated virtual port in `32768..65535` (`0x8000..0xFFFF`) arrives on the wire as a **negative signed `int32` in `-32768..-1`** (for example `-190 -> 65346`, `-7592 -> 57944`)! Adapters MUST normalize every non-zero `Players[i].Port` to unsigned 16-bit via **`rawPort & 0xFFFF` (`UInt16(truncatingIfNeeded: rawPort)`)** when writing `[Settings] Port=` and `[OtherN] Port=` — NEVER treat `Port < 0` as invalid/missing or fall back to `28581`!
    - **Engine-Side `[Tunnel]` & `Port` Reader (`gamemd-spawn.exe` @ `0x00b7d080..0x00b7d22b`)**:
      - `CCINIClass::GetString("Tunnel", "Ip", "0.0.0.0")` -> `wsock32.dll!inet_addr` (`0x00b7d0a3..0x00b7d0b8`): expects standard dotted-quad IPv4 (`Ip=101.200.231.187`) on iPadOS/Linux (where Windows-only `Binkw64.dll` is not used).
      - `CCINIClass::GetInt("Tunnel", "Port", 0)` -> `htons` (`0x00b7d0d9..0x00b7d0f7`) and `CCINIClass::GetInt("Settings", "Port", 0)` -> `htons` (`0x00b7d119..0x00b7d13a`). When `TunnelPort != 0`, local UDP `bind` port is `0` (`0x00b7d14b`) and all peer frames carry the 4-byte CnCNet tunnel header `[src_vport_u16, dst_vport_u16, payload...]`.
@@ -894,18 +904,18 @@ message g2c_FriendLists {
   message FriendsInfo {
     int32 uid = 1;                        // Friend user ID
     bytes nick = 2;                       // Friend nickname (UTF-8)
-    bytes remark = 3;                     // User-assigned alias/remark (<= 6 chars, UTF-8)
+    bytes remark = 3;                     // MSGType != 6: user alias (<= 6 chars, UTF-8); MSGType == 6: "<mapName><isPublic:'0'|'1'><isStarted:'0'|'1'>" (@ 0x52f46b -> 0x50d918)!
     int32 headimg = 4;                    // Avatar ID
     int32 status = 5;                     // Presence enum (see Table 4.1.1)
     int64 lastlogin = 6;                  // Last login Unix timestamp (seconds)
-    repeated g2c_FriendLists.FriendChat chats = 7; // Chat history or newly pushed message(s)
-    int32 roomid = 8;                     // Current roomID when status == 1 (InRoom) or invite target roomID!
+    repeated g2c_FriendLists.FriendChat chats = 7; // Chat history/push, OR MSGType == 6: chats[0].chatdata = plaintext room password (@ 0x52f47b)!
+    int32 roomid = 8;                     // Current roomID when status == 1 (InRoom) or invite target internal roomID!
     int32 ExtraTitle = 9;                 // Badge/title ID
     bytes gatesid = 10;                   // Friend's gateway shard ID
   }
   message FriendChat {
     int64 senddate = 1;                   // Message Unix timestamp (seconds)
-    bytes chatdata = 2;                   // Chat payload or invite metadata (UTF-8)
+    bytes chatdata = 2;                   // MSGType != 6: UTF-8 chat text; MSGType == 6: UTF-8 plaintext room password (empty "" if unlocked; NEVER mapName or JSON)!
   }
   repeated g2c_FriendLists.FriendsInfo Friends = 1;
   int32 MSGType = 2;                      // Event discriminator (see Table 4.1.2)
@@ -931,7 +941,7 @@ message g2c_FriendLists {
 | `Message_AddFriend` | Incoming friend request (`"申请添加您为好友"` / confirmed new friend) | Appends to `pendingFriendRequests` or `friends` roster, emits `.friendRequestReceived` |
 | `Message_RemoveFriend` | Friend removed relationship (`Friends[0].uid`) | Removes `uid` from `friends`, emits `.friendsSnapshotChanged` |
 | `Message_UpdateFriend` | Incremental presence/room/remark update for `Friends[0]` | Updates `status`, `roomid`, `nick`, `remark` in-place, emits `.friendsSnapshotChanged` |
-| `Message_Invited` | **Incoming 1-on-1 Room Invitation** (`Friends[0].uid`, `nick`, `roomid`, map/mode info in `chats`/`remark`) | Emits `.roomInviteReceived(RA2HTRoomInvite)` for non-intrusive banner/inbox prompt |
+| `6` (`Message_Invited` @ `0x52ca77 -> 0x52f3e4`) | **Incoming 1-on-1 Room Invitation** (`Friends[0].uid`, `nick`, `roomid`, `remark = "<mapName><0|1><0|1>"`, `chats[0].chatdata = <plaintext_password>`) | Parses `mapName`, `isPublic`, `isStarted` from `remark` and room `password` from `chats[0].chatdata`; emits `.roomInviteReceived(RA2HTRoomInvite)` |
 
 ### 4.2 Outgoing Friend & Private Chat Commands (`mtype = 108`, `c2g_ChangeParam`)
 
@@ -944,6 +954,7 @@ Verified in `FriendsFunc` (`0x50ca00..0x50d490`, `0x52f5c0..0x52fa00`, `0x55f7e0
 | **Send 1-on-1 Private Message** (`Request_SendMessage`) | `108` (`0x6C`) | `key = 3`, `valint1 = <friend_uid>`, `valstr = <message_utf8>` | Appends optimistically to local thread with local timestamp |
 | **Delete Friend** (`Request_DeleteFriend`) | `108` (`0x6C`) | `key = 4`, `valint1 = <friend_uid>` | Removes `friend_uid` locally upon send |
 | **Set Friend Remark** (`Request_SetRemark`) | `108` (`0x6C`) | `key = 5`, `valint1 = <friend_uid>`, `valstr = <remark_utf8>` | Remark must be `1..6` characters |
+| **Send 1-on-1 Room Invite** (`SendFriendRoomInvite` @ `0x50cfc8..0x50d0a5`) | `108` (`0x6C`) | `key = 7`, `valint1 = <friend_uid>`, `valint2 = <room.roomid>`, `valstr = <room.mapname_utf8>`, `valint3 = <room.isPublic ? 1 : 0>`, `valint4 = <room.isStarted ? 1 : 0>`, `valstr2 = <room.password_utf8>` | Local user must be in a waiting room (`!room.isStarted`) and target friend `status == 0` (`InLobby`); server uses `valstr`/`valint3`/`valint4`/`valstr2` directly to synthesize recipient's `MSGType = 6`! |
 | **Query Blacklist** (`InitBlackLists`) | `108` (`0x6C`) | `key = 8` | Replies via `mtype = 310` (`g2c_BlackLists`) |
 | **Add / Remove Blacklist** (`Request_AddBlack`) | `108` (`0x6C`) | `key = 9`, `valint1 = <target_uid>`, `valint2 = <1_or_0>` | Blocks chat/invites from `target_uid` |
 
@@ -951,11 +962,30 @@ Verified in `FriendsFunc` (`0x50ca00..0x50d490`, `0x52f5c0..0x52fa00`, `0x55f7e0
 
 HTPlatform provides **two distinct room invitation mechanisms**, both of which should be cleanly exposed to `ra2-ui`:
 
-1. **1-on-1 Friend Room Invite (`mtype = 108` @ `0x50cfa0..0x50d0b0`)**:
-   - **Preconditions**: Local player is currently inside a waiting room (`isInRoom && !room.isStarted`); target friend has `status == 0` (`InLobby`).
-   - **Send Wire Packet**: `NetBag(mtype = 108)` -> `c2g_ChangeParam` carrying target friend identifier (`valstr`) and current room/map descriptor (`valstr2` / current room context).
-   - **Receive Wire Packet**: Target friend receives `mtype = 308` (`g2c_FriendLists`, `MSGType = Message_Invited`) containing sender `uid`, `nick`, `roomid`, and map/mode description.
-   - **Accept & Join**: When the recipient taps **Accept / Join** in `ra2-ui` (provided they are in the Hall, or after confirming leaving their current room), the adapter calls `c2g_JoinRoom(roomID: invite.roomId, password: invite.passwordHint, isStarted: false, isPublic: invite.isPublic, myVer: hostVer, delay: currentPingMs)`.
+1. **1-on-1 Friend Room Invite (`mtype = 108, key = 7` @ `0x50cfc8..0x50d0a5` <-> `mtype = 308, MSGType = 6` @ `0x52c9cc -> 0x52ca77 -> 0x52f3e4 -> 0x50d918` -> `mtype = 103` @ `0x50dcbc..0x50dd66 -> 0x521c5c`)**:
+   - **Preconditions (`0x50cfa4..0x50cfc8`)**: Local player is inside a waiting room (`isInRoom && !room.isStarted`; else `"您不在房间内，无法邀请好友！"`); target friend has `FriendsInfo.status == 0` (`InLobby`; else `"好友不在大厅中！"`).
+   - **Outgoing Send Wire Packet (`mtype = 108`, `c2g_ChangeParam` @ `0x50cfc8..0x50d0a5`)**:
+     - `key` (`tag 1`) = `7`
+     - `valint1` (`tag 2`) = `targetFriendUid`
+     - `valint2` (`tag 3`) = `currentRoom.roomid` (6-digit authoritative internal `roomid`)
+     - `valstr` (`tag 4`) = UTF-8 `currentRoom.mapname` (e.g. `"冰天雪地 [8]"`)
+     - `valint3` (`tag 6`) = `currentRoom.isPublic ? 1 : 0` (`1` for public rooms including public password-protected rooms; `0` for private/hidden unlisted rooms)
+     - `valint4` (`tag 7`) = `currentRoom.isStarted ? 1 : 0` (`0` while waiting)
+     - `valstr2` (`tag 8`) = UTF-8 `currentRoom.password` (from `r2g_roominfo.password` `tag 2` or cached create/join password, e.g. `"<ROOM_PWD>"`, or `""` when unlocked)
+     - **CRITICAL**: All 7 fields above MUST be populated when sending `mtype = 108, key = 7` because the live HTPlatform gateway directly packs `valstr + str(valint3) + str(valint4)` into `Friends[0].remark` and forwards `valstr2` verbatim into `Friends[0].chats[0].chatdata`!
+   - **Incoming Receive Wire Packet (`mtype = 308`, `g2c_FriendLists` with `MSGType = 6` @ `0x52f3e4 -> 0x50d918`, Live-Verified on `:17411`)**:
+     - `Friends[0].uid` (`tag 1`, `[+0x20]`): Inviter's numeric `uid`.
+     - `Friends[0].nick` (`tag 2`, `[+0x10]`): UTF-8 inviter display nickname.
+     - **`Friends[0].remark` (`tag 3`, `[+0x14]`)**: UTF-8 composite string **`"<mapName><isPublic:'0'|'1'><isStarted:'0'|'1'>"`** (for example `"冰天雪地 [8]10"` for a public password-protected waiting room, or `"冰天雪地 [8]00"` for a private/hidden password-protected waiting room). Verified in `FriendControl.AddInvite` (`0x50d925..0x50d975`):
+       - When `remark.count >= 2` and the trailing 2 ASCII characters are in `{'0', '1'}`:
+         - `invite.isPublic = (remark[remark.count - 2] == "1")` (`0x50d944`)
+         - `invite.isStarted = (remark[remark.count - 1] == "1")` (`0x50d953`)
+         - `invite.mapName = String(remark.dropLast(2))` (`0x50d965`)
+     - **`Friends[0].chats[0].chatdata` (`tag 7` -> `FriendChat.chatdata` `tag 2`, `[+0x18]->[0]->[+0x10]`)**: **100% plaintext UTF-8 room `password`** (forwarded verbatim from sender's `valstr2`; `""` if unlocked). **NEVER JSON and NEVER `mapName`!** Adapters MUST NEVER assign `chatdata` to `RA2HTRoomInvite.mapName` or display `chatdata` in any UI label.
+     - `Friends[0].roomid` (`tag 8`, `[+0x2c]`): Target room's 6-digit internal `roomid`. (`ExtraTitle` `tag 9` and `gatesid` `tag 10` are not consumed by `OnFriendInvited`; if the recipient is already inside a room, `0x52f4ae..0x52f4e4` posts an in-room system tip `"您收到了来自好友的邀请。"`.)
+   - **Passwordless One-Tap Accept & Join (`OnInviteItemClick` @ `0x50dcbc..0x50dd66 -> SendJoinRoom` @ `0x521c5c`)**:
+     - Because the invitation itself carries the room credential (`chats[0].chatdata`), `ra2-ui` MUST NOT show a `"Join with Password..."` option or password prompt on invite tap — it calls `acceptRoomInvite(invite, password: nil)` directly (prompting for a password **only** as a retry fallback if `acceptRoomInvite` fails with `.unauthorized` / `eventid = 21` because the room password changed after the invite was sent).
+     - Using `effectivePassword = (password?.isEmpty == false) ? password! : invite.password`, the adapter sends `NetBag(mtype = 103)` -> `c2g_JoinRoom(roomID: invite.internalRoomId, password: effectivePassword, isStarted: invite.isStarted, isPublic: invite.isPublic, myVer: activeProtocolVer, delay: currentPingMs)` — covering **both** public password-protected rooms (`isPublic == true`) and private/hidden password-protected rooms (`isPublic == false`) seamlessly!
 2. **Public Hall Broadcast Invite (`mtype = 106, key = 16` @ `0x54c64b`)**:
    - **Preconditions**: Host of a public waiting room clicks **Broadcast Invite to Hall** (subject to server cooldown; `"大厅邀请过于频繁！"` if spammed).
    - **Send Wire Packet**: `NetBag(mtype = 106)` -> `c2g_ChangeParam(key = 16, valstr = ...)` -> broadcasts an interactive `[Invite] Join Room #...` item in the Hall global feed (`[邀请]一起来玩`), allowing any hall player to tap and invoke `JoinRoomByRoomID`.
