@@ -1697,6 +1697,346 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         self.assertIn("Side=0\r\nIsSpectator=True\r\nColor=1\r\n", ini_spec.split("[Other1]", 1)[0])
         self.assertIn("[Other3]\r\n", ini_g3)
 
+    def test_v16_guest_ready_unready_ready_toggle_and_public_password_ispublic_routing(self):
+        """Verifies key=35 Ready->Unready->Ready toggle and public password room isPublic=True shard routing."""
+        cluster = self._make_cluster(seed_massive_rooms=0, strict_room_is_public_routing=True)
+        host = self._connect(cluster.host, cluster.primary_tcp_port)
+        guest = self._connect(cluster.host, cluster.primary_tcp_port)
+        host.login("commander_alpha", "mock-alpha-password")
+        guest.login("commander_bravo", "mock-bravo-password")
+        host.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+        guest.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        # Public hall room WITH a password still has r2g_roominfo.isPublic == True on live HTPlatform!
+        official_map = next(m for m in cluster.maps_catalog.values() if m["is_official"] and m["max_players"] == 8)
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room(
+                "Public Locked Hall Room",
+                official_map["key"],
+                password="pub-password-77",
+                ispublic=True,
+                player_open=4,
+            ),
+        )
+        h_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertTrue(h_init["isInit"])
+        self.assertTrue(h_init["isPublic"])
+
+        # Guest joins by display fakeroomid passing is_public=False in JoinRoom (direct number join),
+        # and MUST adopt authoritative g_init['isPublic'] == True from _302RoomInfo!
+        guest.send_bag(
+            ht.MTYPE_C2G_JOIN_ROOM,
+            "c2g_JoinRoom",
+            ht.encode_c2g_join_room(h_init["fakeroomid"], password="pub-password-77", is_public=False),
+        )
+        g_init = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertTrue(g_init["isInit"])
+        self.assertTrue(g_init["isPublic"])
+        guest_state = ht.apply_r2g_roominfo_delta(None, g_init)
+        host_state = ht.apply_r2g_roominfo_delta(
+            h_init, ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        )
+        self.assertEqual(guest_state["players"][1]["isready"], 0)
+
+        # Incremental datatype=0..7 and datatype=20 (isInit=False with omitted tag 14) MUST preserve isPublic=True
+        omit_pub_refresh = ht.decode_r2g_roominfo(
+            ht.pb_field_varint(1, h_init["roomid"])
+            + ht.pb_field_varint(11, ht.ROOM_INFO_DATATYPE_FULL)
+        )
+        self.assertFalse(omit_pub_refresh["has_isPublic"])
+        merged_after_refresh = ht.apply_r2g_roominfo_delta(guest_state, omit_pub_refresh)
+        self.assertTrue(merged_after_refresh["isPublic"])
+
+        # 1. Mismatched is_public=False on mtype=102 key=35 is dropped silently by strict shard routing
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1, is_public=False
+            ),
+        )
+        self.assertEqual(guest.drain_mtype(ht.MTYPE_R2G_ROOM_INFO, quiet_sec=0.06), [])
+
+        # 2. Authentic Ready -> Unready -> Ready cycle (all using key=35, valint1=1, valint2=1, is_public=True!)
+        for expected_ready in (1, 0, 1):
+            guest.send_bag(
+                ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(
+                    ht.ROOM_KEY_GUEST_READY,
+                    valint1=1,
+                    valint2=1,
+                    is_public=guest_state["isPublic"],
+                ),
+            )
+            g_delta = ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+            h_delta = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+            for delta in (g_delta, h_delta):
+                self.assertFalse(delta["isInit"])
+                self.assertEqual(delta["datatype"], 1)
+                self.assertEqual(len(delta["players"]), 1)
+                self.assertEqual(delta["players"][0]["isready"], expected_ready)
+            guest_state = ht.apply_r2g_roominfo_delta(guest_state, g_delta)
+            host_state = ht.apply_r2g_roominfo_delta(host_state, h_delta)
+            self.assertEqual(guest_state["players"][1]["isready"], expected_ready)
+            self.assertEqual(host_state["players"][1]["isready"], expected_ready)
+
+    def test_v16_room_announcement_delta_preservation_and_utf8_room_chat_contract(self):
+        """Verifies _302 announce preservation, key=49 VIP<=20c -> eventid=23, and key=46<=30c+2s -> eventid=16 raw body."""
+        cluster = self._make_cluster(seed_massive_rooms=0, enforce_room_chat_cooldown=True)
+        host = self._connect(cluster.host, cluster.primary_tcp_port)
+        guest = self._connect(cluster.host, cluster.primary_tcp_port)
+        late = self._connect(cluster.host, cluster.primary_tcp_port)
+        host.login("commander_alpha", "mock-alpha-password")
+        guest.login("commander_bravo", "mock-bravo-password")
+        late.login("commander_charlie", "mock-charlie-password")
+        for c in (host, guest, late):
+            c.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        official_map = next(m for m in cluster.maps_catalog.values() if m["is_official"] and m["max_players"] == 8)
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room("Chat & Announce Room", official_map["key"], ispublic=True),
+        )
+        r_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        guest.send_bag(
+            ht.MTYPE_C2G_JOIN_ROOM,
+            "c2g_JoinRoom",
+            ht.encode_c2g_join_room(r_init["fakeroomid"]),
+        )
+        g_state = ht.apply_r2g_roominfo_delta(
+            None, ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        )
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+
+        # 1. Guest (non-host) trying key=49 MUST NOT change room announcement
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_ANNOUNCE, valstr="Unauthorized", is_public=True),
+        )
+        self.assertEqual(host.drain_mtype(ht.MTYPE_R2G_ROOM_EVENT, quiet_sec=0.05), [])
+
+        # 2. Host (VIP) sets UTF-8 announcement >20 chars -> truncated to 20 chars & pushed via 303 eventid=23
+        long_announce = "\u6b22\u8fce\u6765\u5230\u51b0\u5929\u623f\u7981\u6b62\u5077\u5bb6ABCDEFGHIJ"
+        self.assertGreater(len(long_announce), 20)
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_ANNOUNCE, valstr=long_announce, is_public=True),
+        )
+        for cli in (host, guest):
+            ann_evt = ht.decode_r2g_roomevent(
+                cli.wait_for(
+                    ht.MTYPE_R2G_ROOM_EVENT,
+                    predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                    == ht.ROOM_EVENT_ANNOUNCEMENT,
+                )["any_bytes"]
+            )
+            self.assertEqual(ann_evt["eventtext"], long_announce[:20])
+        g_state["announce"] = long_announce[:20]
+
+        # Late joiner receives announce in datatype=20 isInit=True _302RoomInfo, and subsequent deltas preserve it!
+        late.send_bag(
+            ht.MTYPE_C2G_JOIN_ROOM,
+            "c2g_JoinRoom",
+            ht.encode_c2g_join_room(r_init["fakeroomid"]),
+        )
+        late_init = ht.decode_r2g_roominfo(late.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertEqual(late_init["announce"], long_announce[:20])
+        late_state = ht.apply_r2g_roominfo_delta(None, late_init)
+        for dt in (0, 21, 22):
+            cluster.push_room_delta(r_init["roomid"], dt, delay_ms=19)
+            d_pkt = ht.decode_r2g_roominfo(late.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+            late_state = ht.apply_r2g_roominfo_delta(late_state, d_pkt)
+            self.assertEqual(late_state["announce"], long_announce[:20])
+        host.drain_mtype(ht.MTYPE_R2G_ROOM_INFO)
+        guest.drain_mtype(ht.MTYPE_R2G_ROOM_INFO)
+
+        # 3. Room Chat (key=46 -> 303 eventid=16): raw message body in eventtext (tag 2), sender nick in eventtext2 (tag 4)
+        raw_chat_35 = "\u51c6\u5907\u5f00\u5c40\u4e86\uff011234567890ABCDEFGHIJKLMNOPQRSTUV"
+        self.assertGreater(len(raw_chat_35), 30)
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_CHAT, valstr=raw_chat_35, is_public=True),
+        )
+        for cli in (host, guest, late):
+            c_evt = ht.decode_r2g_roomevent(
+                cli.wait_for(
+                    ht.MTYPE_R2G_ROOM_EVENT,
+                    predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                    == ht.ROOM_EVENT_CHAT,
+                )["any_bytes"]
+            )
+            self.assertEqual(c_evt["eventtext"], raw_chat_35[:30])
+            self.assertNotIn(":", c_evt["eventtext"])
+            self.assertEqual(c_evt["eventtext2"], "\u6307\u6325\u5b98Bravo")
+            parsed_chat = ht.parse_room_chat_event(c_evt)
+            self.assertFalse(parsed_chat["isSystem"])
+            self.assertEqual(parsed_chat["senderNickname"], "\u6307\u6325\u5b98Bravo")
+            self.assertEqual(parsed_chat["text"], raw_chat_35[:30])
+
+        # Immediate second chat within 2.0s anti-spam cooldown MUST be dropped
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_CHAT, valstr="Spam within 2s", is_public=True),
+        )
+        self.assertEqual(host.drain_mtype(ht.MTYPE_R2G_ROOM_EVENT, quiet_sec=0.06), [])
+
+        # System room notice (eventid=16, empty eventtext2) parses as isSystem=True
+        self.assertEqual(cluster.push_room_system_chat(r_init["roomid"], "System fairness check passed"), 3)
+        sys_evt = ht.decode_r2g_roomevent(
+            host.wait_for(
+                ht.MTYPE_R2G_ROOM_EVENT,
+                predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                == ht.ROOM_EVENT_CHAT,
+            )["any_bytes"]
+        )
+        sys_parsed = ht.parse_room_chat_event(sys_evt)
+        self.assertTrue(sys_parsed["isSystem"])
+        self.assertEqual(sys_parsed["senderNickname"], "")
+        self.assertEqual(sys_parsed["text"], "System fairness check passed")
+
+    def test_v16_3p_4ai_closed_slot_and_ephemeral_tunnel_vports_no_5th_ai(self):
+        """Reproduces 3P + 4AI + 1 Closed/Open slot with ephemeral ports (12009, 18580, 8361) and AIPlayers=4."""
+        cluster = self._make_cluster(
+            seed_massive_rooms=0,
+            tunnel_vports=(12009, 18580, 8361),
+        )
+        host = self._connect(cluster.host, cluster.primary_tcp_port)
+        g1 = self._connect(cluster.host, cluster.primary_tcp_port)
+        g2 = self._connect(cluster.host, cluster.primary_tcp_port)
+        host.login("commander_alpha", "mock-alpha-password")
+        g1.login("commander_bravo", "mock-bravo-password")
+        g2.login("commander_charlie", "mock-charlie-password")
+        for c in (host, g1, g2):
+            c.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        map8 = next(m for m in cluster.maps_catalog.values() if m["is_official"] and m["max_players"] == 8)
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room("3P vs 4AI Ephemeral Tunnel", map8["key"], gamemode=1, player_open=7),
+        )
+        r_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        # Slot 7 is CLOSED (occupied=2), slots 0..6 open/active
+        self.assertEqual(r_init["players"][7]["occupied"], ht.SLOT_OCCUPIED_CLOSED)
+
+        for g in (g1, g2):
+            g.send_bag(
+                ht.MTYPE_C2G_JOIN_ROOM,
+                "c2g_JoinRoom",
+                ht.encode_c2g_join_room(r_init["fakeroomid"]),
+            )
+            g.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+
+        # Configure 3 humans (Colors 0, 2, 4; Team 1) + 4 Hard AIs in slots 3..6 (Colors 1, 3, 5, 6; Team 2), slot 7 stays Closed!
+        for cli, slot_idx, side, col in ((host, 0, 3, 0), (g1, 1, 2, 2), (g2, 2, 1, 4)):
+            for key, val in ((ht.ROOM_KEY_SIDE, side), (ht.ROOM_KEY_COLOR, col), (ht.ROOM_KEY_TEAM, 1)):
+                cli.send_bag(
+                    ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                    "c2g_ChangeParam",
+                    ht.encode_c2g_change_param(key, valint1=slot_idx, valint2=val),
+                )
+        for ai_slot, ai_side, ai_col in ((3, 3, 1), (4, 4, 3), (5, 5, 5), (6, 2, 6)):
+            host.send_bag(
+                ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(
+                    ht.ROOM_KEY_SLOT_ADMIN, valint1=ai_slot, valint2=ht.SLOT_ACTION_ADD_AI_HARD
+                ),
+            )
+            for key, val in ((ht.ROOM_KEY_SIDE, ai_side), (ht.ROOM_KEY_COLOR, ai_col), (ht.ROOM_KEY_TEAM, 2)):
+                host.send_bag(
+                    ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                    "c2g_ChangeParam",
+                    ht.encode_c2g_change_param(key, valint1=ai_slot, valint2=val),
+                )
+
+        g1.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1),
+        )
+        g2.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=2, valint2=1),
+        )
+        time.sleep(0.08)
+        for c in (host, g1, g2):
+            c.drain_mtype(ht.MTYPE_R2G_ROOM_INFO)
+
+        # Start 3P + 4AI match -> eventid=11 (clients=3) -> HTTP /request -> [12009, 18580, 8361] -> key=42 -> 305!
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_START_MATCH, valint1=0, valint2=0),
+        )
+        pre3 = ht.decode_r2g_roomevent(
+            host.wait_for(
+                ht.MTYPE_R2G_ROOM_EVENT,
+                predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                == ht.ROOM_EVENT_PRELAUNCH_HANDSHAKE,
+            )["any_bytes"]
+        )
+        self.assertEqual(pre3["eventint"], 3)
+        _, t_raw = http_bytes(
+            f"http://{pre3['eventtext']}/request?clients=3&token={pre3['eventtext2']}"
+            f"&timestamp={pre3['eventlong1']}&uid={pre3['eventint3']}&r={pre3['eventint4']}&u=Alpha"
+        )
+        self.assertEqual(json.loads(t_raw.decode("utf-8")), [12009, 18580, 8361])
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_CONFIRM_START, valint1=0, valint2=0, valstr=t_raw.decode("utf-8").strip()
+            ),
+        )
+
+        gs_g1 = ht.decode_r2g_gamestart(g1.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
+        self.assertEqual(gs_g1["PlayerCount"], 3)
+        self.assertEqual(gs_g1["AIPlayers"], 4)
+        self.assertEqual(len(gs_g1["Players"]), 7)
+        self.assertEqual([gs_g1["Players"][i]["Port"] for i in range(3)], [12009, 18580, 8361])
+
+        ini_g1 = ht.synthesize_ht_spawn_ini(gs_g1, g1.uid, platform="ipad")
+        self.assertIn("PlayerCount=3\r\n", ini_g1)
+        self.assertIn("AIPlayers=4\r\n", ini_g1)
+        self.assertIn("Port=18580\r\n", ini_g1.split("[Other1]", 1)[0])
+        self.assertIn("Ip=0.0.0.0\r\nPort=12009\r\n", ini_g1.split("[Other1]", 1)[1].split("[Other2]", 1)[0])
+        self.assertIn("Ip=0.0.0.0\r\nPort=8361\r\n", ini_g1.split("[Other2]", 1)[1])
+        self.assertIn("Multi4=0\r\nMulti5=0\r\nMulti6=0\r\nMulti7=0\r\n", ini_g1)
+        self.assertNotIn("Multi8", ini_g1)
+
+        # Even if a server/codec emits an 8th trailing proto3 default entry (UID=0, isai=0) while AIPlayers=4,
+        # synthesize_ht_spawn_ini MUST honor AIPlayers=4 and NEVER inflate to AIPlayers=5 (Multi8)!
+        gs_with_trailing_default = dict(
+            gs_g1,
+            Players=[*gs_g1["Players"], {"Nick": "", "Side": 0, "Color": 7, "Location": 20, "Team": 0, "isai": 0, "Port": 0, "UID": 0}],
+        )
+        ini_guarded = ht.synthesize_ht_spawn_ini(gs_with_trailing_default, g1.uid, platform="ipad")
+        self.assertIn("AIPlayers=4\r\n", ini_guarded)
+        self.assertNotIn("Multi8", ini_guarded)
+
+        # Verify UDP Tunnel Relay forwards frames across ephemeral ports 18580 <-> 12009 <-> 8361
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s1, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as s2, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s3:
+            for s, vp in ((s1, 12009), (s2, 18580), (s3, 8361)):
+                s.settimeout(2.0)
+                s.sendto(struct.pack("<HH", vp, 0), (gs_g1["Tunnel"], gs_g1["TunnelPort"]))
+            time.sleep(0.03)
+            s2.sendto(struct.pack("<HH", 18580, 12009) + b"LOAD_PCT_75", (gs_g1["Tunnel"], gs_g1["TunnelPort"]))
+            s2.sendto(struct.pack("<HH", 18580, 8361) + b"LOAD_PCT_75", (gs_g1["Tunnel"], gs_g1["TunnelPort"]))
+            self.assertEqual(s1.recvfrom(256)[0][4:], b"LOAD_PCT_75")
+            self.assertEqual(s3.recvfrom(256)[0][4:], b"LOAD_PCT_75")
+
     def test_cli_subprocess_ready_json_manifest(self):
         """Standalone CLI --print-ready-json starts cleanly for Swift/CI cross-process harness."""
         script = os.path.join(HERE, "htplatform_mock_server.py")

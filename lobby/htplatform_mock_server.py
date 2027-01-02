@@ -178,10 +178,14 @@ ROOM_KEY_EXTEND_CODE = 42    # Backward-compatible alias for key = 42
 ROOM_KEY_START_MATCH = 43    # 0x2B: Host Step-1 Start Match (@ 0x51bb34: valint1=isAres, valint2=0) -> 303 eventid=11
 ROOM_KEY_SYNC_MAP_INFO = 44  # 0x2C: Host OnMapLoaded sync (@ 0x51f25f: valstr=title, valint1=maxPlayers, valint2=hasINI, valint3=isAres)
 ROOM_KEY_GAME_END = 45       # 0x2D: Match exited / return to room (@ 0x517aba)
-ROOM_KEY_CHAT = 46           # 0x2E: In-room chat (@ 0x518277: valstr=UTF-8 text)
-ROOM_KEY_ANNOUNCE = 49       # 0x31: Host room announcement (@ 0x54c394: valstr=UTF-8 text)
+ROOM_KEY_CHAT = 46           # 0x2E: In-room chat (@ 0x518277: valstr=UTF-8 text <= 30 chars, 2.0s cooldown)
+ROOM_KEY_ANNOUNCE = 49       # 0x31: Host VIP room announcement (@ 0x54c4a9: valstr=UTF-8 text <= 20 chars)
 ROOM_KEY_CLOSE_EMPTY = 50    # 0x32: Host close all empty slots (@ 0x54c818)
 ROOM_KEY_TO_PUBLIC = 52      # 0x34: Host convert private room to public (@ 0x54cc8c)
+
+ROOM_ANNOUNCE_MAX_CHARS = 20
+ROOM_CHAT_MAX_CHARS = 30
+ROOM_CHAT_COOLDOWN_SEC = 2.0
 
 # Host slot admin action codes for key = 38 (NickMenuSelect @ 0x51a3e0..0x51a636: valint1 = slotIndex, valint2 = 1..5)
 SLOT_ACTION_OPEN = 1           # Open closed slot, remove AI, or kick human -> occupied=0, isai=-1
@@ -1164,8 +1168,10 @@ def decode_r2g_roominfo(raw: bytes) -> dict:
         "isInit": _get_bool(f, 12),
         "mapmaxplayers": _get_int32(f, 13),
         "isPublic": _get_bool(f, 14),
+        "has_isPublic": (14 in f),
         "isStarted": _get_bool(f, 15),
         "announce": _get_gb_str(f, 16),
+        "has_announce": (16 in f),
         "oldstyle": _get_int32(f, 17),
         "fakeroomid": _get_int32(f, 18),
     }
@@ -1175,15 +1181,22 @@ def apply_r2g_roominfo_delta(cached_room: dict | None, incoming: dict) -> dict:
     """Reference _302RoomInfo incremental state reducer (@ 0x52a940 -> 0x51d008..0x51d2a4).
 
     - datatype == 20 (or cached_room is None): full 8-slot snapshot replacement.
+      On isInit == False refreshes, preserves cached isPublic and announce when omitted on wire.
     - datatype in 0..7: single-slot update; incoming['players'][0] replaces cached['players'][datatype].
     - datatype == 21: params-only update; incoming['params'] replaces cached['params'].
     - datatype == 22: map/mode-only update; incoming['map'/'mapname'/'maptype'/'gamemode'] updates cached.
     """
     dt = int(incoming.get("datatype", ROOM_INFO_DATATYPE_FULL))
-    if cached_room is None or dt == ROOM_INFO_DATATYPE_FULL or bool(incoming.get("isInit", False)):
+    is_init = bool(incoming.get("isInit", False))
+    if cached_room is None or dt == ROOM_INFO_DATATYPE_FULL or is_init:
         merged = dict(incoming)
         merged["params"] = list(incoming.get("params", []))
         merged["players"] = [dict(p) for p in incoming.get("players", [])]
+        if cached_room is not None and not is_init:
+            if not incoming.get("has_isPublic", False) and not incoming.get("isPublic", False):
+                merged["isPublic"] = bool(cached_room.get("isPublic", False))
+            if not incoming.get("has_announce", False) and not incoming.get("announce", ""):
+                merged["announce"] = str(cached_room.get("announce", ""))
         return merged
 
     merged = dict(cached_room)
@@ -1207,6 +1220,20 @@ def apply_r2g_roominfo_delta(cached_room: dict | None, incoming: dict) -> dict:
         merged["maptype"] = int(incoming.get("maptype", merged.get("maptype", 0)))
         merged["gamemode"] = int(incoming.get("gamemode", merged.get("gamemode", 0)))
     return merged
+
+
+def parse_room_chat_event(evt: dict) -> dict:
+    """Decode mtype=303 eventid=16 into {senderNickname, text, senderUid, isSystem} (@ 0x52b289 -> 0x51c6c0)."""
+    sender_nick = str(evt.get("eventtext2", "") or "")
+    raw_body = str(evt.get("eventtext", "") or "")
+    if sender_nick and raw_body.startswith(f"{sender_nick}:"):
+        raw_body = raw_body[len(sender_nick) + 1 :]
+    return {
+        "senderNickname": sender_nick,
+        "text": raw_body,
+        "senderUid": int(evt.get("eventint", 0) or 0),
+        "isSystem": (not sender_nick),
+    }
 
 
 def encode_r2g_roomevent(
@@ -1440,6 +1467,13 @@ def convert_ipv4_to_binkw64_int32(dotted_ip: str) -> int:
     return struct.unpack("<i", raw_reversed)[0]
 
 
+def _is_gamestart_human_entry(p: dict) -> bool:
+    """Return True iff r2g_gameStart.playerinfo represents a Human house (@ 0x52995a: isai == -1 or UID > 0)."""
+    uid = int(p.get("UID", 0))
+    is_ai = int(p.get("isai", SLOT_ISAI_HUMAN_OR_NONE))
+    return uid > 0 or is_ai < 0
+
+
 def _is_gamestart_ai_entry(p: dict) -> bool:
     """Return True iff r2g_gameStart.playerinfo represents an AI house (UID==0 and isai in 0..2)."""
     uid = int(p.get("UID", 0))
@@ -1460,9 +1494,26 @@ def synthesize_ht_spawn_ini(
         raise ValueError("Unsupported DLL mod (Ares or GongHui) for native iPadOS YR 1.001 engine")
 
     players = list(game_start.get("Players", []))
+    raw_humans = [(idx, p) for idx, p in enumerate(players) if _is_gamestart_human_entry(p)]
+    raw_ais = [(idx, p) for idx, p in enumerate(players) if _is_gamestart_ai_entry(p)]
+
+    # Proto3 default-slot guard (@ 0x529051..0x5290fc): r2g_gameStart.playerinfo has no 'occupied' field
+    # and isai=0 (Hard AI) matches proto3's omitted int32 default (0). Enforce authoritative PlayerCount
+    # (tag 8) and AIPlayers (tag 9) bounds whenever trailing unused default entries exist in Players.
+    declared_humans = int(game_start.get("PlayerCount", 0))
+    if declared_humans > 0 and len(raw_humans) > declared_humans:
+        raw_humans = raw_humans[:declared_humans]
+    if "AIPlayers" in game_start:
+        declared_ais = max(0, int(game_start.get("AIPlayers", 0)))
+        if (len(raw_humans) + declared_ais) < len(players) and len(raw_ais) > declared_ais:
+            raw_ais = raw_ais[:declared_ais]
+
+    if len(raw_humans) + len(raw_ais) > 8:
+        raise ValueError("r2g_gameStart.Players cannot exceed 8 total active slots")
+
     local_idx = -1
-    for idx, p in enumerate(players):
-        if not _is_gamestart_ai_entry(p) and int(p.get("UID", 0)) == local_uid:
+    for idx, p in raw_humans:
+        if int(p.get("UID", 0)) == local_uid:
             local_idx = idx
             break
     if local_idx < 0:
@@ -1477,11 +1528,7 @@ def synthesize_ht_spawn_ini(
         # MakeSpawn @ 0x52972c..0x52974a: enabled iff value is 1 (on) or 3 (locked on); 2 = locked off!
         return "Yes" if int(flag) in (1, 3) else "No"
 
-    raw_humans = [(idx, p) for idx, p in enumerate(players) if not _is_gamestart_ai_entry(p)]
-    raw_ais = [(idx, p) for idx, p in enumerate(players) if _is_gamestart_ai_entry(p)]
-    if len(raw_humans) + len(raw_ais) > 8:
-        raise ValueError("r2g_gameStart.Players cannot exceed 8 total slots")
-
+    active_entries = [*raw_humans, *raw_ais]
     reserved_ai_colors = {int(p.get("Color", -1)) for _, p in raw_ais if 0 <= int(p.get("Color", -1)) <= 7}
     used_human_colors: set[int] = set()
     resolved_color_by_slot: dict[int, int] = {}
@@ -1497,8 +1544,8 @@ def synthesize_ht_spawn_ini(
         resolved_color_by_slot[idx] = c_val
 
     seen_locs: set[int] = set()
-    for idx, p in enumerate(players):
-        is_spec = (not _is_gamestart_ai_entry(p)) and int(p.get("Side", 0)) == SIDE_SPECTATOR
+    for idx, p in active_entries:
+        is_spec = _is_gamestart_human_entry(p) and int(p.get("Side", 0)) == SIDE_SPECTATOR
         loc = int(p.get("Location", LOCATION_RANDOM))
         if is_spec or loc < 0 or loc == LOCATION_RANDOM:
             continue
@@ -1534,6 +1581,9 @@ def synthesize_ht_spawn_ini(
         "Bases=Yes",
         "FogOfWar=No",
         "SidebarHack=Yes",
+        "AttackNeutralUnits=Yes",
+        "ConnTimeout=600",
+        "ReconnectTimeout=400",
         f"ShortGame={yn(params[0])}",
         f"Crates={yn(params[1])}",
         f"BuildOffAlly={yn(params[2])}",
@@ -1568,8 +1618,8 @@ def synthesize_ht_spawn_ini(
         ])
 
     other_num = 1
-    for idx, peer in enumerate(players):
-        if idx == local_idx or _is_gamestart_ai_entry(peer):
+    for idx, peer in raw_humans:
+        if idx == local_idx:
             continue
         peer_raw_side = int(peer.get("Side", 0))
         peer_is_spec = (peer_raw_side == SIDE_SPECTATOR)
@@ -2291,6 +2341,9 @@ class MockAccount:
     blacklist: set[int] = field(default_factory=set)
     offline_chats: dict[int, list[dict]] = field(default_factory=dict)
     starred_maps: list[dict] = field(default_factory=list)
+    mute_remain_match: int = 0
+    mute_remain_time: int = 0
+    last_room_chat_at: float = -1e9
 
 
 @dataclass
@@ -2572,10 +2625,16 @@ class HTPlatformMockCluster:
         seed_massive_rooms: int = 48,
         auto_register_unknown_users: bool = True,
         require_prelaunch_handshake: bool = True,
+        tunnel_vports: tuple[int, ...] | list[int] | None = None,
+        strict_room_is_public_routing: bool = False,
+        enforce_room_chat_cooldown: bool = False,
     ):
         self.host = host
         self.auto_register_unknown_users = auto_register_unknown_users
         self.require_prelaunch_handshake = require_prelaunch_handshake
+        self.tunnel_vports = [int(p) for p in tunnel_vports] if tunnel_vports is not None else None
+        self.strict_room_is_public_routing = bool(strict_room_is_public_routing)
+        self.enforce_room_chat_cooldown = bool(enforce_room_chat_cooldown)
         self.last_tunnel_requests: list[dict] = []
         self.lock = threading.RLock()
 
@@ -2937,6 +2996,19 @@ class HTPlatformMockCluster:
             peers = self._room_peer_conns(room)
         for pc in peers:
             pc.send_return(MTYPE_R2G_ROOM_INFO, "r2g_roominfo", pkt)
+        return len(peers)
+
+    def push_room_system_chat(self, room_id_or_fake: int, notice_text: str) -> int:
+        """Broadcast an in-room system chat notice (mtype=303, eventid=16, eventtext2='' -> isSystem)."""
+        with self.lock:
+            real_id = self.fake_to_room_id.get(int(room_id_or_fake), int(room_id_or_fake))
+            room = self.rooms_by_id.get(real_id)
+            if room is None:
+                return 0
+            evt = encode_r2g_roomevent(ROOM_EVENT_CHAT, eventtext=notice_text, eventtext2="")
+            peers = self._room_peer_conns(room)
+        for pc in peers:
+            pc.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", evt)
         return len(peers)
 
     # --- Connection Lifecycle & NetBag Dispatch ---
@@ -3626,6 +3698,9 @@ class HTPlatformMockCluster:
             room = self.rooms_by_id.get(acc.current_room_id)
             if room is None:
                 return
+            if self.strict_room_is_public_routing and (bool(cp.get("isPublic", False)) != bool(room.is_public)):
+                # Live HTPlatform routes mtype=102 to public vs private room shard by c2g_ChangeParam.isPublic!
+                return
             is_host = (room.host_uid == acc.uid)
             my_slot_idx = next(
                 (i for i, s in enumerate(room.slots) if int(s["uid"]) == acc.uid), -1
@@ -3748,15 +3823,30 @@ class HTPlatformMockCluster:
                 info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
                 broadcast_list = True
             elif key == ROOM_KEY_ANNOUNCE and is_host:
-                room.announce = cp["valstr"]
+                # Verified @ 0x54c3d0..0x54c505 & 0x52ad7b..0x52aea4: Host + VIP sets <= 20 chars -> 303 eventid=23
+                if acc.vip_expire <= 0:
+                    return
+                room.announce = (cp["valstr"] or "")[:ROOM_ANNOUNCE_MAX_CHARS]
                 evt = encode_r2g_roomevent(ROOM_EVENT_ANNOUNCEMENT, eventtext=room.announce)
-                for pc in self._room_peer_conns(room):
+                peers = self._room_peer_conns(room)
+                for pc in peers:
                     pc.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", evt)
-                info_dict = room.to_roominfo_dict(is_init=False, datatype=ROOM_INFO_DATATYPE_FULL)
+                return
             elif key == ROOM_KEY_CHAT:
+                # Verified @ 0x518134..0x518307 & 0x52b289..0x52b2fc -> 0x51c6c0:
+                # <= 30 chars, 2.0s anti-spam cooldown, tag 2 eventtext = raw message body, tag 4 eventtext2 = sender nick!
+                if acc.mute_remain_match > 0 or acc.mute_remain_time > int(time.time()):
+                    return
+                raw_msg = (cp["valstr"] or "")[:ROOM_CHAT_MAX_CHARS]
+                if not raw_msg.strip():
+                    return
+                now_mono = time.monotonic()
+                if self.enforce_room_chat_cooldown and (now_mono - acc.last_room_chat_at) < ROOM_CHAT_COOLDOWN_SEC:
+                    return
+                acc.last_room_chat_at = now_mono
                 chat_evt = encode_r2g_roomevent(
                     ROOM_EVENT_CHAT,
-                    eventtext=f"{acc.nick}:{cp['valstr']}",
+                    eventtext=raw_msg,
                     eventint=acc.uid,
                     eventtext2=acc.nick,
                 )
@@ -3883,6 +3973,21 @@ class HTPlatformMockCluster:
         )
         host_conn.send_return(MTYPE_R2G_ROOM_EVENT, "r2g_roomevent", evt_payload)
 
+    @staticmethod
+    def _parse_allocated_tunnel_ports(confirm_val: str) -> list[int]:
+        if not confirm_val or confirm_val == "0":
+            return []
+        try:
+            parsed = json.loads(confirm_val)
+            if isinstance(parsed, list):
+                ports = [int(x) for x in parsed if 0 < int(x) <= 65535]
+                if ports:
+                    return ports
+        except (ValueError, TypeError):
+            pass
+        tokens = re.findall(r"\b([0-9]{2,5})\b", confirm_val)
+        return [int(t) for t in tokens if 0 < int(t) <= 65535]
+
     def _confirm_start_match(
         self, host_conn: _GatewayClientConn, room: MockRoom, cp: dict
     ) -> None:
@@ -3897,10 +4002,16 @@ class HTPlatformMockCluster:
             return
         room.pending_prelaunch = False
         active_slots, seen_colors = checked
-        self._commit_start_match(room, active_slots, seen_colors)
+        allocated_ports = self._parse_allocated_tunnel_ports(confirm_val)
+        self._commit_start_match(room, active_slots, seen_colors, allocated_ports=allocated_ports)
 
     def _commit_start_match(
-        self, room: MockRoom, active_slots: list[dict], seen_colors: set[int]
+        self,
+        room: MockRoom,
+        active_slots: list[dict],
+        seen_colors: set[int],
+        *,
+        allocated_ports: list[int] | None = None,
     ) -> None:
         room.is_started = True
         game_id = self._next_game_id
@@ -3911,12 +4022,19 @@ class HTPlatformMockCluster:
         start_players = []
         human_count = 0
         ai_count = 0
+        human_ports = list(allocated_ports or [])
         for idx, s in enumerate(active_slots):
             is_ai_slot = self._is_ai_slot(s)
             if is_ai_slot:
                 ai_count += 1
                 wire_isai = int(s["isai"])
+                assigned_port = 0 if human_ports else (28581 + idx)
             else:
+                assigned_port = (
+                    human_ports[human_count]
+                    if human_count < len(human_ports)
+                    else (28581 + idx)
+                )
                 human_count += 1
                 wire_isai = SLOT_ISAI_HUMAN_OR_NONE
                 s["isready"] = 2  # Still In-Game
@@ -3953,7 +4071,7 @@ class HTPlatformMockCluster:
                 "Location": resolved_loc,
                 "Team": int(s["team"]),
                 "isai": wire_isai,
-                "Port": 28581 + idx,
+                "Port": assigned_port,
                 "UID": int(s["uid"]),
                 "ouid": 0,
                 "acco": "",
@@ -4289,7 +4407,11 @@ class HTPlatformMockCluster:
                     }
                     with cluster.lock:
                         cluster.last_tunnel_requests.append(rec)
-                    alloc_body = json.dumps([28581 + idx for idx in range(n_clients)]).encode("utf-8")
+                        if cluster.tunnel_vports and len(cluster.tunnel_vports) >= n_clients:
+                            chosen_ports = list(cluster.tunnel_vports[:n_clients])
+                        else:
+                            chosen_ports = [28581 + idx for idx in range(n_clients)]
+                    alloc_body = json.dumps(chosen_ports).encode("utf-8")
                     self._send_bytes(200, alloc_body, ctype="text/plain; charset=utf-8")
                     return
                 if path == "/mock/state":
