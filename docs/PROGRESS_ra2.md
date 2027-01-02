@@ -248,8 +248,17 @@ iPad `RA2BridgeSession`（`targets/ipad/app/Sources/Bridge/`）在此基础上�
 - 在 Tailscale 私网内不用 Funnel/Serve，iPad `Bridge` 页保持 `HTTP` 模式填写纯 `100.x` IP、`Port=16080` 与 `Token` 即可走 POSIX socket 明文直连；若通过公网 Cloudflare Tunnel（`https://*.trycloudflare.com`）或 TLS 反代暴露 Docker 大厅，则无需 Tailscale，直接在 iPad `Bridge` 页切换 `HTTPS`（或粘贴完整 `https://...` 根地址，自动填 `443`）连接。
 - 用户需要注册 Tailscale、在桌面端和 iPad 安装（iPad 允许 VPN）、配置 ACL、生成一次性的 Ephemeral `tag:ra2-box` auth key。auth key 只能通过环境密钥交付，不能出现在聊天或文件里。
 
+## Universal iOS/iPadOS 与红警战网（HTPlatform）原生联机进展（`feat/ipad-htplatform-lobby`）
+
+- **Universal 双端支持与版本号自动递增**：`TARGETED_DEVICE_FAMILY="1,2"`（`UIDeviceFamily=[1, 2]`，保留 `com.ra2ipad.client`），iPhone 13 横屏安全区 `4:3` 视口（`fit=[162, 0, 520, 390]`）与紧凑顶栏/分段房间布局，CI 自动烙印 `v0.3.<run_number> (<run_number>)`。
+- **Win32/WSOCK32 纯兼容层加固（`dispatch.c` 零游戏逻辑补丁）**：补齐静态 `.tls`（`fs:[0x2c]`）初始化、`VirtualFree(MEM_DECOMMIT)` 物理页清零，以及 `WSOCK32.DLL` 标准序号 `ord#10=inet_addr`、`ord#11=inet_ntoa`、`ord#12=ioctlsocket` 与 `LoadLibraryA("wsock32.dll")` 模块句柄对齐。
+- **HTPlatform 协议 v1.7 与 Windows PC 跨端 `mp.dat` CRC32 字节级互通**：
+  - 完整实现三类在线地图下载与纯 Swift 解包（40 位 SHA-1 `.7z`、`*.ra2mp` 无密码 PKZIP + `Ra2mpMAP!` 64-bit DES-ECB / `V3` Zlib、`*.yrm`），双向强校验 `[Map]` + `[IsoMapPack5]` 并自动剔除 `3,647 B` 非 INI 脏缓存。
+  - 1:1 复刻 PC 端 `HTEsport.Client.exe` `MakeMap` + `IniFile`（CP936/GB2312、`RA2/INI2/` 9 步规则合并、`+=` 匿名递增键、双 `\r\n` 文件尾、固定 `spawner.xdp` `743,207 B / 0xc3f6b9bb`），8 组黄金 `CRC32_IEEE(mp.dat)` 与 CnCNet `[Tunnel]` XOR 密钥向量 100% 逐字节一致；`mode=full` IPA 构建期自动从 `PickBox50.7z` 注入 `Payload/RA2iPad.app/RA2Assets/INI2`（仓库零游戏资产入库）。
+  - 补齐两阶段开局握手（`key=43 -> eventid=11 -> HTTP /request -> key=42 -> _305GameStart`）、`_305` `PlayerCount`/`AIPlayers` 防膨胀截断、观战者 `[IsSpectator]` 独立节、公开加密房 `isPublic` 保真与房客双入口 `Ready <-> Unready`、原生浅色 Grouped Table 房间公告与键盘避让房间聊天（`key=46/49`、`eventid=16/23`），以及侧载 IPA Keychain `-34018` 加密沙盒持久化回退与登录密码自动回填。
+
 ## 其他待办
 
-- 在 iPad 真机上使用 `18930f6` 构建的 `RA2iPad-unsigned-full` IPA（[#52921164876](https://github.com/ntdll1/ra2cloud/actions/runs/52921164876)），按 [ipad-checklist.md](ipad-checklist.md) 验证当前 HUD、触屏隐藏残留光标、悬停提示、`Home` 回基地、鼠标光标、设置页、渲染优化和 8 槽位局域网大厅的多人对局。
+- 在 iPhone / iPad 真机验证最新 Universal `RA2iPad-unsigned-full` IPA 与 Windows PC 线上房间跨端读条、自定义 `.ra2mp` 地图、房间公告/聊天、房客取消准备与登录密码持久化回填。
 - Tailscale 跨网段接入需先获得用户审阅 [TAILSCALE_PLAN.md](TAILSCALE_PLAN.md) 并明确批准后实施。
 - 让长时单人回归和性能测试独占 CPU，避免与编译、lift 并行。
