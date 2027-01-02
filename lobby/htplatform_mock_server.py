@@ -1243,6 +1243,7 @@ def decode_r2g_roominfo(raw: bytes) -> dict:
     return {
         "roomid": _get_int32(f, 1),
         "password": _get_gb_str(f, 2),
+        "has_password": (2 in f),
         "roomname": _get_gb_str(f, 3),
         "gamemode": _get_int32(f, 4),
         "roomtype": _get_int32(f, 5),
@@ -1284,6 +1285,8 @@ def apply_r2g_roominfo_delta(cached_room: dict | None, incoming: dict) -> dict:
                 merged["isPublic"] = bool(cached_room.get("isPublic", False))
             if not incoming.get("has_announce", False) and not incoming.get("announce", ""):
                 merged["announce"] = str(cached_room.get("announce", ""))
+            if not incoming.get("has_password", False) and not incoming.get("password", ""):
+                merged["password"] = str(cached_room.get("password", ""))
         return merged
 
     merged = dict(cached_room)
@@ -1492,6 +1495,48 @@ def decode_g2c_friend_lists(raw: bytes) -> dict:
     }
 
 
+def format_friend_room_invite_remark(
+    map_name: str, is_public: bool, is_started: bool = False
+) -> str:
+    """Build live MSGType=6 FriendsInfo.remark '<mapName><isPublic:0|1><isStarted:0|1>' (@ 0x52f46b -> 0x50d918)."""
+    pub_ch = "1" if bool(is_public) else "0"
+    started_ch = "1" if bool(is_started) else "0"
+    return f"{map_name or ''}{pub_ch}{started_ch}"
+
+
+def parse_friend_room_invite(friend_info: dict) -> dict:
+    """Decode MSGType=6 FriendsInfo matching OnFriendInvited (0x52f3e4) & AddInvite (0x50d918..0x50d975).
+
+    - remark (tag 3): '<mapName><isPublic:0|1><isStarted:0|1>'
+    - chats[0].chatdata (tag 7 -> tag 2): plaintext room password (never mapName or JSON!)
+    - roomid (tag 8): target internal roomid
+    """
+    raw_remark = str(friend_info.get("remark", "") or "")
+    if (
+        len(raw_remark) >= 2
+        and raw_remark[-2] in ("0", "1")
+        and raw_remark[-1] in ("0", "1")
+    ):
+        map_name = raw_remark[:-2]
+        is_public = raw_remark[-2] == "1"
+        is_started = raw_remark[-1] == "1"
+    else:
+        map_name = raw_remark
+        is_public = True
+        is_started = False
+    chats = friend_info.get("chats") or []
+    password = str(chats[-1].get("chatdata", "") or "") if chats else ""
+    return {
+        "uid": int(friend_info.get("uid", 0) or 0),
+        "nick": str(friend_info.get("nick", "") or ""),
+        "roomid": int(friend_info.get("roomid", 0) or 0),
+        "mapName": map_name,
+        "isPublic": is_public,
+        "isStarted": is_started,
+        "password": password,
+    }
+
+
 def encode_g2c_black_lists(black_users: list[dict], msg_type: int = 1) -> bytes:
     chunks = []
     for bu in black_users:
@@ -1572,6 +1617,22 @@ def resolve_ht_makemap_mode(game_start: dict) -> int:
     """Resolve authoritative 1..12 scenario ruleset mode from r2g_gameStart.MapMode (tag 4) (@ 0x5243fe -> 0x528c0f)."""
     mm = int(game_start.get("MapMode", 0) or 0)
     return mm if mm > 0 else 1
+
+
+def normalize_ht_virtual_port(raw_port: int | None, default_port: int = 28581) -> int:
+    """Normalize 16-bit virtual tunnel port (handling negative signed-Int16 wire sign-extension)."""
+    if raw_port is None:
+        return int(default_port) & 0xFFFF
+    val = int(raw_port)
+    if val == 0:
+        return int(default_port) & 0xFFFF
+    return val & 0xFFFF
+
+
+def to_signed_int16_wire_port(port: int) -> int:
+    """Replicate live HTPlatform _305GameStart Int16 -> Int32 sign-extension for ports >= 32768."""
+    u16 = int(port) & 0xFFFF
+    return (u16 - 0x10000) if u16 >= 0x8000 else u16
 
 
 def is_ht_room_unsupported_mod(room_or_gamestart: dict) -> bool:
@@ -1712,7 +1773,7 @@ def synthesize_ht_spawn_ini(
         f"UnitCount={int(params[26])}",
         f"Credits={int(params[27])}",
         f"GameSpeed={int(params[28])}",
-        f"Port={int(local_p.get('Port', 28581))}",
+        f"Port={normalize_ht_virtual_port(local_p.get('Port', 0), 28581)}",
         f"GameID={int(game_start.get('gameID', 1))}",
         f"game_version={1 if int(params[24]) == 1 else 0}",
         "",
@@ -1746,7 +1807,7 @@ def synthesize_ht_spawn_ini(
             f"IsSpectator={'True' if peer_is_spec else 'False'}",
             f"Color={resolved_color_by_slot[idx]}",
             "Ip=0.0.0.0",
-            f"Port={int(peer.get('Port', 28581 + other_num))}",
+            f"Port={normalize_ht_virtual_port(peer.get('Port', 0), 28581 + other_num)}",
             "",
         ])
         other_num += 1
@@ -3991,6 +4052,7 @@ class HTPlatformMockCluster:
         strict_room_is_public_routing: bool = False,
         enforce_room_chat_cooldown: bool = False,
         strict_slot_mutation_unready_only: bool = False,
+        emit_signed_int16_vports: bool = False,
     ):
         self.host = host
         self.auto_register_unknown_users = auto_register_unknown_users
@@ -3999,6 +4061,7 @@ class HTPlatformMockCluster:
         self.strict_room_is_public_routing = bool(strict_room_is_public_routing)
         self.enforce_room_chat_cooldown = bool(enforce_room_chat_cooldown)
         self.strict_slot_mutation_unready_only = bool(strict_slot_mutation_unready_only)
+        self.emit_signed_int16_vports = bool(emit_signed_int16_vports)
         self.last_tunnel_requests: list[dict] = []
         self.lock = threading.RLock()
 
@@ -5630,7 +5693,11 @@ class HTPlatformMockCluster:
                 "Location": resolved_loc,
                 "Team": int(s["team"]),
                 "isai": wire_isai,
-                "Port": assigned_port,
+                "Port": (
+                    to_signed_int16_wire_port(assigned_port)
+                    if (self.emit_signed_int16_vports and assigned_port > 0)
+                    else assigned_port
+                ),
                 "UID": int(s["uid"]),
                 "ouid": 0,
                 "acco": "",
@@ -5804,7 +5871,12 @@ class HTPlatformMockCluster:
             tconn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt)
 
         elif key in (FRIEND_KEY_ROOM_INVITE, 0):
-            # Verified @ 0x50cfe5: key=7, valint1=friend_uid, valint2=roomid, valstr=mapname, valstr2=password
+            # Verified @ 0x50cfc8..0x50d0a5 -> 0x52f3e4 -> 0x50d918 & live :17411 capture:
+            # Outgoing mtype=108 key=7: valint1=friend_uid, valint2=roomid, valstr=mapname,
+            #   valint3=isPublic(0/1), valint4=isStarted(0/1), valstr2=plaintext_password.
+            # Incoming mtype=308 MSGType=6: Friends[0].roomid=roomid,
+            #   Friends[0].remark='<mapName><isPublic:0|1><isStarted:0|1>',
+            #   Friends[0].chats[0].chatdata=plaintext_password (empty '' when unlocked; NEVER JSON!).
             fuid = int(cp["valint1"])
             with self.lock:
                 room = self.rooms_by_id.get(acc.current_room_id)
@@ -5815,22 +5887,20 @@ class HTPlatformMockCluster:
                 if acc.uid in target.blacklist:
                     return
                 map_desc = cp["valstr"] or room.mapname
-                pwd_hint = cp["valstr2"] or room.password
-                invite_meta = json.dumps({
-                    "roomId": room.roomid,
-                    "displayRoomNumber": room.fakeroomid,
-                    "roomName": room.roomname,
-                    "mapName": map_desc,
-                    "hasPassword": bool(pwd_hint),
-                    "passwordHint": pwd_hint,
-                    "isPublic": room.is_public,
-                }, ensure_ascii=False)
+                pwd_plain = cp["valstr2"] if cp["valstr2"] else room.password
+                is_pub_flag = bool(cp["valint3"]) if int(cp.get("valint3", 0)) != 0 else bool(room.is_public)
+                is_started_flag = (
+                    bool(cp["valint4"]) if int(cp.get("valint4", 0)) != 0 else bool(room.is_started)
+                )
                 entry = self._friend_entry_for_viewer(
                     target,
                     acc,
-                    chats=[{"senddate": int(time.time()), "chatdata": invite_meta}],
+                    chats=[{"senddate": int(time.time()), "chatdata": pwd_plain}],
                 )
-                entry["roomid"] = room.roomid
+                entry["remark"] = format_friend_room_invite_remark(
+                    map_desc, is_pub_flag, is_started_flag
+                )
+                entry["roomid"] = int(cp["valint2"]) if int(cp["valint2"]) > 0 else room.roomid
                 pkt = encode_g2c_friend_lists([entry], msg_type=FRIEND_MSG_INVITED)
             tconn.send_return(MTYPE_G2C_FRIEND_LISTS, "g2c_FriendLists", pkt)
 

@@ -1453,7 +1453,10 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
                 ht.FRIEND_KEY_ROOM_INVITE,
                 valint1=bravo.uid,
                 valint2=a_room["roomid"],
+                valint3=1 if a_room["isPublic"] else 0,
+                valint4=1 if a_room["isStarted"] else 0,
                 valstr=a_room["mapname"],
+                valstr2=a_room["password"],
             ),
         )
         inv_pkt = ht.decode_g2c_friend_lists(
@@ -1466,14 +1469,24 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
         inv_friend = inv_pkt["Friends"][0]
         self.assertEqual(inv_friend["uid"], alpha.uid)
         self.assertEqual(inv_friend["roomid"], a_room["roomid"])
-        inv_meta = json.loads(inv_friend["chats"][0]["chatdata"])
-        self.assertEqual(inv_meta["displayRoomNumber"], a_room["fakeroomid"])
+        self.assertEqual(inv_friend["remark"], f"{a_room['mapname']}10")
+        self.assertEqual(inv_friend["chats"][0]["chatdata"], "")
+        parsed_inv = ht.parse_friend_room_invite(inv_friend)
+        self.assertEqual(parsed_inv["mapName"], a_room["mapname"])
+        self.assertTrue(parsed_inv["isPublic"])
+        self.assertFalse(parsed_inv["isStarted"])
+        self.assertEqual(parsed_inv["password"], "")
 
-        # Bravo accepts invite by calling c2g_JoinRoom(roomID=inv_friend["roomid"])
+        # Bravo accepts invite by calling c2g_JoinRoom(roomID=parsed_inv["roomid"])
         bravo.send_bag(
             ht.MTYPE_C2G_JOIN_ROOM,
             "c2g_JoinRoom",
-            ht.encode_c2g_join_room(inv_friend["roomid"]),
+            ht.encode_c2g_join_room(
+                parsed_inv["roomid"],
+                password=parsed_inv["password"],
+                is_public=parsed_inv["isPublic"],
+                is_started=parsed_inv["isStarted"],
+            ),
         )
         b_joined = ht.decode_r2g_roominfo(bravo.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
         self.assertEqual(b_joined["roomid"], a_room["roomid"])
@@ -2948,6 +2961,288 @@ class HTPlatformWireAndMockServerTest(unittest.TestCase):
             real_maps = ht.extract_ht_bundled_maps_from_zlb_lzma1_range(real_slice)
             self.assertEqual(len(real_maps["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]), 116383)
             self.assertEqual(len(real_maps["e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde"]), 246957)
+
+    def test_v21_friend_invite_password_public_and_private_rooms_unready_and_signed_vport(self):
+        """v2.1 MSGType=6 remark/chatdata password invites across public & private locked rooms, key=35, and signed Int16 ports."""
+        cluster = self._make_cluster(
+            seed_massive_rooms=0,
+            strict_room_is_public_routing=True,
+            tunnel_vports=(65346, 57944),
+            emit_signed_int16_vports=True,
+        )
+        host = self._connect(cluster.host, cluster.primary_tcp_port)
+        guest = self._connect(cluster.host, cluster.primary_tcp_port)
+        host.login("commander_alpha", "mock-alpha-password")
+        guest.login("commander_bravo", "mock-bravo-password")
+        host.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+        guest.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        ice_title = "\u51b0\u5929\u96ea\u5730 [8]"
+        ice_meta = next(
+            m for m in cluster.maps_catalog.values()
+            if m.get("is_official") and m.get("title") == ice_title
+        )
+
+        # --- Scenario A: Public Password-Protected Room (ispublic=True, password="111") ---
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room(
+                "Public Locked Ice Room",
+                ice_meta["key"],
+                password="111",
+                ispublic=True,
+                gamemode=ht.HT_ENGINE_MODE_RA2_CLASSIC,
+                player_open=4,
+            ),
+        )
+        pub_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertTrue(pub_init["isInit"])
+        self.assertTrue(pub_init["isPublic"])
+        self.assertEqual(pub_init["password"], "111")
+
+        # Public locked room appears in _304RoomList and preserves password/isPublic across _302 deltas
+        pub_rl = ht.decode_r2g_roomlist(
+            ht.extract_roomlist_payload(guest.wait_for(ht.MTYPE_R2G_ROOM_LIST))
+        )
+        self.assertIn(pub_init["roomid"], {r["roomid"] for r in pub_rl["rooms"]})
+        host_cached = ht.apply_r2g_roominfo_delta(None, pub_init)
+        cluster.push_room_delta(pub_init["roomid"], 0, delay_ms=14)
+        host_cached = ht.apply_r2g_roominfo_delta(
+            host_cached, ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        )
+        self.assertEqual(host_cached["password"], "111")
+        self.assertTrue(host_cached["isPublic"])
+
+        # Host sends 1-on-1 friend invite (mtype=108, key=7) with all 7 disassembled fields
+        host.send_bag(
+            ht.MTYPE_C2G_FRIEND_OP,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.FRIEND_KEY_ROOM_INVITE,
+                valint1=guest.uid,
+                valint2=host_cached["roomid"],
+                valint3=1 if host_cached["isPublic"] else 0,
+                valint4=1 if host_cached["isStarted"] else 0,
+                valstr=host_cached["mapname"],
+                valstr2=host_cached["password"],
+            ),
+        )
+        pub_inv_pkt = ht.decode_g2c_friend_lists(
+            guest.wait_for(
+                ht.MTYPE_G2C_FRIEND_LISTS,
+                predicate=lambda p: ht.decode_g2c_friend_lists(p["any_bytes"])["MSGType"]
+                == ht.FRIEND_MSG_INVITED,
+            )["any_bytes"]
+        )
+        pub_inv_raw = pub_inv_pkt["Friends"][0]
+        # Wire truth: chats[0].chatdata is plaintext password "111" (NOT JSON!), remark is "<mapName>10"
+        self.assertEqual(pub_inv_raw["chats"][0]["chatdata"], "111")
+        self.assertEqual(pub_inv_raw["remark"], f"{ice_title}10")
+        pub_inv = ht.parse_friend_room_invite(pub_inv_raw)
+        self.assertEqual(pub_inv["mapName"], ice_title)
+        self.assertNotIn("111", pub_inv["mapName"])
+        self.assertEqual(pub_inv["password"], "111")
+        self.assertTrue(pub_inv["isPublic"])
+        self.assertFalse(pub_inv["isStarted"])
+
+        # Guest joins passwordlessly via invite.password ("111") + invite.isPublic (True)
+        guest.send_bag(
+            ht.MTYPE_C2G_JOIN_ROOM,
+            "c2g_JoinRoom",
+            ht.encode_c2g_join_room(
+                pub_inv["roomid"],
+                password=pub_inv["password"],
+                is_public=pub_inv["isPublic"],
+                is_started=pub_inv["isStarted"],
+            ),
+        )
+        g_pub_state = ht.apply_r2g_roominfo_delta(
+            None, ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        )
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        self.assertTrue(g_pub_state["isPublic"])
+        self.assertEqual(g_pub_state["players"][1]["isready"], 0)
+
+        # Wrong isPublic=False on mtype=102 in a public locked room is dropped by strict shard routing!
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1, is_public=False),
+        )
+        self.assertEqual(guest.drain_mtype(ht.MTYPE_R2G_ROOM_INFO, quiet_sec=0.05), [])
+
+        # Authoritative isPublic=True executes Not Ready -> Set Ready (1) -> Cancel Ready (0) -> Set Ready (1)
+        for target_rdy in (1, 0, 1):
+            guest.send_bag(
+                ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(
+                    ht.ROOM_KEY_GUEST_READY,
+                    valint1=1,
+                    valint2=target_rdy,
+                    is_public=g_pub_state["isPublic"],
+                ),
+            )
+            g_pub_state = ht.apply_r2g_roominfo_delta(
+                g_pub_state, ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+            )
+            host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+            self.assertEqual(g_pub_state["players"][1]["isready"], target_rdy)
+
+        # Guest & Host exit public room cleanly
+        guest.send_bag(
+            ht.MTYPE_C2G_NOTIFY_MESSAGE,
+            "c2g_NotifyMessage",
+            ht.encode_c2g_notify_message(1, is_public=True),
+        )
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        host.send_bag(
+            ht.MTYPE_C2G_NOTIFY_MESSAGE,
+            "c2g_NotifyMessage",
+            ht.encode_c2g_notify_message(1, is_public=True),
+        )
+        guest.send_bag(
+            ht.MTYPE_C2G_STATUS_CHANGED,
+            "c2g_StatusChanged",
+            ht.encode_c2g_status_changed(ht.PRESENCE_IN_LOBBY),
+        )
+        host.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+        guest.drain_mtype(ht.MTYPE_R2G_ROOM_LIST)
+
+        # --- Scenario B: Private / Hidden Password-Protected Room (ispublic=False, password="111") ---
+        host.send_bag(
+            ht.MTYPE_C2G_CREATE_ROOM,
+            "c2g_CreateRoom",
+            ht.encode_c2g_create_room(
+                "Private Hidden Ice Room",
+                ice_meta["key"],
+                password="111",
+                ispublic=False,
+                gamemode=ht.HT_ENGINE_MODE_RA2_CLASSIC,
+                player_open=2,
+            ),
+        )
+        priv_init = ht.decode_r2g_roominfo(host.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        self.assertTrue(priv_init["isInit"])
+        self.assertFalse(priv_init["isPublic"])
+        self.assertEqual(priv_init["password"], "111")
+        # Private room MUST NOT broadcast onto public _304RoomList
+        self.assertEqual(guest.drain_mtype(ht.MTYPE_R2G_ROOM_LIST, quiet_sec=0.05), [])
+
+        host.send_bag(
+            ht.MTYPE_C2G_FRIEND_OP,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.FRIEND_KEY_ROOM_INVITE,
+                valint1=guest.uid,
+                valint2=priv_init["roomid"],
+                valint3=0,
+                valint4=0,
+                valstr=priv_init["mapname"],
+                valstr2=priv_init["password"],
+            ),
+        )
+        priv_inv_pkt = ht.decode_g2c_friend_lists(
+            guest.wait_for(
+                ht.MTYPE_G2C_FRIEND_LISTS,
+                predicate=lambda p: ht.decode_g2c_friend_lists(p["any_bytes"])["MSGType"]
+                == ht.FRIEND_MSG_INVITED,
+            )["any_bytes"]
+        )
+        priv_inv_raw = priv_inv_pkt["Friends"][0]
+        self.assertEqual(priv_inv_raw["chats"][0]["chatdata"], "111")
+        self.assertEqual(priv_inv_raw["remark"], f"{ice_title}00")
+        priv_inv = ht.parse_friend_room_invite(priv_inv_raw)
+        self.assertEqual(priv_inv["mapName"], ice_title)
+        self.assertNotIn("111", priv_inv["mapName"])
+        self.assertEqual(priv_inv["password"], "111")
+        self.assertFalse(priv_inv["isPublic"])
+        self.assertFalse(priv_inv["isStarted"])
+
+        # Empty/wrong password rejected with eventid=21; invite.password ("111") + is_public=False joins cleanly!
+        guest.send_bag(
+            ht.MTYPE_C2G_JOIN_ROOM,
+            "c2g_JoinRoom",
+            ht.encode_c2g_join_room(priv_inv["roomid"], password="", is_public=False),
+        )
+        rej_evt = ht.decode_r2g_roomevent(guest.wait_for(ht.MTYPE_R2G_ROOM_EVENT)["any_bytes"])
+        self.assertEqual(rej_evt["eventid"], ht.ROOM_EVENT_WRONG_PASSWORD)
+
+        guest.send_bag(
+            ht.MTYPE_C2G_JOIN_ROOM,
+            "c2g_JoinRoom",
+            ht.encode_c2g_join_room(
+                priv_inv["roomid"],
+                password=priv_inv["password"],
+                is_public=priv_inv["isPublic"],
+                is_started=priv_inv["isStarted"],
+            ),
+        )
+        g_priv_state = ht.apply_r2g_roominfo_delta(
+            None, ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+        )
+        host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+        self.assertFalse(g_priv_state["isPublic"])
+
+        # Wrong isPublic=True in private room is dropped; authoritative isPublic=False toggles 1 -> 0 -> 1 cleanly!
+        guest.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_GUEST_READY, valint1=1, valint2=1, is_public=True),
+        )
+        self.assertEqual(guest.drain_mtype(ht.MTYPE_R2G_ROOM_INFO, quiet_sec=0.05), [])
+
+        for target_rdy in (1, 0, 1):
+            guest.send_bag(
+                ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+                "c2g_ChangeParam",
+                ht.encode_c2g_change_param(
+                    ht.ROOM_KEY_GUEST_READY,
+                    valint1=1,
+                    valint2=target_rdy,
+                    is_public=g_priv_state["isPublic"],
+                ),
+            )
+            g_priv_state = ht.apply_r2g_roominfo_delta(
+                g_priv_state, ht.decode_r2g_roominfo(guest.wait_for(ht.MTYPE_R2G_ROOM_INFO)["any_bytes"])
+            )
+            host.wait_for(ht.MTYPE_R2G_ROOM_INFO)
+            self.assertEqual(g_priv_state["players"][1]["isready"], target_rdy)
+
+        # --- Scenario C: Signed Int16 -> UInt16 Tunnel Virtual Port Normalization (-190 -> 65346, -7592 -> 57944) ---
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(ht.ROOM_KEY_START_MATCH, is_public=False),
+        )
+        pre = ht.decode_r2g_roomevent(
+            host.wait_for(
+                ht.MTYPE_R2G_ROOM_EVENT,
+                predicate=lambda p: ht.decode_r2g_roomevent(p["any_bytes"])["eventid"]
+                == ht.ROOM_EVENT_PRELAUNCH_HANDSHAKE,
+            )["any_bytes"]
+        )
+        _, t_body = http_bytes(
+            f"http://{pre['eventtext']}/request?clients={pre['eventint']}&token={pre['eventtext2']}"
+            f"&timestamp={pre['eventlong1']}&uid={pre['eventint3']}&r={pre['eventint4']}&u=HostAlpha"
+        )
+        host.send_bag(
+            ht.MTYPE_C2G_CHANGE_PARAM_ROOM,
+            "c2g_ChangeParam",
+            ht.encode_c2g_change_param(
+                ht.ROOM_KEY_CONFIRM_START,
+                valstr=t_body.decode("utf-8").strip(),
+                is_public=False,
+            ),
+        )
+        gs_priv = ht.decode_r2g_gamestart(guest.wait_for(ht.MTYPE_R2G_GAME_START)["any_bytes"])
+        host.wait_for(ht.MTYPE_R2G_GAME_START)
+        wire_ports = [p["Port"] for p in gs_priv["Players"]]
+        self.assertEqual(wire_ports, [-190, -7592])
+        ini_guest = ht.synthesize_ht_spawn_ini(gs_priv, guest.uid, platform="ipad")
+        self.assertIn("Port=57944\r\n", ini_guest.split("[Other1]", 1)[0])
+        self.assertIn("Port=65346\r\n", ini_guest.split("[Other1]", 1)[1])
 
 
 if __name__ == "__main__":
