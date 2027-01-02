@@ -119,10 +119,13 @@ FRIEND_MSG_NEW_CHAT = 5
 FRIEND_MSG_INVITED = 6
 FRIEND_MSG_REMARK_UPDATED = 7
 
-# r2g_roomevent.eventid (1..29 verified from native jump table @ 0x0230abe8)
+# r2g_roomevent.eventid (1..29 verified from native jump table @ 0x0230abe8, base 0x52aa66)
 ROOM_EVENT_HOST_DISBANDED = 1
 ROOM_EVENT_KICKED = 2
 ROOM_EVENT_DISBAND_EXTENDED = 3
+ROOM_EVENT_NOOP_4 = 4
+ROOM_EVENT_NOOP_5 = 5
+ROOM_EVENT_NOOP_6 = 6
 ROOM_EVENT_DUP_LOCATION = 7
 ROOM_EVENT_DUP_COLOR = 8
 ROOM_EVENT_DUP_SIDE = 9
@@ -133,11 +136,18 @@ ROOM_EVENT_FULL_OR_STARTED = 13
 ROOM_EVENT_NOT_FOUND = 14
 ROOM_EVENT_TOO_MANY_PLAYERS = 15
 ROOM_EVENT_CHAT = 16
-ROOM_EVENT_DISBAND_EXTEND_FAILED = 18
+ROOM_EVENT_DISBAND_CAPTCHA = 17      # @ 0x52b136 -> 0x51c59c: eventtext = raw captcha image bytes
+ROOM_EVENT_DISBAND_EXTEND_RESULT = 18  # @ 0x52b01a: eventint == 1 success, else failed
+ROOM_EVENT_DISBAND_EXTEND_FAILED = 18  # Backward-compatible alias
 ROOM_EVENT_BLACKLISTED_OR_KICKED = 19
+ROOM_EVENT_EXP_UPDATED = 20          # @ 0x52af75 -> 0x517874: eventint = updated user EXP
 ROOM_EVENT_WRONG_PASSWORD = 21
+ROOM_EVENT_UI_CALLBACK_22 = 22       # @ 0x52aea9: [0x28dd97c]+0x14 delegate callback
 ROOM_EVENT_ANNOUNCEMENT = 23
+ROOM_EVENT_SIDE_BAN_CONFLICT = 24    # @ 0x52ac88: France/Yuri/Korea simultaneous map ban conflict
+ROOM_EVENT_CREATE_COMPLIANCE = 25    # @ 0x52ac71 -> 0x5434f0: create-room compliance callback
 ROOM_EVENT_EXP_LIMIT = 26
+ROOM_EVENT_UI_CALLBACK_27 = 27       # @ 0x52aba5: [0x28dd97c]+0x18 delegate callback
 ROOM_EVENT_DISBAND_WARNING = 28
 ROOM_EVENT_MAP_DISABLED = 29
 
@@ -272,6 +282,17 @@ HT_ENGINE_MODE_GONGHUI = 4       # GongHui Mod ('gh' -> MODGH.dat / spawner_GH2.
 HT_BUNDLED_OFFICIAL_MAPS: dict[str, tuple[int, int]] = {
     "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde": (246957, 0x1D78194A),
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": (116383, 0xBC483AB8),
+}
+
+# v2.0 Pure-Code On-Demand HTTP 206 Range Extraction Constants for htesport.beta.1.0.1.1.exe:
+HT_INSTALLER_CDN_URL = "https://ndown.ra2ol.com/htesport.beta.1.0.1.1.exe"
+HT_INSTALLER_RANGE_START = 845824
+HT_INSTALLER_RANGE_END = 21359999
+HT_INSTALLER_ZLB_MAGIC = b"zlb\x1a"
+# key -> (uncompressed_start, uncompressed_end, expected_len, expected_crc32_ieee)
+HT_INSTALLER_BUNDLED_MAP_SLICES: dict[str, tuple[int, int, int, int]] = {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": (47903472, 48019855, 116383, 0xBC483AB8),
+    "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde": (48019855, 48266812, 246957, 0x1D78194A),
 }
 
 DEFAULT_PARAMS_29 = [
@@ -1643,6 +1664,8 @@ def synthesize_ht_spawn_ini(
     local_is_spec = (local_raw_side == SIDE_SPECTATOR)
 
     spawn_game_mode = resolve_ht_makemap_mode(game_start)
+    resolved_local_uid = int(local_p.get("UID", local_uid))
+    fix_or_ast = "True" if int(params[17]) == 1 else "False"
 
     lines = [
         "[Settings]",
@@ -1663,6 +1686,20 @@ def synthesize_ht_spawn_ini(
         "AttackNeutralUnits=Yes",
         "ConnTimeout=600",
         "ReconnectTimeout=400",
+        f"disable_reconn={'True' if int(params[12]) == 1 else 'False'}",
+        "clicks=10",
+        f"quick_match={'True' if int(params[21]) == 1 else 'False'}",
+        f"fix_bug={fix_or_ast}",
+        f"AST={fix_or_ast}",
+        f"UU={resolved_local_uid}",
+        "block_t=false",
+    ]
+    # Verified in MakeSpawn (0x52944a..0x529490) and gamemd-spawn.exe (0x00b7d353..0x00b7d473):
+    # Protocol=1 is written ONLY for multiplayer (!isSinglePlayer) when params[23] == 1.
+    if not is_single and int(params[23]) == 1:
+        lines.append("Protocol=1")
+    lines.extend([
+        f"DisableChat={'True' if int(params[14]) == 1 else 'False'}",
         f"ShortGame={yn(params[0])}",
         f"Crates={yn(params[1])}",
         f"BuildOffAlly={yn(params[2])}",
@@ -1679,7 +1716,7 @@ def synthesize_ht_spawn_ini(
         f"GameID={int(game_start.get('gameID', 1))}",
         f"game_version={1 if int(params[24]) == 1 else 0}",
         "",
-    ]
+    ])
 
     tunnel_ip = str(game_start.get("Tunnel", "")).strip()
     tunnel_port = int(game_start.get("TunnelPort", 0))
@@ -3257,6 +3294,61 @@ def sync_ht_dynamic_updates(
     return {"downloaded": downloaded_urls, "extracted_files": extracted_paths}
 
 
+def build_zlb_raw_lzma1_installer_slice(
+    raw_uncompressed: bytes,
+    *,
+    dict_size: int = 0x00800000,
+) -> bytes:
+    """Encode raw bytes into Inno Setup 'zlb\\x1a' + 5B LZMA1 header (5d 00 00 80 00) + raw LZMA1 stream."""
+    props_byte = (2 * 5 + 0) * 9 + 3  # lc=3, lp=0, pb=2 -> 0x5d
+    header_5b = struct.pack("<BI", props_byte, int(dict_size))
+    comp = lzma.LZMACompressor(
+        format=lzma.FORMAT_RAW,
+        filters=[{"id": lzma.FILTER_LZMA1, "lc": 3, "lp": 0, "pb": 2, "dict_size": int(dict_size)}],
+    )
+    lzma_body = comp.compress(raw_uncompressed) + comp.flush()
+    return HT_INSTALLER_ZLB_MAGIC + header_5b + lzma_body
+
+
+def extract_ht_bundled_maps_from_zlb_lzma1_range(
+    range_chunk: bytes,
+    *,
+    slice_table: dict[str, tuple[int, int, int, int]] | None = None,
+) -> dict[str, bytes]:
+    """Extract and CRC32-verify bundled official maps from an HTTP 206 'zlb\\x1a' + raw LZMA1 slice."""
+    if len(range_chunk) < 10 or range_chunk[:4] != HT_INSTALLER_ZLB_MAGIC:
+        raise ValueError("Invalid Inno Setup stream magic (expected b'zlb\\x1a')")
+    table = slice_table or HT_INSTALLER_BUNDLED_MAP_SLICES
+    max_end = max(info[1] for info in table.values())
+    props_byte = range_chunk[4]
+    if props_byte >= 9 * 5 * 5:
+        raise ValueError(f"Invalid LZMA1 properties byte: 0x{props_byte:02x}")
+    dict_size = max(4096, struct.unpack_from("<I", range_chunk, 5)[0])
+    lc = props_byte % 9
+    rem = props_byte // 9
+    lp = rem % 5
+    pb = rem // 5
+    dec = lzma.LZMADecompressor(
+        format=lzma.FORMAT_RAW,
+        filters=[{"id": lzma.FILTER_LZMA1, "lc": lc, "lp": lp, "pb": pb, "dict_size": dict_size}],
+    )
+    decompressed = dec.decompress(range_chunk[9:], max_length=max_end)
+    if len(decompressed) < max_end:
+        raise ValueError(f"Truncated LZMA1 stream ({len(decompressed)} < {max_end})")
+    extracted: dict[str, bytes] = {}
+    for k, (start_off, end_off, exp_len, exp_crc) in table.items():
+        raw_map = decompressed[start_off:end_off]
+        if len(raw_map) != exp_len:
+            raise ValueError(f"Length mismatch for {k}: {len(raw_map)} != {exp_len}")
+        actual_crc = zlib.crc32(raw_map) & 0xFFFFFFFF
+        if actual_crc != (exp_crc & 0xFFFFFFFF):
+            raise ValueError(f"CRC32 mismatch for {k}: 0x{actual_crc:08x} != 0x{exp_crc:08x}")
+        if not is_valid_ra2_map_ini(raw_map):
+            raise ValueError(f"Extracted official map {k} failed RA2 scenario INI validation")
+        extracted[k.lower()] = raw_map
+    return extracted
+
+
 def resolve_ht_official_map_zero_bundled(
     map_key: str,
     *,
@@ -3266,8 +3358,11 @@ def resolve_ht_official_map_zero_bundled(
     backup_map_url: str = HT_BACKUP_MAP_URL,
     polluted_mix_sha1s: set[str] | None = None,
     http_get=None,
+    installer_url: str | None = None,
+    installer_range: tuple[int, int] = (HT_INSTALLER_RANGE_START, HT_INSTALLER_RANGE_END),
+    installer_slice_table: dict[str, tuple[int, int, int, int]] | None = None,
 ) -> tuple[bytes, str]:
-    """Reference v1.9 zero-bundled 40-char official map resolver (zero .ipa RA2Assets, zero MIX fallback)."""
+    """Reference v2.0 zero-bundled 40-char official map resolver (zero .ipa RA2Assets, zero MIX fallback)."""
     key = (map_key or "").strip().lower()
     if len(key) != 40 or not all(c in "0123456789abcdef" for c in key):
         raise ValueError(f"Expected 40-hex official map key, got {map_key!r}")
@@ -3306,6 +3401,27 @@ def resolve_ht_official_map_zero_bundled(
             http_get=http_get,
         )
     except Exception as exc:
+        # 4. v2.0 On-Demand HTTP 206 Range extraction from htesport.beta.1.0.1.1.exe for the 2 CDN-404 keys
+        eff_slices = installer_slice_table or HT_INSTALLER_BUNDLED_MAP_SLICES
+        if installer_url and key in eff_slices:
+            r_start, r_end = int(installer_range[0]), int(installer_range[1])
+            req = urllib.request.Request(
+                installer_url,
+                headers={"Range": f"bytes={r_start}-{r_end}"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                if resp.status != 206:
+                    raise ValueError(f"Expected HTTP 206 Partial Content from {installer_url}, got {resp.status}")
+                range_bytes = resp.read()
+            extracted_both = extract_ht_bundled_maps_from_zlb_lzma1_range(
+                range_bytes,
+                slice_table=eff_slices,
+            )
+            for ext_key, ext_raw in extracted_both.items():
+                with open(os.path.join(cache_dir, f"{ext_key}.map"), "wb") as wf:
+                    wf.write(ext_raw)
+            return extracted_both[key], "installer_http_206_range"
         raise FileNotFoundError(
             f"Official map {key} is unavailable on HTPlatform CDN (HTTP 404). "
             f"Copy RA2/Map/Official/{key} from your PC HTEsport client folder into Documents/RA2/Map/Official/."
@@ -3874,6 +3990,7 @@ class HTPlatformMockCluster:
         tunnel_vports: tuple[int, ...] | list[int] | None = None,
         strict_room_is_public_routing: bool = False,
         enforce_room_chat_cooldown: bool = False,
+        strict_slot_mutation_unready_only: bool = False,
     ):
         self.host = host
         self.auto_register_unknown_users = auto_register_unknown_users
@@ -3881,6 +3998,7 @@ class HTPlatformMockCluster:
         self.tunnel_vports = [int(p) for p in tunnel_vports] if tunnel_vports is not None else None
         self.strict_room_is_public_routing = bool(strict_room_is_public_routing)
         self.enforce_room_chat_cooldown = bool(enforce_room_chat_cooldown)
+        self.strict_slot_mutation_unready_only = bool(strict_slot_mutation_unready_only)
         self.last_tunnel_requests: list[dict] = []
         self.lock = threading.RLock()
 
@@ -3901,6 +4019,9 @@ class HTPlatformMockCluster:
         self.update_protocol_version: int = DEFAULT_PROTOCOL_VERSION_INT
         self.update_bundles: dict[str, bytes] = {}
         self.update_files: list[dict] = []
+        self.mock_installer_blob: bytes = b""
+        self.mock_installer_range: tuple[int, int] = (0, 0)
+        self.mock_installer_slices: dict[str, tuple[int, int, int, int]] = {}
         self.qr_tickets: dict[str, dict] = {}
 
         # Start UDP tunnel relay & HTTP map/control server first so URLs/ports are ready
@@ -4025,6 +4146,37 @@ class HTPlatformMockCluster:
                 self.maps_catalog[f"{stem}.ra2mp"] = entry
             elif key != sha1_hex:
                 self.maps_catalog[sha1_hex] = entry
+
+        # Seed compact mock Inno Setup zlb+LZMA1 HTTP 206 Range installer image for the 2 CDN-404 keys
+        _, syn_aaaa = build_synthetic_map_bytes("Mock Bundled Alamo [2]", max_players=2)
+        _, syn_e953 = build_synthetic_map_bytes("Mock Bundled Ice and Snow [8]", max_players=8)
+        pad_prefix = b"INNO_PREFIX_PADDING\r\n" * 64
+        off_a0 = len(pad_prefix)
+        off_a1 = off_a0 + len(syn_aaaa)
+        off_e1 = off_a1 + len(syn_e953)
+        zlb_stream = build_zlb_raw_lzma1_installer_slice(
+            pad_prefix + syn_aaaa + syn_e953 + b"TAIL",
+            dict_size=65536,
+        )
+        stub_exe_prefix = b"MZ_MOCK_INNO_STUB_" * 32
+        r0 = len(stub_exe_prefix)
+        r1 = r0 + len(zlb_stream) - 1
+        self.mock_installer_blob = stub_exe_prefix + zlb_stream + (b"\x00" * 128)
+        self.mock_installer_range = (r0, r1)
+        self.mock_installer_slices = {
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": (
+                off_a0,
+                off_a1,
+                len(syn_aaaa),
+                zlib.crc32(syn_aaaa) & 0xFFFFFFFF,
+            ),
+            "e9536a6edff4dcff7ccb1f2ff94268ee2c5d5bde": (
+                off_a1,
+                off_e1,
+                len(syn_e953),
+                zlib.crc32(syn_e953) & 0xFFFFFFFF,
+            ),
+        }
 
     def _seed_update_packages(
         self,
@@ -5096,22 +5248,37 @@ class HTPlatformMockCluster:
 
             if key == ROOM_KEY_SIDE and can_edit_slot(v1):
                 room.slots[v1]["side"] = v2
+                if not is_host and v1 == my_slot_idx:
+                    room.slots[v1]["isready"] = 0
                 info_dict = room.to_slot_delta_dict(v1)
             elif key == ROOM_KEY_COLOR and can_edit_slot(v1):
                 room.slots[v1]["color"] = v2
+                if not is_host and v1 == my_slot_idx:
+                    room.slots[v1]["isready"] = 0
                 info_dict = room.to_slot_delta_dict(v1)
             elif key == ROOM_KEY_LOCATION and can_edit_slot(v1):
                 room.slots[v1]["location"] = v2
+                if not is_host and v1 == my_slot_idx:
+                    room.slots[v1]["isready"] = 0
                 info_dict = room.to_slot_delta_dict(v1)
             elif key == ROOM_KEY_TEAM and can_edit_slot(v1):
                 room.slots[v1]["team"] = v2
+                if not is_host and v1 == my_slot_idx:
+                    room.slots[v1]["isready"] = 0
                 info_dict = room.to_slot_delta_dict(v1)
             elif key == ROOM_KEY_GUEST_READY:
                 if not is_host:
                     cur = int(room.slots[my_slot_idx]["isready"])
-                    new_ready = (0 if cur == 1 else 1) if v2 != 0 else 0
-                    room.slots[my_slot_idx]["isready"] = new_ready
-                    info_dict = room.to_slot_delta_dict(my_slot_idx)
+                    if v2 != 0:
+                        # Live server semantics (v2.0): key=35, valint2=1 is idempotent Set-Ready!
+                        # If already isready == 1, live server keeps isready == 1 and emits NO 302 delta.
+                        if cur != 1:
+                            room.slots[my_slot_idx]["isready"] = 1
+                            info_dict = room.to_slot_delta_dict(my_slot_idx)
+                    elif not self.strict_slot_mutation_unready_only:
+                        if cur != 0:
+                            room.slots[my_slot_idx]["isready"] = 0
+                        info_dict = room.to_slot_delta_dict(my_slot_idx)
             elif key == ROOM_KEY_CHANGE_MAP and is_host:
                 # Verified @ 0x51bbf8 / 0x51c038 / 0x51c094 / 0x51f350 -> 0x52fd90:
                 # valstr = mapKey, valint1 = mapMode (1..12 -> r2g_roominfo.maptype tag 8 & r2g_gameStart.MapMode tag 4),
@@ -5814,6 +5981,27 @@ class HTPlatformMockCluster:
                             "udpForwardedPackets": cluster.udp_relay.forwarded_packets,
                         }
                     self._send_json(200, st)
+                    return
+                if path == "/ndown/htesport.beta.1.0.1.1.exe":
+                    blob = cluster.mock_installer_blob
+                    rng_hdr = self.headers.get("Range", "")
+                    m_rng = re.match(r"^bytes=(\d+)-(\d+)$", rng_hdr.strip())
+                    if m_rng:
+                        s_idx = int(m_rng.group(1))
+                        e_idx = min(len(blob) - 1, int(m_rng.group(2)))
+                        if 0 <= s_idx <= e_idx < len(blob):
+                            part = blob[s_idx : e_idx + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Content-Range", f"bytes {s_idx}-{e_idx}/{len(blob)}")
+                            self.send_header("Content-Length", str(len(part)))
+                            self.end_headers()
+                            self.wfile.write(part)
+                            return
+                        self._send_json(416, {"error": "range_not_satisfiable"})
+                        return
+                    self._send_bytes(200, blob)
                     return
                 if path == "/Map.aspx":
                     # Simulates legacy map.ra2ol.com/Map.aspx 3,647-byte HTTP 200 HTML response
